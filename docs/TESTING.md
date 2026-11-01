@@ -158,6 +158,36 @@ serially. Inspect the scripts' prerequisites before running it. TLS/SSH fixtures
 retain private generated files under ignored `.local/` directories for reuse;
 do not commit them or publish raw logs.
 
+## MCP server
+
+See [MCP](MCP.md) for the stdio adapter and exact limits. CLI `mcp`
+subprocess tests exercise real SQLite operations, SDK client interoperability,
+strict discovery/arguments, offline all-profile listing, exact-ID routing across
+databases (including duplicate names and live profile-store changes), missing-ID
+and ambiguous-ID refusal, mandatory read-only defaults and saved-profile
+preservation, missing-file refusal, exact cells/paging/plans, truncation/errors,
+protocol cancellation, deadlines, EOF/signals, input/output bounds and stalled
+consumers (including SDK-generated Invalid Request responses). Shared provider admission tests cover dialect-specific quoting and
+hidden batches. Opt-in network tests create unique namespaces only on the
+explicit base PostgreSQL/MySQL fixtures, inspect routines without executing them,
+verify native read-only rejection of function writes and deadline recovery.
+Linux tests inspect the MCP process's file descriptors to verify no SQLite/WAL
+handles stay idle after successful tools, errors or timeouts. Live network tests
+route one server between PostgreSQL/MySQL saved IDs, verify fresh backend IDs per
+call and observe each backend disappear while the MCP process remains alive.
+The core `live_metadata` regression also verifies read-only MySQL `SHOW CREATE`
+keeps actual execution headings when native preparation returns no columns,
+without replaying SQL or losing headings on empty SELECT results.
+Extracted and temporary-prefix installed package smoke tests also exercise MCP
+initialization, tool discovery (including required connection IDs), offline empty
+connection listing and clean EOF exit using the actual distributed executable.
+
+`mcp_memory_measurement` is an ignored Linux-only workload against an explicitly
+selected optimized local executable. It reads server RSS/HWM through `/proc`;
+the client and fixture setup are excluded. It does not use installed agents,
+accounts, user profiles or client configurations. No server is installed or
+published by these tests.
+
 ## Credentials
 
 The Linux Secret Service test creates a private D-Bus session and disposable

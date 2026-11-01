@@ -35,7 +35,7 @@ pub struct Timing {
     pub connect_timeout: Duration,
 }
 
-fn duration(text: &str) -> std::result::Result<Duration, String> {
+pub(super) fn duration(text: &str) -> std::result::Result<Duration, String> {
     if text == "0" {
         return Ok(Duration::ZERO);
     }
@@ -213,7 +213,7 @@ impl Drop for Output {
         }
     }
 }
-fn stdout_closed() -> bool {
+pub(super) fn stdout_closed() -> bool {
     let mut fd = libc::pollfd {
         fd: libc::STDOUT_FILENO,
         events: libc::POLLOUT,
@@ -225,13 +225,56 @@ fn stdout_closed() -> bool {
     }
 }
 
-struct Connected {
-    db: Database,
-    profile: ConnectionProfile,
+pub(super) struct Connected {
+    pub db: Database,
+    pub profile: ConnectionProfile,
     _tunnel: Option<Tunnel>,
-    secrets: Vec<String>,
+    pub secrets: Vec<String>,
 }
-async fn connect(cli: Cli, lookup: &mut Option<CredentialLookup>) -> Result<Connected> {
+#[derive(Clone)]
+pub(super) struct Target {
+    pub connection: Option<String>,
+    /// MCP routing never falls back from an ID to a coincidentally matching name.
+    pub connection_id_only: bool,
+    pub url: Option<String>,
+    pub database_file: Option<std::path::PathBuf>,
+    pub create: bool,
+    pub read_only: bool,
+    pub ssh_known_hosts: Option<std::path::PathBuf>,
+    /// Tool servers never retain a saved profile's create-if-missing intent.
+    pub existing_only: bool,
+}
+impl Target {
+    pub fn from_cli(cli: &Cli) -> Self {
+        Self {
+            connection: cli.connection.clone(),
+            connection_id_only: false,
+            url: cli.url.clone(),
+            database_file: cli.database_file.clone(),
+            create: cli.create,
+            read_only: cli.read_only,
+            ssh_known_hosts: cli.ssh_known_hosts.clone(),
+            existing_only: false,
+        }
+    }
+
+    pub fn saved_id(id: String, ssh_known_hosts: Option<std::path::PathBuf>) -> Self {
+        Self {
+            connection: Some(id),
+            connection_id_only: true,
+            url: None,
+            database_file: None,
+            create: false,
+            read_only: true,
+            ssh_known_hosts,
+            existing_only: true,
+        }
+    }
+}
+pub(super) async fn connect(
+    cli: Target,
+    lookup: &mut Option<CredentialLookup>,
+) -> Result<Connected> {
     let (profile, password, known_hosts, mut secrets) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let keyring = cli.connection.is_some();
@@ -244,14 +287,22 @@ async fn connect(cli: Cli, lookup: &mut Option<CredentialLookup>) -> Result<Conn
             } else if let Some(url) = cli.url {
                 crate::parse_url(&url)?
             } else if let Some(name) = cli.connection {
-                (
-                    crate::profiles::select(&Store::open()?.load()?.connections, &name)?.clone(),
-                    None,
-                )
+                let state = Store::open()?.load()?;
+                let profile = if cli.connection_id_only {
+                    crate::profiles::select_id(&state.connections, &name)?
+                } else {
+                    crate::profiles::select(&state.connections, &name)?
+                };
+                (profile.clone(), None)
             } else {
                 bail!("Provide --connection, --url (or ROWBOAT_URL), or --database-file");
             };
             profile.read_only |= cli.read_only;
+            if cli.existing_only
+                && let Some(file) = &mut profile.file
+            {
+                file.mode = rowboat_core::SqliteOpenMode::OpenExisting;
+            }
             let password = if profile.engine.descriptor().connection_kind == ConnectionKind::File {
                 Some(String::new())
             } else if let Some(password) = rowboat_services::environment_text("ROWBOAT_PASSWORD")? {
@@ -263,7 +314,14 @@ async fn connect(cli: Cli, lookup: &mut Option<CredentialLookup>) -> Result<Conn
             } else {
                 Some(String::new())
             };
-            Ok((profile, password, cli.ssh_known_hosts, secrets))
+            let known_hosts = if cli.connection_id_only
+                && profile.engine.descriptor().connection_kind == ConnectionKind::File
+            {
+                None
+            } else {
+                cli.ssh_known_hosts
+            };
+            Ok((profile, password, known_hosts, secrets))
         })
         .await??;
     let password = match password {
@@ -308,7 +366,7 @@ async fn connect(cli: Cli, lookup: &mut Option<CredentialLookup>) -> Result<Conn
     })
 }
 
-fn redact(mut message: String, secrets: &[String]) -> String {
+pub(super) fn redact(mut message: String, secrets: &[String]) -> String {
     for secret in secrets {
         message = message.replace(secret, "[redacted]");
     }
@@ -399,7 +457,7 @@ pub async fn run(mut cli: Cli) -> i32 {
                 .map_err(|_| Failure::error("input_error", "Could not read SQL file as UTF-8"))?,
         };
         let mut lookup = None;
-        let connection = control.wait(setup_deadline, true, connect(cli, &mut lookup)).await;
+        let connection = control.wait(setup_deadline, true, connect(Target::from_cli(&cli), &mut lookup)).await;
         if let Some(mut lookup) = lookup {
             // Timeout/signal drops the setup future, not the owned helper. Reap
             // explicitly before publishing its terminal response or exiting.

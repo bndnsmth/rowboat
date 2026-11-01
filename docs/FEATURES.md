@@ -24,6 +24,7 @@ See [distribution](DISTRIBUTION.md) for the exact requirements and release gates
 | Area | Available | Important limits |
 | --- | --- | --- |
 | Connections | Saved/grouped profiles, concurrent workspaces, connection testing, explicit Reconnect, portable import/export | Reconnect does not restore session-local state; unknown outcomes require confirmation and a recovery checkpoint; no OS deep links or SQLite URI/in-memory profiles |
+| MCP | `rowboatctl mcp` stdio server for all saved connections; offline `list_connections`; exact `connection_id` on every database tool; read-only inspection, bounded query and estimate-only EXPLAIN | Added in v0.3.0; sessions/tunnels open on demand and close per tool, no idle pool; no writes, procedure execution, HTTP transport or GUI-state bridge; see [MCP](MCP.md) |
 | Security | TLS/CA/hostname/mTLS, SSH key/agent tunnels, optional system keyring, password-free profile JSON | Read-only mode is not a replacement for restricted database roles |
 | Workspaces | Independent sessions, transactions, SQL tabs, split editors, multiple windows, SQL/layout recovery | Result sets and live sessions are not recovered; recovered edits require revalidation |
 | Navigation | Sidebar Tables/Views and on-demand Procedures/Functions/Triggers/PostgreSQL Sequences, command palette, PostgreSQL/MySQL database selection, independent PostgreSQL schema filtering, FK navigation | Search covers loaded groups; PostgreSQL database changes require a fresh session; engine-specific tools depend on catalog permissions |

@@ -47,3 +47,11 @@ explicit write intent. One invocation is one session: `BEGIN` cannot span CLI
 invocations. Cancellation is not a rollback guarantee; never automatically retry
 writes with an uncertain outcome. Missing SQLite files are errors; only explicit
 `--create` permits creation. Use command `--help` for exact options.
+
+For MCP-capable clients, v0.3.0+ offers
+`rowboatctl mcp`. One server exposes all saved connections:
+use `list_connections`, then pass an exact `connection_id` to every database tool.
+Listing is offline; sessions open on demand and close after each tool, never kept
+idle. MCP has smaller, nonzero budgets than ordinary CLI queries.
+Do not launch it as an ordinary one-shot query command. No writes,
+procedure execution or GUI-session access are exposed through MCP.

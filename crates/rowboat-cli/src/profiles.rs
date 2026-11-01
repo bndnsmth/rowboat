@@ -94,6 +94,13 @@ pub fn select<'a>(profiles: &'a [ConnectionProfile], name: &str) -> Result<&'a C
     Ok(profile)
 }
 
+pub fn select_id<'a>(profiles: &'a [ConnectionProfile], id: &str) -> Result<&'a ConnectionProfile> {
+    let mut matches = profiles.iter().filter(|profile| profile.id == id);
+    let profile = matches.next().context("Saved connection ID not found")?;
+    ensure!(matches.next().is_none(), "Saved connection ID is ambiguous");
+    Ok(profile)
+}
+
 fn exclusive(store: &Store) -> Result<fs::File> {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
     let lock = fs::OpenOptions::new()

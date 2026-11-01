@@ -60,14 +60,14 @@ One [mise](https://mise.jdx.dev/) install gives you **both the desktop app and
 the independent CLI**—no Rust toolchain or custom plugin needed:
 
 ```sh
-mise use -g github:bndnsmth/rowboat@0.2.0
+mise use -g github:bndnsmth/rowboat@0.3.0
 
 rowboatctl --help              # Explore the CLI
 rowboatctl skills get core     # Read the built-in quickstart
 rowboat                       # Launch the desktop app
 ```
 
-Use `@latest` instead of `@0.2.0` to select the newest eligible release. Mise's
+Use `@latest` instead of `@0.3.0` to select the newest eligible release. Mise's
 release-age policy can delay very new releases; the explicit pin works immediately.
 
 Prefer a download? [Release archives](https://github.com/bndnsmth/rowboat/releases)
@@ -151,6 +151,16 @@ Tell your coding agent:
 The guide covers schema exploration, bounded queries, JSON results, timeouts and
 safe write/cancellation semantics. It is guidance for your agent, not an embedded
 AI service.
+
+### MCP tools for coding agents
+
+**`rowboatctl mcp`** provides one local stdio server for all
+saved connections. List connection IDs, then select an ID on each read-only
+schema/object inspection, bounded query or estimate-only plan call. No GUI or
+listening port is required. Sessions open on demand and close after each tool;
+there are no idle database connections, writes or procedure-execution tools.
+Available in **v0.3.0 and newer**.
+[Configure MCP and see its safeguards →](docs/MCP.md)
 
 ## Make it yours
 

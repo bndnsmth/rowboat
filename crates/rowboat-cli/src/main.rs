@@ -14,6 +14,7 @@ mod ai;
 mod execution;
 mod inspection;
 mod live;
+mod mcp;
 mod profiles;
 mod response;
 mod skills;
@@ -57,6 +58,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve read-only MCP tools for all saved connections; tools select an exact ID.
+    Mcp(mcp::Args),
     /// Review performance evidence with an installed agent; no live database access.
     Ai {
         #[command(subcommand)]
@@ -887,10 +890,17 @@ fn main() {
         std::process::exit(code);
     }
     let cli = skills::parse_cli();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("CLI runtime");
+    let mcp = matches!(cli.command, Command::Mcp(_));
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if mcp {
+        builder.worker_threads(2);
+    }
+    let runtime = builder.enable_all().build().expect("CLI runtime");
+    if mcp {
+        let code = runtime.block_on(mcp::run(cli));
+        runtime.shutdown_timeout(std::time::Duration::from_millis(100));
+        std::process::exit(code);
+    }
     if matches!(cli.command, Command::Query { .. } | Command::QueryStream(_)) {
         let code = runtime.block_on(execution::run(cli));
         // A cancelled file read/handshake can still own a blocking worker. Never

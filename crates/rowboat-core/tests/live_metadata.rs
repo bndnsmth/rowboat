@@ -243,3 +243,73 @@ async fn mysql_metadata_sort_and_savepoints() -> Result<()> {
 async fn postgres_metadata_sort_and_savepoints() -> Result<()> {
     exercise(Engine::Postgres).await
 }
+
+#[tokio::test]
+#[ignore = "Requires explicit disposable MySQL root fixture on port 13309"]
+async fn mysql_readonly_show_create_keeps_actual_headings_when_prepare_has_none() -> Result<()> {
+    let profile = ConnectionProfile {
+        engine: Engine::MySql,
+        host: "127.0.0.1".into(),
+        port: 13309,
+        database: "rowboat".into(),
+        username: "root".into(),
+        ssl_mode: "disable".into(),
+        ..Default::default()
+    };
+    let db = Database::connect(&profile, "rowboat-test").await?;
+    let name = format!(
+        "mcp_metadata_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    );
+    let schema = sql::quote_ident(Engine::MySql, &name);
+    db.query(&format!("CREATE SCHEMA {schema}"), 0).await?;
+    let result: Result<()> = async {
+        db.query(
+            &format!("CREATE PROCEDURE {schema}.never_run() SELECT 1"),
+            0,
+        )
+        .await?;
+        let readonly = Database::connect(
+            &ConnectionProfile {
+                read_only: true,
+                ..profile
+            },
+            "rowboat-test",
+        )
+        .await?;
+        let sql = format!("SHOW CREATE PROCEDURE {schema}.never_run");
+        let expected = db.query(&sql, 2).await?;
+        let actual = readonly.query(&sql, 2).await?;
+        anyhow::ensure!(
+            actual.len() == 1 && actual[0].rows.len() == 1 && !actual[0].truncated,
+            "Incomplete SHOW CREATE result"
+        );
+        anyhow::ensure!(
+            serde_json::to_value(&actual[0].columns)?
+                == serde_json::to_value(&expected[0].columns)?
+                && actual[0].rows == expected[0].rows,
+            "Read-only SHOW CREATE lost actual column metadata"
+        );
+        anyhow::ensure!(
+            actual[0]
+                .columns
+                .iter()
+                .any(|column| column.name == "Create Procedure"),
+            "Missing native definition heading"
+        );
+        let empty = readonly
+            .query("SELECT 1 AS empty_heading WHERE false", 2)
+            .await?;
+        anyhow::ensure!(
+            empty[0].rows.is_empty() && empty[0].columns[0].name == "empty_heading",
+            "Empty SELECT lost prepared headings"
+        );
+        Ok(())
+    }
+    .await;
+    db.query(&format!("DROP SCHEMA {schema}"), 0).await?;
+    result
+}

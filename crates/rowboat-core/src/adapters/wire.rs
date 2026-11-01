@@ -89,7 +89,12 @@ pub(crate) async fn stream(
         return c.stream(sql, sink).await;
     }
     sink.dispatch();
-    if let Some(columns) = metadata {
+    // MySQL can prepare SHOW CREATE successfully without returning headings.
+    // An empty prepared schema must not hide the actual execution's row metadata.
+    // Keep preparation as the single-statement check; never execute a probe/retry.
+    if let Some(columns) = metadata
+        && !columns.is_empty()
+    {
         sink.start(columns, true).await?;
     }
     macro_rules! pump {($connection:expr,$decode:expr,$wire:expr)=>{{

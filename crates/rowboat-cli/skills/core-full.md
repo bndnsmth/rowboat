@@ -12,6 +12,16 @@ its exact connection to stop the remaining submitted batch; PostgreSQL/SQLite us
 native interruption. A bounded CLI exit alone cannot confirm that an unreachable
 backend stopped. Earlier committed writes remain committed.
 
+Rowboat v0.3.0+ additionally exposes `rowboatctl mcp`
+for MCP clients, not ordinary shell-query use. One server exposes all saved connections: call `list_connections`
+for IDs, then pass an exact `connection_id` to every database tool. Listing is
+offline and does not open databases or resolve credentials. Database sessions and
+SSH tunnels open only when needed and close after the call; no idle pool or active
+connection default exists. MCP is always read-only. Its default 30s tool deadline is nonzero, query retention
+defaults to 100 rows (maximum 1,000), and encoded results are below 1 MiB. The
+ordinary CLI budgets and write/transaction semantics below do not grant MCP
+write tools or shared sessions. Use `mcp --help` and the MCP tool schemas.
+
 ## 1. Select the intended target
 
 Use one connection source per invocation:

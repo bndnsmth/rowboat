@@ -17,6 +17,12 @@ human-readable text; `--json` emits an array with `id`, `description` and `comma
 Unknown IDs exit nonzero and list available IDs. Successful skill commands write
 only to stdout.
 
+Rowboat v0.3.0+ also offers `rowboatctl mcp`: a local stdio MCP server for all
+saved connections. `list_connections` discovers IDs offline; each read-only
+database tool requires a `connection_id` and opens/closes its own session on demand.
+See [MCP](MCP.md) for client setup, tool
+schemas, disposable per-call sessions, budgets, cancellation and memory measurement.
+
 Both Markdown documents are compiled into `rowboatctl` with `include_str!`; no
 skill files, network retrieval, profile store, database, tunnel or keyring are
 needed at runtime. Dispatch occurs before connection selection or credential

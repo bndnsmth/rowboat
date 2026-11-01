@@ -10,16 +10,30 @@ pub struct ResultSet {
     dropped_rows: bool,
 }
 
-#[derive(Default)]
 pub struct Response {
     pub results: Vec<ResultSet>,
     retained_bytes: usize,
     exhausted: bool,
+    budget: usize,
 }
 
 const RESPONSE_BUDGET: usize = 64 * 1024 * 1024;
 
+impl Default for Response {
+    fn default() -> Self {
+        Self::with_budget(RESPONSE_BUDGET)
+    }
+}
+
 impl Response {
+    pub fn with_budget(budget: usize) -> Self {
+        Self {
+            results: Vec::new(),
+            retained_bytes: 0,
+            exhausted: false,
+            budget,
+        }
+    }
     /// Bound the whole batch, including cell/vector and column storage. Core
     /// already has a global row-byte budget; this also accounts for schemas.
     pub fn observe(&mut self, event: &QueryEvent) -> bool {
@@ -58,7 +72,8 @@ impl Response {
                 .sum(),
             _ => 0,
         };
-        if bytes > 0 && (self.exhausted || bytes > RESPONSE_BUDGET - self.retained_bytes) {
+        if bytes > 0 && (self.exhausted || bytes > self.budget.saturating_sub(self.retained_bytes))
+        {
             self.exhausted = true;
             if matches!(event, QueryEvent::Rows { .. })
                 && let Some(result) = self.results.get_mut(index)

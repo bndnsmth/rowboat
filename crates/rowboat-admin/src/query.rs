@@ -410,6 +410,43 @@ pub fn explain_sql(engine: Engine, sql: &str) -> Result<String> {
     Ok(format!("{}\n{}\n;", prefix, s))
 }
 
+/// Conservative single-query admission for read-only tool consumers. This is
+/// not the write backstop: callers must also use a native read-only connection.
+/// Reuses provider-aware, mode-independent EXPLAIN boundaries; never executes SQL.
+pub fn read_query_sql(engine: Engine, sql: &str) -> Result<String> {
+    ensure!(sql.len() <= 64 * 1024, "Query SQL exceeds 64 KiB");
+    let (sql, keyword) = explain_input(engine, sql)?;
+    ensure!(
+        matches!(keyword.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE"),
+        "Read-only tools accept one SELECT/WITH/VALUES/TABLE query, not controls or EXPLAIN"
+    );
+    for span in spans(engine, sql)? {
+        if span.kind != SpanKind::Code {
+            continue;
+        }
+        for word in
+            sql[span.start..span.end].split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+        {
+            ensure!(
+                !matches!(
+                    word.to_ascii_uppercase().as_str(),
+                    "INSERT"
+                        | "UPDATE"
+                        | "DELETE"
+                        | "MERGE"
+                        | "CALL"
+                        | "COPY"
+                        | "INTO"
+                        | "LOCK"
+                        | "FOR"
+                ),
+                "Read-only tools reject mutations, procedure calls, file output and locking queries"
+            );
+        }
+    }
+    Ok(sql.to_owned())
+}
+
 /// Build a real executing profile; this builder does not execute it. Only
 /// SELECT/WITH query shapes are initially supported. This is not a side-effect
 /// sandbox: callable functions may mutate data or external state.
