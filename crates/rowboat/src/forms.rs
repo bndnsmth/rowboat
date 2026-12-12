@@ -31,7 +31,7 @@ pub fn parameters(text: &str) -> anyhow::Result<BTreeMap<String, Cell>> {
 
 pub fn input(
     value: impl Into<SharedString>,
-    placeholder: &'static str,
+    placeholder: impl Into<SharedString>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<InputState> {
@@ -66,6 +66,7 @@ pub struct ConnectionForm {
     drafts: Vec<(Engine, EngineDraft)>,
     pub file_mode: SqliteOpenMode,
     pub file_request: Option<uuid::Uuid>,
+    pub suggested_name: Option<String>,
     pub remember: bool,
     pub credential_exists: bool,
     pub password_dirty: bool,
@@ -459,6 +460,7 @@ impl ConnectionForm {
             drafts: Vec::new(),
             file_mode,
             file_request: None,
+            suggested_name: None,
             remember: false,
             credential_exists: false,
             password_dirty: false,
@@ -575,6 +577,7 @@ pub struct RowEditor {
     pub target: RowTarget,
     pub original: Option<Vec<(String, Cell)>>,
     pub fields: Vec<RowField>,
+    pub subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -625,6 +628,7 @@ impl RowEditor {
             target,
             original: row,
             fields,
+            subscriptions: Vec::new(),
         }
     }
 

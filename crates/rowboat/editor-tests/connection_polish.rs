@@ -248,9 +248,13 @@ fn polish_results_scrollbars_click_drag_both_axes_and_remain_at_visible_edge(
     let horizontal = visual.debug_bounds("results-scrollbar-x").unwrap();
     assert!(vertical.size.height > px(30.) && horizontal.size.width > px(200.));
     assert!(vertical.right() <= px(960.) && horizontal.right() <= vertical.left());
-    // Grab the first visible thumb, not an invisible off-screen list edge.
+    // Moving to each edge reveals its auto-hiding track without requiring
+    // a wheel event. Grab the first thumb and then click the other track.
     let start = point(vertical.center().x, vertical.top() + px(8.));
     let end = point(start.x, vertical.bottom() - px(8.));
+    visual.simulate_mouse_move(start, None, Modifiers::default());
+    draw(cx, window);
+    let mut visual = VisualTestContext::from_window(window, cx);
     visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
     visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
     visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
@@ -269,10 +273,10 @@ fn polish_results_scrollbars_click_drag_both_axes_and_remain_at_visible_edge(
         )
     });
     let mut visual = VisualTestContext::from_window(window, cx);
-    visual.simulate_click(
-        point(horizontal.right() - px(8.), horizontal.center().y),
-        Modifiers::default(),
-    );
+    let track = point(horizontal.right() - px(8.), horizontal.center().y);
+    visual.simulate_mouse_move(track, None, Modifiers::default());
+    draw(cx, window);
+    VisualTestContext::from_window(window, cx).simulate_click(track, Modifiers::default());
     draw(cx, window);
     cx.read(|cx| {
         let s = entity.read(cx);

@@ -1,4 +1,4 @@
-//! Omarchy presentation for the native editor's provider/menu state.
+//! Rowboat presentation for the native editor's provider/menu state.
 //! Deferred prepaint reads this frame's caret geometry, including editor scroll.
 use crate::inline_completion::Menu;
 use gpui_kit::{
@@ -145,6 +145,8 @@ pub fn render(
         .border_1()
         .border_color(t.border)
         .bg(t.surface)
+        .rounded(px(crate::ui::POPUP_RADIUS))
+        .p_1()
         .shadow_md()
         .text_size(px(12.));
     for (index, item) in state.items.iter().enumerate().skip(start).take(7) {
@@ -156,6 +158,8 @@ pub fn render(
                 .id(("sql-candidate", index))
                 .debug_selector(move || format!("sql-candidate-{index}"))
                 .h(px(27.))
+                .rounded(px(5.))
+                .hover(|s| s.bg(t.hover_fill()))
                 .px_2()
                 .flex()
                 .items_center()
@@ -286,7 +290,8 @@ impl Element for CaretPopup {
             .left()
             .clamp(px(4.), (viewport.width - size.width - px(4.)).max(px(4.)));
         let below = caret.bottom() + px(3.);
-        let above = caret.top() - size.height - px(3.);
+        // Round away from the caret, even at fractional line heights.
+        let above = (caret.top() - size.height - px(3.)).floor();
         let y = if below + size.height <= input.bottom().min(viewport.height - px(4.)) {
             below
         } else if above >= input.top() {

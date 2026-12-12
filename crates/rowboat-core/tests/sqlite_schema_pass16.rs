@@ -31,6 +31,25 @@ async fn fixture() -> Result<(Fixture, Database)> {
 }
 
 #[tokio::test]
+async fn catalog_excludes_only_the_literal_sqlite_internal_prefix() -> Result<()> {
+    let (_f, db) = fixture().await?;
+    db.query(
+        "CREATE TABLE sqliteXreport(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         CREATE VIEW \"SQLite Metrics\" AS SELECT * FROM sqliteXreport",
+        0,
+    )
+    .await?;
+    for tables in [
+        db.catalog().await?,
+        db.discover_namespace(None).await?.tables,
+    ] {
+        let names: Vec<_> = tables.iter().map(|t| t.table.name.as_str()).collect();
+        assert_eq!(names, ["SQLite Metrics", "sqliteXreport"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn abandoned_administration_rolls_back_before_queued_query() -> Result<()> {
     let (_f, db) = fixture().await?;
     let mut op = db.administrative_operation(None).await?;

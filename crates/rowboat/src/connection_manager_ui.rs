@@ -55,13 +55,13 @@ fn button(
     ui::button(id, text, ui::ButtonVariant::Secondary, cx)
         .text_size(px(13.))
         .min_h(px(28.))
-        .rounded(px(4.))
+        .rounded(px(6.))
         .when(primary, |b| {
-            b.bg(t.accent)
-                .text_color(t.on_accent)
+            b.bg(t.foreground)
+                .text_color(t.background)
                 .font_weight(FontWeight::SEMIBOLD)
-                .hover(|s| s.bg(t.accent).border_color(t.on_accent))
-                .focus_visible(|s| s.bg(t.accent).border_color(t.on_accent))
+                .hover(|s| s.bg(t.foreground.opacity(0.9)))
+                .focus_visible(|s| s.border_color(t.accent))
         })
 }
 
@@ -233,12 +233,13 @@ impl WorkspaceShell {
         }
         self.connection_manager = None;
         self.shared.borrow_mut().shell_modal_open = false;
-        self.open_managed_profile(profile, None, w, cx);
+        self.open_managed_profile(profile, None, false, w, cx);
     }
     fn open_managed_profile(
         &mut self,
         profile: ConnectionProfile,
         password: Option<String>,
+        from_save: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -264,6 +265,12 @@ impl WorkspaceShell {
             layout,
             Startup {
                 connection: Some(profile.id),
+                // Only the form's explicit Save & Connect carries creation
+                // intent. Opening a saved profile must not recreate a lost file.
+                create_file: from_save
+                    && profile
+                        .file
+                        .is_some_and(|f| f.mode == rowboat_core::SqliteOpenMode::CreateIfMissing),
                 password_supplied: password.is_some(),
                 password: password.unwrap_or_default(),
                 autorun: false,
@@ -347,6 +354,27 @@ impl WorkspaceShell {
         });
         self.shared.borrow_mut().shell_modal_open = true;
         cx.notify();
+    }
+    fn manager_start(&mut self, file: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.manager_edit(None, w, cx);
+        let Some(editor) = self
+            .connection_manager
+            .as_ref()
+            .and_then(|m| m.editor.as_ref())
+        else {
+            return;
+        };
+        editor.entity.update(cx, |s, cx| {
+            let Some(form) = &mut s.form else { return };
+            if file {
+                form.select_engine(rowboat_core::Engine::Sqlite, w, cx);
+                form.fields["name"].update(cx, |i, cx| i.set_value("Local SQLite", w, cx));
+                form.fields["file_path"].update(cx, |i, cx| i.focus(w, cx));
+                s.choose_database_file(w, cx);
+            } else {
+                form.url.update(cx, |i, cx| i.focus(w, cx));
+            }
+        });
     }
     fn manager_transfer(&mut self, import: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self
@@ -464,7 +492,7 @@ impl WorkspaceShell {
         if let Some(profile) = open {
             self.connection_manager = None;
             self.shared.borrow_mut().shell_modal_open = false;
-            self.open_managed_profile(profile, password, w, cx);
+            self.open_managed_profile(profile, password, true, w, cx);
         } else {
             manager.filter.update(cx, |s, cx| s.focus(w, cx));
         }
@@ -657,10 +685,40 @@ impl WorkspaceShell {
                             "No matching connections"
                         }),
                 )
-                .child(label(
-                    "Add a connection, import profiles, or adjust your search.",
-                    cx,
-                ));
+                .when(self.shared.borrow().state.connections.is_empty(), |d| {
+                    d.child(label(
+                        "Choose a source, or open a SQL draft to work offline.",
+                        cx,
+                    ))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(
+                                button("manager-file", "Open SQLite file…", false, cx)
+                                    .disabled(!writable)
+                                    .debug_selector(|| "manager-file".into())
+                                    .on_click(
+                                        cx.listener(|s, _, w, cx| s.manager_start(true, w, cx)),
+                                    ),
+                            )
+                            .child(
+                                button("manager-url", "Connection URL…", false, cx)
+                                    .disabled(!writable)
+                                    .debug_selector(|| "manager-url".into())
+                                    .on_click(
+                                        cx.listener(|s, _, w, cx| s.manager_start(false, w, cx)),
+                                    ),
+                            )
+                            .child(
+                                button("manager-server", "PostgreSQL / MySQL…", false, cx)
+                                    .disabled(!writable)
+                                    .debug_selector(|| "manager-server".into())
+                                    .on_click(
+                                        cx.listener(|s, _, w, cx| s.manager_edit(None, w, cx)),
+                                    ),
+                            ),
+                    )
+                });
         } else {
             let mut group = None;
             for profile in profiles.iter().cloned() {
@@ -693,11 +751,14 @@ impl WorkspaceShell {
                 body = body.child(
                     column()
                         .flex_shrink_0()
-                        .px_4()
-                        .py_3()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(t.divider())
+                        .mx_3()
+                        .my_1()
+                        .p_3()
+                        .gap_1()
+                        .rounded(px(8.))
+                        .bg(t.background)
+                        .border_1()
+                        .border_color(t.border)
                         .child(
                             row()
                                 .child(icon(ui::IconName::Database).text_color(t.accent))
@@ -735,6 +796,7 @@ impl WorkspaceShell {
                         .child(
                             row()
                                 .flex_wrap()
+                                .gap_1()
                                 .child(
                                     button(
                                         format!("manager-open-{}", profile.id),
@@ -795,7 +857,6 @@ impl WorkspaceShell {
             .p_4()
             .gap_3()
             .flex_shrink_0()
-            .bg(t.surface)
             .border_b_1()
             .border_color(t.divider())
             .child(
@@ -803,25 +864,33 @@ impl WorkspaceShell {
                     .child(icon(ui::IconName::Database).text_color(t.accent))
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Connections"),
                     )
                     .child(div().flex_1())
+                    .child(self.dialogs.maximize_button("connections", cx))
                     .when(
                         self.has_main_workspace() || manager.removal.is_some(),
                         |d| {
                             d.child(
-                                button(
+                                ui::icon_button(
                                     "manager-close",
                                     if manager.removal.is_some() {
-                                        "Back · Esc"
+                                        ui::IconName::ChevronLeft
                                     } else {
-                                        "Close · Esc"
+                                        ui::IconName::Close
                                     },
-                                    false,
+                                    if manager.removal.is_some() {
+                                        "Back to connections"
+                                    } else {
+                                        "Close connections"
+                                    },
+                                    ui::ButtonVariant::Secondary,
                                     cx,
                                 )
+                                .size(px(28.))
+                                .text_color(t.secondary)
                                 .disabled(busy)
                                 .debug_selector(|| "manager-close".into())
                                 .on_click(
@@ -841,7 +910,6 @@ impl WorkspaceShell {
             .flex_shrink_0()
             .flex_wrap()
             .p_4()
-            .bg(t.surface)
             .border_t_1()
             .border_color(t.divider())
             .when(manager.removal.is_none(), |d| {
@@ -873,11 +941,11 @@ impl WorkspaceShell {
             });
         let surface = column().id("connection-manager").debug_selector(|| "connection-manager".into())
                 .key_context("RowboatModal")
-                .w(px(760.).min(w.viewport_size().width - px(32.)))
-                .h(px(660.).min(w.viewport_size().height - px(32.)))
-                .bg(t.background.opacity(1.)).text_size(px(13.)).border_1().border_color(t.border).rounded(px(8.)).shadow_lg()
+                .w(px(740.).min(w.viewport_size().width - px(34.)))
+                .h(px(620.).min(w.viewport_size().height - px(34.)))
+                .text_size(crate::theme_controller::interface_size(cx))
                 .child(header)
-                .child(body.id("manager-list").debug_selector(|| "manager-list".into()).track_scroll(&manager.scroll).flex_1().min_h_0().overflow_y_scroll())
+                .child(ui::scroll_view("manager-list", &manager.scroll, body, w, cx).debug_selector(|| "manager-list".into()))
                  .when_some(manager.error.clone(), |d, error| d.child(div().px_4().py_2().text_color(t.danger).child(error)))
                  .when_some(self.error.clone().filter(|_| !self.has_main_workspace()), |d, error| d.child(div().px_4().py_2().text_color(t.danger).child(error)))
                 .when_some(manager.message.clone().filter(|_| manager.error.is_none()), |d, message| d.child(label(message, cx).px_4().py_2()))

@@ -98,6 +98,7 @@ pub(crate) struct Control {
     // Actor-scoped preparation only. DML authorization may be needed to compile
     // EXPLAIN; native statement classification must prove it before any step.
     readonly_prepare: AtomicBool,
+    export_active: AtomicBool,
 }
 impl Control {
     pub(crate) fn interrupt(&self) {
@@ -118,6 +119,7 @@ enum Command {
         reply: oneshot::Sender<Result<(), String>>,
     },
     Query {
+        export: bool,
         sql: String,
         params: Vec<Value>,
         events: mpsc::Sender<NativeEvent>,
@@ -213,6 +215,7 @@ impl SqliteAdapter {
             namespace_epoch: AtomicU64::new(0),
             instance: uuid::Uuid::new_v4().to_string(),
             readonly_prepare: AtomicBool::new(false),
+            export_active: AtomicBool::new(false),
         });
         let shared = control.clone();
         let (tx, rx) = sync_mpsc::channel();
@@ -251,9 +254,9 @@ impl SqliteAdapter {
                     exec_simple(
                         ptr,
                         if read_only {
-                            "PRAGMA query_only=ON; PRAGMA foreign_keys=ON"
+                            "PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA main.schema_version"
                         } else {
-                            "PRAGMA foreign_keys=ON"
+                            "PRAGMA foreign_keys=ON; PRAGMA main.schema_version"
                         },
                     )
                 };
@@ -288,13 +291,20 @@ impl SqliteAdapter {
                                 reply.send(unsafe { ffi::sqlite3_get_autocommit(handle.ptr) == 0 });
                         }
                         Command::Query {
+                            export,
                             sql,
                             params,
                             events,
                         } => {
-                            if let Err(error) =
-                                unsafe { run(handle.ptr, &handle.control, &sql, &params, &events) }
-                            {
+                            handle
+                                .control
+                                .export_active
+                                .store(export, Ordering::Relaxed);
+                            let result = unsafe {
+                                run(handle.ptr, &handle.control, &sql, &params, &events, export)
+                            };
+                            handle.control.export_active.store(false, Ordering::Relaxed);
+                            if let Err(error) = result {
                                 let _ = events
                                     .blocking_send(NativeEvent::Error(error.context("SQLite")));
                             }
@@ -319,10 +329,16 @@ impl SqliteAdapter {
             edit_reusable: true,
         })
     }
-    fn request(&self, sql: &str, params: Vec<Value>) -> Result<mpsc::Receiver<NativeEvent>> {
+    fn request(
+        &self,
+        sql: &str,
+        params: Vec<Value>,
+        export: bool,
+    ) -> Result<mpsc::Receiver<NativeEvent>> {
         let (events, rx) = mpsc::channel(2);
         self.tx
             .send(Command::Query {
+                export,
                 sql: sql.into(),
                 params,
                 events,
@@ -362,7 +378,7 @@ impl SqliteAdapter {
         limit: usize,
     ) -> Result<Vec<QueryResult>> {
         let started = std::time::Instant::now();
-        let mut rx = self.request(sql, params)?;
+        let mut rx = self.request(sql, params, false)?;
         let mut results = Vec::new();
         let mut current = QueryResult::default();
         let mut bytes = 0usize;
@@ -410,7 +426,8 @@ impl SqliteAdapter {
         };
         let mut bytes = 0usize;
         let mut count = 0;
-        let mut rx = self.request(sql, Vec::new())?;
+        let parameters = sink.parameters.iter().map(Value::from_cell).collect();
+        let mut rx = self.request(sql, parameters, sink.export_read_only)?;
         sink.dispatch();
         while let Some(event) = rx.recv().await {
             sink.control.check()?;
@@ -504,7 +521,7 @@ impl SqliteAdapter {
             "Unknown SQLite namespace"
         );
         let sql = format!(
-            "SELECT name,upper(type) FROM {}.sqlite_schema WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 10001",
+            "SELECT name,upper(type) FROM {}.sqlite_schema WHERE type IN ('table','view') AND substr(name,1,7) <> 'sqlite_' COLLATE NOCASE ORDER BY name LIMIT 10001",
             sql::quote_ident(Engine::Sqlite, namespace)
         );
         let rows = self.one(&sql, &[], 10001).await?;
@@ -919,7 +936,7 @@ impl SqliteAdapter {
         .await?;
         let operation:Result<u64>=async {
             let target=self.inspect(table).await?;
-            let mut affected=0;for change in changes {
+            let mut affected=0;for (change_index, change) in changes.iter().enumerate() {
                 cancel.check()?;
                 let (original,values,delete)=match change {RowChange::Insert {values}=>(None,values.as_slice(),false),RowChange::Update {original,values}=>(Some(original.as_slice()),values.as_slice(),false),RowChange::Delete {original}=>(Some(original.as_slice()),&[][..],true)};
                 let mut params=Vec::new();let mut assignments=Vec::new();let mut names=std::collections::HashSet::new();
@@ -938,7 +955,12 @@ impl SqliteAdapter {
                     let mut predicate=Vec::new();for(col,value)in proof.columns.iter().zip(typed) {let name=sql::quote_ident(Engine::Sqlite,&col.name);predicate.push(format!("typeof({name})=? AND {name} COLLATE BINARY IS ?"));params.push(Value::Text(value.storage().as_bytes().to_vec()));params.push(value.clone());}
                     if delete {format!("DELETE FROM {source} WHERE {}",predicate.join(" AND "))}else{ensure!(!assignments.is_empty(),"Update has no changed values");format!("UPDATE {source} SET {} WHERE {}",assignments.join(","),predicate.join(" AND "))}
                 }else if values.is_empty(){format!("INSERT INTO {source} DEFAULT VALUES")}else{format!("INSERT INTO {source} ({}) VALUES ({})",values.iter().map(|(n,_)|sql::quote_ident(Engine::Sqlite,n)).collect::<Vec<_>>().join(","),vec!["?";values.len()].join(","))};
-                let result=self.query_native(&sql,params,0).await?;ensure!(result.len()==1&&result[0].rows_affected==1,"Conflict: SQLite original values or storage classes changed; batch rolled back");affected+=1;
+                *cancel.state=crate::ApplyState::Unknown;
+                let result=self.query_native(&sql,params,0).await?;
+                if result.len()!=1 || result[0].rows_affected!=1 {
+                    return Err(anyhow::anyhow!("SQLite original values or storage classes changed").context(super::super::RowConflict(change_index)));
+                }
+                affected+=1;
             }Ok(affected)
         }.await;
         // cancel() uses this same gate. A cancellation acknowledged before
@@ -965,6 +987,11 @@ impl SqliteAdapter {
                     self.in_transaction().await? == outer,
                     "SQLite edit finalization left unexpected transaction state"
                 );
+                *cancel.state = if outer {
+                    crate::ApplyState::InTransaction
+                } else {
+                    crate::ApplyState::Committed
+                };
                 self.edit_reusable = true;
                 Ok(count)
             }
@@ -983,6 +1010,7 @@ impl SqliteAdapter {
                     self.in_transaction().await? == outer,
                     "SQLite edit rollback left unexpected transaction state"
                 );
+                *cancel.state = crate::ApplyState::RolledBack;
                 self.edit_reusable = true;
                 Err(error)
             }
@@ -1068,7 +1096,7 @@ unsafe extern "C" fn authorize(
     if matches!(action, ffi::SQLITE_ATTACH | ffi::SQLITE_DETACH) {
         control.namespace_epoch.fetch_add(1, Ordering::AcqRel);
     }
-    if !control.read_only {
+    if !control.read_only && !control.export_active.load(Ordering::Relaxed) {
         return ffi::SQLITE_OK;
     }
     if control.readonly_prepare.load(Ordering::Relaxed)
@@ -1122,6 +1150,7 @@ unsafe fn run(
     sql: &str,
     params: &[Value],
     events: &mpsc::Sender<NativeEvent>,
+    export: bool,
 ) -> Result<()> {
     let sql = CString::new(sql).context("SQL contains NUL")?;
     let mut cursor = sql.as_ptr();
@@ -1132,7 +1161,7 @@ unsafe fn run(
         let mut tail = std::ptr::null();
         control
             .readonly_prepare
-            .store(control.read_only, Ordering::Relaxed);
+            .store(control.read_only && !export, Ordering::Relaxed);
         let rc = unsafe {
             ffi::sqlite3_prepare_v3(
                 db,
@@ -1165,6 +1194,12 @@ unsafe fn run(
             continue;
         }
         let statement = Statement(statement);
+        if export {
+            ensure!(
+                count == 0 && unsafe { ffi::sqlite3_stmt_readonly(statement.0) } != 0,
+                "Export requires one native read-only statement"
+            );
+        }
         if control.read_only {
             ensure!(
                 unsafe { ffi::sqlite3_stmt_isexplain(statement.0) } != 0

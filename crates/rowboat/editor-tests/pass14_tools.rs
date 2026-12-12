@@ -209,7 +209,7 @@ fn run_with_intent(
             if for_editing {
                 s.run_query_for_editing(cx);
             } else {
-                s.run_query(cx);
+                s.run_query_scope(rowboat_core::execution::RunScope::All, false, cx);
             }
         })
     })
@@ -235,6 +235,41 @@ fn show(cx: &mut TestAppContext, w: AnyWindowHandle, s: &Entity<Workbench>, kind
     })
     .unwrap();
     cx.read(|cx| assert!(s.read(cx).transfer.is_some(), "{:?}", s.read(cx).error));
+}
+
+#[gpui_kit::test]
+fn connect_restored_workspace_opens_saved_database_without_settings(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("restored.sqlite");
+    let saved = profile(&path);
+    let (w, _, workspaces) = workspace(cx, runtime.handle(), vec![saved.clone()]);
+    let workspace = &workspaces[0];
+
+    // Even a profile originally saved with Create must not recreate a missing database.
+    click(cx, w, "connect-workspace");
+    settle(cx, w, workspace);
+    assert!(!path.exists());
+    cx.read(|cx| assert!(workspace.read(cx).error.is_some()));
+
+    drop(
+        runtime
+            .handle()
+            .block_on(Database::connect(&saved, ""))
+            .unwrap(),
+    );
+    click(cx, w, "connect-workspace");
+    settle(cx, w, workspace);
+    cx.read(|cx| {
+        let s = workspace.read(cx);
+        assert!(s.database.is_some(), "{:?}", s.error);
+        assert!(s.form.is_none());
+        assert_eq!(s.query_run_invocations, 0);
+        assert_eq!(
+            s.tabs[s.active_tab].editor.read(cx).value().as_ref(),
+            "SELECT 1"
+        );
+    });
 }
 
 fn reviewed_file(
@@ -300,6 +335,10 @@ fn pass14_sqlite_backup_restore_binary_wal_live_handles_no_replay(cx: &mut TestA
         assert!(d.file_provider);
         assert_eq!(d.database, path.to_str().unwrap());
     });
+    // Backup has no confirmation field; Escape must reach the visible dialog.
+    cx.simulate_keystrokes(w, "escape");
+    cx.read(|cx| assert!(s.read(cx).transfer.is_none()));
+    show(cx, w, &s, TransferKind::Backup);
     // Real save chooser and worker; no shell client/container is involved.
     click(cx, w, "choose-transfer-file");
     cx.simulate_new_path_selection(|_| Some(backup.clone()));
@@ -847,6 +886,10 @@ fn pass14_sqlite_same_file_workspaces_guard_freeze_and_invalidate(cx: &mut TestA
     runtime.handle().block_on(other_db.rollback()).unwrap();
     // A provider-entered failure releases the same lease and conservatively
     // revokes every alias's proof; the native provider preserves target contents.
+    for workspace in [s, alias, reader] {
+        settle(cx, w, workspace);
+        cx.read(|cx| assert!(workspace.read(cx).sql_session_ready()));
+    }
     run(cx, w, s, "SELECT id,name FROM items");
     run(cx, w, alias, "SELECT id,name FROM items");
     std::fs::OpenOptions::new()

@@ -6,8 +6,12 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
-    /// "system" follows the desktop; other values are portable embedded palette IDs.
+    /// "system" follows light/dark. "omarchy" opts into the desktop palette.
     pub theme: String,
+    /// Empty family names select the bundled faces. Keep missing local names portable.
+    pub interface_font: String,
+    pub mono_font: String,
+    pub interface_font_size: f32,
     pub editor_font_size: f32,
     pub grid_font_size: f32,
     pub grid_row_height: f32,
@@ -22,9 +26,12 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             theme: "system".into(),
-            editor_font_size: 14.,
-            grid_font_size: 12.,
-            grid_row_height: 28.,
+            interface_font: String::new(),
+            mono_font: String::new(),
+            interface_font_size: 13.,
+            editor_font_size: 15.,
+            grid_font_size: 13.,
+            grid_row_height: 27.,
             page_size: 100,
             query_row_limit: 10_000,
             query_result_limit_mib: 256,
@@ -44,6 +51,7 @@ pub fn default_shortcuts() -> BTreeMap<String, String> {
         ("copy_cell", "ctrl-shift-c"),
         ("complete_sql", "ctrl-space"),
         ("close_query", "ctrl-w"),
+        ("reopen_tab", "ctrl-shift-t"),
         ("command_palette", "ctrl-shift-p"),
         ("preferences", "ctrl-,"),
     ]
@@ -135,6 +143,18 @@ impl Preferences {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
             "Theme must be a portable palette ID"
         );
+        for family in [&self.interface_font, &self.mono_font] {
+            ensure!(
+                family.len() <= 256
+                    && family.trim() == family
+                    && !family.chars().any(char::is_control),
+                "Invalid font family name"
+            );
+        }
+        ensure!(
+            (11. ..=16.).contains(&self.interface_font_size),
+            "Interface font size must be 11–16"
+        );
         ensure!(
             self.editor_font_size.is_finite() && (10. ..=32.).contains(&self.editor_font_size),
             "Editor font size must be 10–32"
@@ -191,6 +211,12 @@ impl Preferences {
                 "Shortcut is reserved for text editing or the window system"
             );
             effective.insert(action.clone(), canonical);
+        }
+        // An existing custom binding predating Reopen must still load.
+        if !self.shortcuts.contains_key("reopen_tab")
+            && self.shortcuts.values().any(|k| k == "ctrl-shift-t")
+        {
+            effective.remove("reopen_tab");
         }
         let mut used = HashSet::new();
         ensure!(

@@ -82,8 +82,9 @@ fn pass9_live_query_alias_subset_stage_visible_update_review_apply_no_replay(
             settle(cx, w, &s);
             cx.update_window(w, |_, w, cx| {
                 s.update(cx, |s, cx| {
-                    s.sort_column("label".into(), cx);
-                    s.sort_column("label".into(), cx);
+                    s.sort_grid_column(1, cx);
+                    s.sort_grid_column(1, cx);
+                    s.find_origin = s.current_origin();
                     s.result_filter
                         .update(cx, |e, cx| e.set_value("zulu", w, cx));
                     // Mutating the editor after execution cannot alter the captured source.
@@ -304,9 +305,9 @@ fn pass9_live_query_row_form_tab_freeze_recovery_and_readonly_reasons(cx: &mut T
                 s.update(cx, |s, cx| {
                     s.focus_query_tab(original, cx);
                     s.busy = true;
-                    s.sort_column("label".into(), cx);
+                    s.sort_grid_column(1, cx);
                     assert!(
-                        s.query_sort.is_none(),
+                        s.query_sort().is_none(),
                         "Streaming result was locally sorted before source binding"
                     );
                     s.busy = false;

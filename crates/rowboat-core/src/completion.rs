@@ -57,6 +57,7 @@ impl Database {
         ensure!(
             snapshot.database == proof.database
                 && snapshot.current_schema.is_none()
+                && snapshot.table_namespace.as_ref() == Some(&proof.database)
                 && snapshot.namespaces == proof.namespaces
                 && snapshot.tables.len() == proof.tables.len()
                 && snapshot

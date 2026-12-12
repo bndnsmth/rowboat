@@ -1,4 +1,5 @@
 //! Native read-only pin grid and mapped exact comparison. All actions are local.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Page, Workbench},
     forms,
@@ -6,7 +7,6 @@ use crate::{
     view::{action as workbench_action, column, label, row},
 };
 use gpui_kit::{prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_core::{
     Cell, QueryEvent, QueryResult,
     result_compare::{ColumnPair, Mapping, result_bytes},
@@ -17,6 +17,71 @@ const COLUMN_PAGE: usize = 4;
 const MAP_PAGE: usize = 12;
 const CELL_WIDTH: f32 = 200.;
 const ROW_LABEL_WIDTH: f32 = 56.;
+
+/// Only match names that identify one ordinal on each side. Do not silently
+/// collapse a composite key when a component is absent or renamed.
+fn automatic_mapping(left: &QueryResult, right: &QueryResult) -> Mapping {
+    let unique = |columns: &[rowboat_core::Column]| {
+        let mut names = std::collections::HashMap::new();
+        for (i, c) in columns.iter().enumerate() {
+            names
+                .entry(c.name.clone())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(i));
+        }
+        names
+    };
+    let l = unique(&left.columns);
+    let r = unique(&right.columns);
+    let mut map = Mapping::default();
+    for (i, c) in left.columns.iter().enumerate() {
+        if c.name.is_empty() || l[&c.name].is_none() {
+            continue;
+        }
+        let Some(&Some(j)) = r.get(&c.name) else {
+            continue;
+        };
+        let other = &right.columns[j];
+        if !c
+            .data_type
+            .trim()
+            .eq_ignore_ascii_case(other.data_type.trim())
+        {
+            continue;
+        }
+        let pair = ColumnPair { left: i, right: j };
+        map.columns.push(pair);
+        if c.primary_key && other.primary_key {
+            map.keys.push(pair);
+        }
+    }
+    let key_count = |result: &QueryResult| result.columns.iter().filter(|c| c.primary_key).count();
+    if map.keys.len() != key_count(left) || map.keys.len() != key_count(right) {
+        map.keys.clear();
+    } else if map.keys.is_empty() {
+        // Plain SQL results normally lack primary-key metadata. Only suggest
+        // an exact, unique, non-null id in both retained inputs.
+        let unique_id = |result: &QueryResult, col: usize| {
+            let mut seen = std::collections::HashSet::new();
+            !result.rows.is_empty()
+                && result.rows.iter().all(|row| match row.get(col) {
+                    Some(Cell::Text(v)) => seen.insert((false, v.as_bytes())),
+                    Some(Cell::Binary(v)) => seen.insert((true, v.as_slice())),
+                    _ => false,
+                })
+        };
+        if let Some(&pair) = map
+            .columns
+            .iter()
+            .find(|p| left.columns[p.left].name == "id")
+            && unique_id(left, pair.left)
+            && unique_id(right, pair.right)
+        {
+            map.keys.push(pair);
+        }
+    }
+    map
+}
 
 // Result controls may contain user-provided names. Never let their text paint
 // outside the control or let flexbox squeeze it into an adjacent control.
@@ -47,7 +112,7 @@ impl std::fmt::Write for BoundedSource {
 }
 
 /// Bounded presentation only. Exact clipboard/inspection still uses the raw cell.
-fn preview(cell: &Cell) -> String {
+pub(crate) fn preview(cell: &Cell) -> String {
     match cell {
         Cell::Null => "SQL NULL".into(),
         Cell::Text(s) if s.is_empty() => "Text: \"\"".into(),
@@ -132,14 +197,17 @@ impl Workbench {
         self.tabs
             .iter()
             .filter(|t| Some(t.id) != replacing_tab)
-            .flat_map(|t| &t.results)
+            .map(|tab| {
+                tab.results.iter().map(result_bytes).sum::<usize>()
+                    + tab.query_progress.as_ref().map_or(0, |p| p.layout_bytes())
+            })
             .fold(
                 if replacing_table {
                     0
                 } else {
                     result_bytes(&self.table_result)
                 },
-                |n, r| n.saturating_add(result_bytes(r)),
+                usize::saturating_add,
             )
     }
     /// Same configurable 16–512 MiB workspace allowance for active results, pins,
@@ -287,7 +355,10 @@ impl Workbench {
             if result.columns.is_empty() {
                 return Err("This statement has no retained column schema to pin".into());
             }
-            self.results.pin_result(
+            let keys: Vec<_> = (0..result.columns.len())
+                .filter(|&i| self.key_column(i))
+                .collect();
+            let id = self.results.pin_result(
                 result,
                 origin,
                 index,
@@ -295,6 +366,21 @@ impl Workbench {
                 partial || result.truncated,
                 available,
             )?;
+            if let Some(pin) = self.results.pins.last_mut()
+                && let Some(snapshot) = std::sync::Arc::get_mut(&mut pin.snapshot)
+            {
+                for i in keys {
+                    snapshot.result.columns[i].primary_key = true;
+                }
+                if self.page == Page::Table
+                    && let Some(table) = &self.table
+                {
+                    pin.name = format!(
+                        "{} · #{id}",
+                        table.name.chars().take(25).collect::<String>()
+                    );
+                }
+            }
             self.selected = None;
             Ok::<(), String>(())
         })();
@@ -320,36 +406,8 @@ impl Workbench {
         ) else {
             return;
         };
-        let mut mapping = Mapping::default();
-        for (i, c) in l.snapshot.result.columns.iter().enumerate() {
-            let matching: Vec<_> = r
-                .snapshot
-                .result
-                .columns
-                .iter()
-                .enumerate()
-                .filter(|(_, rc)| rc.name == c.name)
-                .collect();
-            if matching.len() == 1
-                && l.snapshot
-                    .result
-                    .columns
-                    .iter()
-                    .filter(|lc| lc.name == c.name)
-                    .count()
-                    == 1
-            {
-                let pair = ColumnPair {
-                    left: i,
-                    right: matching[0].0,
-                };
-                mapping.columns.push(pair);
-                if c.primary_key && matching[0].1.primary_key {
-                    mapping.keys.push(pair);
-                }
-            }
-        }
-        self.results.mapping = mapping;
+        self.results.mapping = automatic_mapping(&l.snapshot.result, &r.snapshot.result);
+        self.results.error = None;
     }
     fn start_result_comparison(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.close_requested {
@@ -416,7 +474,7 @@ impl Workbench {
                     .child(
                         action(
                             "results-map",
-                            "Map / compare pins",
+                            "Compare snapshots",
                             self.results.show_mapping,
                             self.results.pins.len() >= 2,
                             cx,
@@ -496,28 +554,6 @@ impl Workbench {
                             s.results.selected_column = 0;
                             s.selected = None;
                             w.focus(&s.grid_focus, cx);
-                            cx.notify();
-                        },
-                    ))
-                    .child(action(
-                        ("result-left", id as usize),
-                        "Left",
-                        self.results.left == Some(id),
-                        true,
-                        cx,
-                        move |s, _, cx| {
-                            s.choose_comparison_pin(id, true);
-                            cx.notify();
-                        },
-                    ))
-                    .child(action(
-                        ("result-right", id as usize),
-                        "Right",
-                        self.results.right == Some(id),
-                        true,
-                        cx,
-                        move |s, _, cx| {
-                            s.choose_comparison_pin(id, false);
                             cx.notify();
                         },
                     ))
@@ -604,24 +640,89 @@ impl Workbench {
         tools.into_any_element()
     }
     fn render_result_mapping(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut choices = row().flex_wrap().gap_2();
+        for (left, side, selected) in [
+            (true, "Before", self.results.left),
+            (false, "After", self.results.right),
+        ] {
+            let ids: Vec<_> = self.results.pins.iter().map(|p| p.snapshot.id).collect();
+            let items = self
+                .results
+                .pins
+                .iter()
+                .map(|p| {
+                    let snapshot = &p.snapshot;
+                    ui::MenuItem::new(format!(
+                        "{} · #{} · {} rows{}",
+                        p.name,
+                        snapshot.id,
+                        snapshot.result.rows.len(),
+                        if snapshot.partial { " · partial" } else { "" }
+                    ))
+                    .checked(Some(snapshot.id) == selected)
+                })
+                .collect();
+            let title = selected
+                .and_then(|id| self.results.pin(id))
+                .map(|p| p.name.as_str())
+                .unwrap_or("Choose snapshot…");
+            let owner = cx.weak_entity();
+            choices = choices.child(ui::menu(
+                format!("comparison-{side}"),
+                ui::menu_button(
+                    format!("compare-{side}-picker"),
+                    "Snapshot",
+                    format!("{side}: {title}"),
+                    cx,
+                )
+                .w(px(212.))
+                .disabled(self.results.pending()),
+                items,
+                move |index, _, cx| {
+                    let _ = owner.update(cx, |s, cx| {
+                        if let Some(&id) = ids.get(index)
+                            && !s.results.pending()
+                            && s.results.pin(id).is_some()
+                        {
+                            s.choose_comparison_pin(id, left);
+                            cx.notify();
+                        }
+                    });
+                },
+            ));
+        }
         let (Some(left), Some(right)) = (
             self.results.left.and_then(|id| self.results.pin(id)),
             self.results.right.and_then(|id| self.results.pin(id)),
         ) else {
-            return label("Choose Left and Right pins above", cx).into_any_element();
+            return choices.into_any_element();
         };
-        let (ln, rn) = (left.name.clone(), right.name.clone());
+        let summary = if left.snapshot.id == right.snapshot.id {
+            "Choose two different snapshots".into()
+        } else if self.results.mapping.keys.is_empty() {
+            "Choose a key · no unambiguous match".into()
+        } else {
+            let keys = self
+                .results
+                .mapping
+                .keys
+                .iter()
+                .map(|p| left.snapshot.result.columns[p.left].name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "Key: {keys} · {} mapped columns · Off excludes a column",
+                self.results.mapping.columns.len()
+            )
+        };
         let lcols = left.snapshot.result.columns.clone();
         let rcols = right.snapshot.result.columns.clone();
         let offset = (self.results.selected_column / MAP_PAGE) * MAP_PAGE;
-        let body = column().flex_shrink_0().gap_1().child(
-            label(
-                format!("{ln} → {rn} · choose keys; click targets to cycle (Off excludes)"),
-                cx,
-            )
-            .min_w_0()
-            .truncate(),
-        );
+        let body = column()
+            .flex_shrink_0()
+            .gap_1()
+            .child(choices)
+            .child(label(summary, cx).min_w_0().truncate());
         let mut mappings = column()
             .id("result-mapping-columns")
             .max_h(px(100.))
@@ -644,7 +745,57 @@ impl Workbench {
                         .map(|c| format!("{}: {} ({})", p.right + 1, c.name, c.data_type))
                 })
                 .unwrap_or("Off".into());
-            let count = rcols.len();
+            let selection = (self.results.left, self.results.right);
+            let snapshot = right.snapshot.clone();
+            let owner = cx.weak_entity();
+            let trigger = ui::menu_button(("result-map-target", i), "Compare with", target, cx)
+                .w(px(240.))
+                .justify_between();
+            let target = if rcols.is_empty() || self.results.pending() {
+                trigger.disabled(true).into_any_element()
+            } else {
+                ui::menu_with(
+                    ("comparison-columns", i),
+                    trigger,
+                    move || {
+                        std::iter::once(ui::MenuItem::new("Off").checked(pair.is_none()))
+                            .chain(snapshot.result.columns.iter().enumerate().map(|(j, col)| {
+                                ui::MenuItem::new(format!(
+                                    "{}: {} ({})",
+                                    j + 1,
+                                    col.name,
+                                    col.data_type
+                                ))
+                                .checked(pair.is_some_and(|p| p.right == j))
+                            }))
+                            .collect()
+                    },
+                    move |index, _, cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            if s.results.pending() || (s.results.left, s.results.right) != selection
+                            {
+                                return;
+                            }
+                            s.results.compared = None;
+                            let map = &mut s.results.mapping;
+                            map.columns.retain(|p| p.left != i);
+                            map.keys.retain(|p| p.left != i);
+                            if index > 0 {
+                                let p = ColumnPair {
+                                    left: i,
+                                    right: index - 1,
+                                };
+                                map.columns.push(p);
+                                if key {
+                                    map.keys.push(p);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element()
+            };
             mappings = mappings.child(
                 row()
                     .flex_shrink_0()
@@ -655,33 +806,7 @@ impl Workbench {
                             .min_w_0()
                             .truncate(),
                     )
-                    .child(
-                        action(
-                            ("result-map-target", i),
-                            format!("→ {target}"),
-                            false,
-                            count > 0 && !self.results.pending(),
-                            cx,
-                            move |s, _, cx| {
-                                s.results.compared = None;
-                                let next = pair.map_or(Some(0), |p| {
-                                    (p.right + 1 < count).then_some(p.right + 1)
-                                });
-                                s.results.mapping.columns.retain(|p| p.left != i);
-                                s.results.mapping.keys.retain(|p| p.left != i);
-                                if let Some(right) = next {
-                                    let p = ColumnPair { left: i, right };
-                                    s.results.mapping.columns.push(p);
-                                    if key {
-                                        s.results.mapping.keys.push(p);
-                                    }
-                                }
-                                cx.notify();
-                            },
-                        )
-                        .w(px(240.))
-                        .min_w_0(),
-                    )
+                    .child(target)
                     .child(action(
                         ("result-map-key", i),
                         if key { "☑ Key" } else { "☐ Key" },
@@ -730,7 +855,10 @@ impl Workbench {
                         "result-compare",
                         "Compare retained rows",
                         true,
-                        !self.busy && !self.results.pending(),
+                        !self.busy
+                            && !self.results.pending()
+                            && self.results.left != self.results.right
+                            && !self.results.mapping.keys.is_empty(),
                         cx,
                         |s, _, cx| s.start_result_comparison(cx),
                     )
@@ -896,7 +1024,11 @@ impl Workbench {
                     .child(
                         action(
                             "snapshot-copy-left",
-                            "Copy exact / left",
+                            if self.results.view == ResultsView::Comparison {
+                                "Copy before"
+                            } else {
+                                "Copy exact value"
+                            },
                             false,
                             true,
                             cx,
@@ -906,7 +1038,7 @@ impl Workbench {
                     )
                     .child(action(
                         "snapshot-copy-right",
-                        "Copy exact right",
+                        "Copy after",
                         false,
                         self.results.view == ResultsView::Comparison,
                         cx,
@@ -1103,18 +1235,60 @@ impl Workbench {
                     ),
             );
         } else if let Some(c) = &self.results.compared {
-            body = body.child(div().flex_shrink_0().text_color(if c.diff.partial { theme.warning } else { theme.secondary }).child(format!("{} added · {} removed · {} changed · {} unchanged — mapped columns of retained rows ONLY{}", c.diff.added, c.diff.removed, c.diff.changed, c.diff.unchanged, if c.diff.partial { " · PARTIAL inputs (page, interrupted or retention-limited)" } else { "" })))
-                .child(label(format!("Left [{} / {} / {}] → Right [{} / {} / {}]", c.left.origin.connection_name, c.left.origin.database, c.left.origin.started_at, c.right.origin.connection_name, c.right.origin.database, c.right.origin.started_at), cx).flex_shrink_0());
+            let coverage = if c.diff.partial {
+                "Partial coverage · rows outside these snapshots are unknown."
+            } else {
+                "Complete retained inputs · mapped columns only."
+            };
+            body = body.child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(if c.diff.partial {
+                        theme.warning
+                    } else {
+                        theme.secondary
+                    })
+                    .child(format!(
+                        "{} only before · {} only after · {} changed · {} unchanged — {coverage}",
+                        c.diff.removed, c.diff.added, c.diff.changed, c.diff.unchanged
+                    )),
+            );
+            for (side, snapshot) in [("Before", &c.left), ("After", &c.right)] {
+                let name = self
+                    .results
+                    .pin(snapshot.id)
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("Closed snapshot");
+                let origin = &snapshot.origin;
+                body = body.child(
+                    label(
+                        format!(
+                            "{side} · {name} · {} / {} · {} · {} rows · {}",
+                            origin.connection_name,
+                            origin.database,
+                            origin.started_at,
+                            snapshot.result.rows.len(),
+                            snapshot.completeness
+                        ),
+                        cx,
+                    )
+                    .flex_shrink_0(),
+                );
+            }
             if let Some(d) = c.diff.rows.get(self.results.selected_row) {
                 body = body.child(
                     label(
                         format!(
-                            "Difference {} / {} · {:?} · left row {:?} / right row {:?}",
+                            "Difference {} / {} · {} · before row {} / after row {}",
                             self.results.selected_row + 1,
                             c.diff.rows.len(),
-                            d.kind,
-                            d.left.map(|i| i + 1),
-                            d.right.map(|i| i + 1)
+                            match (d.left, d.right) {
+                                (None, _) => "Only after",
+                                (_, None) => "Only before",
+                                _ => "Changed",
+                            },
+                            d.left.map(|i| (i + 1).to_string()).unwrap_or("—".into()),
+                            d.right.map(|i| (i + 1).to_string()).unwrap_or("—".into())
                         ),
                         cx,
                     )
@@ -1172,11 +1346,11 @@ impl Workbench {
                                 .debug_selector(move || format!("difference-column-{i}")),
                             )
                             .child(div().w_full().min_w_0().truncate().child(format!(
-                                "Left: {}",
+                                "Before: {}",
                                 lv.map(preview).unwrap_or("ROW ABSENT".into())
                             )))
                             .child(div().w_full().min_w_0().truncate().child(format!(
-                                "Right: {}",
+                                "After: {}",
                                 rv.map(preview).unwrap_or("ROW ABSENT".into())
                             ))),
                     );
@@ -1218,5 +1392,47 @@ impl Workbench {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::{Cell, ColumnPair, QueryResult, automatic_mapping};
+    #[test]
+    fn deep_mapping_requires_complete_keys_and_unambiguous_names() {
+        let make = |name: &str, primary_key| rowboat_core::Column {
+            name: name.into(),
+            data_type: "text".into(),
+            primary_key,
+            nullable: false,
+            default_value: None,
+        };
+        let mut a = QueryResult {
+            columns: vec![make("id", false), make("tenant", false)],
+            rows: vec![
+                vec![Cell::Text("2".into()), Cell::Text("a".into())],
+                vec![Cell::Text("3".into()), Cell::Text("b".into())],
+            ],
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.columns.reverse();
+        for row in &mut b.rows {
+            row.reverse();
+        }
+        let pair = ColumnPair { left: 0, right: 1 };
+        assert_eq!(automatic_mapping(&a, &b).keys, [pair]);
+        b.rows[1][1] = Cell::Null;
+        assert!(automatic_mapping(&a, &b).keys.is_empty());
+        b.rows[1][1] = Cell::Text("2".into());
+        assert!(automatic_mapping(&a, &b).keys.is_empty());
+        for c in a.columns.iter_mut().chain(&mut b.columns) {
+            c.primary_key = true;
+        }
+        assert_eq!(automatic_mapping(&a, &b).keys.len(), 2);
+        b.columns[0].name = "new_name".into();
+        assert!(automatic_mapping(&a, &b).keys.is_empty());
+        b.columns[0].name = "id".into();
+        assert!(automatic_mapping(&a, &b).columns.is_empty());
     }
 }

@@ -143,27 +143,9 @@ pub(crate) async fn database_snapshot(conn: &mut Conn) -> Result<DatabaseCatalog
     })
 }
 
-pub(crate) async fn namespace_snapshot(
-    conn: &mut Conn,
-    engine: Engine,
-    namespace: Option<&str>,
-) -> Result<NamespaceCatalog> {
+pub(crate) async fn namespace_context(conn: &mut Conn) -> Result<NamespaceCatalog> {
     let (database, current_schema) = match conn {
-        Conn::Sqlite(c) => {
-            let namespaces = c
-                .databases()
-                .await?
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect();
-            return Ok(NamespaceCatalog {
-                completion_proof: None,
-                database: c.path.to_string_lossy().into_owned(),
-                current_schema: Some("main".into()),
-                namespaces,
-                tables: c.tables(namespace.unwrap_or("main")).await?,
-            });
-        }
+        Conn::Sqlite(c) => (c.path.to_string_lossy().into_owned(), Some("main".into())),
         Conn::Pg(c) => {
             sqlx::query_as::<_, (String, Option<String>)>(
                 "SELECT current_database(), current_schema()",
@@ -184,7 +166,43 @@ pub(crate) async fn namespace_snapshot(
         }
         Conn::Closed => bail!("Connection closed; reconnect required"),
     };
-    let selected = namespace.or(match engine {
+    Ok(NamespaceCatalog {
+        completion_proof: None,
+        database,
+        current_schema,
+        namespaces: Vec::new(),
+        table_namespace: None,
+        tables: Vec::new(),
+    })
+}
+
+pub(crate) async fn namespace_snapshot(
+    conn: &mut Conn,
+    engine: Engine,
+    namespace: Option<&str>,
+    refresh: bool,
+) -> Result<NamespaceCatalog> {
+    let mut context = namespace_context(conn).await?;
+    if let Conn::Sqlite(c) = conn {
+        context.namespaces = c
+            .databases()
+            .await?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let scope = namespace
+            .filter(|name| !refresh || context.namespaces.iter().any(|n| n == name))
+            .unwrap_or("main");
+        context.tables = c.tables(scope).await?;
+        context.table_namespace = Some(scope.into());
+        return Ok(context);
+    }
+    let NamespaceCatalog {
+        database,
+        current_schema,
+        ..
+    } = context;
+    let mut selected = namespace.or(match engine {
         Engine::Postgres | Engine::Sqlite => current_schema.as_deref(),
         Engine::MySql => Some(database.as_str()),
     });
@@ -202,12 +220,18 @@ pub(crate) async fn namespace_snapshot(
         }
         Engine::Sqlite => unreachable!(),
     };
-    let namespaces: Vec<_> = metadata(conn, sql, &[selected_value.clone(), actual])
+    let namespaces: Vec<_> = metadata(conn, sql, &[selected_value, actual])
         .await?
         .rows
         .iter()
         .map(|r| text(&r[0]))
         .collect();
+    if refresh
+        && engine == Engine::Postgres
+        && selected.is_some_and(|name| !namespaces.iter().any(|n| n == name))
+    {
+        selected = current_schema.as_deref();
+    }
     if let Some(selected) = selected {
         ensure!(
             namespaces.iter().any(|n| n == selected),
@@ -223,7 +247,47 @@ pub(crate) async fn namespace_snapshot(
         }
         Engine::Sqlite => unreachable!(),
     };
-    let tables = metadata(conn, sql, &[selected_value])
+    let table_namespace = selected.map(str::to_owned);
+    let tables = metadata(
+        conn,
+        sql,
+        &[table_namespace.clone().map_or(Cell::Null, Cell::Text)],
+    )
+    .await?
+    .rows
+    .into_iter()
+    .map(|r| TableInfo {
+        table: TableRef {
+            schema: text(&r[0]),
+            name: text(&r[1]),
+        },
+        kind: text(&r[2]),
+    })
+    .collect();
+    Ok(NamespaceCatalog {
+        completion_proof: None,
+        database,
+        current_schema,
+        namespaces,
+        table_namespace,
+        tables,
+    })
+}
+/// Discover names only, without changing the current schema or database.
+pub(crate) async fn search_relations(conn: &mut Conn) -> Result<Vec<TableInfo>> {
+    let sql=match conn{
+        Conn::Sqlite(c)=>return Ok(c.completion_catalog(&[]).await?.tables),
+        Conn::Pg(_)=>"SELECT n.nspname,c.relname,CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'TABLE' END
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE c.relkind IN ('r','p','v','m','f') AND left(n.nspname,3)<>'pg_' AND n.nspname<>'information_schema'
+            AND has_schema_privilege(n.oid,'USAGE') AND has_table_privilege(c.oid,'SELECT')
+            ORDER BY n.nspname,c.relname LIMIT 10001",
+        Conn::My(_)=>"SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA NOT IN ('information_schema','performance_schema','mysql','sys')
+            ORDER BY TABLE_SCHEMA,TABLE_NAME LIMIT 10001",
+        Conn::Closed=>bail!("Connection closed"),
+    };
+    Ok(metadata(conn, sql, &[])
         .await?
         .rows
         .into_iter()
@@ -234,14 +298,7 @@ pub(crate) async fn namespace_snapshot(
             },
             kind: text(&r[2]),
         })
-        .collect();
-    Ok(NamespaceCatalog {
-        completion_proof: None,
-        database,
-        current_schema,
-        namespaces,
-        tables,
-    })
+        .collect())
 }
 pub(crate) async fn catalog(conn: &mut Conn, engine: Engine) -> Result<Vec<TableInfo>> {
     let sql = match engine {
@@ -252,7 +309,7 @@ pub(crate) async fn catalog(conn: &mut Conn, engine: Engine) -> Result<Vec<Table
             return Ok(c.completion_catalog(&[]).await?.tables);
         }
         Engine::Postgres => {
-            "SELECT n.nspname AS schema, c.relname AS name, CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'p' THEN 'PARTITIONED TABLE' ELSE 'TABLE' END AS kind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND has_schema_privilege(n.oid,'USAGE') ORDER BY n.nspname,c.relname"
+            "SELECT n.nspname AS schema, c.relname AS name, CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'p' THEN 'PARTITIONED TABLE' ELSE 'TABLE' END AS kind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema') AND left(n.nspname,8)<>'pg_toast' AND has_schema_privilege(n.oid,'USAGE') ORDER BY n.nspname,c.relname"
         }
         Engine::MySql => {
             "SELECT TABLE_SCHEMA AS `schema`, TABLE_NAME AS name, TABLE_TYPE AS kind FROM information_schema.TABLES WHERE TABLE_SCHEMA NOT IN ('information_schema','performance_schema','mysql','sys') ORDER BY TABLE_SCHEMA,TABLE_NAME"

@@ -4,7 +4,7 @@ use crate::Cell;
 use sqlx::types::BigDecimal;
 use std::{cmp::Ordering, str::FromStr};
 
-fn numeric_type(data_type: &str) -> bool {
+pub fn numeric_type(data_type: &str) -> bool {
     let normalized = data_type.trim().to_ascii_uppercase();
     let base = normalized.split(['(', ' ']).next().unwrap_or("");
     matches!(

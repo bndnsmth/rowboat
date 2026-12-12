@@ -11,6 +11,9 @@ use rowboat_core::{
     RowChange, Structure, TableRef,
 };
 use serde::{Deserialize, Serialize};
+#[path = "conflict_ui.rs"]
+mod conflict;
+pub(crate) use conflict::Checked;
 
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
 pub const MAX_CHANGES: usize = 200;
@@ -21,6 +24,8 @@ pub enum RecoveryPhase {
     // Old checkpoints did not record intent; never infer that Apply had not started.
     #[default]
     ApplyStarted,
+    RolledBack,
+    InTransaction,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryBatch {
@@ -130,16 +135,29 @@ impl RecoveryBatch {
         );
         Ok(())
     }
-    fn key_filter(&self, change: &RowChange) -> Result<FilterExpr> {
+    fn key_values(&self, change: &RowChange) -> Result<Vec<(String, Cell)>> {
         let row = match change {
             RowChange::Insert { values } => values,
             RowChange::Update { original, .. } | RowChange::Delete { original } => original,
         };
-        let filters = self.keys.iter().map(|key| {
+        self.keys.iter().map(|key| {
             let values = row.iter().filter(|(name, _)| name == key).collect::<Vec<_>>();
             ensure!(values.len() == 1 && values[0].1 != Cell::Null, "Recovery requires every explicit, non-NULL primary-key value (including inserts)");
-            Ok(FilterExpr::Leaf(Filter { column: key.clone(), op: FilterOp::Eq, value: values[0].1.clone() }))
-        }).collect::<Result<Vec<_>>>()?;
+            Ok((key.clone(), values[0].1.clone()))
+        }).collect()
+    }
+    fn key_filter(&self, change: &RowChange) -> Result<FilterExpr> {
+        let filters = self
+            .key_values(change)?
+            .into_iter()
+            .map(|(column, value)| {
+                FilterExpr::Leaf(Filter {
+                    column,
+                    op: FilterOp::Eq,
+                    value,
+                })
+            })
+            .collect();
         Ok(FilterExpr::And(filters))
     }
 }
@@ -208,6 +226,8 @@ pub struct RecoveryState {
     pub error: Option<String>,
     pub open: bool,
     pending: Option<String>,
+    conflict: Option<conflict::Comparison>,
+    fresh: Option<conflict::Fresh>,
 }
 impl RecoveryState {
     fn record_capture(&mut self, captured: Result<RecoveryBatch>) {
@@ -239,6 +259,15 @@ pub async fn after_durable_intent<T>(
         .map_err(|_| "Apply did not start: recovery acknowledgement unavailable".to_string())?
         .map_err(|e| format!("Apply did not start: {e}"))?;
     mutation.await
+}
+pub fn apply_failure(state: rowboat_core::ApplyState, error: String) -> String {
+    use rowboat_core::ApplyState::*;
+    let label = match state {
+        NotSubmitted => "No edits submitted · review staged changes",
+        RolledBack => "Rollback confirmed · reload and review",
+        _ => "Apply outcome unknown · do not retry; verify database state",
+    };
+    format!("{label}: {error}")
 }
 pub struct Validated {
     id: String,
@@ -337,6 +366,28 @@ impl Workbench {
             .as_ref()
             .is_some_and(|b| b.id == id && b.phase == RecoveryPhase::ApplyStarted)
     }
+    pub fn complete_apply(&mut self, state: rowboat_core::ApplyState) {
+        use rowboat_core::ApplyState::*;
+        if state == NotSubmitted {
+            self.recovery.current = None;
+            self.capture_recovery();
+            return;
+        }
+        if let Some(batch) = &mut self.recovery.current {
+            batch.phase = match state {
+                RolledBack => RecoveryPhase::RolledBack,
+                InTransaction => RecoveryPhase::InTransaction,
+                _ => RecoveryPhase::ApplyStarted,
+            };
+        }
+        self.finish_apply_marker(state == Committed);
+        self.recovery.error = match state {
+            RolledBack => Some("Rollback confirmed · saved for reconciliation only. Reload and review before editing again.".into()),
+            InTransaction => Some("Applied in the open transaction. Commit or roll back, then verify before discarding the saved evidence.".into()),
+            Unknown => Some("Apply outcome unknown. Do not retry. Verify the database before discarding the detached batch.".into()),
+            _ => None,
+        };
+    }
     pub fn finish_apply_marker(&mut self, confirmed_autocommit: bool) {
         if let Some(batch) = self.recovery.current.take()
             && !confirmed_autocommit
@@ -346,6 +397,12 @@ impl Workbench {
         }
         self.changes.clear();
         self.change_target = None;
+        self.query_edit.batch = None;
+        self.query_edit.draft = None;
+        self.query_edit.review = false;
+        if self.table_page == crate::app::TablePage::Changes {
+            self.table_page = crate::app::TablePage::Content;
+        }
     }
     pub fn show_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.busy && !self.has_extension_dialog() {
@@ -440,14 +497,15 @@ impl Workbench {
         }
         cx.notify();
     }
-    pub fn render_recovery(&self, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_omarchy::{self as ui, ActiveTheme};
+    pub fn render_recovery(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(conflict) = &self.recovery.conflict {
+            return self.render_conflict(conflict, window, cx);
+        }
+        use crate::ui::ActiveTheme;
         let theme = cx.omarchy().clone();
-        let mut body = column().gap_3().text_size(px(13.))
-            .child(row().child(ui::icon(ui::IconName::Layers).text_color(theme.accent)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Recover staged edits")))
-            .child(label("Private staged-edit recovery · detached batches", cx))
-            .child(div().h(px(1.)).bg(theme.divider()))
-            .child(label("Connect the exact profile and explicitly open its table, then validate. Stale and ApplyStarted batches (including legacy checkpoints) cannot be replayed: inspect the database and reconcile externally, then explicitly discard the saved batch. No mutation runs during validation. Original/draft cells are stored locally (0600), at most 200 changes / 1 MiB per batch. Inserts require explicit primary keys.", cx));
+        let mut body = column().gap_3()
+            .child(div().font_weight(FontWeight::MEDIUM).child(format!("Detached batches · {}",self.recovery.detached.len())))
+            .child(label("Open the original connection and table, then validate the batch. Validation never writes data. Stale or interrupted batches cannot be replayed. Check the database before discarding them.", cx));
         if let Some(error) = &self.recovery.error {
             body = body.child(label(error.clone(), cx));
         }
@@ -455,7 +513,9 @@ impl Workbench {
             let id = batch.id.clone();
             let discard = id.clone();
             let copy = id.clone();
+            let inspect = id.clone();
             let changes = batch.changes.clone();
+            let owner = self.connection_label(Some(&batch.owner));
             body = body.child(
                 row()
                     .flex_wrap()
@@ -465,10 +525,32 @@ impl Workbench {
                     .border_color(theme.divider())
                     .child(label(
                         format!(
-                            "{}.{} · {} · {:?}",
-                            batch.table.schema, batch.table.name, batch.owner, batch.phase
+                            "{}.{} · {} · {}",
+                            batch.table.schema,
+                            batch.table.name,
+                            owner,
+                            match batch.phase {
+                                RecoveryPhase::Staged => "Staged",
+                                RecoveryPhase::Stale => "Out of date",
+                                RecoveryPhase::ApplyStarted => "Apply may have started",
+                                RecoveryPhase::RolledBack => "Rollback confirmed · review conflict",
+                                RecoveryPhase::InTransaction =>
+                                    "Applied inside transaction · verify final state",
+                            }
                         ),
                         cx,
+                    ))
+                    .child(action(
+                        format!("inspect-recovery-{inspect}"),
+                        "Compare current row…",
+                        false,
+                        !self.busy
+                            && self.database.is_some()
+                            && self.transaction_known
+                            && !self.transaction
+                            && self.changes.is_empty(),
+                        cx,
+                        move |s, _, cx| s.check_conflict(&inspect, 0, cx),
                     ))
                     .child(action(
                         format!("validate-recovery-{id}"),
@@ -488,13 +570,15 @@ impl Workbench {
                             cx.write_to_clipboard(ClipboardItem::new_string(changes.clone()))
                         },
                     ))
-                    .child(action(
+                    .child(crate::view::remove_saved(
                         format!("discard-recovery-{discard}"),
-                        "Reconciled / discard saved batch",
-                        false,
+                        "Discard reconciled batch",
                         !self.busy,
                         cx,
                         move |s, _, cx| {
+                            if s.busy {
+                                return;
+                            }
                             s.recovery.detached.retain(|b| b.id != discard);
                             cx.notify();
                         },
@@ -507,19 +591,12 @@ impl Workbench {
                 cx,
             ));
         }
-        body = body.child(action(
-            "close-recovery",
-            "Close",
-            false,
-            !self.busy,
+        self.modal(
+            "recovery",
+            "Recover staged edits",
+            crate::ui::scroll_panel("recovery-scroll", body.p_5(), window, cx).w(px(740.)),
             cx,
-            |s, w, cx| {
-                s.recovery.open = false;
-                w.focus(&s.focus, cx);
-                cx.notify();
-            },
-        ));
-        self.modal(body.w(px(720.)).max_w_full().p_4().into_any_element(), cx)
+        )
     }
 }
 
@@ -586,6 +663,7 @@ mod tests {
                 sql: "select 1".into(),
             }],
             workspaces: vec![WorkspaceBuffer {
+                view: Default::default(),
                 documents: Default::default(),
                 connection_id: Some(profile.id.clone()),
                 active_tab: 1,
@@ -661,10 +739,16 @@ mod tests {
         };
         assert!(check_original(&change, &result).is_ok()); // Database canonicalization cannot prove non-commit.
         let mut batch = RecoveryBatch::capture(&profile, table(), &structure, &[change]).unwrap();
-        batch.phase = super::RecoveryPhase::ApplyStarted;
-        let recovered = roundtrip(&profile, batch.clone());
-        assert_eq!(recovered.phase, super::RecoveryPhase::ApplyStarted);
-        assert!(recovered.can_revalidate().is_err());
+        for phase in [
+            super::RecoveryPhase::ApplyStarted,
+            super::RecoveryPhase::InTransaction,
+            super::RecoveryPhase::RolledBack,
+        ] {
+            batch.phase = phase.clone();
+            let recovered = roundtrip(&profile, batch.clone());
+            assert_eq!(recovered.phase, phase);
+            assert!(recovered.can_revalidate().is_err());
+        }
         let mut legacy = serde_json::to_value(batch).unwrap();
         legacy.as_object_mut().unwrap().remove("phase");
         assert!(
@@ -828,6 +912,7 @@ mod tests {
                 sql: "select :secret_parameter".into(),
             }],
             workspaces: vec![WorkspaceBuffer {
+                view: Default::default(),
                 documents: Default::default(),
                 staged: vec![batch.clone()],
                 connection_id: Some(profile.id.clone()),

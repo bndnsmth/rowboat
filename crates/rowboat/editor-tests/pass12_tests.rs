@@ -70,7 +70,7 @@ fn run_with_intent(
             if for_editing {
                 s.run_query_for_editing(cx);
             } else {
-                s.run_query(cx);
+                s.run_query_scope(rowboat_core::execution::RunScope::All, false, cx);
             }
         })
     })
@@ -453,6 +453,22 @@ fn pass12_sqlite_query_edit_review_apply_provenance_and_browse(cx: &mut TestAppC
         );
         assert!(!sql.contains("key_alias"));
     });
+    cx.update_window(w, |_, w, cx| {
+        s.update(cx, |s, cx| {
+            let source = s.tabs[s.active_tab].id;
+            s.close_query(w, cx);
+            assert!(s.close_tab_requested.is_none());
+            assert!(s.owns_staged_query(source));
+            s.new_query(Some("SELECT 42".into()), w, cx);
+            assert!(!s.review_visible());
+            assert!(!s.query_batch_matches());
+            assert!(!s.grid_writable());
+            s.review_pending(cx);
+            assert_eq!(s.tabs[s.active_tab].id, source);
+            assert!(s.query_batch_matches() && s.review_visible());
+        })
+    })
+    .unwrap();
     click(cx, w, "apply-changes");
     let ack = commands
         .try_iter()
@@ -586,6 +602,7 @@ fn pass17_plain_run_is_lazy_and_explicit_editing_refreshes_once_without_sticking
         .block_on(db.query("UPDATE items SET name='fresh'", 0))
         .unwrap();
     click(cx, w, "run-for-editing");
+    cx.simulate_keystrokes(w, "enter");
     settle(cx, w, &s);
     cx.read(|cx| {
         let s = s.read(cx);
@@ -635,13 +652,46 @@ fn pass17_editing_action_never_replays_dml_or_unsupported_batches(cx: &mut TestA
     );
     run(cx, w, &s, "UPDATE items SET name=name || '!'");
     let db = cx.read(|cx| s.read(cx).database.clone().unwrap());
+    let batch = "SELECT id,name FROM items; DELETE FROM items";
+    // A caret in the SELECT must run only that statement. Selecting the
+    // complete batch below must still reject it before executing either part.
+    cx.update_window(w, |_, w, cx| {
+        s.update(cx, |s, cx| {
+            s.tabs[0].editor.update(cx, |e, cx| {
+                e.set_value(batch, w, cx);
+                e.set_selected_range(7..7, cx);
+            });
+            s.run_query_for_editing(cx);
+        })
+    })
+    .unwrap();
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.query_plan().is_some(), "{:?}", s.error);
+        assert_eq!(
+            s.execution_source(s.tabs[0].id).unwrap().submitted_sql,
+            "SELECT id,name FROM items;"
+        );
+    });
+    let before = cx.read(|cx| s.read(cx).shared.borrow().state.history.len());
     for sql in [
         "UPDATE items SET name=name || '!'",
         "DELETE FROM items",
-        "SELECT id,name FROM items; DELETE FROM items",
+        batch,
         "WITH gone AS (SELECT * FROM items) SELECT * FROM gone",
     ] {
-        run_for_editing(cx, w, &s, sql);
+        cx.update_window(w, |_, w, cx| {
+            s.update(cx, |s, cx| {
+                s.tabs[0].editor.update(cx, |e, cx| {
+                    e.set_value(sql, w, cx);
+                    e.set_selected_range(0..sql.len(), cx);
+                });
+                s.run_query_for_editing(cx);
+            })
+        })
+        .unwrap();
+        settle(cx, w, &s);
         cx.read(|cx| {
             let s = s.read(cx);
             assert!(
@@ -649,6 +699,10 @@ fn pass17_editing_action_never_replays_dml_or_unsupported_batches(cx: &mut TestA
                 "Unsupported editing run must fail: {sql}"
             );
             assert!(s.query_plan().is_none());
+            assert_eq!(s.tabs[0].results[0].rows[0][1].display(), "original!");
+            assert!(s.tabs[0].query_progress.as_ref().unwrap().previous);
+            assert_eq!(s.shared.borrow().state.history.len(), before);
+            assert!(s.stream_result_source(cx).is_none());
             assert_eq!(s.tabs[0].editor.read(cx).value().as_str(), sql);
         });
         let rows = rt
@@ -1068,6 +1122,21 @@ fn pass12_sqlite_table_edit_explicit_apply_and_external_conflict(cx: &mut TestAp
             })
         });
         settle(cx, w, &s);
+        let invocations = cx.read(|cx| s.read(cx).query_run_invocations);
+        cx.update_window(w, |_, w, cx| {
+            s.update(cx, |s, cx| {
+                s.select_grid_cell(0, 1, false, cx);
+                w.focus(&s.grid_focus, cx);
+            });
+            w.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(w, "ctrl-enter");
+        cx.read(|cx| {
+            let s = s.read(cx);
+            assert!(s.page == crate::app::Page::Table && !s.busy);
+            assert_eq!(s.query_run_invocations, invocations);
+        });
         cx.update_window(w, |_, w, cx| {
             s.update(cx, |s, cx| {
                 s.select_grid_cell(0, 1, false, cx);
@@ -1088,6 +1157,8 @@ fn pass12_sqlite_table_edit_explicit_apply_and_external_conflict(cx: &mut TestAp
         cx.simulate_keystrokes(w, "ctrl-enter");
         cx.update(|cx| {
             s.update(cx, |s, cx| {
+                assert_eq!(s.query_run_invocations, invocations);
+                assert_eq!(s.changes.len(), 1);
                 s.review_pending(cx);
                 assert!(s.table_page == crate::app::TablePage::Changes);
                 s.review_details.insert(0);
@@ -1181,4 +1252,61 @@ fn pass12_sqlite_file_picker_cancel_and_obsolete_reply(cx: &mut TestAppContext) 
     });
     assert!(!path.exists() && !obsolete.exists());
     cx.update_window(w, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui_kit::test]
+fn compact_insert_typing_includes_values_and_unchecking_keeps_database_defaults(
+    cx: &mut TestAppContext,
+) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let dir = directory();
+    let p = profile(
+        &dir.path().join("insert.sqlite"),
+        SqliteOpenMode::CreateIfMissing,
+    );
+    let (w, s) = crate::workbench_tests::workspace(cx, 129, runtime.handle());
+    cx.simulate_window_resize(w, gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(640.)));
+    connect(cx, w, &s, p);
+    run(
+        cx,
+        w,
+        &s,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT, note TEXT DEFAULT 'empty', a, b, c, d, e, f, g)",
+    );
+    cx.update(|cx| {
+        s.update(cx, |s, cx| {
+            s.open_table(
+                TableRef {
+                    schema: "main".into(),
+                    name: "items".into(),
+                },
+                cx,
+            )
+        })
+    });
+    settle(cx, w, &s);
+    cx.update_window(w, |_, w, cx| s.update(cx, |s, cx| s.edit_row(true, w, cx)))
+        .unwrap();
+    click(cx, w, "row-value-1");
+    cx.simulate_input(w, "draft");
+    click(cx, w, "row-value-2");
+    cx.simulate_input(w, "omit this");
+    cx.read(|cx| {
+        let editor = s.read(cx).row_editor.as_ref().unwrap();
+        assert!(editor.fields[1].include && editor.fields[2].include);
+    });
+    click(cx, w, "row-include-2");
+    click(cx, w, "stage-row");
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.row_editor.is_none(), "{:?}", s.error);
+        let [rowboat_core::RowChange::Insert { values }] = s.changes.as_slice() else {
+            panic!("Expected one staged insert")
+        };
+        assert_eq!(
+            values,
+            &[("label".into(), rowboat_core::Cell::Text("draft".into()))]
+        );
+        assert!(s.table_result.rows.is_empty());
+    });
 }

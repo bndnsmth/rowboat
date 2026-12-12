@@ -1,4 +1,5 @@
 //! Saved builtin metric cards; polling is serialized and pauses while parked or transactional.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Event, Page, Workbench},
     forms,
@@ -6,7 +7,6 @@ use crate::{
     workspace_model::Route,
 };
 use gpui_kit::{base::input::InputState, prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_admin::metrics::{DashboardDelta, DashboardSample, DeltaState, MetricKind};
 use rowboat_services::{Dashboard, DashboardCard};
 use std::{
@@ -336,12 +336,31 @@ impl Workbench {
             .as_ref()
             .map(|p| p.engine)
             .unwrap_or(rowboat_core::Engine::Postgres);
-        let mut body=column().p_4().gap_3().text_size(px(13.)).child(row().child(ui::icon(ui::IconName::ChartLine).text_color(theme.accent)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Saved dashboard")).child(div().flex_1()).child(action("close-dashboard-editor","Cancel",false,true,cx,|s,_,cx|{s.dashboards.editor=None;cx.notify();})))
-            .child(label("Choose the metrics and refresh cadence for this connection.", cx))
-            .child(div().h(px(1.)).bg(theme.divider()))
-            .child(column().gap_1().child(label("Dashboard name", cx)).child(ui::input("dashboard-name",&editor.name,window,cx)))
-            .child(row().flex_wrap().child(column().gap_1().flex_1().min_w(px(180.)).child(label("Refresh interval · seconds",cx)).child(ui::input("dashboard-refresh",&editor.interval,window,cx)))
-                .child(action("dashboard-columns",format!("{} layout columns",editor.columns),false,true,cx,|s,_,cx|{if let Some(e)=&mut s.dashboards.editor{e.columns=e.columns%4+1;}cx.notify();})))
+        let owner = cx.weak_entity();
+        let count = editor.columns;
+        let layout = ui::menu(
+            "dashboard-columns",
+            ui::menu_button("choose-dashboard-columns", "Columns", count.to_string(), cx)
+                .bg(theme.background),
+            (1..=4)
+                .map(|n| ui::MenuItem::new(n.to_string()).checked(n == count))
+                .collect(),
+            move |index, _, cx| {
+                let _ = owner.update(cx, |s, cx| {
+                    if let Some(e) = &mut s.dashboards.editor {
+                        e.columns = index as u8 + 1;
+                    }
+                    cx.notify();
+                });
+            },
+        );
+        let mut body = column().p_5().gap_3()
+            .child(column().gap_1().child(label("Dashboard name", cx))
+                .child(ui::input("dashboard-name",&editor.name,window,cx)))
+            .child(row().flex_wrap().gap_4()
+                .child(column().gap_1().flex_1().min_w(px(180.)).child(label("Refresh interval · seconds",cx))
+                    .child(ui::input("dashboard-refresh",&editor.interval,window,cx)))
+                .child(column().gap_1().child(label("Layout columns",cx)).child(layout)))
             .child(div().pt_3().font_weight(FontWeight::SEMIBOLD).child("Metric cards"))
             .child(label("Counters display rates after two compatible samples. Samples stay in memory, up to 120 points per metric.",cx));
         let mut metrics = row().flex_wrap();
@@ -393,32 +412,26 @@ impl Workbench {
                 .styles(|s| s.selected(|s| s.text_color(theme.accent).border_color(theme.accent))),
             );
         }
-        body = body.child(metrics).child(
-            row()
-                .pt_3()
-                .border_t_1()
-                .border_color(theme.divider())
-                .child(div().flex_1())
-                .child(action(
-                    "save-dashboard",
-                    "Save dashboard",
-                    true,
-                    true,
-                    cx,
-                    |s, _, cx| s.save_dashboard(cx),
-                )),
-        );
+        body = body.child(metrics);
+        let footer = row().child(div().flex_1()).child(action(
+            "save-dashboard",
+            "Save dashboard",
+            true,
+            self.shared.borrow().writable,
+            cx,
+            |s, _, cx| s.save_dashboard(cx),
+        ));
         if let Some(error) = &self.error {
             body = body.child(label(error.clone(), cx));
         }
         self.modal(
-            div()
-                .id("dashboard-editor-scroll")
-                .w(px(800.).min(window.viewport_size().width - px(48.)))
-                .max_h(window.viewport_size().height - px(65.))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element(),
+            "dashboard",
+            if editor.original.is_some() {
+                "Edit dashboard"
+            } else {
+                "New dashboard"
+            },
+            ui::form_panel("dashboard-editor-scroll", body, footer, window, cx).w(px(800.)),
             cx,
         )
     }

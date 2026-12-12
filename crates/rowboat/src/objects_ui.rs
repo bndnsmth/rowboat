@@ -1,4 +1,5 @@
 //! Catalog identities, full inspection and revision-bound typed object edits.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Event, Page, Workbench},
     forms,
@@ -10,7 +11,6 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_admin::{
     object_editor::{
         self as api, ObjectEdit, ObjectIdentity, ObjectPatch, ObjectSnapshot, SequencePatch,
@@ -982,7 +982,7 @@ impl Workbench {
         let d = self.objects.dialog.as_ref().unwrap();
         let theme = cx.omarchy().clone();
         let free = !self.busy;
-        let mut body=column().p_4().gap_3().text_size(px(13.)).child(row().flex_wrap().child(ui::icon(ui::IconName::Layers).text_color(theme.accent)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(format!("{:?} · {}.{}",d.identity.kind,d.identity.schema,identity_label(&d.identity)))).child(div().flex_1()).child(action("close-object-definition","Close",false,free,cx,|s,w,cx|{s.objects.dialog=None;w.focus(&s.focus,cx);cx.notify();})))
+        let mut body=column().p_4().gap_3().text_size(px(13.))
             .child(label("Full definition is inspection-only. Supported typed patches preserve native attributes; generated SQL requires Review → Apply. Freshness checks do not lock concurrent DDL.",cx))
             .child(div().h(px(1.)).bg(theme.divider()));
         if self.busy {
@@ -1259,6 +1259,7 @@ impl Workbench {
                         body = body.child(label(statement.reason.clone(), cx)).child(
                             div()
                                 .p_3()
+                                .rounded(px(7.))
                                 .bg(theme.inset)
                                 .font_family(theme.mono_font.clone())
                                 .child(statement.sql.clone()),
@@ -1288,13 +1289,14 @@ impl Workbench {
             }
         }
         self.modal(
-            div()
-                .id("object-definition-scroll")
-                .w(px(960.).min(window.viewport_size().width - px(48.)))
-                .max_h(window.viewport_size().height - px(60.))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element(),
+            "database-object",
+            format!(
+                "{:?} · {}.{}",
+                d.identity.kind,
+                d.identity.schema,
+                identity_label(&d.identity)
+            ),
+            crate::ui::scroll_panel("object-definition-scroll", body, window, cx).w(px(960.)),
             cx,
         )
     }

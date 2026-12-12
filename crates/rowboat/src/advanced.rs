@@ -1,4 +1,5 @@
 //! Native inspection tools and review-first schema/query helpers.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::*,
     forms,
@@ -9,7 +10,6 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_admin::{
     ddl::*,
     metrics::MetricsSample,
@@ -74,13 +74,46 @@ impl AdvancedState {
 
 impl Workbench {
     pub fn render_parameters(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.modal(column().w(px(660.)).p_6().gap_4()
-            .child(row().child(div().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child("Named query parameters")).child(div().flex_1()).child(action("close-parameters","✕",false,true,cx,|s,_,cx|{s.tabs[s.active_tab].show_parameters=false;cx.notify();})))
-            .child(label("Use :name in SQL and a JSON object here: {\"name\": \"value\", \"limit\": 20}",cx))
-            .child(ui::textarea("parameter-json",&self.tabs[self.active_tab].parameters,window,cx).h(px(210.)))
-            .child(label("Values are escaped for the connected dialect. NULL is JSON null. Parameters stay in memory; history stores the SQL template.",cx))
-            .child(row().child(div().flex_1()).child(action("apply-parameters","Done",false,true,cx,|s,_,cx|{s.tabs[s.active_tab].show_parameters=false;cx.notify();}))
-                .child(action("run-parameters","Run query",true,!self.busy&&self.database.is_some(),cx,|s,_,cx|{s.tabs[s.active_tab].show_parameters=false;s.run_query(cx);}))).into_any_element(),cx)
+        let theme = cx.omarchy().clone();
+        let body = column().p_5().gap_3()
+            .child(div().font_weight(FontWeight::MEDIUM).child("Values for named parameters"))
+            .child(label("Bind :name in SQL with a JSON object, for example {\"name\": \"value\", \"limit\": 20}.",cx))
+            .child(ui::textarea("parameter-json",&self.tabs[self.active_tab].parameters,window,cx)
+                .font_family(theme.mono_font.clone()).h(px(196.)))
+            .child(label("Values are escaped for the connected dialect. Use null for SQL NULL. Values stay in memory; history stores the SQL template.",cx));
+        let footer = row()
+            .child(div().flex_1())
+            .child(action(
+                "apply-parameters",
+                "Done",
+                false,
+                true,
+                cx,
+                |s, w, cx| {
+                    s.tabs[s.active_tab].show_parameters = false;
+                    s.tabs[s.active_tab]
+                        .editor
+                        .update(cx, |e, cx| e.focus(w, cx));
+                    cx.notify();
+                },
+            ))
+            .child(action(
+                "run-parameters",
+                "Run query",
+                true,
+                !self.busy && self.database.is_some(),
+                cx,
+                |s, _, cx| {
+                    s.tabs[s.active_tab].show_parameters = false;
+                    s.run_query(cx);
+                },
+            ));
+        self.modal(
+            "query-parameters",
+            "Query parameters",
+            ui::form_panel("parameter-scroll", body, footer, window, cx).w(px(580.)),
+            cx,
+        )
     }
     pub fn inspect_query(
         &mut self,
@@ -178,6 +211,10 @@ impl Workbench {
             return;
         }
         let tab = &self.tabs[self.active_tab];
+        if self.owns_staged_query(tab.id) {
+            self.review_pending(cx);
+            return;
+        }
         if !tab.editor.read(cx).value().trim().is_empty() {
             self.close_tab_requested = Some(tab.id);
             window.focus(&self.focus, cx);
@@ -190,11 +227,21 @@ impl Workbench {
         if self.library.file_pending || !self.tabs.iter().any(|tab| tab.id == id) {
             return;
         }
+        if self.owns_staged_query(id) {
+            self.close_tab_requested = None;
+            self.review_pending(cx);
+            return;
+        }
+        if matches!(self.find_origin, Some(crate::staging::GridOrigin::Query { tab, .. }) if tab == id)
+        {
+            self.find_origin = None;
+        }
         let workspace = self
             .tabs
             .iter()
             .find(|t| t.id == id)
             .and_then(|t| t.connection_id.clone());
+        self.remember_closed_query(id, cx);
         self.tabs.retain(|t| t.id != id);
         self.library.documents.remove(&id);
         self.results.forget_query(id);
@@ -216,16 +263,62 @@ impl Workbench {
         self.queue_session_save(cx);
         cx.notify();
     }
-    pub fn render_close_guard(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_close_guard(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let id = self.close_tab_requested;
-        self.modal(column().w(px(570.)).p_6().gap_4()
-            .child(div().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child("Close this SQL tab?"))
-            .child("Closing removes this SQL buffer from recovery. Executed queries remain in history; favorites remain saved.")
-            .when(self.busy,|d|d.child(label("An operation is still running. Wait or cancel it before closing.",cx)))
-            .child(row().child(action("keep-open","Keep working",true,true,cx,|s,w,cx|{s.close_tab_requested=None;s.tabs[s.active_tab].editor.update(cx,|e,cx|e.focus(w,cx));cx.notify();}))
-                .child(div().flex_1())
-                .child(action("close-cancel-operation","Cancel query",false,self.busy&&self.database.is_some()&&!self.transfer_running,cx,|s,_,cx|s.cancel(cx)))
-                .child(action("confirm-close","Discard & close tab",false,!self.busy,cx,move|s,w,cx|{if let Some(id)=id{s.finish_close_query(id,w,cx);}}))).into_any_element(),cx)
+        let title = self
+            .tabs
+            .iter()
+            .find(|t| Some(t.id) == id)
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let body = column().p_5().gap_3()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child("Closing removes this SQL buffer from disk recovery. Recently closed tabs can be reopened in this workspace until quit.")
+            .when(self.busy, |d| d.child(label("Wait for the operation to finish or cancel it before closing.",cx)));
+        let actions = row()
+            .child(action(
+                "keep-open",
+                "Keep working",
+                true,
+                true,
+                cx,
+                |s, w, cx| {
+                    s.close_tab_requested = None;
+                    s.tabs[s.active_tab]
+                        .editor
+                        .update(cx, |e, cx| e.focus(w, cx));
+                    cx.notify();
+                },
+            ))
+            .child(div().flex_1())
+            .when(self.busy && self.query_wait_label().is_none(), |d| {
+                d.child(action(
+                    "close-cancel-operation",
+                    "Cancel query",
+                    false,
+                    self.database.is_some() && !self.transfer_running,
+                    cx,
+                    |s, _, cx| s.cancel(cx),
+                ))
+            })
+            .child(action(
+                "confirm-close",
+                "Close tab",
+                false,
+                !self.busy,
+                cx,
+                move |s, w, cx| {
+                    if let Some(id) = id {
+                        s.finish_close_query(id, w, cx);
+                    }
+                },
+            ));
+        self.modal(
+            "close-query",
+            "Close SQL tab?",
+            ui::form_panel("close-query-body", body, actions, window, cx).w(px(510.)),
+            cx,
+        )
     }
     pub fn show_designer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.require_admin(rowboat_admin::providers::Operation::SchemaDdl, cx) {
@@ -421,16 +514,158 @@ impl Workbench {
         let free = !self.busy;
         let connected = self.database.is_some();
         let engine = self.profile.as_ref().map(|p| p.engine).unwrap_or_default();
-        let mut body=column().p_6().gap_3().child(row().child(column().gap_1().child(div().text_size(px(23.)).font_weight(FontWeight::SEMIBOLD).child("Database tools")).child(label("Live inspection, server counters, and review-first schema changes.",cx))).child(div().flex_1())
-            .child(action("design-table","+ Create table…",true,connected&&free&&self.admin_supported(Tool::SchemaDdl)&&self.profile.as_ref().is_some_and(|p|!p.read_only),cx,|s,w,cx|s.show_designer(w,cx))))
-            .child(section("SERVER",cx))
-            .child(row().gap_3()
-                .child(action("server-info","Connection info",false,connected&&free&&self.admin_supported(Tool::ConnectionInfo),cx,|s,w,cx|s.inspect_admin(Tool::ConnectionInfo,w,cx)))
-                .child(action("server-activity","Server activity",false,connected&&free&&self.admin_supported(Tool::ServerActivity),cx,|s,w,cx|s.inspect_admin(Tool::ServerActivity,w,cx)))
-                .child(action("server-databases","Databases",false,connected&&free&&self.admin_supported(Tool::Namespaces),cx,|s,w,cx|s.inspect_admin(Tool::Namespaces,w,cx)))
-                .child(action("server-metrics","Sample metrics",false,connected&&free&&self.admin_supported(Tool::ServerMetrics),cx,|s,_,cx|s.sample_metrics(cx)))
-                .child(action("backup-database","Backup…",false,connected&&free&&self.service_supported(rowboat_services::ServiceOperation::Backup),cx,|s,w,cx|s.show_transfer(crate::services_ui::TransferKind::Backup,w,cx)))
-                .child(action("restore-database","Restore…",false,connected&&free&&self.service_supported(rowboat_services::ServiceOperation::Restore)&&self.profile.as_ref().is_some_and(|p|!p.read_only),cx,|s,w,cx|s.show_transfer(crate::services_ui::TransferKind::Restore,w,cx))));
+        use crate::services_ui::TransferKind;
+        use rowboat_services::ServiceOperation;
+        let file = engine.descriptor().connection_kind == rowboat_core::ConnectionKind::File;
+        let writable = self.profile.as_ref().is_some_and(|p| !p.read_only);
+        let available = connected && free;
+        let title = if file { "File tools" } else { "Database tools" };
+        let subtitle = match &self.profile {
+            None => "Connect a workspace to use database tools.".to_owned(),
+            Some(p) => format!(
+                "{} · {} · {}",
+                engine.descriptor().name,
+                p.name,
+                if !connected {
+                    "Disconnected"
+                } else if writable {
+                    "Read & write"
+                } else {
+                    "Read only"
+                }
+            ),
+        };
+        let mut body = column().p_5().gap_3().child(
+            row()
+                .flex_wrap()
+                .child(
+                    column()
+                        .flex_1()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(label(subtitle, cx)),
+                )
+                .child(
+                    action(
+                        "design-table",
+                        "Create table…",
+                        true,
+                        available && writable && self.admin_supported(Tool::SchemaDdl),
+                        cx,
+                        |s, w, cx| s.show_designer(w, cx),
+                    )
+                    .child(ui::icon(ui::IconName::Plus).size(px(14.))),
+                ),
+        );
+        let backup = action(
+            "backup-database",
+            "Back up…",
+            false,
+            available && self.service_supported(ServiceOperation::Backup),
+            cx,
+            |s, w, cx| s.show_transfer(TransferKind::Backup, w, cx),
+        );
+        let restore = action(
+            "restore-database",
+            "Restore…",
+            false,
+            available && writable && self.service_supported(ServiceOperation::Restore),
+            cx,
+            |s, w, cx| s.show_transfer(TransferKind::Restore, w, cx),
+        );
+        if file {
+            let recovery = action("tools-recover", "Review…", false, free, cx, |s, w, cx| {
+                s.show_recovery(w, cx)
+            });
+            let mut actions = column()
+                .rounded(px(9.))
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border);
+            for (i, (name, hint, button)) in [
+                (
+                    "Back up database",
+                    "Save a snapshot to a new file, including committed WAL changes.",
+                    backup,
+                ),
+                (
+                    "Restore snapshot",
+                    "Replace the contents of this database after confirming its path.",
+                    restore,
+                ),
+                (
+                    "Recover staged edits",
+                    "Validate detached drafts against the original table before applying.",
+                    recovery,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                actions = actions.child(
+                    row()
+                        .p_4()
+                        .gap_4()
+                        .when(i > 0, |r| r.border_t_1().border_color(t.border))
+                        .child(
+                            column()
+                                .gap_1()
+                                .flex_1()
+                                .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                                .child(label(hint, cx)),
+                        )
+                        .child(button.min_w(px(92.)).border_1().border_color(t.border)),
+                );
+            }
+            body = body.child(actions)
+                .child(label("Browse tables and views in Explorer. Server activity, metrics and role management are unavailable for local files.",cx));
+            return ui::scroll_panel("tools-scroll", body, window, cx)
+                .size_full()
+                .into_any_element();
+        }
+        body = body.child(section("Server", cx)).child(
+            row()
+                .flex_wrap()
+                .child(action(
+                    "server-info",
+                    "Connection info",
+                    false,
+                    available && self.admin_supported(Tool::ConnectionInfo),
+                    cx,
+                    |s, w, cx| s.inspect_admin(Tool::ConnectionInfo, w, cx),
+                ))
+                .child(action(
+                    "server-activity",
+                    "Server activity",
+                    false,
+                    available && self.admin_supported(Tool::ServerActivity),
+                    cx,
+                    |s, w, cx| s.inspect_admin(Tool::ServerActivity, w, cx),
+                ))
+                .child(action(
+                    "server-databases",
+                    "Databases",
+                    false,
+                    available && self.admin_supported(Tool::Namespaces),
+                    cx,
+                    |s, w, cx| s.inspect_admin(Tool::Namespaces, w, cx),
+                ))
+                .child(action(
+                    "server-metrics",
+                    "Sample metrics",
+                    false,
+                    available && self.admin_supported(Tool::ServerMetrics),
+                    cx,
+                    |s, _, cx| s.sample_metrics(cx),
+                ))
+                .child(backup)
+                .child(restore),
+        );
         for (name, support) in [
             ("Administration", engine.descriptor().tools.administration),
             ("Server metrics", engine.descriptor().tools.metrics),
@@ -457,6 +692,7 @@ impl Workbench {
                         .p_3()
                         .gap_2()
                         .bg(t.surface)
+                        .rounded(px(7.))
                         .border_1()
                         .border_color(t.divider())
                         .child(
@@ -472,21 +708,21 @@ impl Workbench {
             }
             body = body.child(metrics);
         }
-        body = body.child(section("DATABASE OBJECTS", cx));
+        body = body.child(section("Database objects", cx));
         body = body.child(
             row()
                 .flex_wrap()
                 .child(action(
                     "effective-access-matrix",
-                    "Effective permissions matrix…",
-                    true,
+                    "Effective permissions…",
+                    false,
                     connected && free && self.admin_supported(Tool::AccessManagement),
                     cx,
                     |s, w, cx| s.show_access_matrix(w, cx),
                 ))
                 .child(action(
                     "manage-namespaces",
-                    "Create / drop schema or database…",
+                    "Schemas & databases…",
                     false,
                     connected && free && self.admin_supported(Tool::NamespaceDdl),
                     cx,
@@ -600,11 +836,8 @@ impl Workbench {
                 .child(action("edit-object","Open definition in SQL tab",false,definition.is_some(),cx,{let definition=definition.clone();move|s,w,cx|{if let Some(sql)=&definition{s.new_query(Some(sql.clone()),w,cx);s.tabs[s.active_tab].title=title.clone();}}})))
                 .child(div().p_4().bg(t.inset).font_family(t.mono_font.clone()).text_size(px(12.)).child(definition.unwrap_or_else(||"This object does not expose a definition. Inspect its catalog details above.".into())));
         }
-        div()
-            .id("tools-scroll")
+        ui::scroll_panel("tools-scroll", body, window, cx)
             .size_full()
-            .overflow_y_scroll()
-            .child(body)
             .into_any_element()
     }
 
@@ -619,86 +852,58 @@ impl Workbench {
             let mut body = column()
                 .p_6()
                 .gap_3()
-                .child(section("CREATE TABLE · REVIEW · NOTHING EXECUTED", cx))
+                .child(label("Review the generated SQL before applying it.", cx))
                 .child(label(review.target.label(), cx))
                 .child(label(review.execution_note(), cx));
             for warning in &review.display.warnings {
                 body = body.child(label(warning.clone(), cx));
             }
-            body = body
+            body = body.child(
+                div()
+                    .p_3()
+                    .bg(theme.inset)
+                    .font_family(theme.mono_font.clone())
+                    .rounded(px(7.))
+                    .child(review.display.sql()),
+            );
+            let footer = row()
                 .child(
-                    div()
-                        .p_3()
-                        .bg(theme.inset)
-                        .font_family(theme.mono_font.clone())
-                        .child(review.display.sql()),
+                    action(
+                        "design-back",
+                        "← Edit form",
+                        false,
+                        !self.busy,
+                        cx,
+                        |s, _, cx| {
+                            s.advanced.designer.as_mut().unwrap().review = None;
+                            s.set_designer_disabled(false, cx);
+                            cx.notify();
+                        },
+                    )
+                    .debug_selector(|| "design-back".into()),
                 )
+                .child(div().flex_1())
                 .child(
-                    row()
-                        .child(
-                            action(
-                                "design-back",
-                                "← Edit form",
-                                false,
-                                !self.busy,
-                                cx,
-                                |s, _, cx| {
-                                    s.advanced.designer.as_mut().unwrap().review = None;
-                                    s.set_designer_disabled(false, cx);
-                                    cx.notify();
-                                },
-                            )
-                            .debug_selector(|| "design-back".into()),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            action(
-                                "design-apply",
-                                "Apply reviewed change",
-                                true,
-                                !self.busy,
-                                cx,
-                                |s, _, cx| s.apply_table_design(cx),
-                            )
-                            .debug_selector(|| "design-apply".into()),
-                        ),
+                    action(
+                        "design-apply",
+                        "Apply reviewed change",
+                        true,
+                        !self.busy,
+                        cx,
+                        |s, _, cx| s.apply_table_design(cx),
+                    )
+                    .debug_selector(|| "design-apply".into()),
                 );
             return self.modal(
-                div()
-                    .id("designer-review-scroll")
-                    .w(px(820.))
-                    .max_h(window.viewport_size().height - px(64.))
-                    .overflow_y_scroll()
-                    .child(body)
-                    .into_any_element(),
+                "table-designer",
+                "Review new table",
+                ui::form_panel("designer-review-scroll", body, footer, window, cx).w(px(820.)),
                 cx,
             );
         }
         let mut body = column()
             .p_6()
             .gap_4()
-            .child(
-                row()
-                    .child(
-                        div()
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Create table"),
-                    )
-                    .child(div().flex_1())
-                    .child(action(
-                        "close-designer",
-                        "✕",
-                        false,
-                        !self.busy,
-                        cx,
-                        |s, w, cx| {
-                            s.advanced.designer = None;
-                            w.focus(&s.focus, cx);
-                            cx.notify();
-                        },
-                    )),
-            )
             .child(label(
                 "Build a typed table definition, then review the generated SQL before execution.",
                 cx,
@@ -712,9 +917,9 @@ impl Workbench {
                             .gap_2()
                             .child(label(
                                 if sqlite {
-                                    "SQLITE NAMESPACE (main / temp / attached)"
+                                    "Namespace · main, temp or attached"
                                 } else {
-                                    "SCHEMA / DATABASE"
+                                    "Schema or database"
                                 },
                                 cx,
                             ))
@@ -724,14 +929,14 @@ impl Workbench {
                         column()
                             .flex_1()
                             .gap_2()
-                            .child(label("TABLE NAME", cx))
+                            .child(label("Table name", cx))
                             .child(
                                 ui::input("design-table", &design.name, window, cx)
                                     .debug_selector(|| "design-table".into()),
                             ),
                     ),
             )
-            .child(section("COLUMNS", cx));
+            .child(section("Columns", cx));
         if sqlite {
             body = body.child(label(
                 design
@@ -748,7 +953,8 @@ impl Workbench {
         for (i, col) in design.columns.iter().enumerate() {
             body = body.child(
                 row()
-                    .gap_3()
+                    .gap_2()
+                    .flex_wrap()
                     .child(div().w(px(200.)).child(ui::input(
                         ("design-column", i),
                         &col.name,
@@ -793,10 +999,10 @@ impl Workbench {
                         )
                         .selected(col.primary),
                     )
-                    .child(action(
+                    .child(crate::view::icon_action(
                         ("design-remove", i),
-                        "−",
-                        false,
+                        ui::IconName::Close,
+                        "Remove column",
                         !self.busy && design.columns.len() > 1,
                         cx,
                         move |s, _, cx| {
@@ -808,51 +1014,45 @@ impl Workbench {
                     )),
             );
         }
-        body = body.child(
-            row()
-                .child(action(
-                    "design-add",
-                    "+ Column",
-                    false,
+        let footer = row()
+            .child(action(
+                "design-add",
+                "+ Column",
+                false,
+                !self.busy,
+                cx,
+                |s, w, cx| {
+                    if let Some(d) = &mut s.advanced.designer {
+                        d.columns.push(DesignColumn {
+                            name: forms::input("", "Column name", w, cx),
+                            data_type: forms::input("text", "Data type", w, cx),
+                            nullable: true,
+                            primary: false,
+                        });
+                    }
+                    cx.notify();
+                },
+            ))
+            .child(div().flex_1())
+            .child(
+                action(
+                    "design-preview",
+                    if sqlite {
+                        "Review SQL →"
+                    } else {
+                        "Generate SQL →"
+                    },
+                    true,
                     !self.busy,
                     cx,
-                    |s, w, cx| {
-                        if let Some(d) = &mut s.advanced.designer {
-                            d.columns.push(DesignColumn {
-                                name: forms::input("", "Column name", w, cx),
-                                data_type: forms::input("text", "Data type", w, cx),
-                                nullable: true,
-                                primary: false,
-                            });
-                        }
-                        cx.notify();
-                    },
-                ))
-                .child(div().flex_1())
-                .child(
-                    action(
-                        "design-preview",
-                        if sqlite {
-                            "Review SQL →"
-                        } else {
-                            "Generate SQL →"
-                        },
-                        true,
-                        !self.busy,
-                        cx,
-                        |s, w, cx| s.preview_table_design(w, cx),
-                    )
-                    .debug_selector(|| "design-preview".into()),
-                ),
-        );
+                    |s, w, cx| s.preview_table_design(w, cx),
+                )
+                .debug_selector(|| "design-preview".into()),
+            );
         self.modal(
-            div()
-                .id("designer-scroll")
-                .w(px(820.))
-                .max_h((window.viewport_size().height - px(64.)).min(px(740.)))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element(),
+            "table-designer",
+            "Create table",
+            ui::form_panel("designer-scroll", body, footer, window, cx).w(px(820.)),
             cx,
         )
     }

@@ -1,10 +1,15 @@
 <div align="center">
-  <img src="packaging/dev.bndnsmth.rowboat.svg" width="96" alt="Rowboat icon">
+  <img src="packaging/dev.bndnsmth.rowboat.svg" width="112" height="112" alt="Rowboat — white data rows and an amber cell form a boat on blue">
   <h1>Rowboat</h1>
   <p><strong>All SQL. No distractions.</strong></p>
   <p>A fast, native SQL workbench and a CLI that pulls its weight.<br>PostgreSQL · MySQL · SQLite. Built in Rust.</p>
   <p><a href="#get-started">Get started</a> · <a href="#a-proper-cli">CLI</a> · <a href="docs/DAILY-DRIVER.md">User guide</a></p>
 </div>
+
+<p align="center">
+  <a href="assets/readme/sql-dark.png"><img src="assets/readme/sql-dark.png" width="100%" alt="Rowboat Dark: a PostgreSQL query and its results, with order NS-10481 selected"></a>
+  <br><sub>Rowboat Dark · October orders from the fictional <a href="demo/launch/README.md">Northstar Supply</a> PostgreSQL database.</sub>
+</p>
 
 Write queries, explore schemas, edit data, and get back to building. Rowboat pairs
 a native desktop app with `rowboatctl`, a terminal workbench built on the same
@@ -13,12 +18,6 @@ database engine. Click when it helps. Script when it doesn't.
 **Free. Open source. MIT licensed.** No Rowboat account, no subscription, no paid
 tier to unlock the good stuff.
 
-<p align="center">
-  <a href="assets/launch/themes/rowboat-catppuccin.png"><img src="assets/launch/thumbnails/rowboat-catppuccin.png" width="240" height="150" alt="Rowboat SQL editor and results in the Catppuccin dark theme"></a>
-  <a href="assets/launch/themes/rowboat-flexoki-light.png"><img src="assets/launch/thumbnails/rowboat-flexoki-light.png" width="240" height="150" alt="Rowboat SQL editor and results in the Flexoki Light theme"></a>
-</p>
-<p align="center"><sub>Catppuccin (dark) · Flexoki Light. Click a preview to enlarge. All demo data is fictional.</sub></p>
-
 ## Less friction. More SQL.
 
 - **Fast where it counts.** Native Rust, streaming results, and a virtualized data
@@ -26,14 +25,15 @@ tier to unlock the good stuff.
 - **An editor that keeps up.** Schema-aware completion, formatting, named
   parameters, snippets, and split panes. Run the current statement, a selection,
   or the whole buffer—you choose.
-- **Follow the data.** Filter tables, follow foreign keys, explore relationship
-  diagrams, and dig into JSON. Pin results and compare the rows you've loaded.
+- **Follow the data.** Keep tables in tabs, freeze keys and sort by multiple
+  columns. Follow foreign keys, then go back to the original cell. Explore
+  diagrams, dig into JSON and compare pinned results.
 - **Review before you write.** Stage data edits and supported schema changes,
   inspect the generated SQL, then apply. Conflict checks catch stale row edits.
   SQL you run directly still executes immediately.
 - **Keep your place.** Independent connection workspaces, multiple windows, saved
-  queries, and searchable history. SQL drafts and layouts recover after a restart;
-  your queries don't quietly rerun themselves.
+  queries, and searchable history. SQL drafts, table tabs, and layouts reopen
+  offline without rerunning queries. **Ctrl+Shift+T** reopens a recently closed tab.
 - **Bring your own agent.** A workspace-aware AI sidebar and focused performance
   review through installed Codex, Claude Code or OpenCode V2. Control shared context
   and open suggested SQL without running it. Optional trusted investigation enables
@@ -41,15 +41,23 @@ tier to unlock the good stuff.
 - **Connect on your terms.** PostgreSQL and MySQL over TLS or SSH; SQLite straight
   from a file. Passwords stay in memory or your system keyring, not connection JSON.
 
+<p align="center">
+  <a href="assets/readme/review-light.png"><img src="assets/readme/review-light.png" width="100%" alt="Rowboat Light: the filtered orders table beside a review of the staged status change for NS-10481"></a>
+  <br><sub>Rowboat Light · Review the change from <strong>Processing</strong> to <strong>Shipped</strong> before applying it to order NS-10481.</sub>
+</p>
+
 ## Your desktop, your colors
 
-On **Omarchy**, Rowboat follows your current theme automatically—even when you
-change it while the app is open. It should look like it lives on your desktop.
-
-**Omarchy isn't required.** Elsewhere, Rowboat follows your desktop's light/dark
-preference. Or pick one of **22 bundled palettes**, from Catppuccin to Gruvbox to
-Tokyo Night, and keep it. No theme downloads. No desktop settings changed.
+Rowboat Light and Dark follow your desktop's light/dark preference by default.
+In **Preferences → Appearance**, choose a fixed theme, follow the Omarchy palette,
+or pick one of 22 bundled palettes. Preview the interface and monospace fonts
+independently before saving.
 [More about themes →](docs/THEMES.md)
+
+<details>
+  <summary>See the theme and typography preview</summary>
+  <p><a href="assets/readme/appearance.png"><img src="assets/readme/appearance.png" width="100%" alt="Appearance preferences previewing Rowboat Light, Inter and JetBrains Mono while the workbench stays dark"></a></p>
+</details>
 
 ## Get started
 
@@ -60,14 +68,14 @@ One [mise](https://mise.jdx.dev/) install gives you **both the desktop app and
 the independent CLI**—no Rust toolchain or custom plugin needed:
 
 ```sh
-mise use -g github:bndnsmth/rowboat@0.3.0
+mise use -g github:bndnsmth/rowboat@0.4.0
 
 rowboatctl --help              # Explore the CLI
 rowboatctl skills get core     # Read the built-in quickstart
 rowboat                       # Launch the desktop app
 ```
 
-Use `@latest` instead of `@0.3.0` to select the newest eligible release. Mise's
+Use `@latest` instead of `@0.4.0` to select the newest eligible release. Mise's
 release-age policy can delay very new releases; the explicit pin works immediately.
 
 Prefer a download? [Release archives](https://github.com/bndnsmth/rowboat/releases)
@@ -102,11 +110,21 @@ dependencies; SQLite and Linux OpenSSL are bundled. See the
 | Action | Shortcut |
 | --- | --- |
 | New SQL tab | `Ctrl+T` |
-| Run selection or buffer | `Ctrl+Enter` |
+| Run selection or current statement | `Ctrl+Enter` in SQL |
+| Copy highlighted cells | `Ctrl+C` in grid |
+| Open cell actions | `Shift+F10` in grid |
+| Stage a cell edit | `Ctrl+Enter` in cell editor |
 | SQL completion | `Ctrl+Space` |
 | Format SQL | `Ctrl+Shift+F` |
-| Quick open | `Ctrl+P` |
+| Back / Forward through table relationships | `Alt+Left` / `Alt+Right` |
+| Add to sort / clear sorting | `Shift+click` / `Ctrl+click` a column header |
+| Quick Open: tables across schemas, tabs, saved queries and connections | `Ctrl+P` |
+| Command Palette: run, format, switch workspace and more | `Ctrl+Shift+P` or type `>` in Quick Open |
 | Switch editor / results focus | `F6` |
+
+Try `Ctrl+Shift+P`, type `ws`, then press Enter to pick another open
+workspace. [Quick Open and the Command Palette](docs/DAILY-DRIVER.md#quick-open-and-the-command-palette)
+also understand partial names and aliases like `fmt` and `query plan`.
 
 ## A proper CLI
 
@@ -183,6 +201,6 @@ reports or examples, leave out credentials and private data—including sensitiv
 
 [User guide](docs/DAILY-DRIVER.md) · [Feature coverage](docs/FEATURES.md) ·
 [Connections & security](docs/CONNECTIONS.md) · [Themes](docs/THEMES.md) ·
-[Roadmap](docs/ROADMAP.md)
+[Workbench UX audit](docs/UX-AUDIT.md) · [Workbench backlog](docs/UX-BACKLOG.md)
 
 [MIT licensed](LICENSE). Free to use, change, and make your own.

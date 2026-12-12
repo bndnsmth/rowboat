@@ -1,7 +1,7 @@
 //! Shared, window-local dialog sizing. Resizing never changes database state or
 //! persisted preferences; each dialog kind remembers its own size in memory.
+use crate::ui::{self, ActiveTheme};
 use gpui_kit::{prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 #[derive(Clone, Default)]
@@ -93,6 +93,44 @@ impl DialogLayout {
         geometry.maximized = !geometry.maximized;
     }
 
+    pub fn maximize_button<T: 'static>(
+        &self,
+        kind: &'static str,
+        cx: &mut Context<T>,
+    ) -> AnyElement {
+        let maximized = self
+            .0
+            .borrow()
+            .entries
+            .get(kind)
+            .is_some_and(|g| g.maximized);
+        let layout = self.clone();
+        let selector = format!("dialog-maximize-{kind}");
+        let (glyph, label) = if maximized {
+            (ui::IconName::Minimize2, "Restore dialog size")
+        } else {
+            (ui::IconName::Maximize2, "Maximize dialog")
+        };
+        ui::with_tooltip(
+            ui::icon_button(
+                SharedString::from(selector.clone()),
+                glyph,
+                label,
+                ui::ButtonVariant::Secondary,
+                cx,
+            )
+            .size(px(28.))
+            .text_color(cx.omarchy().secondary)
+            .debug_selector(move || selector.clone())
+            .on_click(cx.listener(move |_, _, _, cx| {
+                layout.toggle_maximize(kind);
+                cx.notify();
+            })),
+            label,
+        )
+        .into_any_element()
+    }
+
     /// Wrap an existing dialog surface. Its original natural size remains the
     /// default; explicit user sizing constrains a scrollable content viewport.
     pub fn overlay<T: 'static, S: IntoElement + Styled>(
@@ -112,22 +150,14 @@ impl DialogLayout {
         }
         let theme = cx.omarchy().clone();
         let explicit = self.size(kind, viewport);
-        let maximized = self
-            .0
-            .borrow()
-            .entries
-            .get(kind)
-            .is_some_and(|g| g.maximized);
         let resize = self.clone();
         let resize_key = self.clone();
-        let maximize = self.clone();
         let measure = self.clone();
         let movement = self.clone();
         let release = self.clone();
         let leave = self.clone();
         let selector = format!("dialog-frame-{kind}");
         let grip_selector = format!("dialog-resize-{kind}");
-        let max_selector = format!("dialog-maximize-{kind}");
         let grip_focus = self
             .0
             .borrow_mut()
@@ -135,109 +165,64 @@ impl DialogLayout {
             .entry(kind)
             .or_insert_with(|| cx.focus_handle())
             .clone();
-        let resize_bar = div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap_1()
-            .h(px(24.))
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(theme.divider())
-            .child(
-                div()
-                    .flex_1()
-                    .px_3()
-                    .text_size(px(10.))
-                    .text_color(theme.secondary)
-                    .child("Drag corner to resize"),
+        let grip = div().absolute().bottom_0().right_0().child(
+            ui::button(
+                SharedString::from(grip_selector.clone()),
+                "",
+                ui::ButtonVariant::Secondary,
+                cx,
             )
-            .child(ui::with_tooltip(
-                ui::icon_button(
-                    SharedString::from(max_selector.clone()),
-                    if maximized {
-                        ui::IconName::Minimize2
-                    } else {
-                        ui::IconName::Maximize2
-                    },
-                    if maximized {
-                        "Restore dialog size"
-                    } else {
-                        "Maximize dialog"
-                    },
-                    ui::ButtonVariant::Secondary,
-                    cx,
-                )
-                .debug_selector(move || max_selector.clone())
-                .size(px(24.))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    maximize.toggle_maximize(kind);
-                    cx.notify();
-                })),
-                if maximized {
-                    "Restore dialog size"
-                } else {
-                    "Maximize dialog"
-                },
-            ))
+            .debug_selector(move || grip_selector.clone())
+            .track_focus(&grip_focus)
+            .accessibility_label("Resize dialog; use arrow keys when focused")
+            .size(px(17.))
+            .p_0()
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
             .child(
-                ui::button(
-                    SharedString::from(grip_selector.clone()),
-                    "",
-                    ui::ButtonVariant::Secondary,
-                    cx,
-                )
-                .debug_selector(move || grip_selector.clone())
-                .track_focus(&grip_focus)
-                .accessibility_label("Resize dialog; use arrow keys when focused")
-                .size(px(24.))
-                .p_1()
-                .cursor(CursorStyle::ResizeUpLeftDownRight)
-                .child(
-                    ui::icon(ui::IconName::Grip)
-                        .size(px(14.))
-                        .text_color(theme.secondary),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |_, event: &MouseDownEvent, window, cx| {
-                        window.focus(&grip_focus, cx);
-                        resize.begin(kind, event.position);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-                .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
-                    let step = if event.keystroke.modifiers.shift {
-                        px(8.)
-                    } else {
-                        px(32.)
-                    };
-                    let delta = match event.keystroke.key.as_str() {
-                        "left" => size(-step, px(0.)),
-                        "right" => size(step, px(0.)),
-                        "up" => size(px(0.), -step),
-                        "down" => size(px(0.), step),
-                        _ => return,
-                    };
-                    let mut layout = resize_key.0.borrow_mut();
-                    let geometry = layout.entries.entry(kind).or_default();
-                    if let Some(current) = geometry.measured {
-                        geometry.maximized = false;
-                        geometry.requested = Some(clamp(
-                            size(current.width + delta.width, current.height + delta.height),
-                            viewport,
-                        ));
-                    }
+                ui::icon(ui::IconName::Grip)
+                    .size(px(11.))
+                    .text_color(theme.secondary.opacity(0.55)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, event: &MouseDownEvent, window, cx| {
+                    window.focus(&grip_focus, cx);
+                    resize.begin(kind, event.position);
                     cx.stop_propagation();
                     cx.notify();
-                })),
-            );
+                }),
+            )
+            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+                let step = if event.keystroke.modifiers.shift {
+                    px(8.)
+                } else {
+                    px(32.)
+                };
+                let delta = match event.keystroke.key.as_str() {
+                    "left" => size(-step, px(0.)),
+                    "right" => size(step, px(0.)),
+                    "up" => size(px(0.), -step),
+                    "down" => size(px(0.), step),
+                    _ => return,
+                };
+                let mut layout = resize_key.0.borrow_mut();
+                let geometry = layout.entries.entry(kind).or_default();
+                if let Some(current) = geometry.measured {
+                    geometry.maximized = false;
+                    geometry.requested = Some(clamp(
+                        size(current.width + delta.width, current.height + delta.height),
+                        viewport,
+                    ));
+                }
+                cx.stop_propagation();
+                cx.notify();
+            })),
+        );
         let frame = div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
             .track_focus(focus)
-            // Include the resize/maximize footer in the modal's keyboard scope,
+            // Include the resize grip in the modal's keyboard scope,
             // not just the original surface, so Tab cannot escape the dialog.
             .key_context("RowboatModal")
             .flex()
@@ -250,23 +235,13 @@ impl DialogLayout {
             .bg(theme.surface.opacity(1.))
             .border_1()
             .border_color(theme.border)
-            .rounded(px(8.))
+            .rounded(px(12.))
             .shadow_lg()
             .overflow_hidden()
-            .child(
-                div()
-                    .id(SharedString::from(format!("dialog-content-{kind}")))
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_scroll()
-                    .child(surface.when(explicit.is_some(), |surface| {
-                        surface.w_full().h_full().max_w_full().max_h_full()
-                    })),
-            )
-            .child(resize_bar);
+            .child(surface.when(explicit.is_some(), |surface| {
+                surface.w_full().h_full().max_w_full().max_h_full()
+            }))
+            .child(grip);
         div()
             .absolute()
             .inset_0()
@@ -274,7 +249,7 @@ impl DialogLayout {
             .flex()
             .items_center()
             .justify_center()
-            .bg(black().opacity(0.55))
+            .bg(black().opacity(0.44))
             .on_children_prepainted(move |bounds, _, _| {
                 if let Some(bounds) = bounds.first() {
                     measure

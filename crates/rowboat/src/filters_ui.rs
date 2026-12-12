@@ -1,4 +1,5 @@
 //! Nested parameterized filter drafts; applied expressions are immutable snapshots.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Page, TablePage, Workbench},
     forms::{self, RowTarget},
@@ -6,8 +7,87 @@ use crate::{
     view::{action, column, label, row},
 };
 use gpui_kit::{base::input::InputState, prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_core::{Cell, Filter, FilterExpr, FilterOp};
+
+// Display only. Filtering continues to use typed, parameterized expressions.
+pub(crate) fn describe_filter(expr: &FilterExpr) -> String {
+    fn value(cell: &Cell) -> String {
+        match cell {
+            Cell::Null => "NULL".into(),
+            Cell::Binary(bytes) => format!("<{} bytes>", bytes.len()),
+            Cell::Text(text) => {
+                let v: String = text.chars().take(64).collect();
+                format!(
+                    "'{}{}'",
+                    v.replace('\'', "''"),
+                    if v.len() < text.len() { "…" } else { "" }
+                )
+            }
+        }
+    }
+    match expr {
+        FilterExpr::Leaf(f) => {
+            let op = match f.op {
+                FilterOp::Eq => "=",
+                FilterOp::NotEq => "≠",
+                FilterOp::Less => "<",
+                FilterOp::LessEq => "≤",
+                FilterOp::Greater => ">",
+                FilterOp::GreaterEq => "≥",
+                FilterOp::Contains => "contains",
+                FilterOp::StartsWith => "starts with",
+                FilterOp::IsNull => return format!("{} IS NULL", f.column),
+                FilterOp::IsNotNull => return format!("{} IS NOT NULL", f.column),
+            };
+            format!("{} {op} {}", f.column, value(&f.value))
+        }
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            if children.is_empty() {
+                return if matches!(expr, FilterExpr::And(_)) {
+                    "All rows"
+                } else {
+                    "No rows"
+                }
+                .into();
+            }
+            let glue = if matches!(expr, FilterExpr::And(_)) {
+                " AND "
+            } else {
+                " OR "
+            };
+            let body = children
+                .iter()
+                .map(describe_filter)
+                .collect::<Vec<_>>()
+                .join(glue);
+            if children.len() > 1 {
+                format!("({body})")
+            } else {
+                body
+            }
+        }
+        FilterExpr::In {
+            column,
+            negated,
+            values,
+        } => format!(
+            "{column} {}IN ({})",
+            if *negated { "NOT " } else { "" },
+            values.iter().map(value).collect::<Vec<_>>().join(", ")
+        ),
+        FilterExpr::Between {
+            column,
+            negated,
+            low,
+            high,
+        } => format!(
+            "{column} {}BETWEEN {} AND {}",
+            if *negated { "NOT " } else { "" },
+            value(low),
+            value(high)
+        ),
+    }
+}
 
 #[derive(Default)]
 pub struct FilterState {
@@ -18,6 +98,7 @@ pub struct FilterState {
 pub struct BoundFilter {
     pub target: RowTarget,
     pub expression: FilterExpr,
+    pub saved: Option<String>,
 }
 pub struct FilterEditor {
     target: RowTarget,
@@ -248,6 +329,16 @@ impl Node {
     }
 }
 impl Workbench {
+    pub(crate) fn saved_table_filter(
+        &self,
+        id: &str,
+        table: &rowboat_core::TableRef,
+    ) -> Option<&rowboat_services::SavedFilter> {
+        self.state.saved_filters.iter().find(|f| {
+            f.id == id && &f.table == table && Some(&f.connection_id) == self.owner.as_ref()
+        })
+    }
+
     pub fn filter_expression(&self) -> Option<FilterExpr> {
         let target = self.current_target()?;
         self.filters
@@ -255,6 +346,61 @@ impl Workbench {
             .as_ref()
             .filter(|a| a.target == target)
             .map(|a| a.expression.clone())
+    }
+    pub(crate) fn filter_selected_value(&mut self, exclude: bool, cx: &mut Context<Self>) {
+        let (Some(target), Some((row, column))) = (self.current_target(), self.selected_cell())
+        else {
+            return;
+        };
+        let Some(value) = self.table_result.rows.get(row).and_then(|r| r.get(column)) else {
+            return;
+        };
+        let Some(field) = self.table_result.columns.get(column) else {
+            return;
+        };
+        let op = match (exclude, value) {
+            (true, Cell::Null) => FilterOp::IsNotNull,
+            (false, Cell::Null) => FilterOp::IsNull,
+            (true, _) => FilterOp::NotEq,
+            (false, _) => FilterOp::Eq,
+        };
+        let mut predicate = FilterExpr::Leaf(Filter {
+            column: field.name.clone(),
+            op,
+            value: value.clone(),
+        });
+        if exclude && !matches!(value, Cell::Null) {
+            // SQL inequality alone would also hide every null row.
+            predicate = FilterExpr::Or(vec![
+                predicate,
+                FilterExpr::Leaf(Filter {
+                    column: field.name.clone(),
+                    op: FilterOp::IsNull,
+                    value: Cell::Null,
+                }),
+            ]);
+        }
+        let expression = match self.filter_expression() {
+            Some(FilterExpr::And(mut items)) => {
+                items.push(predicate);
+                FilterExpr::And(items)
+            }
+            Some(existing) => FilterExpr::And(vec![existing, predicate]),
+            None => predicate,
+        };
+        if let Err(e) = expression.validate() {
+            self.fail(format!("Filter: {e:#}"));
+            cx.notify();
+            return;
+        }
+        self.filters.active = Some(BoundFilter {
+            target,
+            expression,
+            saved: None,
+        });
+        self.browse_request.filters.clear();
+        self.browse_request.offset = 0;
+        self.refresh_table(cx);
     }
     pub fn show_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_extension_dialog() {
@@ -273,6 +419,15 @@ impl Workbench {
         let expression = self
             .filter_expression()
             .unwrap_or_else(|| FilterExpr::And(vec![]));
+        let (saved, name) = self
+            .filters
+            .active
+            .as_ref()
+            .and_then(|filter| filter.saved.as_ref())
+            .and_then(|id| self.saved_table_filter(id, &target.table))
+            .filter(|f| f.expression == expression)
+            .map(|f| (Some(f.id.clone()), f.name.clone()))
+            .unwrap_or_default();
         let expression = match expression {
             FilterExpr::And(_) | FilterExpr::Or(_) => expression,
             other => FilterExpr::And(vec![other]),
@@ -282,8 +437,8 @@ impl Workbench {
         self.filters.editor = Some(FilterEditor {
             target,
             root,
-            name: forms::input("", "Saved filter name", window, cx),
-            saved: None,
+            name: forms::input(name, "Saved filter name", window, cx),
+            saved,
         });
         window.focus(&self.focus, cx);
         cx.notify();
@@ -309,8 +464,28 @@ impl Workbench {
             return;
         }
         match self.filter_draft(cx) {
-            Ok((target, expression)) => {
-                self.filters.active = Some(BoundFilter { target, expression });
+            Ok((target, mut expression)) => {
+                let saved = self
+                    .filters
+                    .editor
+                    .as_ref()
+                    .and_then(|e| e.saved.as_deref())
+                    .and_then(|id| self.saved_table_filter(id, &target.table));
+                // The editor adds a root group around a single saved condition.
+                // Preserve the stored form only if the condition is untouched.
+                if let Some(f) = saved
+                    && let FilterExpr::And(items) = &expression
+                    && items.as_slice() == std::slice::from_ref(&f.expression)
+                {
+                    expression = f.expression.clone();
+                }
+                self.filters.active = Some(BoundFilter {
+                    saved: saved
+                        .filter(|f| f.expression == expression)
+                        .map(|f| f.id.clone()),
+                    target,
+                    expression,
+                });
                 self.filters.editor = None;
                 self.browse_request.filters.clear();
                 self.browse_request.offset = 0;
@@ -399,7 +574,13 @@ impl Workbench {
         }
         cx.notify();
     }
-    fn change_filter_op(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn change_filter_op(
+        &mut self,
+        id: u64,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(Node {
             kind: NodeKind::Condition { op, values, .. },
             ..
@@ -409,7 +590,7 @@ impl Workbench {
             .as_mut()
             .and_then(|e| e.root.find_mut(id))
         {
-            *op = (*op + 1) % OPS.len();
+            *op = index;
             let required = if *op >= 12 { 2 } else { 1 };
             while values.len() < required {
                 values.push(Value::new(Cell::Text(String::new()), window, cx));
@@ -430,42 +611,67 @@ impl Workbench {
     fn render_filter_node(
         &self,
         node: &Node,
+        columns: &std::rc::Rc<[String]>,
         root: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = node.id;
         let theme = cx.omarchy().clone();
+        let remove = (!root).then(|| {
+            crate::view::icon_action(
+                ("filter-remove", id),
+                ui::IconName::Close,
+                "Remove from filter",
+                true,
+                cx,
+                move |s, _, cx| {
+                    if let Some(e) = &mut s.filters.editor {
+                        e.root.remove(id);
+                    }
+                    cx.notify();
+                },
+            )
+        });
         let mut body = column()
+            .flex_shrink_0()
             .p_2()
             .gap_2()
-            .border_l_2()
-            .border_color(theme.accent.opacity(0.5));
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background);
         match &node.kind {
             NodeKind::Group { all, children } => {
+                let owner = cx.weak_entity();
+                let logic = ["AND · match all", "OR · match any"];
+                let selected = usize::from(!*all);
+                let mode = ui::menu(
+                    ("filter-group", id),
+                    ui::menu_button(("filter-logic", id), "Group logic", logic[selected], cx)
+                        .bg(theme.hover_fill()),
+                    logic
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, label)| ui::MenuItem::new(label).checked(i == selected))
+                        .collect(),
+                    move |index, _, cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            if let Some(Node {
+                                kind: NodeKind::Group { all, .. },
+                                ..
+                            }) = s.filters.editor.as_mut().and_then(|e| e.root.find_mut(id))
+                            {
+                                *all = index == 0;
+                                cx.notify();
+                            }
+                        });
+                    },
+                );
                 body = body.child(
                     row()
-                        .child(action(
-                            ("filter-group", id),
-                            if *all {
-                                "AND · match all"
-                            } else {
-                                "OR · match any"
-                            },
-                            false,
-                            true,
-                            cx,
-                            move |s, _, cx| {
-                                if let Some(Node {
-                                    kind: NodeKind::Group { all, .. },
-                                    ..
-                                }) = s.filters.editor.as_mut().and_then(|e| e.root.find_mut(id))
-                                {
-                                    *all = !*all;
-                                }
-                                cx.notify();
-                            },
-                        ))
+                        .flex_wrap()
+                        .child(mode)
                         .child(action(
                             ("filter-add", id),
                             "+ Condition",
@@ -481,7 +687,9 @@ impl Workbench {
                             true,
                             cx,
                             move |s, w, cx| s.add_filter_node(id, true, w, cx),
-                        )),
+                        ))
+                        .child(div().flex_1())
+                        .children(remove),
                 );
                 if children.is_empty() {
                     body = body.child(label(
@@ -494,7 +702,7 @@ impl Workbench {
                     ));
                 }
                 for child in children {
-                    body = body.child(self.render_filter_node(child, false, window, cx));
+                    body = body.child(self.render_filter_node(child, columns, false, window, cx));
                 }
             }
             NodeKind::Condition {
@@ -502,34 +710,67 @@ impl Workbench {
                 op,
                 values,
             } => {
+                let weak = cx.weak_entity();
+                let current = field.read(cx).value();
+                let options = columns.clone();
+                let names = columns.clone();
+                let input = field.clone();
+                let picker = ui::menu_with(
+                    ("filter-columns", id),
+                    ui::icon_button(
+                        ("choose-column", id),
+                        ui::IconName::ChevronDown,
+                        "Choose filter column",
+                        ui::ButtonVariant::Secondary,
+                        cx,
+                    )
+                    .size(px(22.))
+                    .p_0()
+                    .debug_selector(move || format!("filter-choose-column-{id}")),
+                    move || {
+                        options
+                            .iter()
+                            .map(|name| {
+                                ui::MenuItem::new(name.clone()).checked(name == current.as_ref())
+                            })
+                            .collect()
+                    },
+                    move |index, w, cx| {
+                        if let Some(name) = names.get(index) {
+                            input.update(cx, |field, cx| field.set_value(name.clone(), w, cx));
+                        }
+                    },
+                );
                 let mut condition = row()
                     .flex_wrap()
-                    .child(div().w(px(190.)).child(ui::input(
-                        ("filter-column", id),
-                        field,
-                        window,
-                        cx,
-                    )))
-                    .child(action(
-                        ("filter-operator", id),
-                        format!("{} ↻", OPS[*op]),
-                        false,
-                        true,
-                        cx,
-                        move |s, w, cx| s.change_filter_op(id, w, cx),
+                    .child(
+                        div().w(px(180.)).child(
+                            ui::input(("filter-column", id), field, window, cx).suffix(picker),
+                        ),
+                    )
+                    .child(ui::menu(
+                        ("filter-operators", id),
+                        ui::menu_button(("filter-operator", id), "Operator", OPS[*op], cx),
+                        OPS.iter()
+                            .enumerate()
+                            .map(|(i, name)| ui::MenuItem::new(*name).checked(i == *op))
+                            .collect(),
+                        move |index, w, cx| {
+                            let _ = weak.update(cx, |s, cx| s.change_filter_op(id, index, w, cx));
+                        },
                     ));
                 if !matches!(op, 8 | 9) {
                     for (index, value) in values.iter().enumerate() {
+                        let input = value.input.clone();
                         condition = condition.child(
-                            column()
-                                .w(px(190.))
-                                .child(action(
-                                    SharedString::from(format!("filter-kind-{id}-{index}")),
-                                    value.kind.label(),
-                                    false,
-                                    true,
+                            row()
+                                .gap_1()
+                                .flex_wrap()
+                                .child(value.kind.menu(
+                                    format!("filter-kind-{id}-{index}"),
+                                    matches!(op, 10 | 11),
                                     cx,
-                                    move |s, _, cx| {
+                                    move |s, kind, cx| {
                                         if let Some(Node {
                                             kind: NodeKind::Condition { op, values, .. },
                                             ..
@@ -539,24 +780,21 @@ impl Workbench {
                                             .as_mut()
                                             .and_then(|e| e.root.find_mut(id))
                                             && let Some(value) = values.get_mut(index)
+                                            && value.input == input
+                                            && (kind != ValueKind::Null || matches!(*op, 10 | 11))
                                         {
-                                            value.kind = value.kind.next();
-                                            if !matches!(*op, 10 | 11)
-                                                && value.kind == ValueKind::Null
-                                            {
-                                                value.kind = ValueKind::Text;
-                                            }
+                                            value.kind = kind;
+                                            cx.notify();
                                         }
-                                        cx.notify();
                                     },
                                 ))
                                 .when(value.kind != ValueKind::Null, |d| {
-                                    d.child(ui::input(
+                                    d.child(div().w(px(180.)).child(ui::input(
                                         SharedString::from(format!("filter-value-{id}-{index}")),
                                         &value.input,
                                         window,
                                         cx,
-                                    ))
+                                    )))
                                 }),
                         );
                     }
@@ -598,34 +836,60 @@ impl Workbench {
                             },
                         ));
                 }
-                body = body.child(condition);
+                body = body.child(row().child(condition.flex_1().min_w_0()).children(remove));
             }
-        }
-        if !root {
-            body = body.child(action(
-                ("filter-remove", id),
-                "Remove",
-                false,
-                true,
-                cx,
-                move |s, _, cx| {
-                    if let Some(e) = &mut s.filters.editor {
-                        e.root.remove(id);
-                    }
-                    cx.notify();
-                },
-            ));
         }
         body.into_any_element()
     }
     pub fn render_filters(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let editor = self.filters.editor.as_ref().unwrap();
         let target = editor.target.clone();
-        let mut body=column().p_5().gap_3().child(row().child(div().text_size(px(21.)).child(format!("Filters · {}.{}",target.table.schema,target.table.name))).child(div().flex_1()).child(action("close-filters","Close",false,true,cx,|s,w,cx|{s.filters.editor=None;w.focus(&s.focus,cx);cx.notify();})))
-            .child(label("Nested groups use bound parameters. Operator ↻ cycles comparisons, NULL, IN and BETWEEN. Draft edits do not change the active browse filter.",cx))
-            .child(self.render_filter_node(&editor.root,true,window,cx))
-            .child(row().child(div().w(px(280.)).child(ui::input("saved-filter-name",&editor.name,window,cx))).child(action("save-filter","Save filter",false,self.loaded,cx,|s,_,cx|s.save_filter_draft(cx)))
-                .child(action("apply-filter-tree","Apply filter",true,!self.busy&&self.changes.is_empty()&&!self.has_row_draft(),cx,|s,_,cx|s.apply_filter_draft(cx))));
+        let columns = self
+            .structure
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let writable = self.loaded && self.shared.borrow().writable;
+        let mut body = column()
+            .p_5()
+            .gap_3()
+            .child(label(
+                "Apply filter reloads the table. Save filter keeps a reusable copy on this device.",
+                cx,
+            ))
+            .child(self.render_filter_node(&editor.root, &columns, true, window, cx));
+        let footer = row()
+            .child(div().w(px(230.)).child(ui::input(
+                "saved-filter-name",
+                &editor.name,
+                window,
+                cx,
+            )))
+            .child(action(
+                "save-filter",
+                if editor.saved.is_some() {
+                    "Update filter"
+                } else {
+                    "Save filter"
+                },
+                false,
+                writable,
+                cx,
+                |s, _, cx| s.save_filter_draft(cx),
+            ))
+            .child(div().flex_1())
+            .child(
+                action(
+                    "apply-filter-tree",
+                    "Apply filter",
+                    true,
+                    !self.busy && self.changes.is_empty() && !self.has_row_draft(),
+                    cx,
+                    |s, _, cx| s.apply_filter_draft(cx),
+                )
+                .debug_selector(|| "apply-filter-tree".into()),
+            );
         for saved in self
             .state
             .saved_filters
@@ -634,10 +898,12 @@ impl Workbench {
         {
             let id = saved.id.clone();
             let remove = id.clone();
+            let selector = format!("load-filter-{id}");
+            let revision = self.state_revision_cache;
             body = body.child(
                 row()
                     .child(action(
-                        SharedString::from(format!("load-filter-{id}")),
+                        SharedString::from(selector.clone()),
                         format!("Load: {}", saved.name),
                         false,
                         true,
@@ -661,15 +927,28 @@ impl Workbench {
                             }
                             cx.notify();
                         },
-                    ))
-                    .child(action(
+                    ).debug_selector(move || selector.clone()))
+                    .child(div().flex_1())
+                    .child(crate::view::remove_saved(
                         SharedString::from(format!("delete-filter-{remove}")),
-                        "Delete saved",
-                        false,
-                        self.loaded,
+                        "Delete saved filter",
+                        writable,
                         cx,
                         move |s, _, cx| {
+                            if !s.shared.borrow().writable {
+                                return;
+                            }
+                            if s.shared.borrow().revision != revision {
+                                s.fail("Saved filters may have changed. Reopen the filter before deleting.".into());
+                                cx.notify();
+                                return;
+                            }
                             s.edit_state(|state| state.saved_filters.retain(|f| f.id != remove));
+                            if let Some(editor) = &mut s.filters.editor
+                                && editor.saved.as_ref() == Some(&remove)
+                            {
+                                editor.saved = None;
+                            }
                             cx.notify();
                         },
                     )),
@@ -679,56 +958,141 @@ impl Workbench {
             body = body.child(label(error.clone(), cx));
         }
         self.modal(
-            div()
-                .id("filter-tree-scroll")
-                .w(px(970.))
-                .max_h(window.viewport_size().height - px(65.))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element(),
+            "filters",
+            format!("Filter · {}.{}", target.table.schema, target.table.name),
+            ui::form_panel("filter-tree-scroll", body, footer, window, cx).w(px(800.)),
             cx,
         )
     }
     pub fn render_filter_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let clean = !self.busy && !self.has_row_draft() && self.changes.is_empty();
-        if self.filter_expression().is_none() && self.relationship_origin.is_none() {
-            return div().into_any_element();
-        }
+        let t = cx.omarchy().clone();
+        let predicate = self.filter_expression().as_ref().map(describe_filter);
+        let columns = &self.table_result.columns;
+        let hidden = self.column_layout().hidden.len();
         row()
             .px_3()
-            .py_2()
-            .flex_wrap()
-            .child(label(
-                if self.filter_expression().is_some() {
-                    "Filtered rows"
-                } else {
-                    "All rows"
-                },
-                cx,
-            ))
-            .when(self.relationship_origin.is_some(), |d| {
-                d.child(action(
-                    "back-related-origin",
-                    "← Original row's table",
+            .pb_1()
+            .h(px(44.))
+            .gap_1()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(t.border)
+            .child(ui::with_tooltip(
+                action(
+                    "nested-filters",
+                    "",
                     false,
+                    !self.busy && !self.has_row_draft(),
+                    cx,
+                    |s, w, cx| s.show_filters(w, cx),
+                )
+                .debug_selector(|| "nested-filters".into())
+                .accessibility_label("Filter table")
+                .px_1()
+                .child(ui::icon(ui::IconName::ListFilter))
+                .when(predicate.is_none(), |b| b.child("Filter")),
+                "Filter table",
+            ))
+            .when_some(predicate, |d, text| {
+                d.child(
+                    row()
+                        .gap_0()
+                        .min_w_0()
+                        .bg(t.hover_fill())
+                        .rounded(px(6.))
+                        .child(ui::with_tooltip(
+                            action(
+                                "edit-predicate",
+                                "",
+                                false,
+                                !self.busy && !self.has_row_draft(),
+                                cx,
+                                |s, w, cx| s.show_filters(w, cx),
+                            )
+                            .min_w_0()
+                            .px_2()
+                            .text_color(t.foreground)
+                            .font_family(t.mono_font.clone())
+                            .accessibility_label("Edit predicate")
+                            .child(div().text_size(px(12.)).truncate().child(text.clone())),
+                            text,
+                        ))
+                        .child(crate::view::icon_action(
+                            "reset-filter-tree",
+                            ui::IconName::Close,
+                            "Clear filter",
+                            clean,
+                            cx,
+                            |s, _, cx| {
+                                s.filters.active = None;
+                                s.browse_request.filters.clear();
+                                s.browse_request.offset = 0;
+                                s.refresh_table(cx);
+                            },
+                        )),
+                )
+                .child(crate::view::icon_action(
+                    "add-filter",
+                    ui::IconName::Plus,
+                    "Add condition",
                     clean,
                     cx,
-                    |s, _, cx| s.return_relationship_origin(cx),
+                    |s, w, cx| {
+                        s.show_filters(w, cx);
+                        if let Some(editor) = s.filters.editor.as_ref() {
+                            s.add_filter_node(editor.root.id, false, w, cx);
+                        }
+                    },
                 ))
             })
-            .child(action(
-                "reset-filter-tree",
-                "Clear filter",
-                false,
-                clean,
-                cx,
-                |s, _, cx| {
-                    s.filters.active = None;
-                    s.browse_request.filters.clear();
-                    s.browse_request.offset = 0;
-                    s.refresh_table(cx);
+            .when(
+                !self.table_tabs.history.back.is_empty()
+                    || !self.table_tabs.history.forward.is_empty(),
+                |d| {
+                    d.child(action(
+                        "back-related-origin",
+                        "← Back",
+                        false,
+                        clean && !self.table_tabs.history.back.is_empty(),
+                        cx,
+                        |s, w, cx| {
+                            s.navigate_table_history(false, cx);
+                            w.focus(&s.grid_focus, cx)
+                        },
+                    ))
+                    .child(action(
+                        "forward-related",
+                        "Forward →",
+                        false,
+                        clean && !self.table_tabs.history.forward.is_empty(),
+                        cx,
+                        |s, w, cx| {
+                            s.navigate_table_history(true, cx);
+                            w.focus(&s.grid_focus, cx)
+                        },
+                    ))
                 },
-            ))
+            )
+            .child(div().flex_1())
+            .when(!columns.is_empty(), |d| {
+                d.child(
+                    action(
+                        "column-selector",
+                        if hidden == 0 {
+                            "Columns".into()
+                        } else {
+                            format!("Columns · {hidden} hidden")
+                        },
+                        false,
+                        !self.busy && !self.has_row_draft(),
+                        cx,
+                        |s, w, cx| s.show_grid_columns(w, cx),
+                    )
+                    .debug_selector(|| "column-selector".into())
+                    .child(ui::icon(ui::IconName::ChevronDown).size(px(12.))),
+                )
+            })
             .into_any_element()
     }
 }

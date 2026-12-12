@@ -1,16 +1,18 @@
 //! Explicit explorer/session context, owned by the retained physical workspace.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::*,
     forms,
     view::{action, column, icon, label, row},
 };
 use gpui_kit::{prelude::*, *};
-use gpui_omarchy::{self as ui};
 use rowboat_core::{
     DatabaseCatalog, DatabaseSelection, NamespaceBehavior, NamespaceCatalog, QueryResult,
     Structure, TableInfo,
 };
 use std::collections::HashMap;
+
+pub(crate) const EXPLORER_PAGE_SIZE: usize = 200;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ExplorerItem<'a> {
@@ -53,12 +55,22 @@ pub struct NamespaceState {
     pub selected: Option<String>,
     pub known: bool,
     pub request: u64,
+    pub discovery: Discovery,
+    pub verifying_tab: Option<usize>,
     pub picker: Option<Picker>,
     pub collapsed: [bool; 2],
     pub result_context: HashMap<usize, String>,
     pub databases: Option<DatabaseCatalog>,
     database_request: u64,
     pending_database: Option<(u64, u64)>,
+}
+#[derive(Default, PartialEq, Eq)]
+pub enum Discovery {
+    #[default]
+    Ready,
+    Pending,
+    Loading,
+    Failed,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PickerKind {
@@ -76,6 +88,10 @@ pub struct Picker {
     error: Option<String>,
 }
 pub enum DatabaseEvent {
+    Discovered {
+        request: u64,
+        result: Option<NamespaceCatalog>,
+    },
     Catalog {
         request: u64,
         result: Result<DatabaseCatalog, String>,
@@ -87,16 +103,65 @@ pub enum DatabaseEvent {
     },
 }
 pub struct Loaded {
-    pub query_timing: Option<(usize, u64)>,
-    pub request: u64,
-    pub selected: Option<String>,
-    pub error: Option<String>,
-    pub result: Result<NamespaceCatalog, String>,
+    reason: LoadReason,
+    context_retry: bool,
+    context_only: bool,
+    context_ms: u64,
+    request: u64,
+    error: Option<String>,
+    result: Result<NamespaceCatalog, String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadReason {
+    Select,
+    SwitchDatabase,
+    Refresh,
+    Query(usize),
+    TransactionEnd,
 }
 pub fn is_view(info: &TableInfo) -> bool {
-    info.kind.to_ascii_lowercase().contains("view")
+    info.kind
+        .as_bytes()
+        .windows(4)
+        .any(|s| s.eq_ignore_ascii_case(b"view"))
 }
 impl Workbench {
+    /// Discovery uses the workspace's physical session, but never owns the
+    /// foreground busy flag. The route, request and SQL context must all match.
+    pub(crate) fn discover_explorer(&mut self, cx: &mut Context<Self>) {
+        let Some(db) = self.database.clone() else {
+            return;
+        };
+        if self.busy
+            || self.close_requested
+            || self.transaction
+            || !self.transaction_known
+            || self.has_row_draft()
+            || !self.changes.is_empty()
+            || !self.namespace.known
+            || self.namespace.discovery == Discovery::Loading
+        {
+            return;
+        }
+        self.namespace.request = self.namespace.request.wrapping_add(1);
+        let request = self.namespace.request;
+        self.namespace.discovery = Discovery::Loading;
+        let selected = self.namespace.selected.clone();
+        let tx = self.tx.clone();
+        self.runtime.spawn(async move {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                db.discover_namespace(selected.as_deref()),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok);
+            let _ = tx.send(Event::DatabaseContext(Box::new(
+                DatabaseEvent::Discovered { request, result },
+            )));
+        });
+        cx.notify();
+    }
     pub(crate) fn database_selection(&self) -> DatabaseSelection {
         self.profile
             .as_ref()
@@ -218,7 +283,7 @@ impl Workbench {
         self.runtime.spawn(async move {
             let transaction = tokio::time::timeout(std::time::Duration::from_secs(5), old.in_transaction()).await.ok().and_then(Result::ok);
             let result = match transaction {
-                Some(false) => match tokio::time::timeout(std::time::Duration::from_secs(20), ConnectedData::open(profile, password)).await {
+                Some(false) => match tokio::time::timeout(std::time::Duration::from_secs(20), ConnectedData::open(profile, password, true)).await {
                     Ok(Ok(connected)) if connected.catalog.database == name => Ok(connected),
                     Ok(Ok(_)) => Err("The new connection did not reach the selected database".into()),
                     Ok(Err(e)) => Err(format!("{e:#}")),
@@ -237,6 +302,37 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match event {
+            DatabaseEvent::Discovered { request, result } => {
+                if request != self.namespace.request
+                    || self.namespace.discovery != Discovery::Loading
+                {
+                    return;
+                }
+                if let Some(snapshot) = result {
+                    if !self.namespace.known
+                        || self.namespace.snapshot.as_ref().is_none_or(|old| {
+                            old.database != snapshot.database
+                                || old.current_schema != snapshot.current_schema
+                        })
+                    {
+                        self.namespace.known = false;
+                        self.namespace.discovery = Discovery::Failed;
+                        cx.notify();
+                        return;
+                    }
+                    self.namespace.request = self.namespace.request.wrapping_add(1);
+                    self.accept_namespace(snapshot, None, cx);
+                } else {
+                    self.namespace.discovery = Discovery::Failed;
+                    if self
+                        .database
+                        .as_ref()
+                        .is_some_and(rowboat_core::Database::is_retired)
+                    {
+                        self.namespace.known = false;
+                    }
+                }
+            }
             DatabaseEvent::Catalog { request, result } => {
                 if request != self.namespace.database_request {
                     return;
@@ -289,6 +385,7 @@ impl Workbench {
                 match result {
                     Ok(connected) => {
                         let ConnectedData {
+                            file_id,
                             database,
                             catalog,
                             profile,
@@ -305,11 +402,11 @@ impl Workbench {
                         self.advanced.reset_connection();
                         self.explain = None;
                         self.relationships = None;
-                        self.relationship_origin = None;
-                        self.relationship_return = None;
+                        self.table_tabs = Default::default();
                         self.review_details.clear();
                         self.invalidate_completions(cx);
                         self.database = Some(database);
+                        self.view_memory.file_id = file_id;
                         self.endpoint = Some(endpoint);
                         self.tunnel = tunnel;
                         self.session_password = password;
@@ -364,6 +461,7 @@ impl Workbench {
     }
     pub fn namespace_switch_allowed(&self) -> bool {
         self.database.is_some()
+            && self.namespace.discovery == Discovery::Ready
             && self.namespace.known
             && !self.busy
             && !self.transaction
@@ -537,28 +635,45 @@ impl Workbench {
         switch: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || self.close_requested {
-            return;
-        }
         if switch && !self.namespace_switch_allowed() {
             return;
         }
-        self.start_namespace_load(selected, switch, None, cx);
+        let reason = if switch {
+            LoadReason::SwitchDatabase
+        } else if selected.is_some() {
+            LoadReason::Select
+        } else {
+            LoadReason::Refresh
+        };
+        self.start_namespace_load(selected, reason, cx);
+    }
+    pub(crate) fn reload_namespace(&mut self, cx: &mut Context<Self>) {
+        self.start_namespace_load(self.namespace.selected.clone(), LoadReason::Refresh, cx);
     }
     /// Required completion work, not a user context change: close freeze must
     /// not suppress the actual-context read or prepared-cache synchronization.
     /// Keep working preserves `busy` until this request's reply is consumed.
     pub(crate) fn sync_terminal_namespace(&mut self, tab: usize, cx: &mut Context<Self>) {
-        self.namespace.known = false;
-        self.start_namespace_load(self.namespace.selected.clone(), false, Some(tab), cx);
+        self.start_namespace_load(self.namespace.selected.clone(), LoadReason::Query(tab), cx);
+    }
+    pub(crate) fn sync_transaction_namespace(&mut self, cx: &mut Context<Self>) {
+        self.start_namespace_load(
+            self.namespace.selected.clone(),
+            LoadReason::TransactionEnd,
+            cx,
+        );
     }
     fn start_namespace_load(
         &mut self,
         selected: Option<String>,
-        switch: bool,
-        query_tab: Option<usize>,
+        reason: LoadReason,
         cx: &mut Context<Self>,
     ) {
+        if !matches!(reason, LoadReason::Query(_) | LoadReason::TransactionEnd)
+            && (self.busy || self.close_requested)
+        {
+            return;
+        }
         self.invalidate_completions(cx);
         let Some(db) = self.database.clone() else {
             return;
@@ -566,6 +681,28 @@ impl Workbench {
         self.namespace.request = self.namespace.request.wrapping_add(1);
         let request = self.namespace.request;
         let tx = self.tx.clone();
+        let switch = reason == LoadReason::SwitchDatabase;
+        let query_tab = match reason {
+            LoadReason::Query(tab) => Some(tab),
+            _ => None,
+        };
+        self.namespace.verifying_tab = query_tab;
+        // A picker selection must still exist, even if the user reselects
+        // a stale entry. Only a refresh may return to the session default.
+        let refresh = !matches!(reason, LoadReason::Select | LoadReason::SwitchDatabase);
+        let verify_only = query_tab.is_some() && self.namespace.discovery == Discovery::Failed;
+        let context_retry = reason == LoadReason::Refresh
+            && !self.namespace.known
+            && self.namespace.discovery == Discovery::Failed
+            && self.transaction_known
+            && self.error.is_some();
+        if context_retry {
+            self.error = None;
+            self.status = "Verifying database context…".into();
+        }
+        if self.namespace.discovery != Discovery::Ready {
+            self.namespace.discovery = Discovery::Loading;
+        }
         self.busy = true;
         self.namespace.known = false;
         let started = std::time::Instant::now();
@@ -591,19 +728,42 @@ impl Workbench {
             };
             // Bound completion even while the close dialog is waiting for busy
             // work. Core's cancellation lease retires uncertain wire state.
-            let result = match tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                db.namespace_catalog(scope),
-            )
+            // A failed Explorer has its own retry. Don't repeat an oversized
+            // or denied catalog read for every SQL statement.
+            let mut result = match tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                if verify_only {
+                    db.namespace_context().await
+                } else if refresh {
+                    db.refresh_namespace(scope).await
+                } else {
+                    db.namespace_catalog(scope).await
+                }
+            })
             .await
             {
                 Ok(result) => result.map_err(|e| format!("{e:#}")),
                 Err(_) => Err("Context refresh timed out; reconnect required".into()),
             };
+            // A catalog permission or size limit is not a failed SQL batch.
+            // Still require the actual context (including MySQL cache reset).
+            let mut context_only = verify_only;
+            if result.is_err()
+                && refresh
+                && !verify_only
+                && !db.is_retired()
+                && let Ok(Ok(snapshot)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), db.namespace_context())
+                        .await
+            {
+                context_only = true;
+                result = Ok(snapshot);
+            }
             let _ = tx.send(Event::Namespace(Box::new(Loaded {
-                query_timing: query_tab.map(|tab| (tab, started.elapsed().as_millis() as u64)),
+                reason,
+                context_retry,
+                context_only,
+                context_ms: started.elapsed().as_millis() as u64,
                 request,
-                selected,
                 error,
                 result,
             })));
@@ -615,51 +775,65 @@ impl Workbench {
             return;
         }
         self.busy = false;
+        self.namespace.verifying_tab = None;
         match loaded.result {
-            Ok(snapshot) => self.accept_namespace(snapshot, loaded.selected, cx),
+            Ok(snapshot) => {
+                let prior_scope = if loaded.context_only {
+                    self.namespace.selected.clone()
+                } else {
+                    None
+                };
+                self.accept_namespace(snapshot, prior_scope, cx);
+                if loaded.context_only {
+                    self.namespace.discovery = Discovery::Failed;
+                }
+                if loaded.context_retry {
+                    self.status = "Database context verified".into();
+                }
+                if loaded.reason == LoadReason::TransactionEnd
+                    && !self.close_requested
+                    && self.table.is_some()
+                {
+                    // A rejected COMMIT can still end the transaction. Fetch
+                    // the surviving rows without dismissing the server error.
+                    let error = self.error.take();
+                    self.refresh_table(cx);
+                    self.error = error;
+                }
+            }
             Err(error) => {
                 self.namespace.known = false;
-                self.fail(format!(
-                    "Database/schema context could not be verified: {error}"
-                ));
+                self.namespace.discovery = Discovery::Failed;
+                let detail = format!("Database/schema context could not be verified: {error}");
+                if loaded.reason == LoadReason::TransactionEnd {
+                    self.fail_refresh(detail);
+                } else {
+                    self.fail(detail);
+                }
             }
         }
         if let Some(error) = loaded.error {
             self.fail(error);
         }
-        if let Some((tab, context_ms)) = loaded.query_timing
+        if let LoadReason::Query(tab) = loaded.reason
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab)
-            && let Some(timing) = tab.query_progress.as_mut().and_then(|p| p.timing.as_mut())
+            && let Some(progress) = tab.query_progress.as_mut()
         {
-            timing.context_ms = Some(context_ms);
-            let total = timing.elapsed();
-            timing.total_ms = Some(total);
-            if tab.error.is_none() && self.error.is_none() {
-                let rows: u64 = tab
-                    .results
-                    .iter()
-                    .map(|r| {
-                        if r.columns.is_empty() {
-                            r.rows_affected
-                        } else {
-                            r.rows.len() as u64
-                        }
-                    })
-                    .sum();
-                let fetch_ms = timing.result_fetch_ms;
-                let count = if tab.results.len() == 1 && !tab.results[0].columns.is_empty() {
-                    crate::query_stream_ui::result_row_count(
-                        tab.query_progress.as_ref(),
-                        0,
-                        &tab.results[0],
-                    )
-                } else if tab.results.iter().any(|r| r.truncated) {
-                    format!("{rows} retained / affected rows · partial display")
-                } else {
-                    format!("{rows} rows")
-                };
+            progress.unverified = !self.namespace.known || !self.transaction_known;
+            if !progress.previous
+                && let Some(timing) = &mut progress.timing
+            {
+                timing.context_ms = Some(loaded.context_ms);
+                timing.total_ms = Some(timing.elapsed());
+            }
+            if progress.unverified {
                 self.status =
-                    format!("Finished · {count} · {total} ms total · {fetch_ms} ms SQL/fetch");
+                    "Session verification failed · check transaction and database context".into();
+            } else if tab.error.is_some() {
+                let status = progress.failure_summary();
+                self.set_document_status(status);
+            } else if let Some(status) = progress.finished_status(&tab.results) {
+                self.set_document_status(status);
             }
         }
         cx.notify();
@@ -670,11 +844,16 @@ impl Workbench {
         selected: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.namespace.discovery = Discovery::Ready;
         let switches_database = self.namespace_behavior() == NamespaceBehavior::Databases;
         let scope = if switches_database {
             Some(snapshot.database.clone())
         } else {
-            selected.or_else(|| snapshot.current_schema.clone())
+            snapshot
+                .table_namespace
+                .clone()
+                .or(selected)
+                .or_else(|| snapshot.current_schema.clone())
         };
         let changed = self.namespace_scope() != scope.as_deref()
             || self
@@ -690,8 +869,7 @@ impl Workbench {
                 self.table_result = QueryResult::default();
                 self.structure = Structure::default();
                 self.filters = Default::default();
-                self.relationship_origin = None;
-                self.relationship_return = None;
+                self.table_tabs = Default::default();
                 self.selected = None;
                 if self.page == Page::Table {
                     self.page = Page::Query;
@@ -708,14 +886,13 @@ impl Workbench {
         if let Some(p) = self.endpoint.as_mut() {
             p.database = snapshot.database.clone();
         }
+        self.palette.relations = Default::default();
         self.catalog = snapshot.tables.clone();
         self.namespace.snapshot = Some(snapshot);
         self.namespace.selected = scope;
         self.namespace.known = true;
         self.namespace.collapsed = [false, false];
-        self.explorer_page = 0;
-        self.explorer_cursor = 0;
-        self.explorer_scroll.set_offset(point(px(0.), px(0.)));
+        self.select_explorer_page(0);
         self.load_next_sidebar_group(cx);
         cx.notify();
     }
@@ -727,6 +904,12 @@ impl Workbench {
         }
         catalog
     }
+    pub(crate) fn select_explorer_page(&mut self, page: usize) {
+        self.explorer_page = page;
+        self.explorer_cursor = page * EXPLORER_PAGE_SIZE;
+        self.explorer_reveal = false;
+        self.explorer_scroll.set_offset(Default::default());
+    }
     pub(crate) fn explorer_items(&self, cx: &App) -> Vec<ExplorerItem<'_>> {
         let filter = self.explorer_filter.read(cx).value().to_lowercase();
         let mut items = self
@@ -734,12 +917,22 @@ impl Workbench {
             .iter()
             .filter(|i| {
                 !self.namespace.collapsed[usize::from(is_view(i))]
-                    && format!("{}.{}", i.table.schema, i.table.name)
-                        .to_lowercase()
-                        .contains(&filter)
+                    && (filter.is_empty()
+                        || format!("{}.{}", i.table.schema, i.table.name)
+                            .to_lowercase()
+                            .contains(&filter))
             })
             .map(ExplorerItem::Relation)
             .collect::<Vec<_>>();
+        // Keep the hot path (typing in SQL with a large Explorer) allocation
+        // free per relation; sort borrowed names instead of cloning every row.
+        items.sort_by(|a, b| match (a, b) {
+            (ExplorerItem::Relation(a), ExplorerItem::Relation(b)) => is_view(a)
+                .cmp(&is_view(b))
+                .then_with(|| a.table.name.cmp(&b.table.name)),
+            _ => unreachable!(),
+        });
+        let relations = items.len();
         for (_, group) in self
             .sidebar_groups()
             .filter(|(_, group)| group.sidebar_expanded)
@@ -757,7 +950,7 @@ impl Workbench {
                 );
             }
         }
-        items.sort_by_cached_key(|item| (item.group(), item.label()));
+        items[relations..].sort_by_cached_key(|item| (item.group(), item.label()));
         items
     }
     pub(crate) fn open_explorer_target(
@@ -774,6 +967,8 @@ impl Workbench {
     pub fn render_namespace_selector(&self, cx: &mut Context<Self>) -> AnyElement {
         let behavior = self.namespace_behavior();
         column()
+            .flex_shrink_0()
+            .pt(px(18.))
             .px_3()
             .gap_1()
             .mb_2()
@@ -807,14 +1002,16 @@ impl Workbench {
                     )
                 },
             )
-            .child(label(
-                match behavior {
-                    NamespaceBehavior::Databases => "Database · SQL context",
-                    NamespaceBehavior::Schemas => "Schema · explorer filter",
-                    NamespaceBehavior::AttachedDatabases => "Database · explorer filter",
-                },
-                cx,
-            ))
+            .when(behavior != NamespaceBehavior::AttachedDatabases, |d| {
+                d.child(label(
+                    if behavior == NamespaceBehavior::Schemas {
+                        "Schema · explorer only"
+                    } else {
+                        "Database · SQL context"
+                    },
+                    cx,
+                ))
+            })
             .child(
                 action(
                     "namespace-selector",
@@ -826,10 +1023,14 @@ impl Workbench {
                 )
                 .accessibility_label(self.namespace_label())
                 .justify_start()
-                .child(icon(ui::IconName::Database).size(px(14.)))
+                .px_1()
+                .gap(px(11.))
+                .child(icon(ui::IconName::Database))
                 .child(ui::with_tooltip(
                     div()
                         .id("namespace-name")
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.omarchy().foreground)
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -877,20 +1078,17 @@ impl Workbench {
                 .w_full(),
             );
         }
-        self.modal(
-            column()
+        let title = if switches_database {
+            "Choose database"
+        } else if self.namespace_behavior() == NamespaceBehavior::Schemas {
+            "Choose explorer schema"
+        } else {
+            "Choose attached database"
+        };
+        self.modal("namespace", title, column()
                 .w(px(540.))
                 .p_4()
                 .gap_2()
-                .child(
-                    div()
-                        .text_size(px(17.))
-                        .child(if reconnect { "Choose database" } else { match self.namespace_behavior() {
-                            NamespaceBehavior::Databases => "Choose database",
-                            NamespaceBehavior::Schemas => "Choose explorer schema",
-                            NamespaceBehavior::AttachedDatabases => "Choose attached database",
-                        }}),
-                )
                 .child(label(
                     if reconnect {
                         "Opens a new PostgreSQL session. SQL buffers stay open; the current connection is kept if switching fails."
@@ -920,17 +1118,18 @@ impl Workbench {
                 )
                 .child(label(
                     format!(
-                        "{} matches · ↑/↓ choose · Enter select · page {}",
+                        "{} {} · ↑/↓ choose · Enter select · page {}",
                         names.len(),
+                        if names.len()==1 {"match"} else {"matches"},
                         cursor / 50 + 1
                     ),
                     cx,
                 ))
                 .child(
-                    list.id("namespace-list")
+                    div().relative().child(list.id("namespace-list")
                         .track_scroll(&p.scroll)
                         .max_h((w.viewport_size().height - px(400.)).clamp(px(60.), px(210.)))
-                        .overflow_y_scroll(),
+                        .overflow_y_scroll()).child(ui::thumb("namespace-thumb",&p.scroll,w,cx)),
                 )
                 .when(names.len() > 50, |d| {
                     d.child(
@@ -1005,9 +1204,6 @@ impl Workbench {
                                 },
                             ))
                         }),
-                )
-                .into_any_element(),
-            cx,
-        )
+                ), cx)
     }
 }

@@ -1,8 +1,36 @@
 //! App-local palette ownership. Disk reads run off-thread, independently of renders
 //! and shell ticks. Late system observations always resolve against the saved choice.
-use gpui_kit::{App, BorrowAppContext, Global, Task, WindowAppearance};
+use gpui_kit::{
+    App, BorrowAppContext, Global, Hsla, Pixels, SharedString, Task, WindowAppearance, px, rgb,
+};
 use gpui_omarchy::Theme;
+use rowboat_services::Preferences;
 use std::{io::Read, path::Path, time::Duration};
+
+pub const INTERFACE: &str = "Rowboat Sans";
+pub const MONOSPACE: &str = "Rowboat Mono";
+
+pub fn interface_size(cx: &App) -> Pixels {
+    px(cx
+        .try_global::<Controller>()
+        .map_or(13., |s| s.interface_size))
+}
+
+pub fn family(saved: &str, default: &'static str, installed: &[String]) -> SharedString {
+    if (default == INTERFACE && saved == ".SystemUIFont")
+        || !saved.is_empty() && installed.iter().any(|name| name == saved)
+    {
+        saved.to_owned().into()
+    } else {
+        default.into()
+    }
+}
+
+fn bundled(mut t: Theme) -> Theme {
+    t.font = INTERFACE.into();
+    t.mono_font = MONOSPACE.into();
+    t
+}
 
 pub struct Palette {
     pub id: &'static str,
@@ -44,17 +72,59 @@ palettes![
 
 pub fn embedded(id: &str) -> Option<Theme> {
     let palette = PALETTES.iter().find(|p| p.id == id)?;
-    Theme::from_colors_toml(palette.name, palette.colors).ok()
+    Theme::from_colors_toml(palette.name, palette.colors)
+        .ok()
+        .map(bundled)
 }
-fn native_theme(appearance: WindowAppearance) -> Theme {
-    match appearance {
-        WindowAppearance::Light | WindowAppearance::VibrantLight => Theme::flexoki_light(),
-        WindowAppearance::Dark | WindowAppearance::VibrantDark => Theme::tokyo_night(),
+/// The work surface, rail, and window frame are three separate planes.
+pub(crate) fn studio(light: bool) -> Theme {
+    let mut t = if light {
+        Theme::flexoki_light()
+    } else {
+        Theme::tokyo_night()
+    };
+    let c = |l, d| Hsla::from(rgb(if light { l } else { d }));
+    t.name = if light {
+        "Rowboat Light"
+    } else {
+        "Rowboat Dark"
     }
+    .into();
+    t.background = c(0xffffff, 0x1b1c1f);
+    t.surface = c(0xfbfbfa, 0x17181a);
+    t.inset = c(0xf7f7f6, 0x131416);
+    t.foreground = c(0x212225, 0xeeeef0);
+    t.bright = t.foreground;
+    t.secondary = c(0x54555b, 0xb6b7be);
+    t.border = c(0xe1e1df, 0x313235);
+    t.accent = c(0x235fc5, 0x96baff);
+    t.on_accent = c(0xffffff, 0x131416);
+    t.selection = c(0xeaf2ff, 0x263653);
+    t.success = c(0x197647, 0x73ce97);
+    t.danger = c(0xb82b22, 0xff9087);
+    t.warning = c(0xa35509, 0xffc47b);
+    t.chart = [
+        t.accent,
+        c(0x7340ad, 0xc5aaff),
+        c(0x116799, 0x8ecfff),
+        t.warning,
+        t.success,
+    ];
+    bundled(t)
+}
+
+fn native_theme(appearance: WindowAppearance) -> Theme {
+    studio(matches!(
+        appearance,
+        WindowAppearance::Light | WindowAppearance::VibrantLight
+    ))
 }
 
 pub(crate) struct Controller {
     choice: String,
+    interface: String,
+    mono: String,
+    interface_size: f32,
     appearance: WindowAppearance,
     omarchy: Option<Theme>,
     resolved: Theme,
@@ -64,13 +134,20 @@ pub(crate) struct Controller {
 impl Global for Controller {}
 impl Controller {
     fn resolve(&mut self, cx: &mut App) {
-        let (next, source) = if let Some(theme) = embedded(&self.choice) {
+        let (mut next, source) = if matches!(self.choice.as_str(), "light" | "dark") {
+            (studio(self.choice == "light"), "Fixed appearance")
+        } else if let Some(theme) = embedded(&self.choice) {
             (theme, "Embedded palette")
-        } else if let Some(theme) = &self.omarchy {
+        } else if let Some(theme) = self.omarchy.as_ref().filter(|_| self.choice == "omarchy") {
             (theme.clone(), "System · Omarchy")
         } else {
             (native_theme(self.appearance), "System · desktop appearance")
         };
+        if !self.interface.is_empty() || !self.mono.is_empty() {
+            let installed = cx.text_system().all_font_names();
+            next.font = family(&self.interface, INTERFACE, &installed);
+            next.mono_font = family(&self.mono, MONOSPACE, &installed);
+        }
         let changed = next != self.resolved || source != self.source;
         self.source = source;
         if changed {
@@ -91,6 +168,9 @@ pub fn ensure(cx: &mut App) {
     resolved.clone().apply(cx);
     cx.set_global(Controller {
         choice: "system".into(),
+        interface: String::new(),
+        mono: String::new(),
+        interface_size: 13.,
         appearance,
         omarchy: None,
         resolved,
@@ -108,12 +188,14 @@ pub fn init(cx: &mut App) {
         .map(std::path::PathBuf::from);
     let watch = cx.spawn(async move |cx| {
         loop {
-            let home = home.clone();
-            let theme = cx
-                .background_executor()
-                .spawn(async move { home.as_deref().and_then(load_omarchy) })
-                .await;
-            cx.update(|cx| system_observed(theme, cx));
+            if cx.update(|cx| cx.global::<Controller>().choice == "omarchy") {
+                let home = home.clone();
+                let theme = cx
+                    .background_executor()
+                    .spawn(async move { home.as_deref().and_then(load_omarchy) })
+                    .await;
+                cx.update(|cx| system_observed(theme, cx));
+            }
             cx.background_executor().timer(Duration::from_secs(1)).await;
         }
     });
@@ -141,16 +223,26 @@ pub(crate) fn load_omarchy(home: &Path) -> Option<Theme> {
     let name = bounded_text(&current.join("theme.name"), 256)
         .filter(|name| !name.trim().is_empty() && !name.trim().chars().any(char::is_control))
         .unwrap_or_else(|| "Omarchy".into());
-    Theme::from_colors_toml(name.trim(), &colors).ok()
+    Theme::from_colors_toml(name.trim(), &colors)
+        .ok()
+        .map(bundled)
 }
 
-pub fn set_choice(choice: &str, cx: &mut App) {
+pub fn sync(prefs: &Preferences, cx: &mut App) {
     ensure(cx);
-    if cx.global::<Controller>().choice == choice {
+    let current = cx.global::<Controller>();
+    if current.choice == prefs.theme
+        && current.interface == prefs.interface_font
+        && current.mono == prefs.mono_font
+        && current.interface_size == prefs.interface_font_size
+    {
         return;
     }
     cx.update_global::<Controller, _>(|s, cx| {
-        s.choice = choice.into();
+        s.choice.clone_from(&prefs.theme);
+        s.interface.clone_from(&prefs.interface_font);
+        s.mono.clone_from(&prefs.mono_font);
+        s.interface_size = prefs.interface_font_size;
         s.resolve(cx);
         cx.refresh_windows();
     });
@@ -171,21 +263,35 @@ pub(crate) fn system_observed(theme: Option<Theme>, cx: &mut App) {
         }
     });
 }
+/// Resolve the draft locally: a preview must not change another window's theme.
+pub fn preview(choice: &str, cx: &App) -> Theme {
+    let controller = cx.try_global::<Controller>();
+    let system =
+        || native_theme(controller.map_or_else(|| cx.window_appearance(), |s| s.appearance));
+    match choice {
+        "light" => studio(true),
+        "dark" => studio(false),
+        "system" => system(),
+        "omarchy" => controller
+            .and_then(|s| s.omarchy.clone())
+            .unwrap_or_else(system),
+        id => embedded(id).unwrap_or_else(system),
+    }
+}
 pub fn description(cx: &App) -> String {
     match cx.try_global::<Controller>() {
         Some(s) => format!(
             "Currently: {} — {}{}",
             s.resolved.name,
             s.source,
-            if s.choice != "system" && !PALETTES.iter().any(|p| p.id == s.choice) {
+            if !matches!(s.choice.as_str(), "system" | "light" | "dark" | "omarchy")
+                && !PALETTES.iter().any(|p| p.id == s.choice)
+            {
                 " (saved palette unavailable)"
             } else {
                 ""
             }
         ),
-        None => {
-            "System follows Omarchy when available, otherwise your desktop's light/dark appearance."
-                .into()
-        }
+        None => "System switches between Rowboat Light and Dark.".into(),
     }
 }

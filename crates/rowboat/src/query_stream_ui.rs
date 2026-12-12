@@ -13,10 +13,15 @@ use tokio::sync::{mpsc, watch};
 enum Outcome {
     Complete,
     Cancelled,
+    TimedOut,
     Failed,
 }
 #[derive(Default)]
 pub struct ResultProgress {
+    pub(crate) run: uuid::Uuid,
+    pub(crate) unverified: bool,
+    pub previous: bool,
+    pub(crate) layouts: std::collections::HashMap<usize, crate::grid_ui::layout::ResultLayout>,
     pub timing: Option<crate::query_timing_ui::QueryTiming>,
     rows_read: std::collections::HashMap<usize, u64>,
     retention_limits: Option<(Option<usize>, Option<usize>)>,
@@ -25,6 +30,111 @@ pub struct ResultProgress {
     elapsed_ms: Option<u64>,
 }
 impl ResultProgress {
+    pub(crate) fn cancelled(&self) -> bool {
+        !self.previous && self.outcome == Some(Outcome::Cancelled)
+    }
+    pub(crate) fn failure_title(&self) -> &'static str {
+        if self.previous {
+            return "Previous result kept";
+        }
+        if self
+            .timing
+            .as_ref()
+            .and_then(|t| t.core)
+            .is_some_and(|t| t.proof_rejected)
+        {
+            return "SQL not submitted";
+        }
+        match self.outcome {
+            Some(Outcome::Cancelled) => "Query cancelled",
+            Some(Outcome::TimedOut) => "Query timed out",
+            _ => "Query failed",
+        }
+    }
+    pub(crate) fn failure_summary(&self) -> String {
+        let title = self.failure_title();
+        if self.ended == 0 || self.previous {
+            title.into()
+        } else {
+            format!(
+                "{title} · {} complete result{}",
+                self.ended,
+                if self.ended == 1 { "" } else { "s" }
+            )
+        }
+    }
+    pub(crate) fn finished_status(&self, results: &[QueryResult]) -> Option<String> {
+        let timing = self.timing.as_ref()?;
+        let total = timing.total_ms?;
+        let count = self.completed_count(results);
+        Some(format!(
+            "Finished · {count} · {total} ms total · {} ms SQL/fetch",
+            timing.result_fetch_ms
+        ))
+    }
+    pub(crate) fn complete(&self, index: usize) -> bool {
+        index < self.ended
+    }
+    pub(crate) fn result_label(&self, index: usize, result: &QueryResult, missing: bool) -> String {
+        let n = index + 1;
+        if index >= self.ended {
+            let state = if self.outcome.is_some() {
+                "Incomplete"
+            } else {
+                "Streaming"
+            };
+            return format!("{n} · {state} · {} retained", result.rows.len());
+        }
+        if missing {
+            return format!(
+                "{n} · {} affected · metadata unavailable",
+                result.rows_affected
+            );
+        }
+        if result.columns.is_empty() {
+            return format!("{n} · {} affected", result.rows_affected);
+        }
+        let count = if result.truncated {
+            format!("{} retained · partial", result.rows.len())
+        } else {
+            rows_label(result.rows.len() as u64)
+        };
+        let name = result.columns[0].name.chars().take(24).collect::<String>();
+        format!("{n} · {count} · {name}")
+    }
+    pub(crate) fn completed_count(&self, results: &[QueryResult]) -> String {
+        if let [result] = results {
+            return result_row_count(Some(self), 0, result);
+        }
+        let mut retained = 0;
+        let mut affected = 0u64;
+        let mut statements = 0;
+        for result in results {
+            if result.columns.is_empty() {
+                statements += 1;
+                affected = affected.saturating_add(result.rows_affected);
+            } else {
+                retained += result.rows.len();
+            }
+        }
+        let mut label = format!("{} results", results.len());
+        if statements < results.len() {
+            label.push_str(&format!(" · {retained} retained"));
+        }
+        if statements > 0 {
+            label.push_str(&format!(" · {affected} affected"));
+        }
+        if results.iter().any(|r| r.truncated) {
+            label.push_str(" · partial display");
+        }
+        label
+    }
+    pub(crate) fn layout_bytes(&self) -> usize {
+        self.layouts
+            .values()
+            .map(|layout| layout.retained_bytes())
+            .sum()
+    }
     /// Presentation only: terminal delivery proves cleanup is the remaining work.
     pub fn loading_label(&self, results: &[QueryResult]) -> &'static str {
         if self.outcome.is_some() {
@@ -71,24 +181,48 @@ impl ResultProgress {
         }
     }
 }
+fn rows_label(count: u64) -> String {
+    format!("{count} row{}", if count == 1 { "" } else { "s" })
+}
 pub fn result_row_count(
     progress: Option<&ResultProgress>,
     index: usize,
     result: &QueryResult,
 ) -> String {
     let retained = result.rows.len();
+    if result.columns.is_empty()
+        && result.rows.is_empty()
+        && progress.is_none_or(|p| index < p.ended)
+    {
+        return format!("{} affected", rows_label(result.rows_affected));
+    }
     if let Some(read) = progress.and_then(|p| p.rows_read.get(&index))
         && (result.truncated || *read != retained as u64)
     {
         return format!("{retained} retained of {read} rows read");
     }
     if progress.is_some_and(|p| index >= p.ended) {
-        return format!("{retained} rows retained so far");
+        return format!("{} retained so far", rows_label(retained as u64));
     }
     if result.truncated {
-        return format!("{retained} retained rows");
+        return format!(
+            "{retained} retained row{}",
+            if retained == 1 { "" } else { "s" }
+        );
     }
-    format!("{retained} rows")
+    rows_label(retained as u64)
+}
+impl crate::app::QueryTab {
+    /// The inline batch diagnostic already counts completed results. Preserve
+    /// any additional evidence about the selected result, including truncation.
+    pub(crate) fn show_result_notice(&self, result: &QueryResult) -> bool {
+        self.error.is_none()
+            || result.truncated
+            || self
+                .query_progress
+                .as_ref()
+                .is_none_or(|p| p.previous || !p.complete(self.result_index))
+    }
 }
 pub fn result_presentation(
     progress: Option<&ResultProgress>,
@@ -113,15 +247,22 @@ pub fn result_presentation(
         format!("{} ms SQL/fetch", result.elapsed_ms)
     };
     let mut notices = vec![];
+    if progress.is_some_and(|p| p.previous) {
+        notices.push(
+            "Previous result · read-only · source verification failed. Check the key and rerun.",
+        );
+    }
     if incomplete {
         notices.push(match progress.and_then(|p| p.outcome) {
             Some(Outcome::Cancelled) => "Incomplete · query cancelled",
+            Some(Outcome::TimedOut) => "Incomplete · query timed out",
             Some(Outcome::Failed) => "Incomplete · query failed",
             _ => "Streaming · incomplete result",
         });
     } else {
         match progress.and_then(|p| p.outcome) {
             Some(Outcome::Cancelled) => notices.push("Result complete · query cancelled"),
+            Some(Outcome::TimedOut) => notices.push("Result complete · query timed out"),
             Some(Outcome::Failed) => notices.push("Result complete · query failed"),
             _ if running => notices.push("Result complete · query still running"),
             _ => {}
@@ -141,11 +282,11 @@ pub fn result_presentation(
                     format!("{bytes} bytes")
                 };
                 format!(
-                    "Partial display · {bound} per-query retention limit reached · Adjust in Preferences / Transfer → Stream all"
+                    "Partial display · {bound} per-query retention limit reached · Adjust in Preferences"
                 )
             }
             Some((Some(rows), Some(bytes))) => format!(
-                "Partial display · retention limits: {rows} rows per result / {} MiB per query · Adjust in Preferences / Transfer → Stream all",
+                "Partial display · retention limits: {rows} rows per result / {} MiB per query · Adjust in Preferences",
                 bytes / (1024 * 1024)
             ),
             _ => "Partial display · row/byte retention limit reached".into(),
@@ -189,8 +330,8 @@ pub fn statement_presentation(
         },
         message: if complete {
             format!(
-                "Statement complete · {} rows affected{}",
-                result.rows_affected,
+                "Statement complete · {} affected{}",
+                rows_label(result.rows_affected),
                 if metadata_missing {
                     " · empty-result column metadata unavailable"
                 } else {
@@ -205,7 +346,82 @@ pub fn statement_presentation(
     }
 }
 
+pub(crate) struct PriorResult {
+    results: Vec<QueryResult>,
+    index: usize,
+    incomplete: Vec<usize>,
+    progress: Option<ResultProgress>,
+    context: Option<String>,
+    origin: Option<crate::result_snapshots::ResultOrigin>,
+}
+impl Workbench {
+    pub(crate) fn set_document_status(&mut self, status: String) {
+        self.execution.document_status = Some(status.clone());
+        self.status = status;
+    }
+    pub(crate) fn visible_status(&self) -> String {
+        if self.busy
+            || self.page != crate::app::Page::Query
+            || self.execution.document_status.as_ref() != Some(&self.status)
+        {
+            return self.status.clone();
+        }
+        // Finished work belongs to the document that produced it, including
+        // after table browsing or switching between two SQL editors.
+        let tab = &self.tabs[self.active_tab];
+        if let Some(p) = &tab.query_progress {
+            if tab.error.is_some() {
+                return p.failure_summary();
+            }
+            if let Some(status) = p.finished_status(&tab.results) {
+                return status;
+            }
+        }
+        "Ready".into()
+    }
+
+    pub(crate) fn take_prior_result(&mut self) -> Option<PriorResult> {
+        let tab = &mut self.tabs[self.active_tab];
+        if !tab.results.iter().any(|r| !r.columns.is_empty()) {
+            return None;
+        }
+        Some(PriorResult {
+            results: std::mem::take(&mut tab.results),
+            index: tab.result_index,
+            incomplete: std::mem::take(&mut tab.metadata_incomplete),
+            progress: tab.query_progress.take(),
+            context: self.namespace.result_context.remove(&tab.id),
+            origin: self.results.query_origins.remove(&tab.id),
+        })
+    }
+    pub(crate) fn reserve_prior_result(&mut self, prior: PriorResult) {
+        let bytes = prior
+            .results
+            .iter()
+            .map(rowboat_core::result_compare::result_bytes)
+            .sum::<usize>()
+            .saturating_add(
+                prior
+                    .progress
+                    .as_ref()
+                    .map_or(0, ResultProgress::layout_bytes),
+            )
+            .saturating_add(
+                prior
+                    .origin
+                    .as_ref()
+                    .map_or(0, |o| o.source.capacity() + 4096),
+            );
+        if let Some((_, available)) = &mut self.results.stream_remaining {
+            *available = available.saturating_sub(bytes);
+        }
+        if let Some(query) = &mut self.query_stream {
+            query.prior = Some(prior);
+        }
+    }
+}
 pub struct RunningQuery {
+    prior: Option<PriorResult>,
     route: Route,
     tab: usize,
     connection: String,
@@ -216,6 +432,17 @@ pub struct RunningQuery {
     error: Option<String>,
     metadata_missing: bool,
     retention_rejected: bool,
+}
+impl RunningQuery {
+    fn wait_label(&self) -> Option<&'static str> {
+        if self.order.terminal {
+            Some("Finishing query…")
+        } else if *self.cancel.borrow() {
+            Some("Cancelling…")
+        } else {
+            None
+        }
+    }
 }
 enum Delivery {
     Frame(QueryEvent),
@@ -306,6 +533,11 @@ async fn pump(
             match &event {
                 QueryEvent::Schema { .. } if timing.first_schema_ms.is_none() => {
                     timing.first_schema_ms = Some(timing.elapsed())
+                }
+                QueryEvent::Rows { rows, .. }
+                    if !rows.is_empty() && timing.first_row_ms.is_none() =>
+                {
+                    timing.first_row_ms = Some(timing.elapsed())
                 }
                 QueryEvent::ResultEnd { elapsed_ms, .. } => {
                     timing.result_fetch_ms = timing.result_fetch_ms.saturating_add(*elapsed_ms)
@@ -424,15 +656,22 @@ impl Workbench {
             )
             .child(presentation.message)
             .child(presentation.timing)
-            .when(!presentation.notice.is_empty(), |element| {
-                element.child(div().text_color(theme.warning).child(presentation.notice))
-            })
+            .when(
+                !presentation.notice.is_empty() && tab.show_result_notice(result),
+                |element| element.child(div().text_color(theme.warning).child(presentation.notice)),
+            )
             .into_any_element()
     }
     pub fn query_running_for(&self, tab: usize) -> bool {
         self.query_stream
             .as_ref()
             .is_some_and(|q| q.tab == tab && q.route == self.tx.route)
+    }
+    pub(crate) fn query_wait_label(&self) -> Option<&'static str> {
+        if self.namespace.verifying_tab.is_some() {
+            return Some("Verifying session…");
+        }
+        self.query_stream.as_ref()?.wait_label()
     }
     pub fn begin_query_stream(
         &mut self,
@@ -444,14 +683,10 @@ impl Workbench {
         options: QueryStreamOptions,
     ) {
         self.begin_query_edit_capture(tab, for_editing);
-        // Local sorting describes the previous display, not the next SQL result.
-        // Reset at launch, before any replacement rows or headers can arrive.
-        if self.tabs[self.active_tab].id == tab {
-            self.query_sort = None;
-        }
         let (tx, receiver) = mpsc::channel(2);
         let (cancel, cancel_rx) = watch::channel(false);
         self.query_stream = Some(RunningQuery {
+            prior: None,
             route: self.tx.route,
             tab,
             connection: self.profile.as_ref().unwrap().id.clone(),
@@ -469,6 +704,7 @@ impl Workbench {
             .find(|t| t.id == tab)
             .and_then(|t| t.query_progress.as_mut())
         {
+            progress.run = uuid::Uuid::new_v4();
             progress.retention_limits = Some((options.row_limit, options.byte_limit));
         }
         self.runtime.spawn(pump(
@@ -482,7 +718,9 @@ impl Workbench {
         ));
     }
     pub fn cancel_query_stream(&mut self) -> bool {
-        if let Some(query) = &self.query_stream {
+        if let Some(query) = &self.query_stream
+            && !query.order.terminal
+        {
             let _ = query.cancel.send(true);
             return true;
         }
@@ -534,6 +772,7 @@ impl Workbench {
                             }
                         }
                         self.fail(error);
+                        self.execution.inline_error = Some(query.tab);
                         cx.notify();
                         continue;
                     }
@@ -583,17 +822,19 @@ impl Workbench {
                         }
                         QueryEvent::Complete { .. } => {}
                     }
-                    self.selected = None;
-                    self.status = format!(
-                        "Streaming · SQL tab {} · {} retained rows · partial / read-only{}",
-                        query.tab,
-                        tab.results.iter().map(|r| r.rows.len()).sum::<usize>(),
-                        if query.metadata_missing {
-                            " · some empty-result metadata unavailable"
-                        } else {
-                            ""
-                        }
-                    );
+                    self.status = if let Some(label) = query.wait_label() {
+                        label.into()
+                    } else {
+                        format!(
+                            "Streaming · {} retained · partial / read-only{}",
+                            rows_label(tab.results.iter().map(|r| r.rows.len() as u64).sum()),
+                            if query.metadata_missing {
+                                " · some empty-result metadata unavailable"
+                            } else {
+                                ""
+                            }
+                        )
+                    };
                     self.activity_revision = self.activity_revision.wrapping_add(1);
                     cx.notify();
                 }
@@ -606,6 +847,10 @@ impl Workbench {
                     edit_source,
                 } => {
                     self.receive_execution_position(query.tab, error_position);
+                    let proof_rejected = timing
+                        .as_ref()
+                        .and_then(|t| t.core)
+                        .is_some_and(|t| t.proof_rejected);
                     let error = query.error.or(error).or_else(|| {
                         (!query.order.terminal)
                             .then(|| "Query ended without successful terminal completion".into())
@@ -615,12 +860,47 @@ impl Workbench {
                     {
                         progress.finish(elapsed_ms, error.is_some());
                         progress.timing = timing.map(|t| *t);
+                        if progress.outcome == Some(Outcome::Failed)
+                            && progress
+                                .timing
+                                .as_ref()
+                                .and_then(|t| t.core)
+                                .is_some_and(|t| t.server_timeout)
+                        {
+                            progress.outcome = Some(Outcome::TimedOut);
+                        }
                     }
                     self.finish_query_edit_capture(
                         query.tab,
                         edit_source.map(|source| *source),
                         error.as_deref(),
                     );
+                    let mut error = error;
+                    if let Some(entry) = self.query_edit.results.get_mut(&query.tab)
+                        && entry.capture_requested
+                        && entry.plan.is_none()
+                        && let Some(prior) = query.prior.take()
+                        && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == query.tab)
+                    {
+                        tab.results = prior.results;
+                        tab.result_index = prior.index;
+                        tab.metadata_incomplete = prior.incomplete;
+                        let mut progress = prior.progress.unwrap_or_default();
+                        progress.previous = true;
+                        tab.query_progress = Some(progress);
+                        self.results.forget_query(query.tab);
+                        if let Some(origin) = prior.origin {
+                            self.results.query_origins.insert(query.tab, origin);
+                        }
+                        self.namespace
+                            .result_context
+                            .insert(query.tab, prior.context.unwrap_or_default());
+                        entry.stale = true;
+                        error = Some(format!(
+                            "Previous result retained · read-only. {}. Review the source and complete primary key, then run again.",
+                            entry.reason
+                        ));
+                    }
                     let result = match error {
                         Some(error) => Err(error),
                         None => Ok(self
@@ -632,6 +912,7 @@ impl Workbench {
                     };
                     let _ = self.tx.send(Event::TransactionState(transaction));
                     let _ = self.tx.send(Event::Query {
+                        proof_rejected,
                         tab: query.tab,
                         sql: query.sql,
                         connection: query.connection,

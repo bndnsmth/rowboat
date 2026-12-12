@@ -16,6 +16,22 @@ pub(crate) async fn select_database(conn: &mut Conn, name: &str) -> Result<()> {
 pub(crate) fn driver_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<sqlx::Error>().is_some()
 }
+/// PostgreSQL shares 57014 with manual cancellation. Only identify a deadline
+/// when supported by the driver, never by matching user SQL in a report.
+pub(crate) fn server_timeout(error: &anyhow::Error) -> bool {
+    let Some(db) = error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+    else {
+        return false;
+    };
+    if let Some(mysql) = db.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+        return matches!(mysql.number(), 3024 | 1205);
+    }
+    matches!(db.code().as_deref(), Some("57014" | "55P03"))
+        && (db.message() == "canceling statement due to statement timeout"
+            || db.message() == "canceling statement due to lock timeout")
+}
 pub(crate) fn unknown_outcome(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref::<sqlx::Error>(),Some(error)if !matches!(error,sqlx::Error::Database(_)))
 }

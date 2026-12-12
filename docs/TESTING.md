@@ -51,11 +51,17 @@ clearing and preservation when reselecting the same provider.
 
 `ai_ux` checks the top-right global entry, welcome-without-SQL-or-sharing behavior,
 sidebar docking/narrow overlay and pointer resize, plus shared dialog keyboard
-resizing, maximize/restore,
-window-size clamping and retained preference drafts. The existing connection-form
-keyboard regression also traverses the shared resize/maximize footer and keeps
+resizing, maximize/restore, window-size clamping and retained preference drafts.
+The connection-form keyboard regression traverses the header and corner grip and keeps
 Tab/Shift+Tab within the modal. Passive advice-formatting tests keep incomplete
 SQL fences non-actionable and render remote image/link text without activation.
+
+The [dialog walkthrough](ux/README.md#dialogs-and-menus) covers the compact and
+full-size native checks. `pass21_themes` tests filtered shortcut drafts;
+`pass22_library` tests first Escape and association ownership. `pass12_tests`
+distinguishes typed insert fields from omitted defaults, `pass14_tools` checks
+Escape before a file backup, and `navigation_recovery` checks the scrolling
+Explorer against fixed controls.
 
 `assistant` checks snapshot provenance, opt-in selected values, explicit trusted
 consent/revocation, editable pinned previews, bounded conversation follow-ups,
@@ -114,6 +120,44 @@ last-workspace close/move, satellite commands/rehosting, browser/form cancellati
 and guarded shutdown with writer acknowledgements. These use injected writers and
 disposable recovery/SQLite data, never saved user connections.
 
+`startup_execution` covers recovery actions, editor focus, stale catalog replies,
+the 10,000-table boundary, result selection mid-stream, inline errors and
+post-query verification. `startup_sources` covers first launch and SQLite naming.
+The opt-in timing probe measures separate SQLite handshake/catalog reads and
+elapsed time from GUI Connect to simulated input and the first retained row.
+Run the probe on its own; see [measurement notes](ux/README.md#connection-and-execution-checks).
+
+```sh
+cargo test --locked --manifest-path crates/rowboat/editor-tests/Cargo.toml --target-dir target -- startup_execution startup_sources pass13_completed_write --test-threads=1
+cargo test --locked --manifest-path crates/rowboat/editor-tests/Cargo.toml --target-dir target startup_catalog_probe -- --ignored --nocapture --test-threads=1
+# Only on the disposable Base fixtures below, with both MySQL root and rowboat:
+cargo test --locked --manifest-path crates/rowboat/editor-tests/Cargo.toml --target-dir target -- startup_execution::execution_ pass11_live_queue_timing --ignored --test-threads=1
+cargo test --locked -p rowboat-core --test live_namespace_pass8 --test sqlite_schema_pass16 -- --include-ignored --test-threads=1
+cargo test --locked --manifest-path crates/rowboat/editor-tests/Cargo.toml --target-dir target -- startup_network_password navigation_reconnect_live workspace_restore_network pass8_live_namespace pass8_terminal_namespace gui_stream_postgres gui_stream_mysql postgres_database_and_schema_pickers pass13_connection_dead_session pass13_connection_test_network pass11_live_completion_verified --ignored --test-threads=1
+```
+
+The network recovery test intentionally uses a wrong password, then checks a
+real server deadline, a successful query and PostgreSQL failed-transaction
+recovery. The unavailable-keyring case injects a lookup failure; native
+authorization dialogs still need a separate platform check.
+
+The execution regressions exercise PostgreSQL and MySQL lock timeouts with a
+second session and verify the blocked write never reappears. Toolbar cases check
+PostgreSQL `SET LOCAL`, deferred constraint failures on PostgreSQL and SQLite,
+open pages after a row or table rolls back, and MySQL `CHAIN`/`RELEASE` with
+connection ID, session setting and committed
+rows checked independently. Explorer cases cover a dropped schema, a stale
+picker selection, a detached database and an empty search path. Catalog tests
+distinguish literal internal prefixes from legal names such as `sqliteXreport`
+and `pgXtoast_…`. The timing test hovers the rendered result control.
+
+`workspace_restore_` saves an isolated session, mounts a new shell offline and
+checks SQL carets, split panes, table layouts and closed-tab undo. Its SQLite
+cases cover target replacement, schema changes, saved and temporary filters,
+staged edits and leaving a tab during verification. With the disposable **Base**
+fixtures below, `workspace_restore_network` also checks lazy loading of qualified
+tables on PostgreSQL and MySQL.
+
 `navigation_recovery` covers reconnect entry points, retained SQL/parameters,
 transaction guards, unchanged saved profiles, recovery acknowledgement and no SQL
 replay using disposable SQLite, including failed-attempt retry, missing-file and
@@ -129,6 +173,9 @@ changing a saved default.
 
 ```sh
 cargo test --locked --manifest-path crates/rowboat/editor-tests/Cargo.toml --target-dir target navigation_reconnect -- --test-threads=1
+cargo test --locked --manifest-path crates/rowboat/editor-tests/Cargo.toml --target-dir target workspace_restore_ -- --test-threads=1
+# Only with the disposable Base fixtures running:
+cargo test --locked --manifest-path crates/rowboat/editor-tests/Cargo.toml --target-dir target workspace_restore_network -- --ignored --test-threads=1
 cargo test --locked --manifest-path crates/rowboat/editor-tests/Cargo.toml --target-dir target navigation_sidebar_live_routines_search_inspection_and_scope_isolation -- --ignored --test-threads=1
 ```
 
@@ -149,12 +196,14 @@ account is `rowboat` (some administration tests require the disposable root user
 These values are public test data, not production credentials.
 
 ```sh
-mise run test:integration
+cargo build --locked --release -p rowboat-cli
+ROWBOAT_MCP_BENCH_BINARY="$PWD/target/release/rowboatctl" mise run test:integration
 mise run db:down
 ```
 
 `test:integration` starts the explicit fixtures and runs ignored workspace tests
-serially. Inspect the scripts' prerequisites before running it. TLS/SSH fixtures
+serially. The optimized CLI path is required for the Linux MCP memory workload.
+Inspect the scripts' prerequisites before running it. TLS/SSH fixtures
 retain private generated files under ignored `.local/` directories for reuse;
 do not commit them or publish raw logs.
 

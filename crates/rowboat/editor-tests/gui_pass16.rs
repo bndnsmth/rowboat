@@ -81,7 +81,7 @@ fn run_with_intent(
             if for_editing {
                 s.run_query_for_editing(cx);
             } else {
-                s.run_query(cx);
+                s.run_query_scope(rowboat_core::execution::RunScope::All, false, cx);
             }
         })
     })

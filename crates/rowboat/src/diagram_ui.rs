@@ -4,6 +4,7 @@
 //! `render_diagram(window,cx)` when open, Escape `dismiss_diagram(window,cx)`.
 //! Include `diagram.open || diagram.is_loading()` in extension/modal guards:
 //! a dismissed in-flight read still owns the busy lease. No shared Event variants.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{TablePage, Workbench},
     diagram_model::{CARD_HEIGHT, CARD_WIDTH, Camera, Graph, Identity, MAX_NODES},
@@ -11,7 +12,6 @@ use crate::{
     workspace_model::Route,
 };
 use gpui_kit::{base::input::InputState, prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_core::{
     TableRef,
     database::{DiagramCancellation, DiagramMetadata, DiagramReadError},
@@ -285,19 +285,8 @@ impl Workbench {
             .max_w_full()
             .p_3()
             .gap_2()
-            .child(
-                row()
-                    .child(div().text_size(px(19.)).child("Relationship neighborhood"))
-                    .child(div().flex_1())
-                    .child(
-                        action("diagram-close", "Close", false, true, cx, |s, w, cx| {
-                            s.dismiss_diagram(w, cx);
-                        })
-                        .debug_selector(|| "diagram-close".into()),
-                    ),
-            )
             .child(label(
-                "Retained metadata · reopen to refresh · FK source → referenced key · max 24 tables / 64 keys",
+                "Arrows point to referenced keys. Reopen to refresh metadata · up to 24 tables and 64 keys.",
                 cx,
             ));
         if let Some(search) = &self.diagram.search {
@@ -544,7 +533,7 @@ impl Workbench {
         for warning in &self.diagram.warnings {
             body = body.child(label(warning.clone(), cx));
         }
-        self.modal(body.into_any_element(), cx)
+        self.modal("relationships-diagram", "Table relationships", body, cx)
     }
     fn diagram_canvas(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.omarchy().clone();
@@ -554,6 +543,7 @@ impl Workbench {
             .debug_selector(|| "diagram-canvas".into())
             .relative()
             .h(px(250.))
+            .rounded(px(8.))
             .w_full()
             .overflow_hidden()
             .border_1()
@@ -687,6 +677,7 @@ impl Workbench {
                 .gap(px(4. * camera.zoom))
                 .overflow_hidden()
                 .bg(theme.surface)
+                .rounded(px(7.))
                 .border_1()
                 .border_color(if i == self.diagram.selected {
                     theme.accent

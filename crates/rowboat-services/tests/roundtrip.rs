@@ -57,6 +57,24 @@ fn csv_and_json_preserve_null_text_binary_and_escaping() {
 }
 
 #[test]
+fn loaded_export_is_private_and_does_not_clobber_an_existing_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("loaded.csv");
+    let data = export_csv(&sample()).unwrap();
+    publish_new_file(&file, data.as_bytes()).unwrap();
+    assert!(publish_new_file(&file, b"replacement").is_err());
+    let link = dir.path().join("second.csv");
+    symlink(&file, &link).unwrap();
+    assert!(publish_new_file(&link, b"replacement").is_err());
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), data);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
 fn imports_reject_ambiguous_or_inconsistent_data() {
     for csv in [
         "a,b\n1\n",

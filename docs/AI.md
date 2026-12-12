@@ -8,13 +8,13 @@ accounts/API keys, or implement provider HTTP calls.
 
 ## Desktop workflow
 
-1. Open **Settings → AI**, enable assistance, and choose your agent. Leave the
+1. Open **Preferences → AI assistant**, enable assistance, and choose your agent. Leave the
    executable override empty for PATH detection, or supply an absolute executable
    path (including paths with spaces). Shell commands and additional arguments
    are not accepted. An optional model identifier and 15–600-second deadline are
    available. Changing providers clears executable/model overrides in the draft;
-   reselecting the same provider keeps them. Save preferences before starting a review.
-2. **Check agent availability** checks advertised automation controls (or Claude
+   reselecting the same provider keeps them. Choose **Save changes** before starting a review.
+2. **Check installation** checks advertised automation controls (or Claude
    Code's supported version baseline). It does not submit a prompt or verify account/model access.
 3. Use the **sparkles AI button at the top right** (or **Open AI query
    assistant…** in Commands) to toggle the **Workspace AI** right sidebar. It
@@ -47,7 +47,7 @@ accounts/API keys, or implement provider HTTP calls.
 
 ### Focused performance review
 
-Explain a query, then use **Ask AI** / **AI assistant** in the plan viewer for the
+Explain a query, then use **Ask AI** in the plan viewer for the
 original performance-specific workflow. **Ask in sidebar** instead attaches the
 captured plan and SQL to Workspace AI and fills a question without sending it.
 **Load query plan…** in the sidebar is an explicit estimated-EXPLAIN request.
@@ -76,8 +76,8 @@ cannot rebind a pending response to a different plan/session. Closing/discarding
 an analysis cancels its subprocess. Cancelling or failed advice cannot be opened
 using the suggestion buttons; partial text can still be copied for inspection.
 
-Settings are split into **Appearance**, **Editor & Results**, **Shortcuts**, and
-**AI**. Changes remain drafts until Save. AI may be disabled for the current saved
+Preferences has **Appearance**, **Editor & results**, **Shortcuts**, and
+**AI assistant**. Changes remain drafts until **Save changes**. AI may be disabled for the current saved
 connection independently of the application-wide switch; that policy is checked
 again when sending. A connection/session or observed database change resets the
 sidebar conversation, pinned preview and plan attachment, cancels its request,
@@ -108,7 +108,7 @@ and a sidebar conversation is limited to eight turns. Chats are not persisted.
 ## Trusted investigation (opt-in)
 
 Enable **Allow agent investigation** in the sidebar, then acknowledge the warning
-for that connection. It can also be changed explicitly in **Settings → AI**.
+for that connection. It can also be changed explicitly in **Preferences → AI assistant**.
 If AI is off or blocked for that connection, the confirmation explicitly offers
 **Enable AI + investigation** and enables both in one change. Cancelling changes
 neither setting. Read-only preferences disable these actions rather than pretending
@@ -144,8 +144,8 @@ SQLite attachments and session settings are not inherited. Current database cont
 must be known and the GUI idle before starting an investigation; context switching
 cancels/invalidates the response but is not proof that a remote query stopped.
 
-The performance dialog defaults to a bounded 960×720 logical-pixel surface,
-clamped to the window, with separate **Execution plan** and **AI assistant** tabs.
+The performance dialog uses a shorter layout for small plans, clamped to
+the window, with separate **Execution plan** and **Ask AI** tabs.
 Captured SQL is collapsed in the plan view; **Captured SQL** reveals it.
 Shared dialog controls provide corner dragging, maximize/restore and keyboard
 resizing (focus the grip, then use arrows; Shift uses smaller steps). Sizes are

@@ -1,4 +1,5 @@
 //! Display-order selection and review-only grid mutations, owned by one workspace.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Page, Workbench},
     forms::{self, RowTarget},
@@ -6,20 +7,28 @@ use crate::{
     view::{action, column, label, row},
 };
 use gpui_kit::{base::input::TextareaState, prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_core::{
     Cell, QueryResult, RowChange,
     grid::{self, ClipboardDialect, GridLimits, GridPosition, GridRange},
 };
 
+#[path = "grid_clipboard.rs"]
+mod clipboard;
+#[path = "grid_layout.rs"]
+pub(crate) mod layout;
 #[path = "record_inspector.rs"]
 pub mod record_inspector;
 
 #[derive(Default)]
 pub struct GridState {
+    pub(crate) columns: layout::ColumnLayout,
+    pub context: Option<Point<Pixels>>,
+    pub auto_last_width: Option<f32>,
     pub row_selection: bool,
     pub lossless: bool,
     pub draft: Option<CellDraft>,
+    pub(crate) paste: Option<clipboard::PastePreview>,
+    pub(crate) dragging: Option<Point<Pixels>>,
     pub inspector: Option<CellInspector>,
     pub record: Option<record_inspector::RecordInspector>,
 }
@@ -44,12 +53,28 @@ impl ValueKind {
             Self::Null => "SQL NULL",
         }
     }
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Text => Self::Binary,
-            Self::Binary => Self::Null,
-            Self::Null => Self::Text,
-        }
+    pub(crate) fn menu(
+        self,
+        id: impl Into<ElementId>,
+        nullable: bool,
+        cx: &mut Context<Workbench>,
+        change: impl Fn(&mut Workbench, Self, &mut Context<Workbench>) + 'static,
+    ) -> impl IntoElement {
+        let id = id.into();
+        let kinds = [Self::Text, Self::Binary, Self::Null];
+        let owner = cx.weak_entity();
+        ui::menu(
+            id.clone(),
+            ui::menu_button((id, "type"), "Value type", self.label(), cx),
+            kinds
+                .iter()
+                .take(if nullable { 3 } else { 2 })
+                .map(|kind| ui::MenuItem::new(kind.label()).checked(*kind == self))
+                .collect(),
+            move |i, _, cx| {
+                let _ = owner.update(cx, |s, cx| change(s, kinds[i], cx));
+            },
+        )
     }
     pub(crate) fn parse(self, value: &str) -> Result<Cell, String> {
         match self {
@@ -69,76 +94,166 @@ pub struct CellInspector {
 }
 
 impl Workbench {
-    /// The displayed result may be reordered; its captured QueryEditPlan is immutable.
-    /// Use ordinals here because unrelated query columns can share a display name.
-    pub fn sort_grid_column(&mut self, column: usize, cx: &mut Context<Self>) {
-        if self.results_read_only() || self.busy || self.close_requested || self.has_row_draft() {
+    pub fn open_grid_context(
+        &mut self,
+        position: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.grid_range(cx).is_none()
+            || self.has_row_draft()
+            || self.modal_open()
+            || self.busy
+            || self.close_requested
+        {
             return;
         }
-        if self.page == Page::Table {
-            if let Some(name) = self
-                .current_result()
-                .and_then(|r| r.columns.get(column))
-                .map(|c| c.name.clone())
-            {
-                self.sort_column(name, cx);
-            }
-            return;
-        }
-        if self.page != Page::Query {
-            return;
-        }
-        let descending = self
-            .query_sort
-            .is_some_and(|(sorted, descending)| sorted == column && !descending);
-        let tab = &mut self.tabs[self.active_tab];
-        let Some(result) = tab.results.get_mut(tab.result_index) else {
-            return;
-        };
-        let Some(metadata) = result.columns.get(column) else {
-            return;
-        };
-        result.rows.sort_by(|left, right| {
-            let order = rowboat_core::sorting::compare_cells(
-                &metadata.data_type,
-                left.get(column).unwrap_or(&Cell::Null),
-                right.get(column).unwrap_or(&Cell::Null),
-            );
-            if descending { order.reverse() } else { order }
-        });
-        self.status = format!(
-            "Sorted displayed result by {} (typed numeric / local byte order)",
-            metadata.name
-        );
-        self.query_sort = Some((column, descending));
-        self.selected = None;
+        w.focus(&self.grid_focus, cx);
+        self.grid.context = Some(position);
         cx.notify();
     }
-    pub fn grid_sort_arrow(&self, column: usize, name: &str) -> &'static str {
-        let descending = if self.page == Page::Table {
-            self.browse_request
-                .sort
-                .as_ref()
-                .filter(|(sorted, _)| sorted == name)
-                .map(|(_, ascending)| !ascending)
-        } else if self.page == Page::Query {
-            self.query_sort
-                .filter(|(sorted, _)| *sorted == column)
-                .map(|(_, descending)| descending)
+
+    pub fn grid_context(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::chrome_ui::Command::*;
+        let position = self.grid.context?;
+        let origin = self.current_origin()?;
+        let cell = self.selected_cell()?;
+        let range = self.grid_range(cx)?;
+        let single = range.rows() == 1 && range.columns() == 1;
+        let mut actions = vec![
+            (CopyRange, "Copy selection"),
+            (CopyHeaders, "Copy with headers · TSV"),
+            (CopyCsv, "Copy as CSV"),
+            (CopyJson, "Copy as JSON"),
+            (CopyMarkdown, "Copy as Markdown"),
+            (CopyRow, "Copy row"),
+            (ExportSelection, "Export selection…"),
+            (Inspect, "Inspect full cell…"),
+        ];
+        if self.page == Page::Table && single {
+            actions.extend([
+                (OnlyValue, "Filter by this value"),
+                (ExcludeValue, "Exclude this value"),
+                (Related, "Related rows…"),
+            ]);
+        }
+        actions.extend([
+            (Fill, "Edit / fill selection"),
+            (Paste, "Paste cells…"),
+            (Null, "Stage NULL"),
+        ]);
+        let items = actions
+            .iter()
+            .map(|(command, title)| {
+                let item = ui::MenuItem::new(*title).disabled(!self.menu_enabled(*command, cx));
+                if matches!(command, OnlyValue | Fill) {
+                    item.separator_before()
+                } else {
+                    item
+                }
+            })
+            .collect();
+        let owner = cx.weak_entity();
+        let dismiss = owner.clone();
+        let menu = ui::menu(
+            "grid-context",
+            ui::button("grid-anchor", "", ui::ButtonVariant::Secondary, cx)
+                .size_0()
+                .p_0(),
+            items,
+            move |index, w, cx| {
+                let _ = owner.update(cx, |s, cx| {
+                    s.grid.context = None;
+                    if s.current_origin().as_ref() == Some(&origin)
+                        && s.selected_cell() == Some(cell)
+                        && s.grid_range(cx) == Some(range)
+                        && let Some(&(command, _)) = actions.get(index)
+                    {
+                        s.choose_menu(command, w, cx);
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .open(true)
+        .on_open_change(move |open, _, cx| {
+            if !open {
+                let _ = dismiss.update(cx, |s, cx| {
+                    s.grid.context = None;
+                    cx.notify();
+                });
+            }
+        });
+        Some(
+            div()
+                .absolute()
+                .top(position.y)
+                .left(position.x)
+                .size_0()
+                .child(menu)
+                .into_any_element(),
+        )
+    }
+    pub(crate) fn live_row_height(&self) -> f32 {
+        let prefs = &self.state.preferences;
+        let height = prefs.grid_row_height.max(prefs.grid_font_size * 1.5 + 2.);
+        if self.grid.draft.is_some() {
+            height.max(112.)
+        } else if self.page == Page::Table {
+            height + 1.
         } else {
-            None
+            height
+        }
+    }
+    pub fn grid_gutter(&self) -> f32 {
+        let base = if self.page == Page::Table { 45. } else { 54. };
+        (base * self.state.preferences.grid_font_size / 13.).max(42.)
+    }
+    /// When only the last column would be cut off by Review, give its text a
+    /// real boundary for ellipsis. Keep explicit widths and wide grids scrollable.
+    pub(crate) fn fit_review_column(&mut self) {
+        let Some(natural) = self.grid.auto_last_width else {
+            return;
         };
-        descending.map_or("", |descending| if descending { " ↓" } else { " ↑" })
+        let reviewing = self.review_visible();
+        let available = f32::from(self.grid_x_scroll.bounds().size.width) - self.grid_gutter();
+        if let Some((last, others)) = self.widths.split_last_mut() {
+            let room = available - others.iter().sum::<f32>();
+            *last = if reviewing && room >= 104. {
+                natural.min(room)
+            } else {
+                natural
+            };
+        }
+    }
+    /// Query edits may be parked while another table is in view. Identical
+    /// columns and values do not give that table ownership of the batch.
+    pub(crate) fn table_overlays(&self) -> &[RowChange] {
+        if !self.changes.is_empty()
+            && self.query_edit.batch.is_none()
+            && self.change_target.is_some()
+            && self.change_target == self.current_target()
+        {
+            &self.changes
+        } else {
+            &[]
+        }
     }
     pub fn has_row_draft(&self) -> bool {
         self.row_editor.is_some() || self.grid.draft.is_some()
     }
-    pub fn visible_grid_rows(&self, cx: &App) -> Vec<usize> {
-        let filter = if self.page == Page::Query {
+    pub fn loaded_find(&self, cx: &App) -> String {
+        if self.page == Page::Query
+            && self.find_origin.is_some()
+            && self.find_origin == self.current_origin()
+        {
             self.result_filter.read(cx).value().to_lowercase()
         } else {
             String::new()
-        };
+        }
+    }
+    pub fn visible_grid_rows(&self, cx: &App) -> Vec<usize> {
+        let filter = self.loaded_find(cx);
         self.current_result()
             .map(|r| {
                 r.rows
@@ -160,6 +275,7 @@ impl Workbench {
             return;
         }
         let extend = extend && !self.grid.row_selection;
+        self.follow_inspected_column(column, cx);
         self.grid.row_selection = false;
         let Some(origin) = self.current_origin() else {
             return;
@@ -180,6 +296,94 @@ impl Workbench {
             focus: GridPosition { row, column },
             visible_rows,
         });
+    }
+    /// Hit-test the same virtual rows and frozen prefix that the grid paints.
+    /// The workspace tick continues scrolling while the pointer rests at an edge.
+    pub(crate) fn drag_grid_selection(&mut self, w: &Window, cx: &mut Context<Self>) {
+        let Some(start) = self.grid.dragging else {
+            return;
+        };
+        if !w.is_window_active()
+            || !self.grid_focus.is_focused(w)
+            || self.busy
+            || self.modal_open()
+            || self.has_row_draft()
+            || self.selected_cell().is_none()
+            || !self.grid_is_rendered()
+        {
+            self.grid.dragging = None;
+            return;
+        }
+        let p = w.mouse_position();
+        if (p.x - start.x).abs() < px(4.) && (p.y - start.y).abs() < px(4.) {
+            return;
+        }
+        let horizontal = &self.grid_x_scroll;
+        let vertical = self.grid_scroll.0.borrow().base_handle.clone();
+        let viewport = horizontal.bounds();
+        let rows = vertical.bounds();
+        let (order, frozen) = self.column_order();
+        if viewport.size.width <= px(0.)
+            || rows.size.height <= px(0.)
+            || order.is_empty()
+            || order.iter().any(|&c| c >= self.widths.len())
+        {
+            return;
+        }
+        let edge = |position: Pixels, length: Pixels, step: f32| {
+            if position < px(12.) {
+                px(step)
+            } else if position > length - px(12.) {
+                px(-step)
+            } else {
+                px(0.)
+            }
+        };
+        let x = p.x - viewport.origin.x;
+        let y = p.y - rows.origin.y;
+        let mut h = horizontal.offset();
+        let mut v = vertical.offset();
+        h.x = (h.x + edge(x, viewport.size.width, 18.)).clamp(-horizontal.max_offset().x, px(0.));
+        v.y = (v.y + edge(y, rows.size.height, self.live_row_height() * 0.65))
+            .clamp(-vertical.max_offset().y, px(0.));
+        let scrolled = h != horizontal.offset() || v != vertical.offset();
+        if scrolled {
+            horizontal.set_offset(h);
+            vertical.set_offset(v);
+        }
+        let mut left = px(self.grid_gutter()) + h.x;
+        let mut column = *order.last().unwrap();
+        for (i, &c) in order.iter().enumerate() {
+            if i == 0 && frozen > 0 {
+                left = left.max(px(0.));
+            }
+            if i == frozen && frozen > 0 {
+                left += (px(self.grid_gutter()) + h.x).min(px(0.));
+            }
+            left += px(self.widths[c]);
+            if x < left {
+                column = c;
+                break;
+            }
+        }
+        let index = (f32::from(y.clamp(px(0.), rows.size.height - px(1.)) - v.y)
+            / self.live_row_height()) as usize;
+        let Some(selection) = &self.selected else {
+            return;
+        };
+        let Some(&row) = selection
+            .visible_rows
+            .get(index)
+            .or_else(|| selection.visible_rows.last())
+        else {
+            return;
+        };
+        if self.selected_cell() != Some((row, column)) {
+            self.select_grid_cell(row, column, true, cx);
+            cx.notify();
+        } else if scrolled {
+            cx.notify();
+        }
     }
     pub fn select_grid_rows(&mut self, row: usize, extend: bool, cx: &App) {
         if self.results_read_only()
@@ -236,6 +440,30 @@ impl Workbench {
             ClipboardDialect::Spreadsheet
         }
     }
+    /// Rectangles are drawn/copied in display order. Writes still require one
+    /// consecutive source span, with no skipped or reordered destination.
+    pub(crate) fn projected_columns(&self, range: GridRange, whole_row: bool) -> Vec<usize> {
+        let (order, _) = self.column_order();
+        if whole_row || self.grid.row_selection {
+            return order;
+        }
+        let index = |c| order.iter().position(|&i| i == c);
+        match (index(range.start().column), index(range.end().column)) {
+            (Some(a), Some(b)) => order[a.min(b)..=a.max(b)].to_vec(),
+            _ => Vec::new(),
+        }
+    }
+    fn source_span_visible(&self, start: usize, len: usize) -> bool {
+        let (order, _) = self.column_order();
+        order.iter().position(|&i| i == start).is_some_and(|pos| {
+            order
+                .iter()
+                .skip(pos)
+                .take(len)
+                .copied()
+                .eq(start..start + len)
+        })
+    }
     pub fn copy_grid(&mut self, whole_row: bool, cx: &mut Context<Self>) {
         let Some(mut range) = self.grid_range(cx) else {
             return;
@@ -257,14 +485,13 @@ impl Workbench {
             range = r;
         }
         let limits = GridLimits::default();
+        let mut width = range.columns();
         let copied = self
-            .copy_projection(range, limits, cx)
+            .copy_projection(range, whole_row, limits, cx)
             .and_then(|projected| {
-                let local = GridRange::from_size(
-                    GridPosition { row: 0, column: 0 },
-                    range.rows(),
-                    range.columns(),
-                )?;
+                width = projected.columns.len();
+                let local =
+                    GridRange::from_size(GridPosition { row: 0, column: 0 }, range.rows(), width)?;
                 grid::export_tsv(&projected, local, self.clipboard_dialect(), limits)
             });
         match copied {
@@ -273,7 +500,7 @@ impl Workbench {
                 self.status = format!(
                     "Copied {} × {} · {} TSV",
                     range.rows(),
-                    range.columns(),
+                    width,
                     if self.grid.lossless {
                         "Rowboat lossless"
                     } else {
@@ -285,19 +512,21 @@ impl Workbench {
         }
         cx.notify();
     }
-    fn copy_projection(
+    pub(crate) fn copy_projection(
         &self,
         range: GridRange,
+        whole_row: bool,
         limits: GridLimits,
         cx: &App,
     ) -> Result<QueryResult, grid::GridError> {
         use grid::GridError;
+        let columns = self.projected_columns(range, whole_row);
         let cells = range
             .rows()
-            .checked_mul(range.columns())
+            .checked_mul(columns.len())
             .ok_or(GridError::Overflow)?;
         if range.rows() > limits.max_rows
-            || range.columns() > limits.max_columns
+            || columns.len() > limits.max_columns
             || cells > limits.max_cells
         {
             return Err(GridError::Limit);
@@ -307,14 +536,16 @@ impl Workbench {
         let selected = visible
             .get(range.start().row..=range.end().row)
             .ok_or(GridError::Bounds)?;
-        let columns = result
-            .columns
-            .get(range.start().column..=range.end().column)
-            .ok_or(GridError::Bounds)?;
+        if range.end().column >= result.columns.len() {
+            return Err(GridError::Bounds);
+        }
+        if columns.is_empty() {
+            return Err(GridError::Empty);
+        }
         let cell = |row: usize, column: usize| {
             let original = result.rows.get(row)?.get(column)?;
             Some(if self.page == Page::Table {
-                effective_cell(result, &self.changes, row, column)
+                effective_cell(result, self.table_overlays(), row, column)
             } else {
                 self.query_effective_cell(row, column).unwrap_or(original)
             })
@@ -323,7 +554,7 @@ impl Workbench {
         // TSV can be larger (quoting/hex); the core exporter enforces that final cap.
         let mut bytes = 0usize;
         for &row in selected {
-            for column in range.start().column..=range.end().column {
+            for &column in &columns {
                 let size = match cell(row, column).ok_or(GridError::Ragged)? {
                     Cell::Null => 0,
                     Cell::Text(value) => value.len(),
@@ -336,11 +567,13 @@ impl Workbench {
             }
         }
         Ok(QueryResult {
-            columns: columns.to_vec(),
+            columns: columns.iter().map(|&i| result.columns[i].clone()).collect(),
             rows: selected
                 .iter()
                 .map(|&row| {
-                    (range.start().column..=range.end().column)
+                    columns
+                        .iter()
+                        .copied()
                         .map(|column| cell(row, column).expect("preflight validated cell").clone())
                         .collect()
                 })
@@ -414,39 +647,6 @@ impl Workbench {
         }
         cx.notify();
     }
-    pub fn paste_grid(&mut self, cx: &mut Context<Self>) {
-        let outcome = (|| {
-            let target = self.grid_target()?;
-            if self.grid.draft.is_some() {
-                return Err("Stage or cancel the cell draft first.".into());
-            }
-            let range = self
-                .grid_range(cx)
-                .ok_or("Select a current table cell first")?;
-            let text = cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .ok_or("Clipboard contains no text")?;
-            let data = grid::parse_tsv(&text, self.clipboard_dialect(), GridLimits::default())
-                .map_err(|e| e.to_string())?;
-            let plan = grid::stage_paste(
-                &self.editing_result(cx),
-                &self.editing_structure(),
-                range.start(),
-                &data,
-                &self.changes,
-                GridLimits::default(),
-            );
-            Ok((target, plan))
-        })();
-        match outcome {
-            Ok((target, plan)) => self.accept_grid_plan(target, plan, cx),
-            Err(e) => {
-                self.fail(e);
-                cx.notify();
-            }
-        }
-    }
     pub fn clear_grid(&mut self, cx: &mut Context<Self>) {
         let outcome = (|| {
             let target = self.grid_target()?;
@@ -456,6 +656,11 @@ impl Workbench {
             let range = self
                 .grid_range(cx)
                 .ok_or("Select a current table range first")?;
+            if !self.source_span_visible(range.start().column, range.columns()) {
+                return Err(
+                    "Show hidden columns or unfreeze keys before clearing across a gap.".into(),
+                );
+            }
             Ok((
                 target,
                 grid::stage_clear(
@@ -490,6 +695,10 @@ impl Workbench {
         let Some(range) = self.grid_range(cx) else {
             return;
         };
+        if !self.source_span_visible(range.start().column, range.columns()) {
+            self.fail("Show hidden columns or unfreeze keys before filling across a gap.".into());
+            return;
+        }
         let result = self.editing_result(cx);
         if range.validate(&result).is_err() {
             return;
@@ -584,17 +793,23 @@ impl Workbench {
         }
         window.focus(&self.grid_focus, cx);
         if key == "tab" {
-            let columns = self.current_result().map_or(0, |r| r.columns.len());
+            let (order, _) = self.column_order();
+            let columns = order.len();
             let rows = self.visible_grid_rows(cx);
             let count = rows.len() * columns;
             if count > 0 {
-                let current = position.row * columns + position.column;
+                let current = position.row * columns
+                    + order
+                        .iter()
+                        .position(|&i| i == position.column)
+                        .unwrap_or(0);
                 let next = if shift {
                     current.saturating_sub(1)
                 } else {
                     (current + 1).min(count - 1)
                 };
-                self.select_grid_cell(rows[next / columns], next % columns, false, cx);
+                self.select_grid_cell(rows[next / columns], order[next % columns], false, cx);
+                self.reveal_selected_cell();
                 self.begin_cell_edit(window, cx);
             }
         }
@@ -647,7 +862,7 @@ impl Workbench {
             return;
         };
         let cell = if self.page == Page::Table {
-            effective_cell(result, &self.changes, row, column)
+            effective_cell(result, self.table_overlays(), row, column)
         } else {
             self.query_effective_cell(row, column).unwrap_or(cell)
         };
@@ -699,24 +914,18 @@ impl Workbench {
             ));
         }
         if let Some(draft) = &self.grid.draft {
+            let input = draft.value.clone();
             tools = tools
                 .child(label(
                     format!("Fill {} × {}", draft.range.rows(), draft.range.columns()),
                     cx,
                 ))
-                .child(action(
-                    "cell-kind",
-                    draft.kind.label(),
-                    false,
-                    true,
-                    cx,
-                    |s, _, cx| {
-                        if let Some(d) = &mut s.grid.draft {
-                            d.kind = d.kind.next();
-                        }
+                .child(draft.kind.menu("cell-kind", true, cx, move |s, kind, cx| {
+                    if let Some(d) = s.grid.draft.as_mut().filter(|d| d.value == input) {
+                        d.kind = kind;
                         cx.notify();
-                    },
-                ))
+                    }
+                }))
                 .child(action(
                     "stage-cell",
                     "Stage · Ctrl+Enter",
@@ -747,14 +956,77 @@ impl Workbench {
     }
     pub fn render_cell_inspector(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let inspector = self.grid.inspector.as_ref().unwrap();
-        self.modal(column().w(px(820.)).max_h(window.viewport_size().height-px(70.)).p_6().gap_3()
-            .child(row().child(div().flex_1().child(inspector.title.clone())).child(action("close-inspector","Close",false,true,cx,|s,w,cx|{s.grid.inspector=None;w.focus(&s.focus,cx);cx.notify();})))
-            .child(label("Read-only snapshot · Copy original preserves exact text / bytes; formatting is display-only.",cx))
-            .child(row().child(action("inspector-format",if inspector.showing_formatted{"Formatted JSON · show raw"}else{"Raw · show formatted JSON"},false,inspector.formatted.is_some(),cx,|s,w,cx|{
-                if let Some(i)=&mut s.grid.inspector {i.showing_formatted = !i.showing_formatted;let text=if i.showing_formatted{i.formatted.as_ref().unwrap_or(&i.preview)}else{&i.preview};i.text.update(cx,|v,cx|v.set_value(text.clone(),w,cx));}cx.notify();
-            })).child(action("inspector-copy-raw","Copy original text / hex",false,true,cx,|s,_,cx|{if let Some(i)=&s.grid.inspector{cx.write_to_clipboard(ClipboardItem::new_string(i.raw.display()));}cx.notify();})))
-            .child(div().h(px(430.)).font_family(cx.omarchy().mono_font.clone()).child(ui::textarea("cell-inspector",&inspector.text,window,cx)))
-            .into_any_element(),cx)
+        let theme = cx.omarchy().clone();
+        let text = inspector.text.read(cx).value();
+        let lines = text
+            .lines()
+            .take(22)
+            .map(|line| line.chars().take(1400).count().div_ceil(64).max(1))
+            .sum::<usize>();
+        let height = px(18. * lines.clamp(4, 22) as f32 + 32.);
+        self.modal(
+            "value-inspector",
+            inspector.title.clone(),
+            column()
+                .w(px(if lines <= 4 { 596. } else { 752. }))
+                .h(height + px(86.))
+                .p_5()
+                .gap_3()
+                .child(
+                    ui::textarea("cell-inspector", &inspector.text, window, cx)
+                        .font_family(theme.mono_font.clone())
+                        .min_h(px(70.))
+                        .flex_1(),
+                )
+                .child(
+                    row()
+                        .flex_wrap()
+                        .flex_shrink_0()
+                        .child(label("Read only", cx))
+                        .when(inspector.formatted.is_some(), |r| {
+                            r.child(action(
+                                "inspector-format",
+                                if inspector.showing_formatted {
+                                    "Show raw"
+                                } else {
+                                    "Format JSON"
+                                },
+                                false,
+                                true,
+                                cx,
+                                |s, w, cx| {
+                                    if let Some(i) = &mut s.grid.inspector {
+                                        i.showing_formatted = !i.showing_formatted;
+                                        let text = if i.showing_formatted {
+                                            i.formatted.as_ref().unwrap_or(&i.preview)
+                                        } else {
+                                            &i.preview
+                                        };
+                                        i.text.update(cx, |v, cx| v.set_value(text.clone(), w, cx));
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                        })
+                        .child(div().flex_1())
+                        .child(action(
+                            "inspector-copy-raw",
+                            "Copy original",
+                            true,
+                            true,
+                            cx,
+                            |s, _, cx| {
+                                if let Some(i) = &s.grid.inspector {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        i.raw.display(),
+                                    ));
+                                }
+                                cx.notify();
+                            },
+                        )),
+                ),
+            cx,
+        )
     }
 }
 

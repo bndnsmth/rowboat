@@ -8,7 +8,7 @@ pub(super) mod sqlite;
 mod state;
 pub(super) use state::{
     driver_error, manual_commit, require_transactional_table, restore_lexical_mode,
-    select_database, transaction_end, unknown_outcome,
+    select_database, server_timeout, transaction_end, unknown_outcome,
 };
 pub(super) mod administrative;
 pub(super) mod catalog;
@@ -27,6 +27,7 @@ use std::sync::Arc;
 pub(super) use structure::structure;
 /// Shared cancellation policy supplied by the facade to a native edit batch.
 pub(super) struct EditCancellation<'a> {
+    pub state: &'a mut crate::ApplyState,
     pub requested: &'a std::sync::atomic::AtomicBool,
     pub gate: &'a tokio::sync::Mutex<()>,
 }

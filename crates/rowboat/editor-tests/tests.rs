@@ -26,6 +26,8 @@ mod pass21_themes;
 mod pass22_diagram;
 mod pass22_execution; // Scoped execution, error navigation, and admission regressions.
 mod pass22_library;
+#[path = "../src/ui.rs"]
+mod ui;
 
 // Tests use the same helper that production completion and snippet insertion call.
 #[path = "../src/access_ui.rs"]

@@ -52,6 +52,7 @@ mod split_editors;
 mod sql_editor;
 mod staging;
 mod theme_controller;
+mod ui;
 mod view;
 mod workspace_model;
 mod workspace_shared;
@@ -103,6 +104,27 @@ fn main() -> anyhow::Result<()> {
         .with_assets(brand::Assets)
         .run(move |cx| {
             cx.set_app_identity("dev.bndnsmth.rowboat", "Rowboat");
+            // Use neutral antialiasing even on displays that advertise RGB subpixels.
+            cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+            if let Err(error) = cx.text_system().add_fonts(vec![
+                include_bytes!("../assets/fonts/RowboatSans-Regular.ttf")
+                    .as_slice()
+                    .into(),
+                include_bytes!("../assets/fonts/RowboatSans-Medium.ttf")
+                    .as_slice()
+                    .into(),
+                include_bytes!("../assets/fonts/RowboatSans-SemiBold.ttf")
+                    .as_slice()
+                    .into(),
+                include_bytes!("../assets/fonts/RowboatMono-Regular.ttf")
+                    .as_slice()
+                    .into(),
+                include_bytes!("../assets/fonts/RowboatMono-Italic.ttf")
+                    .as_slice()
+                    .into(),
+            ]) {
+                eprintln!("Could not load Rowboat's bundled fonts: {error}");
+            }
             gpui_omarchy::init(cx);
             theme_controller::init(cx);
             keyboard_ui::bind(cx);

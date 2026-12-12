@@ -9,6 +9,42 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt, net::IpAddr, path::PathBuf};
 use url::{Host, Url};
 
+/// Bind a view to the actual connected destination, without copying endpoints,
+/// paths or SSH settings into the session file. A renamed profile is still the
+/// same destination; creation policy isn't part of an open file's identity.
+pub fn workspace_target(
+    profile: &ConnectionProfile,
+    file_id: Option<(u64, u64)>,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut target = profile.clone();
+    target.name.clear();
+    target.color.clear();
+    target.group.clear();
+    if let Some(file) = &mut target.file {
+        file.mode = SqliteOpenMode::OpenExisting;
+        ensure!(file_id.is_some(), "Missing SQLite file identity");
+    }
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+        target, file_id,
+    ))?)))
+}
+
+/// Bind layout ordinals to column order, types and keys without persisting
+/// DDL, default expressions or enum literals.
+pub fn workspace_columns(columns: &[rowboat_core::Column]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for column in columns {
+        for field in [&column.name, &column.data_type] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        digest.update([column.nullable as u8, column.primary_key as u8]);
+    }
+    hex::encode(digest.finalize())
+}
+
 /// Password is memory-only: serialization omits it and Debug redacts it.
 #[derive(Clone, Serialize)]
 pub struct ParsedConnectionUrl {

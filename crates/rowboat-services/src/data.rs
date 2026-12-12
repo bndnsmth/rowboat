@@ -6,6 +6,27 @@ use serde::{
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path};
+
+/// Publish a complete, private export or new document without replacing a
+/// destination that appeared while a native file picker was open.
+pub fn publish_new_file(path: &Path, bytes: &[u8]) -> Result<fs::File> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    let written = temporary
+        .persist_noclobber(path)
+        .context("Destination already exists or cannot be created; choose a new path")?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(written)
+}
 
 pub fn format_sql(sql: &str) -> String {
     sqlformat::format(

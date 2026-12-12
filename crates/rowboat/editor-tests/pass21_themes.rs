@@ -36,7 +36,7 @@ fn white_draft(cx: &mut TestAppContext, w: AnyWindowHandle) {
     draw(cx, w);
     let mut visual = VisualTestContext::from_window(w, cx);
     let popup = visual.debug_bounds("omarchy-choice-popup").unwrap();
-    let last = visual.debug_bounds("omarchy-choice-option-22").unwrap();
+    let last = visual.debug_bounds("omarchy-choice-option-25").unwrap();
     let viewport = cx.update_window(w, |_, w, _| w.viewport_size()).unwrap();
     assert!(
         popup.left() >= px(0.)
@@ -62,8 +62,10 @@ fn pass21_all_embedded_palettes_parse_and_ids_cover_assets() {
     let mut ids = std::collections::BTreeSet::new();
     for palette in PALETTES {
         assert!(ids.insert(palette.id));
-        let parsed = Theme::from_colors_toml(palette.name, palette.colors).unwrap();
+        let mut parsed = Theme::from_colors_toml(palette.name, palette.colors).unwrap();
         assert_eq!(parsed.name.as_ref(), palette.name);
+        parsed.font = themes::INTERFACE.into();
+        parsed.mono_font = themes::MONOSPACE.into();
         assert_eq!(themes::embedded(palette.id), Some(parsed));
     }
     let files: std::collections::BTreeSet<_> =
@@ -118,30 +120,41 @@ fn pass21_system_reader_recovers_from_missing_invalid_and_replaced_symlinks() {
 fn pass21_system_precedence_live_appearance_and_late_observation_cannot_override_choice(
     cx: &mut TestAppContext,
 ) {
+    let select = |name: &str, cx: &mut gpui_kit::App| {
+        themes::sync(
+            &rowboat_services::Preferences {
+                theme: name.into(),
+                ..Default::default()
+            },
+            cx,
+        )
+    };
     cx.update(|cx| {
         crate::test_theme::init(cx);
         themes::ensure(cx);
         themes::appearance_changed(WindowAppearance::Light, cx);
-        assert_eq!(cx.omarchy(), &Theme::flexoki_light());
+        assert_eq!(cx.omarchy(), &themes::studio(true));
         themes::appearance_changed(WindowAppearance::Dark, cx);
-        assert_eq!(cx.omarchy(), &Theme::tokyo_night());
+        assert_eq!(cx.omarchy(), &themes::studio(false));
         let omarchy = themes::embedded("gruvbox").unwrap();
         themes::system_observed(Some(omarchy.clone()), cx);
         themes::appearance_changed(WindowAppearance::Light, cx);
+        assert_eq!(cx.omarchy(), &themes::studio(true));
+        select("omarchy", cx);
         assert_eq!(cx.omarchy(), &omarchy);
-        themes::set_choice("nord", cx);
+        select("nord", cx);
         let explicit = cx.omarchy().clone();
         themes::system_observed(Some(themes::embedded("white").unwrap()), cx);
         themes::appearance_changed(WindowAppearance::VibrantDark, cx);
         assert_eq!(cx.omarchy(), &explicit);
-        themes::set_choice("system", cx);
+        select("omarchy", cx);
         assert_eq!(cx.omarchy(), &themes::embedded("white").unwrap());
         themes::system_observed(None, cx);
-        assert_eq!(cx.omarchy(), &Theme::tokyo_night());
+        assert_eq!(cx.omarchy(), &themes::studio(false));
         themes::appearance_changed(WindowAppearance::VibrantLight, cx);
-        assert_eq!(cx.omarchy(), &Theme::flexoki_light());
-        themes::set_choice("palette-from-a-future-release", cx);
-        assert_eq!(cx.omarchy(), &Theme::flexoki_light());
+        assert_eq!(cx.omarchy(), &themes::studio(true));
+        select("palette-from-a-future-release", cx);
+        assert_eq!(cx.omarchy(), &themes::studio(true));
         assert!(themes::description(cx).contains("unavailable"));
     });
 }
@@ -183,7 +196,7 @@ fn pass21_preferences_dropdown_cancel_save_stale_readonly_and_narrow_keyboard(
     cx.simulate_keystrokes(w, "escape");
     draw(cx, w);
     cx.read(|cx| {
-        assert!(s.read(cx).preferences_form.is_some() && !s.read(cx).preferences_theme_open(cx))
+        assert!(s.read(cx).preferences_form.is_some() && !s.read(cx).preferences_picker_open(cx))
     });
     cx.simulate_keystrokes(w, "escape");
     draw(cx, w);
@@ -201,7 +214,7 @@ fn pass21_preferences_dropdown_cancel_save_stale_readonly_and_narrow_keyboard(
     cx.simulate_keystrokes(w, "escape");
     draw(cx, w);
     cx.read(|cx| {
-        assert!(s.read(cx).preferences_form.is_some() && !s.read(cx).preferences_theme_open(cx))
+        assert!(s.read(cx).preferences_form.is_some() && !s.read(cx).preferences_picker_open(cx))
     });
     click(cx, w, "preferences-theme");
     cx.simulate_keystrokes(w, "tab shift-tab");
@@ -253,6 +266,70 @@ fn pass21_preferences_dropdown_cancel_save_stale_readonly_and_narrow_keyboard(
 }
 
 #[gpui_kit::test]
+fn typography_draft_fallback_save_and_reset_are_independent_of_palette(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let prefs = rowboat_services::Preferences {
+        theme: "light".into(),
+        mono_font: "Unavailable fixture mono".into(),
+        interface_font_size: 14.,
+        editor_font_size: 19.,
+        grid_row_height: 36.,
+        page_size: 50,
+        ..Default::default()
+    };
+    let (w, _, workspaces) = crate::pass14_tools::workspace_with_preferences(
+        cx,
+        runtime.handle(),
+        vec![rowboat_core::ConnectionProfile::default()],
+        prefs,
+    );
+    let s = &workspaces[0];
+    cx.simulate_window_resize(w, size(px(1280.), px(900.)));
+    open_preferences(cx, w, s);
+    cx.read(|cx| {
+        assert_eq!(themes::interface_size(cx), px(14.));
+        assert_eq!(cx.omarchy().mono_font, themes::MONOSPACE);
+    });
+    click(cx, w, "mono-font");
+    cx.simulate_keystrokes(w, "escape");
+    draw(cx, w);
+    cx.read(|cx| assert!(s.read(cx).preferences_form.is_some()));
+    click(cx, w, "interface-font");
+    cx.simulate_keystrokes(w, "home down enter");
+    draw(cx, w);
+    click(cx, w, "interface_font_size");
+    cx.simulate_keystrokes(w, "ctrl-a");
+    cx.simulate_input(w, "15");
+    cx.read(|cx| assert_eq!(cx.omarchy().font, themes::INTERFACE));
+    click(cx, w, "save-preferences");
+    cx.update(|cx| themes::appearance_changed(WindowAppearance::Dark, cx));
+    cx.read(|cx| {
+        assert_eq!(cx.omarchy().font, ".SystemUIFont");
+        assert_eq!(themes::interface_size(cx), px(15.));
+        assert_eq!(
+            s.read(cx).state.preferences.mono_font,
+            "Unavailable fixture mono"
+        );
+    });
+    open_preferences(cx, w, s);
+    click(cx, w, "reset-typography");
+    click(cx, w, "close-preferences");
+    cx.read(|cx| assert_eq!(themes::interface_size(cx), px(15.)));
+    open_preferences(cx, w, s);
+    click(cx, w, "reset-typography");
+    click(cx, w, "save-preferences");
+    cx.read(|cx| {
+        let saved = &s.read(cx).state.preferences;
+        assert_eq!(cx.omarchy(), &themes::studio(true));
+        assert_eq!(themes::interface_size(cx), px(13.));
+        assert!(saved.interface_font.is_empty() && saved.mono_font.is_empty());
+        assert_eq!((saved.editor_font_size, saved.grid_row_height), (15., 27.));
+        assert_eq!(saved.page_size, 50);
+        assert_eq!(s.read(cx).query_run_invocations, 0);
+    });
+}
+
+#[gpui_kit::test]
 fn pass21_persisted_startup_and_shared_satellite_theme(cx: &mut TestAppContext) {
     let runtime = crate::app_runtime::AppRuntime::new().unwrap();
     let (w, shell, workspaces) = crate::pass14_tools::workspace_with_preferences(
@@ -298,7 +375,59 @@ fn pass21_persisted_startup_and_shared_satellite_theme(cx: &mut TestAppContext) 
     draw(cx, satellite);
     click(cx, satellite, "save-preferences");
     cx.update(|cx| themes::appearance_changed(WindowAppearance::Light, cx));
-    cx.read(|cx| assert_eq!(cx.omarchy(), &Theme::flexoki_light()));
+    cx.read(|cx| assert_eq!(cx.omarchy(), &themes::studio(true)));
     cx.update(|cx| themes::appearance_changed(WindowAppearance::Dark, cx));
-    cx.read(|cx| assert_eq!(cx.omarchy(), &Theme::tokyo_night()));
+    cx.read(|cx| assert_eq!(cx.omarchy(), &themes::studio(false)));
+}
+
+#[gpui_kit::test]
+fn compact_shortcut_search_preserves_hidden_overrides_until_save(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let (w, _, workspaces) = crate::pass14_tools::workspace(
+        cx,
+        runtime.handle(),
+        vec![rowboat_core::ConnectionProfile::default()],
+    );
+    let s = &workspaces[0];
+    cx.simulate_window_resize(w, size(px(640.), px(480.)));
+    open_preferences(cx, w, s);
+    click(cx, w, "preferences-tab-shortcuts");
+    click(cx, w, "shortcut-filter");
+    cx.simulate_input(w, "run");
+    draw(cx, w);
+    let mut visual = VisualTestContext::from_window(w, cx);
+    assert!(visual.debug_bounds("shortcut-format_query").is_none());
+    let first = visual.debug_bounds("shortcut-run_query").unwrap();
+    let save = visual.debug_bounds("save-preferences").unwrap();
+    assert!(first.bottom() <= save.top() && save.bottom() <= px(480.));
+    click(cx, w, "shortcut-run_query");
+    cx.simulate_input(w, "ctrl-shift-r");
+    click(cx, w, "shortcut-filter");
+    cx.simulate_keystrokes(w, "ctrl-a");
+    cx.simulate_input(w, "ctrl-shift-f");
+    draw(cx, w);
+    let mut visual = VisualTestContext::from_window(w, cx);
+    assert!(visual.debug_bounds("shortcut-run_query").is_none());
+    assert!(visual.debug_bounds("shortcut-format_query").is_some());
+    cx.read(|cx| {
+        assert!(
+            s.read(cx)
+                .shared
+                .borrow()
+                .state
+                .preferences
+                .shortcuts
+                .is_empty()
+        )
+    });
+    click(cx, w, "save-preferences");
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.preferences_form.is_none(), "{:?}", s.error);
+        assert_eq!(
+            s.shared.borrow().state.preferences.shortcuts["run_query"],
+            "ctrl-shift-r"
+        );
+        assert_eq!(s.query_run_invocations, 0);
+    });
 }

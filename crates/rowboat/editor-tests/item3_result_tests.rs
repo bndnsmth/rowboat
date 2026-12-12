@@ -491,6 +491,12 @@ fn item3_integrated_narrow_workbench_scrolls_past_two_pin_provenance_to_rows_and
             assert_eq!(s.results.pins.len(), 2);
         });
         w.draw(cx).clear(cx);
+        // The compact chrome leaves more room by default. Recreate the
+        // constrained viewport by moving the real divider.
+        entity.read(cx).editor_split.clone().update(cx, |split, cx| {
+            split.resize_panel(0, px(270.), w, cx);
+        });
+        w.draw(cx).clear(cx);
     }).unwrap();
 
     let panel = VisualTestContext::from_window(window, cx)

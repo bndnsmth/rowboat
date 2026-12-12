@@ -63,7 +63,8 @@ if [[ "$platform" == Linux ]]; then
   install -m644 packaging/dev.bndnsmth.rowboat.svg "$package/share/icons/hicolor/scalable/apps/"
 else
   app="$package/Rowboat.app"
-  mkdir -p "$app/Contents/MacOS"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  install -m644 crates/rowboat/assets/fonts/*-OFL.txt "$app/Contents/Resources/"
   mv "$package/bin/rowboat" "$app/Contents/MacOS/rowboat"
   # Keep only one GUI executable, and let mise launch it from its native bundle.
   # The relative symlink stays entirely inside the extracted installation.
@@ -78,6 +79,7 @@ fi
 install -m644 LICENSE README.md "$package/"
 install -m644 docs/*.md "$package/docs/"
 install -m644 crates/rowboat/assets/themes/NOTICE.txt "$package/docs/THEME-NOTICES.txt"
+install -m644 crates/rowboat/assets/fonts/*-OFL.txt "$package/docs/"
 if [[ "$platform" == Linux ]] && command -v desktop-file-validate >/dev/null; then
   desktop-file-validate "$package/share/applications/dev.bndnsmth.rowboat.desktop"
 fi

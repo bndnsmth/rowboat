@@ -123,6 +123,7 @@ fn pass19_restored_query_tabs_reveal_after_first_narrow_mount(cx: &mut TestAppCo
                     })
                     .collect(),
                 Some(WorkspaceBuffer {
+                    view: Default::default(),
                     documents: Default::default(),
                     staged: vec![],
                     connection_id: owner,

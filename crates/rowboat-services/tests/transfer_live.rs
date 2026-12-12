@@ -66,6 +66,49 @@ async fn export_session(engine: Engine) -> Result<()> {
         )
         .await?;
     let directory = tempfile::tempdir()?;
+    let default_mode = if engine == Engine::Postgres {
+        "SHOW default_transaction_read_only"
+    } else {
+        "SELECT @@session.transaction_read_only"
+    };
+    let initial = database.query(default_mode, 1).await?[0].rows.clone();
+    let blocked = ExportRequest {
+        sql: format!("SELECT * FROM {table}"),
+        destination: directory.path().join("unsafe.csv"),
+        format: TransferFormat::Csv,
+        table: None,
+        options: Default::default(),
+    };
+    assert!(
+        export_query(&database, &blocked, &TransferControl::default())
+            .await
+            .is_err()
+    );
+    assert!(database.in_transaction().await?);
+    assert_eq!(
+        database
+            .query(&format!("SELECT COUNT(*) FROM {table}"), 10)
+            .await?[0]
+            .rows[0][0]
+            .display(),
+        "3"
+    );
+    empty_directory(directory.path()).await?;
+    database.rollback().await?;
+    assert_eq!(
+        database
+            .query(&format!("SELECT COUNT(*) FROM {table}"), 10)
+            .await?[0]
+            .rows[0][0]
+            .display(),
+        "1"
+    );
+    database
+        .query(
+            &format!("INSERT INTO {table} VALUES (2, NULL, NULL, NULL), (3, 'NULL', 0, {binary})"),
+            10,
+        )
+        .await?;
     for format in [
         TransferFormat::Csv,
         TransferFormat::JsonLines,
@@ -88,11 +131,11 @@ async fn export_session(engine: Engine) -> Result<()> {
         let summary = export_query(&database, &request, &TransferControl::default()).await?;
         ensure!(
             summary.rows == 3 && summary.columns == 4 && summary.bytes > 0,
-            "Export lost session-local uncommitted data"
+            "Export lost session-local temporary data"
         );
         ensure!(
-            database.in_transaction().await?,
-            "Export changed the caller-owned transaction"
+            !database.in_transaction().await?,
+            "Export leaked a transaction"
         );
         ensure!(
             export_query(&database, &request, &TransferControl::default())
@@ -122,14 +165,7 @@ async fn export_session(engine: Engine) -> Result<()> {
             );
         }
     }
-    database.rollback().await?;
-    let rows = database
-        .query(&format!("SELECT COUNT(*) FROM {table}"), 10)
-        .await?;
-    ensure!(
-        rows[0].rows[0][0] == rowboat_core::Cell::Text("1".into()),
-        "Export committed the user's transaction"
-    );
+    assert_eq!(database.query(default_mode, 1).await?[0].rows, initial);
     Ok(())
 }
 
@@ -634,6 +670,15 @@ async fn failed_writer_interrupts_slow_query(engine: Engine) -> Result<()> {
         "Regression query did not stall between first and next batches"
     );
     db.query("ROLLBACK TO SAVEPOINT before_export", 1).await?;
+    // A caller transaction now rejects the export before SQL dispatch.
+    assert!(
+        export_query(&db, &request, &TransferControl::default())
+            .await
+            .is_err()
+    );
+    assert!(db.in_transaction().await?);
+    db.rollback().await?;
+    assert_empty(&db, &table).await?;
     let error = tokio::time::timeout(
         Duration::from_secs(3),
         export_query(&db, &request, &TransferControl::default()),
@@ -649,22 +694,9 @@ async fn failed_writer_interrupts_slow_query(engine: Engine) -> Result<()> {
         "Failed writer left output/temp files"
     );
     ensure!(
-        db.in_transaction().await?,
-        "Writer failure ended the caller transaction"
+        !db.in_transaction().await?,
+        "Writer failure left an export transaction open"
     );
-    // PostgreSQL cancellation leaves the original transaction failed, as normal.
-    // Its caller-owned savepoint recovers it without losing the preceding insert.
-    db.query("ROLLBACK TO SAVEPOINT before_export", 1).await?;
-    let rows = tokio::time::timeout(
-        Duration::from_secs(3),
-        db.query(&format!("SELECT id FROM {table}"), 1),
-    )
-    .await??;
-    ensure!(
-        rows[0].rows == vec![vec![rowboat_core::Cell::Text("1".into())]],
-        "Cleanup lost the original session or uncommitted write"
-    );
-    db.rollback().await?;
     assert_empty(&db, &table).await?;
     Ok(())
 }

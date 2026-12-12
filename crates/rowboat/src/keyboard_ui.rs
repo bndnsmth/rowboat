@@ -51,10 +51,18 @@ pub fn modal_focus(reverse: bool, handle: &FocusHandle, w: &mut Window, cx: &mut
     w.focus(handle, cx);
 }
 impl Workbench {
-    /// Retained results can exist while Review or another page hides their grid.
+    pub(crate) fn review_visible(&self) -> bool {
+        (self.page == Page::Query && self.query_edit.review)
+            || (self.page == Page::Table && self.table_page == TablePage::Changes)
+    }
+    /// Review keeps the source alongside it only while there is room for both.
     pub fn grid_is_rendered(&self) -> bool {
-        (self.page == Page::Query && !self.query_edit.review
-            || self.page == Page::Table && self.table_page == TablePage::Content)
+        (self.page == Page::Query
+            || self.page == Page::Table && self.table_page != TablePage::Structure)
+            && (!self.review_visible()
+                || !self.changes.is_empty()
+                    && self.viewport.width >= px(900.)
+                    && !self.assistant.open)
             && (self.results_read_only()
                 || self.current_result().is_some_and(|r| !r.columns.is_empty()))
     }
@@ -69,7 +77,7 @@ impl Workbench {
         let hidden_editor = self.tabs.iter().any(|tab| {
             tab.editor.read(cx).focus_handle(cx).is_focused(w)
                 && (self.page != Page::Query
-                    || self.query_edit.review
+                    || self.query_edit.review && !self.grid_is_rendered()
                     || !self.panes.tabs.contains(&Some(tab.id)))
         });
         if hidden_grid || hidden_editor {
@@ -111,18 +119,18 @@ impl Workbench {
         } else {
             let rows = self.visible_grid_rows(cx);
             if !rows.is_empty() {
-                let columns = self.current_result().map_or(0, |r| r.columns.len());
+                let (order, _) = self.column_order();
                 let selected = self.selected.as_ref().filter(|s| {
                     Some(&s.origin) == self.current_origin().as_ref()
                         && s.visible_rows == rows
-                        && s.focus.column < columns
+                        && order.contains(&s.focus.column)
                 });
                 let position = selected.and_then(|s| {
                     rows.iter()
                         .position(|r| *r == s.focus.row)
                         .map(|r| (r, s.focus.column))
                 });
-                let (r, c) = position.unwrap_or((0, 0));
+                let (r, c) = position.unwrap_or((0, order.first().copied().unwrap_or(0)));
                 if position.is_none() {
                     self.select_grid_cell(rows[r], c, false, cx);
                 }
@@ -151,6 +159,23 @@ impl Workbench {
         }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        if key == "menu" || key == "f10" && mods.shift {
+            self.open_grid_context(point(px(self.grid_gutter()), px(32.)), w, cx);
+            return true;
+        }
+        if mods.control && !mods.shift && !mods.alt && !mods.platform {
+            match key {
+                "c" => {
+                    self.copy_grid(false, cx);
+                    return true;
+                }
+                "v" if self.grid_writable() => {
+                    self.paste_grid(w, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if mods.alt || mods.platform || mods.control && !matches!(key, "home" | "end") {
             return false;
         }
@@ -160,7 +185,8 @@ impl Workbench {
             return true;
         }
         let rows = self.visible_grid_rows(cx);
-        let columns = self.current_result().map_or(0, |r| r.columns.len());
+        let (order, _) = self.column_order();
+        let columns = order.len();
         if rows.is_empty() || columns == 0 {
             return false;
         }
@@ -172,7 +198,9 @@ impl Workbench {
         let mut r = position
             .and_then(|p| rows.iter().position(|r| *r == p.row))
             .unwrap_or(0);
-        let mut c = position.map_or(0, |p| p.column).min(columns - 1);
+        let mut c = position
+            .and_then(|p| order.iter().position(|i| *i == p.column))
+            .unwrap_or(0);
         if key == "space" && mods.shift {
             self.select_grid_rows(rows[r], false, cx);
             cx.notify();
@@ -200,6 +228,7 @@ impl Workbench {
             "enter" => {}
             _ => return false,
         }
+        let c = order[c];
         if self.grid.row_selection
             && mods.shift
             && (matches!(key, "up" | "down" | "pageup" | "pagedown")
@@ -223,11 +252,7 @@ impl Workbench {
 
     fn grid_page_step(&self) -> usize {
         let height = f32::from(self.grid_scroll.0.borrow().base_handle.bounds().size.height);
-        let row_height = self
-            .state
-            .preferences
-            .grid_row_height
-            .max(self.state.preferences.grid_font_size * 1.5 + 2.);
+        let row_height = self.live_row_height();
         if height > 0. {
             ((height / row_height).floor() as usize)
                 .saturating_sub(1)
@@ -237,62 +262,75 @@ impl Workbench {
         }
     }
 
-    fn reveal_grid_cell(&self, r: usize, c: usize) {
+    pub(crate) fn reveal_selected_cell(&self) {
+        if let Some((row, column)) = self.selected_cell()
+            && let Some(r) = self
+                .selected
+                .as_ref()
+                .and_then(|sel| sel.visible_rows.iter().position(|&i| i == row))
+        {
+            self.reveal_grid_cell(r, column);
+        }
+    }
+
+    pub(crate) fn reveal_grid_cell(&self, r: usize, c: usize) {
         self.grid_scroll.scroll_to_item(r, ScrollStrategy::Nearest);
-        let left = px((52. * self.state.preferences.grid_font_size / 12.).max(52.)
-            + self.widths.iter().take(c).sum::<f32>());
+        let (order, n) = self.column_order();
+        let Some(i) = order.iter().position(|&v| v == c) else {
+            return;
+        };
+        if i < n {
+            return;
+        }
+        let prefix = |end| {
+            px(order
+                .iter()
+                .take(end)
+                .filter_map(|&v| self.widths.get(v))
+                .sum::<f32>())
+        };
+        let pinned = prefix(n);
+        let left = px(self.grid_gutter()) + prefix(i);
         let right = left + px(self.widths.get(c).copied().unwrap_or(150.));
         let mut offset = self.grid_x_scroll.offset();
         let width = self.grid_x_scroll.bounds().size.width;
-        if c == 0 {
+        if i == n {
             offset.x = px(0.);
-        } else if left + offset.x < px(0.) || right - left > width {
-            offset.x = -left;
+        } else if left + offset.x < pinned || right - left > width - pinned {
+            offset.x = pinned - left;
         } else if right + offset.x > width {
             offset.x = width - right;
         }
         self.grid_x_scroll.set_offset(offset);
     }
     pub fn explorer_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::namespace_ui::EXPLORER_PAGE_SIZE;
         if self.modal_open() || self.close_requested {
             return;
         }
         let items = self.explorer_items(cx);
-        let kinds = items.iter().map(|i| i.group()).collect::<Vec<_>>();
-        let tables = items.into_iter().map(|i| i.target()).collect::<Vec<_>>();
-        if tables.is_empty() {
+        if items.is_empty() {
             return;
         }
-        self.explorer_cursor = self.explorer_cursor.min(tables.len() - 1);
-        match key {
-            "up" => self.explorer_cursor = self.explorer_cursor.saturating_sub(1),
-            "down" => self.explorer_cursor = (self.explorer_cursor + 1).min(tables.len() - 1),
-            "home" => self.explorer_cursor = 0,
-            "end" => self.explorer_cursor = tables.len() - 1,
+        let last = items.len() - 1;
+        let cursor = self.explorer_cursor.min(last);
+        self.explorer_cursor = match key {
+            "up" => cursor.saturating_sub(1),
+            "down" => (cursor + 1).min(last),
+            "home" => 0,
+            "end" => last,
             _ => {
-                let target = tables.into_iter().nth(self.explorer_cursor).unwrap();
+                let target = items[cursor].target();
                 self.open_explorer_target(target, window, cx);
                 return;
             }
+        };
+        self.explorer_page = self.explorer_cursor / EXPLORER_PAGE_SIZE;
+        // Include the group heading when returning to the first row of a page.
+        if self.explorer_cursor.is_multiple_of(EXPLORER_PAGE_SIZE) {
+            self.explorer_scroll.set_offset(Default::default());
         }
-        self.explorer_page = self.explorer_cursor / 200;
-        let start = self.explorer_page * 200;
-        let headers = kinds[self.explorer_cursor] + 1;
-        let extra = self
-            .sidebar_groups()
-            .filter(|(_, group)| {
-                let ordinal = crate::objects_ui::SIDEBAR_OBJECT_KINDS
-                    .iter()
-                    .position(|(kind, _)| *kind == group.kind)
-                    .unwrap()
-                    + 2;
-                ordinal < kinds[self.explorer_cursor]
-                    && group.sidebar_expanded
-                    && !matches!(&group.result, Some(Ok(items)) if !items.is_empty())
-            })
-            .count();
-        self.explorer_scroll
-            .scroll_to_item(1 + self.explorer_cursor - start + headers + extra);
+        self.explorer_reveal = true;
         cx.notify();
     }
 }

@@ -1,7 +1,9 @@
 //! App-data-only preferences and scoped keymap replacement; native editing keys stay owned by inputs.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::*,
     forms,
+    theme_controller::{self as themes, INTERFACE, MONOSPACE},
     view::{action, column, label, row},
 };
 use gpui_kit::{
@@ -9,15 +11,19 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_services::Preferences as AppPreferences;
 use std::collections::BTreeMap;
 
 pub struct PreferencesForm {
     original: AppPreferences,
+    scroll: ScrollHandle,
     theme: Entity<ui::ChoiceState>,
+    interface: Entity<ui::ChoiceState>,
+    mono: Entity<ui::ChoiceState>,
+    installed: Vec<String>,
     fields: BTreeMap<&'static str, Entity<InputState>>,
     shortcuts: BTreeMap<String, Entity<InputState>>,
+    shortcut_filter: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
     pub(crate) section: PreferenceSection,
     ai: rowboat_services::ai::AiPreferences,
@@ -31,7 +37,235 @@ pub(crate) enum PreferenceSection {
     Shortcuts,
     Ai,
 }
+
+pub(crate) fn theme_choices() -> Vec<ui::ChoiceItem> {
+    let mut items = vec![
+        ui::ChoiceItem::new("system", "Rowboat · follow light / dark"),
+        ui::ChoiceItem::new("dark", "Rowboat Dark"),
+        ui::ChoiceItem::new("light", "Rowboat Light"),
+        ui::ChoiceItem::new("omarchy", "Follow Omarchy palette"),
+    ];
+    items.extend(
+        crate::theme_controller::PALETTES
+            .iter()
+            .map(|p| ui::ChoiceItem::new(p.id, p.name)),
+    );
+    items
+}
+
+fn font_picker(
+    installed: &[String],
+    saved: &str,
+    mono: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ui::ChoiceState> {
+    let (label, default) = if mono {
+        ("Monospace font", "JetBrains Mono · bundled")
+    } else {
+        ("Interface font", "Inter · bundled")
+    };
+    let mut items = vec![ui::ChoiceItem::new("", default)];
+    if !mono {
+        items.push(ui::ChoiceItem::new(".SystemUIFont", "System interface"));
+    }
+    items.extend(
+        installed
+            .iter()
+            .filter(|f| !matches!(f.as_str(), INTERFACE | MONOSPACE | ".SystemUIFont"))
+            .map(|f| ui::ChoiceItem::new(f.clone(), f.clone())),
+    );
+    let selected = items
+        .iter()
+        .position(|item| item.value.as_ref() == saved)
+        .unwrap_or_else(|| {
+            items.push(ui::ChoiceItem::new(
+                saved.to_string(),
+                format!("{saved} · missing, using bundled"),
+            ));
+            items.len() - 1
+        });
+    cx.new(|cx| {
+        ui::ChoiceState::new(items, window, cx)
+            .label(label)
+            .default_selected(selected)
+    })
+}
+
+fn selected_font<'a>(picker: &'a Entity<ui::ChoiceState>, cx: &'a App) -> &'a str {
+    picker
+        .read(cx)
+        .selected()
+        .map_or("", |item| item.value.as_ref())
+}
+
+// GPUI exposes family names, but no fixed-pitch flag. Measure only the chosen
+// face, rather than loading every system font when the dialog opens.
+fn fixed_pitch(family: &SharedString, cx: &App) -> bool {
+    if family == MONOSPACE {
+        return true;
+    }
+    let system = cx.text_system();
+    let id = system.resolve_font(&font(family.clone()));
+    let width = |ch| system.advance(id, px(16.), ch).ok().map(|s| s.width);
+    width('0')
+        .is_some_and(|w| w > px(0.) && ['i', 'W', ' '].into_iter().all(|c| width(c) == Some(w)))
+}
+
 impl PreferencesForm {
+    fn reset_typography(&self, window: &mut Window, cx: &mut App) {
+        for picker in [&self.interface, &self.mono] {
+            picker.update(cx, |s, cx| s.set_selected(Some(0), cx));
+        }
+        let defaults = AppPreferences::default();
+        for (id, size) in [
+            ("interface_font_size", defaults.interface_font_size),
+            ("editor_font_size", defaults.editor_font_size),
+            ("grid_font_size", defaults.grid_font_size),
+            ("grid_row_height", defaults.grid_row_height),
+        ] {
+            self.fields[id].update(cx, |s, cx| s.set_value(size.to_string(), window, cx));
+        }
+    }
+
+    fn typography(
+        &self,
+        preview: &gpui_omarchy::Theme,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) -> Div {
+        let t = cx.omarchy().clone();
+        let ui_font = themes::family(
+            selected_font(&self.interface, cx),
+            INTERFACE,
+            &self.installed,
+        );
+        let mono = themes::family(selected_font(&self.mono, cx), MONOSPACE, &self.installed);
+        let size = |id, min, max, fallback| {
+            self.fields[id]
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| (min..=max).contains(v))
+                .unwrap_or(fallback)
+        };
+        let ui_size = size("interface_font_size", 11., 16., 13.);
+        let sql_size = size("editor_font_size", 10., 32., 15.);
+        let grid_size = size("grid_font_size", 10., 32., 13.);
+        let height = size("grid_row_height", 20., 64., 27.).max(grid_size * 1.5 + 2.);
+        let mut families = row().gap_3();
+        for (id, title, picker) in [
+            ("interface-font", "Interface font", &self.interface),
+            ("mono-font", "Monospace font", &self.mono),
+        ] {
+            families = families.child(
+                column().flex_1().gap_1().child(label(title, cx)).child(
+                    div()
+                        .w_full()
+                        .debug_selector(move || id.into())
+                        .child(ui::combobox(id, picker, window, cx)),
+                ),
+            );
+        }
+        let mut sizes = row().gap_3().flex_wrap();
+        for (id, title) in [
+            ("interface_font_size", "Interface · 11–16 px"),
+            ("editor_font_size", "SQL editor · 10–32 px"),
+            ("grid_font_size", "Grid · 10–32 px"),
+            ("grid_row_height", "Row height · 20–64 px"),
+        ] {
+            sizes = sizes.child(
+                column()
+                    .flex_1()
+                    .min_w(px(108.))
+                    .gap_1()
+                    .child(label(title, cx))
+                    .child(div().debug_selector(move || id.into()).child(ui::input(
+                        id,
+                        &self.fields[id],
+                        window,
+                        cx,
+                    ))),
+            );
+        }
+        column()
+            .gap_3()
+            .pt_3()
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                row()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Typography"))
+                    .child(div().flex_1())
+                    .child(
+                        action("reset-typography", "Reset", false, true, cx, |s, w, cx| {
+                            if let Some(form) = &s.preferences_form {
+                                form.reset_typography(w, cx);
+                            }
+                            cx.notify();
+                        })
+                        .debug_selector(|| "reset-typography".into()),
+                    ),
+            )
+            .child(families)
+            .child(sizes)
+            .when(!fixed_pitch(&mono, cx), |d| {
+                d.child(
+                    label("Choose a fixed-width font for SQL and grid values.", cx)
+                        .text_color(t.warning),
+                )
+            })
+            .child(
+                column()
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(preview.background)
+                    .text_color(preview.foreground)
+                    .child(
+                        row()
+                            .font_family(ui_font)
+                            .px_3()
+                            .py_2()
+                            .bg(preview.surface)
+                            .rounded_t(px(8.))
+                            .text_size(px(ui_size))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Preview"))
+                            .child(
+                                div()
+                                    .text_color(preview.secondary)
+                                    .child("Invoices  /  Results"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .font_family(mono.clone())
+                            .text_size(px(sql_size))
+                            .truncate()
+                            .text_color(preview.accent)
+                            .child("SELECT id, status, total FROM invoices;"),
+                    )
+                    .child(
+                        row()
+                            .border_t_1()
+                            .border_color(preview.border)
+                            .h(px(height))
+                            .px_3()
+                            .font_family(mono)
+                            .text_size(px(grid_size))
+                            .gap_4()
+                            .child("1024")
+                            .child(div().text_color(preview.success).child("Paid"))
+                            .child("109.95"),
+                    ),
+            )
+    }
+
     fn ai_settings(&self, cx: &App) -> anyhow::Result<rowboat_services::ai::AiPreferences> {
         let mut settings = self.ai.clone();
         settings.executable = self.fields["ai_executable"]
@@ -70,6 +304,7 @@ fn action_for(id: &str) -> Option<Box<dyn Action>> {
         "copy_cell" => Box::new(CopyCell),
         "complete_sql" => Box::new(CompleteSql),
         "close_query" => Box::new(CloseQuery),
+        "reopen_tab" => Box::new(ReopenTab),
         "command_palette" => Box::new(CommandPalette),
         "preferences" => Box::new(ShowPreferences),
         _ => return None,
@@ -150,6 +385,19 @@ impl Workbench {
             .and_then(|map| map.get(id).cloned())
             .unwrap_or_default()
     }
+    pub(crate) fn preview_theme(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_preferences(window, cx);
+        if let Some(form) = &self.preferences_form {
+            form.theme
+                .update(cx, |picker, cx| picker.set_selected(Some(index), cx));
+        }
+    }
+
     pub fn show_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_extension_dialog() {
             return;
@@ -169,6 +417,10 @@ impl Workbench {
         self.error = None;
         let original = self.shared.borrow().state.preferences.clone();
         let fields = [
+            (
+                "interface_font_size",
+                original.interface_font_size.to_string(),
+            ),
             ("editor_font_size", original.editor_font_size.to_string()),
             ("grid_font_size", original.grid_font_size.to_string()),
             ("grid_row_height", original.grid_row_height.to_string()),
@@ -183,13 +435,27 @@ impl Workbench {
             ("ai_timeout", original.ai.timeout_secs.to_string()),
         ]
         .into_iter()
-        .map(|(name, value)| (name, forms::input(value, "Value", window, cx)))
+        .map(|(name, value)| {
+            (
+                name,
+                forms::input(
+                    value,
+                    match name {
+                        "ai_executable" => "Detect automatically",
+                        "ai_model" => "Agent default",
+                        _ => "Value",
+                    },
+                    window,
+                    cx,
+                ),
+            )
+        })
         .collect::<BTreeMap<_, _>>();
         let shortcuts = rowboat_services::default_shortcuts()
-            .into_keys()
-            .map(|id| {
+            .into_iter()
+            .map(|(id, default)| {
                 let value = original.shortcuts.get(&id).cloned().unwrap_or_default();
-                (id, forms::input(value, "Default (leave empty)", window, cx))
+                (id, forms::input(value, default, window, cx))
             })
             .collect::<BTreeMap<_, _>>();
         let mut subscriptions: Vec<_> = fields
@@ -204,12 +470,18 @@ impl Workbench {
                 })
             })
             .collect();
-        let mut items = vec![ui::ChoiceItem::new("system", "System (default)")];
-        items.extend(
-            crate::theme_controller::PALETTES
-                .iter()
-                .map(|p| ui::ChoiceItem::new(p.id, p.name)),
+        let shortcut_filter = forms::input("", "Filter by command or shortcut", window, cx);
+        subscriptions.push(
+            cx.subscribe(&shortcut_filter, |s, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(form) = &s.preferences_form
+                {
+                    form.scroll.set_offset(Default::default());
+                    cx.notify();
+                }
+            }),
         );
+        let mut items = theme_choices();
         let selected = items
             .iter()
             .position(|item| item.value.as_ref() == original.theme)
@@ -225,13 +497,23 @@ impl Workbench {
                 .label("Application theme")
                 .default_selected(selected)
         });
-        subscriptions.push(cx.observe(&theme, |_, _, cx| cx.notify()));
+        let installed = cx.text_system().all_font_names();
+        let interface = font_picker(&installed, &original.interface_font, false, window, cx);
+        let mono = font_picker(&installed, &original.mono_font, true, window, cx);
+        for picker in [&theme, &interface, &mono] {
+            subscriptions.push(cx.observe(picker, |_, _, cx| cx.notify()));
+        }
         self.preferences_form = Some(PreferencesForm {
             ai: original.ai.clone(),
+            scroll: ScrollHandle::new(),
             original,
             theme,
+            interface,
+            mono,
+            installed,
             fields,
             shortcuts,
+            shortcut_filter,
             _subscriptions: subscriptions,
             section: PreferenceSection::Appearance,
             probe: None,
@@ -249,10 +531,12 @@ impl Workbench {
         cx.notify();
         true
     }
-    pub(crate) fn preferences_theme_open(&self, cx: &App) -> bool {
-        self.preferences_form
-            .as_ref()
-            .is_some_and(|f| f.theme.read(cx).is_open())
+    pub(crate) fn preferences_picker_open(&self, cx: &App) -> bool {
+        self.preferences_form.as_ref().is_some_and(|f| {
+            [&f.theme, &f.interface, &f.mono]
+                .iter()
+                .any(|picker| picker.read(cx).is_open())
+        })
     }
     fn save_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let outcome = (|| {
@@ -279,6 +563,16 @@ impl Workbench {
                 .ok_or_else(|| anyhow::anyhow!("Choose an application theme"))?
                 .value
                 .to_string();
+            next.interface_font = selected_font(&form.interface, cx).to_owned();
+            next.mono_font = selected_font(&form.mono, cx).to_owned();
+            anyhow::ensure!(
+                fixed_pitch(
+                    &themes::family(&next.mono_font, MONOSPACE, &form.installed),
+                    cx
+                ),
+                "Choose a fixed-width font for SQL and grid values"
+            );
+            next.interface_font_size = value("interface_font_size").parse()?;
             next.editor_font_size = value("editor_font_size").parse()?;
             next.grid_font_size = value("grid_font_size").parse()?;
             next.grid_row_height = value("grid_row_height").parse()?;
@@ -302,9 +596,8 @@ impl Workbench {
         })();
         match outcome {
             Ok(preferences) => {
-                let theme = preferences.theme.clone();
                 self.edit_state(|state| state.preferences = preferences);
-                crate::theme_controller::set_choice(&theme, cx);
+                themes::sync(&self.state.preferences, cx);
                 self.dismiss_preferences(window, cx);
                 self.status="Preferences saved · theme and fonts apply live; limits apply to the next execution / page refresh".into();
             }
@@ -355,89 +648,172 @@ impl Workbench {
     pub fn render_preferences(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let form = self.preferences_form.as_ref().unwrap();
         let theme = cx.omarchy().clone();
-        let body = column()
-            .p_4()
-            .gap_3()
-            .text_size(px(13.))
-            .child(
-                row()
-                    .child(ui::icon(ui::IconName::Settings).text_color(theme.accent))
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Application preferences"))
-                    .child(div().flex_1())
-                    .child(action(
-                        "close-preferences",
-                        "Cancel",
-                        false,
-                        true,
-                        cx,
-                        |s, w, cx| {
-                            s.dismiss_preferences(w, cx);
-                        },
-                    ).debug_selector(|| "close-preferences".into())),
+        use ui::IconName as I;
+        let compact = self
+            .dialogs
+            .size(
+                "preferences",
+                size(self.viewport.width, self.viewport.height - px(40.)),
             )
-            .child(label(
-                "Stored in Rowboat's private app data. Preferences apply across retained workspaces.",
-                cx,
-            ));
-        let mut tabs = row()
-            .flex_wrap()
-            .gap_2()
-            .pb_3()
-            .border_b_1()
-            .border_color(theme.divider());
-        for (section, id, title) in [
+            .map_or(self.viewport.width - px(32.), |s| s.width)
+            < px(680.);
+        let mut tabs = column()
+            .w(if compact { px(52.) } else { px(177.) })
+            .flex_shrink_0()
+            .h_full()
+            .p_2()
+            .pt_3()
+            .gap_1()
+            .border_r_1()
+            .border_color(theme.border);
+        for (section, id, title, glyph) in [
             (
                 PreferenceSection::Appearance,
                 "preferences-tab-appearance",
                 "Appearance",
+                I::Palette,
             ),
             (
                 PreferenceSection::Editor,
                 "preferences-tab-editor",
-                "Editor & Results",
+                "Editor & results",
+                I::Code,
             ),
             (
                 PreferenceSection::Shortcuts,
                 "preferences-tab-shortcuts",
                 "Shortcuts",
+                I::Keyboard,
             ),
-            (PreferenceSection::Ai, "preferences-tab-ai", "AI"),
+            (
+                PreferenceSection::Ai,
+                "preferences-tab-ai",
+                "AI assistant",
+                I::Sparkles,
+            ),
         ] {
-            tabs = tabs.child(
-                action(
-                    id,
-                    title,
-                    form.section == section,
-                    true,
-                    cx,
-                    move |s, _, cx| {
-                        if let Some(form) = &mut s.preferences_form {
-                            form.section = section;
-                        }
-                        cx.notify();
-                    },
-                )
-                .when(section == PreferenceSection::Ai, |button| {
-                    button.child(ui::icon(ui::IconName::Sparkles).size(px(14.)))
-                })
-                .debug_selector(move || id.into()),
-            );
+            let active = form.section == section;
+            let tab = action(id, "", false, true, cx, move |s, _, cx| {
+                if let Some(form) = &mut s.preferences_form
+                    && form.section != section
+                {
+                    form.section = section;
+                    form.scroll.set_offset(Default::default());
+                }
+                cx.notify();
+            })
+            .debug_selector(move || id.into())
+            .w_full()
+            .accessibility_label(title)
+            .justify_start()
+            .h(px(34.))
+            .px_2()
+            .gap_2()
+            .child(ui::icon(glyph).size(px(15.)))
+            .when(!compact, |b| b.child(title))
+            .when(active, |b| {
+                b.bg(theme.hover_fill())
+                    .text_color(theme.foreground)
+                    .font_weight(FontWeight::SEMIBOLD)
+            });
+            tabs = tabs.child(tab.when(compact, |tab| ui::with_tooltip(tab, title)));
         }
-        let header = body.child(tabs);
-        let mut body = column().p_4().gap_3().text_size(px(13.));
+        let mut body = column().p_5().gap_4().text_size(themes::interface_size(cx));
         if form.section == PreferenceSection::Appearance {
-            body = body.child(column().gap_2().pt_2()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Appearance"))
-                .child(div().w_full().debug_selector(|| "preferences-theme".into())
-                    .child(ui::select("preferences-theme-select", &form.theme, window, cx)))
-                .child(label("System follows the current Omarchy palette when available, otherwise your desktop's light/dark appearance. Embedded themes work on every machine. Changes apply on Save.", cx))
-                .child(label(crate::theme_controller::description(cx), cx)));
+            let selected = selected_font(&form.theme, cx).to_owned();
+            let preview = themes::preview(&selected, cx);
+            let mut modes = row().gap_2();
+            for (i, title, glyph) in [
+                (0, "System", I::Monitor),
+                (2, "Light", I::Sun),
+                (1, "Dark", I::Moon),
+            ] {
+                let chosen = ["system", "dark", "light"][i] == selected;
+                modes = modes.child(
+                    action(("theme-mode", i), "", false, true, cx, move |s, _, cx| {
+                        if let Some(form) = &s.preferences_form {
+                            form.theme.update(cx, |p, cx| p.set_selected(Some(i), cx));
+                        }
+                    })
+                    .accessibility_label(title)
+                    .debug_selector(move || format!("theme-mode-{i}"))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(34.))
+                    .px_1()
+                    .gap_2()
+                    .border_color(theme.border)
+                    .when(chosen, |b| {
+                        b.text_color(theme.foreground)
+                            .bg(theme.hover_fill())
+                            .border_color(theme.foreground.opacity(0.32))
+                    })
+                    .child(ui::icon(glyph).size(px(15.)))
+                    .child(title),
+                );
+            }
+            body = body
+                .child(
+                    column()
+                        .gap_2()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Color theme"))
+                        .child(modes)
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(170.))
+                                        .debug_selector(|| "preferences-theme".into())
+                                        .child(ui::select(
+                                            "preferences-theme-select",
+                                            &form.theme,
+                                            window,
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    row().gap_1().children(
+                                        [
+                                            preview.foreground,
+                                            preview.accent,
+                                            preview.success,
+                                            preview.warning,
+                                            preview.danger,
+                                        ]
+                                        .into_iter()
+                                        .map(|color| div().size(px(14.)).rounded(px(4.)).bg(color)),
+                                    ),
+                                ),
+                        )
+                        .child(label(
+                            if selected == form.original.theme {
+                                themes::description(cx)
+                            } else {
+                                "Preview below · save to apply the new theme".into()
+                            },
+                            cx,
+                        )),
+                )
+                .child(form.typography(&preview, window, cx));
         }
         if form.section == PreferenceSection::Editor {
+            body = body.child(
+                column()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Result limits"),
+                    )
+                    .child(label(
+                        "Changes take effect on the next run or table refresh.",
+                        cx,
+                    )),
+            );
             for (id, title, hint) in [
-                ("editor_font_size", "SQL editor font size", "10–32 px"),
-                ("grid_font_size", "Result grid font size", "10–32 px"),
-                ("grid_row_height", "Minimum grid row height", "20–64 px"),
                 ("page_size", "Table page size", "1–10,000 rows"),
                 ("query_row_limit", "Query rows per result", "1–100,000 rows"),
                 (
@@ -446,31 +822,6 @@ impl Workbench {
                     "16–512 MiB per connection workspace",
                 ),
             ] {
-                if id == "editor_font_size" || id == "page_size" {
-                    body = body.child(
-                        column()
-                            .gap_1()
-                            .pt_4()
-                            .pb_2()
-                            .border_t_1()
-                            .border_color(theme.divider())
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(
-                                if id == "editor_font_size" {
-                                    "Typography"
-                                } else {
-                                    "Results"
-                                },
-                            ))
-                            .child(label(
-                                if id == "editor_font_size" {
-                                    "Tune editor text and grid density. Changes apply live."
-                                } else {
-                                    "Limits apply to the next query run or table refresh."
-                                },
-                                cx,
-                            )),
-                    );
-                }
                 body = body.child(
                     row()
                         .flex_wrap()
@@ -485,7 +836,7 @@ impl Workbench {
                         )
                         .child(
                             div()
-                                .w(px(180.))
+                                .w(px(132.))
                                 .max_w_full()
                                 .debug_selector(move || id.into())
                                 .child(ui::input(
@@ -497,17 +848,26 @@ impl Workbench {
                         ),
                 );
             }
-            body = body.child(label(
-            "Shared by retained tabs, table results, pins and comparison work in each workspace. Query streams use half the remaining allowance to leave room for delivery. Editing also has a 64 MiB proof limit. This is a retained-data budget; total process RAM is higher.",
-            cx,
-        ));
+            let hint = "Tabs, table results, pins and comparisons share this budget. Streams use half the remaining space. Total memory use can be higher.";
+            body = body.child(label(hint, cx));
         }
         if form.section == PreferenceSection::Shortcuts {
-            body = body.child(
-            column().gap_1().pt_4().pb_2().border_t_1().border_color(theme.divider())
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Keyboard"))
-                .child(label("Leave an override empty to use its default. Text editing, clipboard and undo shortcuts stay protected.", cx)),
-        );
+            let query = form.shortcut_filter.read(cx).value().trim().to_lowercase();
+            let hint = "Clear a shortcut to restore its default. Text editing and clipboard shortcuts are reserved.";
+            body = body
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Keyboard shortcuts"),
+                )
+                .child(label(hint, cx))
+                .child(
+                    ui::input("shortcut-filter", &form.shortcut_filter, window, cx)
+                        .prefix(ui::icon(I::Search).size(px(14.)))
+                        .debug_selector(|| "shortcut-filter".into()),
+                );
+            let mut found = false;
             for (id, default) in rowboat_services::default_shortcuts() {
                 let title = match id.as_str() {
                     "run_query" => "Run query",
@@ -517,41 +877,52 @@ impl Workbench {
                     "new_connection" => "New connection",
                     "copy_cell" => "Copy selected cell",
                     "complete_sql" => "Show SQL completions",
-                    "close_query" => "Close query tab",
+                    "close_query" => "Close active tab",
+                    "reopen_tab" => "Reopen closed tab",
                     "command_palette" => "Open command palette",
                     "preferences" => "Open preferences",
                     _ => "Shortcut",
                 };
+                let chord = form.shortcuts[&id].read(cx).value();
+                if !query.is_empty()
+                    && !title.to_lowercase().contains(&query)
+                    && !default.to_lowercase().contains(&query)
+                    && !chord.to_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                found = true;
                 body = body.child(
                     row()
                         .flex_wrap()
                         .gap_3()
+                        .child(column().flex_1().min_w(px(220.)).gap_1().child(title))
                         .child(
-                            column()
-                                .flex_1()
-                                .min_w(px(220.))
-                                .gap_1()
-                                .child(title)
-                                .child(label(format!("Default: {default}"), cx)),
-                        )
-                        .child(div().w(px(230.)).max_w_full().child(ui::input(
-                            SharedString::from(format!("shortcut-{id}")),
-                            &form.shortcuts[&id],
-                            window,
-                            cx,
-                        ))),
+                            div().w(px(184.)).max_w_full().child(
+                                ui::input(
+                                    SharedString::from(format!("shortcut-{id}")),
+                                    &form.shortcuts[&id],
+                                    window,
+                                    cx,
+                                )
+                                .debug_selector(move || format!("shortcut-{id}")),
+                            ),
+                        ),
                 );
+            }
+            if !found {
+                body = body.child(label("No matching shortcuts", cx).py_3());
             }
         }
         if form.section == PreferenceSection::Ai {
             body = body
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Bring your own agent"))
-                .child(label("Use an installed, signed-in agent. Rowboat does not install agents, manage API keys or call model APIs. The sidebar shows sharing options and offers an editable context preview. Your agent may use a cloud provider and retain logs.", cx))
-                .child(action("ai-enabled", if form.ai.enabled { "☑ AI assistance enabled" } else { "☐ Enable AI assistance" }, false, true, cx, |s, _, cx| {
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("AI assistant"))
+                .child(label("Choose a signed-in agent installed on this computer. Review the context before sending it. Your agent may use a cloud provider and retain logs.", cx))
+                .child(action("ai-enabled", if form.ai.enabled { "☑ Enable AI assistance" } else { "☐ Enable AI assistance" }, false, true, cx, |s, _, cx| {
                     if let Some(form) = &mut s.preferences_form { form.ai.enabled = !form.ai.enabled; }
                     cx.notify();
-                }).debug_selector(|| "ai-enabled".into()));
-            let mut providers = row().flex_wrap();
+                }).self_start().debug_selector(|| "ai-enabled".into()));
+            let mut providers = row().flex_wrap().gap_1();
             for provider in rowboat_services::ai::AgentProvider::ALL {
                 let id = SharedString::from(format!("ai-provider-{}", provider.executable()));
                 let selector = id.to_string();
@@ -581,17 +952,17 @@ impl Workbench {
                     .debug_selector(move || selector.clone()),
                 );
             }
-            body = body.child(providers);
+            body = body.child(column().gap_2().child(label("Agent", cx)).child(providers));
             for (id, title, hint) in [
                 (
                     "ai_executable",
                     "Executable override",
-                    "Empty: detect the selected agent on PATH. Otherwise use an absolute executable path, not command arguments.",
+                    "Leave blank to use PATH, or enter an absolute path without arguments.",
                 ),
                 (
                     "ai_model",
                     "Model override",
-                    "Optional agent-specific model ID. Empty: agent default. Codex uses clean session defaults, not user tool configuration.",
+                    "Leave blank for the agent default. Codex starts with clean session defaults.",
                 ),
                 (
                     "ai_timeout",
@@ -608,42 +979,56 @@ impl Workbench {
                 );
             }
             body = body.child(
-                row()
-                    .flex_wrap()
-                    .child(action(
-                        "ai-default-schema",
-                        if form.ai.include_schema {
-                            "☑ Include selected table metadata by default"
-                        } else {
-                            "☐ Include selected table metadata by default"
-                        },
-                        false,
-                        true,
-                        cx,
-                        |s, _, cx| {
-                            if let Some(form) = &mut s.preferences_form {
-                                form.ai.include_schema = !form.ai.include_schema;
-                            }
-                            cx.notify();
-                        },
-                    ))
-                    .child(action(
-                        "ai-default-metrics",
-                        if form.ai.include_metrics {
-                            "☑ Include existing metrics by default"
-                        } else {
-                            "☐ Include existing metrics by default"
-                        },
-                        false,
-                        true,
-                        cx,
-                        |s, _, cx| {
-                            if let Some(form) = &mut s.preferences_form {
-                                form.ai.include_metrics = !form.ai.include_metrics;
-                            }
-                            cx.notify();
-                        },
-                    )),
+                column()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .pt_3()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Default context"),
+                    )
+                    .child(
+                        action(
+                            "ai-default-schema",
+                            if form.ai.include_schema {
+                                "☑ Include selected table metadata by default"
+                            } else {
+                                "☐ Include selected table metadata by default"
+                            },
+                            false,
+                            true,
+                            cx,
+                            |s, _, cx| {
+                                if let Some(form) = &mut s.preferences_form {
+                                    form.ai.include_schema = !form.ai.include_schema;
+                                }
+                                cx.notify();
+                            },
+                        )
+                        .self_start(),
+                    )
+                    .child(
+                        action(
+                            "ai-default-metrics",
+                            if form.ai.include_metrics {
+                                "☑ Include existing metrics by default"
+                            } else {
+                                "☐ Include existing metrics by default"
+                            },
+                            false,
+                            true,
+                            cx,
+                            |s, _, cx| {
+                                if let Some(form) = &mut s.preferences_form {
+                                    form.ai.include_metrics = !form.ai.include_metrics;
+                                }
+                                cx.notify();
+                            },
+                        )
+                        .self_start(),
+                    ),
             );
             if let Some(connection) = &self.owner {
                 let connection = connection.clone();
@@ -668,6 +1053,7 @@ impl Workbench {
                             cx.notify();
                         },
                     )
+                    .self_start()
                     .debug_selector(|| "ai-block-connection".into()),
                 );
             }
@@ -677,13 +1063,14 @@ impl Workbench {
                     if form.probe.is_some() {
                         "Checking installation…"
                     } else {
-                        "Check agent availability (no model request)"
+                        "Check installation · no model request"
                     },
                     false,
                     form.probe.is_none(),
                     cx,
                     |s, _, cx| s.check_ai_agent(cx),
                 )
+                .self_start()
                 .debug_selector(|| "ai-check-agent".into()),
             );
             if let Some(connection) = self.owner.clone() {
@@ -694,7 +1081,7 @@ impl Workbench {
                         form.ai.investigation_connections.insert(connection.clone());
                     }
                     cx.notify();
-                }).debug_selector(|| "ai-trusted-connection".into()))
+                }).self_start().debug_selector(|| "ai-trusted-connection".into()))
                     .child(div().text_color(theme.warning).child("Trusted mode enables shell/read tools under your account. The agent is instructed to use rowboatctl --read-only, but can ignore instructions and access files, network or databases. This is not an enforced sandbox. Enable only for a trusted agent/connection. Session-only database passwords are not forwarded."));
             }
             if let Some(result) = &form.probe_result {
@@ -704,63 +1091,77 @@ impl Workbench {
         }
         let mut footer = column()
             .gap_2()
-            .p_4()
-            .bg(theme.surface)
+            .px_5()
+            .py_3()
             .border_t_1()
-            .border_color(theme.divider());
+            .border_color(theme.border);
         if let Some(error) = &self.error {
             footer = footer.child(
                 div()
+                    .id("preference-error")
+                    .max_h(px(64.))
+                    .overflow_y_scroll()
                     .text_size(px(12.))
                     .text_color(theme.danger)
                     .child(error.clone()),
             );
         }
         footer = footer.child(
-            row().flex_wrap().child(div().flex_1()).child(
-                action(
-                    "save-preferences",
-                    "Save preferences",
-                    true,
-                    self.loaded,
-                    cx,
-                    |s, w, cx| s.save_preferences(w, cx),
+            row()
+                .flex_wrap()
+                .when(!compact, |r| {
+                    r.child(label("Applies to all workspaces", cx))
+                })
+                .child(div().flex_1())
+                .child(
+                    action(
+                        "close-preferences",
+                        "Cancel",
+                        false,
+                        true,
+                        cx,
+                        |s, w, cx| {
+                            s.dismiss_preferences(w, cx);
+                        },
+                    )
+                    .debug_selector(|| "close-preferences".into()),
                 )
-                .debug_selector(|| "save-preferences".into()),
-            ),
+                .child(
+                    action(
+                        "save-preferences",
+                        "Save changes",
+                        true,
+                        self.loaded,
+                        cx,
+                        |s, w, cx| s.save_preferences(w, cx),
+                    )
+                    .debug_selector(|| "save-preferences".into())
+                    .h(px(32.))
+                    .px_3(),
+                ),
         );
         self.modal(
+            "preferences",
+            "Preferences",
             column()
-                .w(px(720.).min(window.viewport_size().width - px(48.)))
-                // Leave room for workspace chrome, the modal focus strip and margins.
-                .max_h(window.viewport_size().height - px(136.))
-                .when(
-                    self.dialogs
-                        .size(
-                            "preferences",
-                            size(self.viewport.width, self.viewport.height - px(40.)),
-                        )
-                        .is_some(),
-                    |body| body.w_full().h_full().max_w_full().max_h_full(),
-                )
-                .child(header.flex_shrink_0())
+                .w(px(840.))
+                .h(px(558.))
                 .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "preferences-scroll-{}",
-                            match form.section {
-                                PreferenceSection::Appearance => "appearance",
-                                PreferenceSection::Editor => "editor",
-                                PreferenceSection::Shortcuts => "shortcuts",
-                                PreferenceSection::Ai => "ai",
-                            }
-                        )))
+                    row()
+                        .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
-                        .child(body),
+                        .gap_0()
+                        .items_stretch()
+                        .child(tabs)
+                        .child(ui::scroll_view(
+                            "preferences-scroll",
+                            &form.scroll,
+                            body,
+                            window,
+                            cx,
+                        )),
                 )
-                .child(footer.flex_shrink_0())
-                .into_any_element(),
+                .child(footer.flex_shrink_0()),
             cx,
         )
     }

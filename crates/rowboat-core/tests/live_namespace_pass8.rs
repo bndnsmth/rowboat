@@ -74,7 +74,11 @@ async fn both_engines_scope_empty_quoted_and_independent_workspace_contexts() ->
     for engine in [Engine::Postgres, Engine::MySql] {
         let admin = connect(engine, false).await?;
         let p = prefix();
-        let names = [format!("{p}_a`'\""), format!("{p}_b"), format!("{p}_empty")];
+        let names = [
+            format!("{p}_a`'\""),
+            format!("pgXtoast_{p}_b"),
+            format!("{p}_empty"),
+        ];
         create(&admin, &names).await?;
         let result: Result<()> = async {
             for (i, name) in names[..2].iter().enumerate() {
@@ -94,6 +98,14 @@ async fn both_engines_scope_empty_quoted_and_independent_workspace_contexts() ->
             }
             let first = connect(engine, false).await?;
             let second = connect(engine, false).await?;
+            // The underscore in PostgreSQL's internal pg_toast prefix is literal.
+            ensure!(
+                first
+                    .catalog()
+                    .await?
+                    .iter()
+                    .any(|t| { t.table.schema == names[1] && t.table.name == "only_1" })
+            );
             if engine == Engine::MySql {
                 first.select_database(&names[0]).await?;
                 second.select_database(&names[1]).await?;
@@ -145,13 +157,8 @@ async fn both_engines_scope_empty_quoted_and_independent_workspace_contexts() ->
                 scoped.tables.len() == 2
                     && scoped.tables.iter().all(|t| t.table.schema == names[1])
             );
-            ensure!(
-                first
-                    .namespace_catalog(Some(&names[2]))
-                    .await?
-                    .tables
-                    .is_empty()
-            );
+            let empty = first.namespace_catalog(Some(&names[2])).await?;
+            ensure!(empty.tables.is_empty() && empty.table_namespace.as_ref() == Some(&names[2]));
             for missing in [
                 format!("{p}_missing"),
                 format!("{p}' OR 1=1 --"),
@@ -205,6 +212,12 @@ async fn both_engines_scope_empty_quoted_and_independent_workspace_contexts() ->
                 first.query("SET search_path TO ''", 0).await?;
                 let no_schema = first.namespace_catalog(None).await?;
                 ensure!(no_schema.current_schema.is_none() && no_schema.tables.is_empty());
+                let refreshed = first.refresh_namespace(Some(&format!("{p}_gone"))).await?;
+                ensure!(
+                    refreshed.table_namespace.is_none()
+                        && refreshed.current_schema.is_none()
+                        && refreshed.tables.is_empty()
+                );
             }
             Ok(())
         }

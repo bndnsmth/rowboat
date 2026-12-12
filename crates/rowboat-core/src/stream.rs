@@ -191,6 +191,11 @@ impl StreamControl {
 /// backpressure. Available after its terminal event; excludes connection setup.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct QueryTimings {
+    /// A driver-confirmed statement or lock deadline, distinct from Cancel.
+    #[serde(skip)]
+    pub server_timeout: bool,
+    /// Required source verification stopped the SQL before dispatch.
+    pub proof_rejected: bool,
     pub queue_wait_ms: u64,
     pub source_capture_ms: u64,
     pub execution_ms: u64,
@@ -275,6 +280,8 @@ impl Drop for QueryStream {
 }
 
 pub(crate) struct EventSink {
+    pub export_read_only: bool,
+    pub parameters: Vec<Cell>,
     pub options: QueryStreamOptions,
     pub control: Arc<StreamControl>,
     tx: mpsc::Sender<QueryEvent>,
@@ -300,6 +307,8 @@ impl EventSink {
             options,
             control,
             tx,
+            export_read_only: false,
+            parameters: Vec::new(),
             result_count: 0,
             active: false,
             rows_seen: 0,

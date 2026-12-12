@@ -1,4 +1,5 @@
 //! Advanced MySQL column forms retain the full inspected definition and origin.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Event, Workbench},
     forms,
@@ -6,7 +7,6 @@ use crate::{
     workspace_model::Route,
 };
 use gpui_kit::{base::input::InputState, prelude::*, *};
-use gpui_omarchy as ui;
 use rowboat_admin::ddl::{
     self, AdvancedMySqlColumnDefinition, GeneratedStorage, MySqlColumnEdit, MySqlColumnSnapshot,
     MySqlGeneration, MySqlSpecialType,
@@ -305,7 +305,7 @@ impl Workbench {
     ) -> AnyElement {
         let d = self.column_form.as_ref().unwrap();
         let free = !self.busy;
-        let mut body=column().p_5().gap_3().child(row().child(label(format!("Advanced MySQL column · {}.{}.{}",d.table.schema,d.table.name,d.name),cx)).child(action("close-advanced-column","Close",false,free,cx,|s,w,cx|{s.column_form=None;w.focus(&s.focus,cx);cx.notify();})))
+        let mut body=column().p_5().gap_3()
             .child(label("Full native attributes are retained. Types use a name, ENUM/SET JSON member array, DATETIME precision 0–6, or optional TINYINT display width. Generated expressions are validated; unsupported attribute combinations block Review.",cx));
         if let Some(snapshot) = &d.snapshot {
             body = body.child(label(
@@ -334,7 +334,7 @@ impl Workbench {
             ));
         }
         body = body.child(types);
-        let mut generation = row();
+        let mut generation = row().flex_wrap();
         for (i, name) in GENERATION.iter().enumerate() {
             generation = generation.child(action(
                 ("column-generation-mode", i),
@@ -353,28 +353,40 @@ impl Workbench {
         }
         body = body.child(generation);
         for (key, value) in &d.fields {
-            body = body.child(row().child(label(*key, cx)).child(ui::input(
-                format!("advanced-column-{key}"),
-                value,
-                window,
-                cx,
-            )));
+            body = body.child(
+                column()
+                    .gap_1()
+                    .child(label(key.replace('_', " "), cx))
+                    .child(ui::input(
+                        format!("advanced-column-{key}"),
+                        value,
+                        window,
+                        cx,
+                    )),
+            );
         }
         body = body
-            .child(action(
-                "column-nullable",
-                format!("Nullable: {}", d.nullable),
-                d.nullable,
-                free,
-                cx,
-                |s, _, cx| {
-                    if let Some(d) = &mut s.column_form {
-                        d.nullable = !d.nullable;
-                        d.review = None;
-                    }
-                    cx.notify();
-                },
-            ))
+            .child(
+                action(
+                    "column-nullable",
+                    if d.nullable {
+                        "☑ Allow NULL"
+                    } else {
+                        "☐ Allow NULL"
+                    },
+                    false,
+                    free,
+                    cx,
+                    |s, _, cx| {
+                        if let Some(d) = &mut s.column_form {
+                            d.nullable = !d.nullable;
+                            d.review = None;
+                        }
+                        cx.notify();
+                    },
+                )
+                .self_start(),
+            )
             .child(action(
                 "review-advanced-column",
                 "Review full definition SQL",
@@ -384,7 +396,15 @@ impl Workbench {
                 |s, _, cx| s.review_advanced_column(cx),
             ));
         if let Some((_, edit)) = &d.review {
-            body = body.child(label(edit.plan().sql(), cx));
+            let t = cx.omarchy();
+            body = body.child(
+                div()
+                    .rounded(px(7.))
+                    .p_3()
+                    .bg(t.inset)
+                    .font_family(t.mono_font.clone())
+                    .child(edit.plan().sql()),
+            );
             for warning in &edit.plan().warnings {
                 body = body.child(label(warning.clone(), cx));
             }
@@ -403,13 +423,12 @@ impl Workbench {
             body = body.child(label(error.clone(), cx));
         }
         self.modal(
-            div()
-                .id("advanced-column-scroll")
-                .w(px(960.))
-                .max_h(window.viewport_size().height - px(70.))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element(),
+            "column",
+            format!(
+                "Edit column · {}.{}.{}",
+                d.table.schema, d.table.name, d.name
+            ),
+            crate::ui::scroll_panel("advanced-column-scroll", body, window, cx).w(px(960.)),
             cx,
         )
     }

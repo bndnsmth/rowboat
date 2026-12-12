@@ -1,4 +1,8 @@
 //! Real SQLite results through GPUI; fixture files never contain user data.
+#[path = "startup_execution.rs"]
+mod startup_execution;
+#[path = "workspace_restore.rs"]
+mod workspace_restore;
 use gpui_kit::{
     AnyWindowHandle, AppContext, ClipboardItem, Entity, Modifiers, TestAppContext,
     VisualTestContext,
@@ -63,7 +67,7 @@ fn run_with_intent(
             if for_editing {
                 s.run_query_for_editing(cx);
             } else {
-                s.run_query(cx);
+                s.run_query_scope(rowboat_core::execution::RunScope::All, false, cx);
             }
         })
     })
@@ -113,6 +117,311 @@ fn first_column(s: &crate::app::Workbench) -> Vec<String> {
         .iter()
         .map(|r| r[0].display())
         .collect()
+}
+
+#[gpui_kit::test]
+fn deep_drag_selects_visible_columns_and_scrolls_at_the_edge(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, point, px};
+    let rt = crate::app_runtime::AppRuntime::new().unwrap();
+    let dir = directory();
+    let (w, s) = crate::workbench_tests::workspace(cx, 472, rt.handle());
+    connect(cx, w, &s, &dir.path().join("drag.sqlite"));
+    run(
+        cx,
+        w,
+        &s,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, hidden TEXT, label TEXT); WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<150) INSERT INTO t SELECT x, 'hidden','value' FROM n",
+    );
+    cx.update(|cx| {
+        s.update(cx, |s, cx| {
+            s.open_table(
+                TableRef {
+                    schema: "main".into(),
+                    name: "t".into(),
+                },
+                cx,
+            )
+        })
+    });
+    settle(cx, w, &s);
+    cx.update_window(w, |_, w, cx| {
+        w.activate_window();
+        s.update(cx, |s, cx| {
+            s.column_layout_mut().hidden.insert(1);
+            cx.notify();
+        });
+        w.draw(cx).clear(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (a, b, edge) = cx.read(|cx| {
+        let s = s.read(cx);
+        let left = s.grid_x_scroll.bounds().left() + px(s.grid_gutter());
+        let view = s.grid_scroll.0.borrow().base_handle.bounds();
+        let h = px(s.live_row_height());
+        let second = left + px(s.widths[0] + 16.);
+        (
+            point(left + px(20.), view.top() + h * 0.5),
+            point(second, view.top() + h * 2.5),
+            point(second, view.bottom() - px(3.)),
+        )
+    });
+    {
+        let mut v = VisualTestContext::from_window(w, cx);
+        v.simulate_mouse_down(a, MouseButton::Left, Modifiers::default());
+        v.simulate_mouse_move(b, MouseButton::Left, Modifiers::default());
+    }
+    cx.read(|cx| {
+        let s = s.read(cx);
+        let range = s.grid_range(cx).unwrap();
+        assert_eq!(
+            range.rows(),
+            3,
+            "drag {:?}, range {range:?}, {a:?} → {b:?}",
+            s.grid.dragging
+        );
+        assert_eq!(s.projected_columns(range, false), [0, 2]);
+    });
+    VisualTestContext::from_window(w, cx).simulate_mouse_move(
+        edge,
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    for _ in 0..8 {
+        cx.update_window(w, |_, w, cx| s.update(cx, |s, cx| s.poll(w, cx)))
+            .unwrap();
+    }
+    VisualTestContext::from_window(w, cx).simulate_mouse_up(
+        edge,
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.grid.dragging.is_none());
+        let scroll = s.grid_scroll.0.borrow();
+        assert!(scroll.base_handle.offset().y < px(0.));
+        assert!(
+            s.grid_range(cx).unwrap().rows() as f32 * s.live_row_height()
+                > f32::from(scroll.base_handle.bounds().size.height)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn deep_paste_copy_and_export_four_scopes(cx: &mut TestAppContext) {
+    use crate::chrome_ui::Command::*;
+    let rt = crate::app_runtime::AppRuntime::new().unwrap();
+    let dir = directory();
+    let (w, s) = crate::workbench_tests::workspace(cx, 470, rt.handle());
+    connect(cx, w, &s, &dir.path().join("scopes.sqlite"));
+    run(
+        cx,
+        w,
+        &s,
+        "CREATE TABLE notes(id INTEGER PRIMARY KEY, label TEXT, bucket TEXT); INSERT INTO notes VALUES(1,'one','a'),(2,'two','b'),(3,'three','a'),(4,'four','a')",
+    );
+    cx.update(|cx| {
+        s.update(cx, |s, cx| {
+            s.state.preferences.page_size = 2;
+            s.open_table(
+                TableRef {
+                    schema: "main".into(),
+                    name: "notes".into(),
+                },
+                cx,
+            )
+        })
+    });
+    settle(cx, w, &s);
+    cx.update(|cx| {
+        s.update(cx, |s, cx| {
+            s.browse_request.filters.push(rowboat_core::Filter {
+                column: "bucket".into(),
+                op: rowboat_core::FilterOp::Eq,
+                value: Cell::Text("a".into()),
+            });
+            s.browse_request.sort = Some(("id".into(), false));
+            s.refresh_table(cx);
+        })
+    });
+    settle(cx, w, &s);
+    cx.update_window(w, |_, w, cx| {
+        s.update(cx, |s, cx| {
+            assert_eq!(first_column(s), ["4", "3"]);
+            s.select_grid_cell(0, 1, false, cx);
+            s.select_grid_cell(1, 1, true, cx);
+            s.grid.lossless = true;
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "label\n\"draft|one\nline\"\n\\N".into(),
+            ));
+            s.choose_menu(Paste, w, cx);
+            assert!(s.grid.paste.is_some(), "{:?}", s.error);
+            assert!(s.changes.is_empty());
+        })
+    })
+    .unwrap();
+    click(cx, w, "confirm-paste");
+    cx.update_window(w, |_, w, cx| {
+        s.update(cx, |s, cx| {
+            assert_eq!(s.changes.len(), 2, "{:?}", s.error);
+            for (command, expected) in [
+                (CopyHeaders, "label\n\"draft|one\nline\"\n\\N"),
+                (CopyCsv, "label\n\"draft|one\nline\"\n\\N\n"),
+                (
+                    CopyMarkdown,
+                    "| label |\n| --- |\n| draft\\|one<br>line |\n| *NULL* |",
+                ),
+            ] {
+                s.choose_menu(command, w, cx);
+                assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), expected);
+            }
+            s.choose_menu(CopyJson, w, cx);
+            let json: serde_json::Value =
+                serde_json::from_str(&cx.read_from_clipboard().unwrap().text().unwrap()).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!([{"label":"draft|one\nline"},{"label":null}])
+            );
+        })
+    })
+    .unwrap();
+    for (cmd, filename, expected) in [
+        (
+            ExportSelection,
+            "selection.csv",
+            "label\n\"draft|one\nline\"\n\\N\n",
+        ),
+        (Csv, "loaded.csv", "id,label,bucket\n4,four,a\n3,three,a\n"),
+        (
+            ExportMatching,
+            "matching.csv",
+            "id,label,bucket\n4,four,a\n3,three,a\n1,one,a\n",
+        ),
+        (
+            StreamCsv,
+            "entire.csv",
+            "id,label,bucket\n1,one,a\n2,two,b\n3,three,a\n4,four,a\n",
+        ),
+    ] {
+        let path = dir.path().join(filename);
+        cx.update_window(w, |_, w, cx| {
+            s.update(cx, |s, cx| {
+                if cmd == ExportMatching {
+                    s.changes.clear();
+                    s.change_target = None;
+                }
+                s.choose_menu(cmd, w, cx);
+                assert!(s.data_transfer.is_some(), "{cmd:?}: {:?}", s.error);
+            })
+        })
+        .unwrap();
+        click(cx, w, "choose-stream-file");
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        settle(cx, w, &s);
+        click(cx, w, "start-stream-transfer");
+        settle(cx, w, &s);
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            expected,
+            "{filename}"
+        );
+        cx.update(|cx| s.update(cx, |s, _| s.dismiss_data_transfer()));
+    }
+}
+
+#[gpui_kit::test]
+fn deep_rollback_review_never_replays_the_old_value(cx: &mut TestAppContext) {
+    let rt = crate::app_runtime::AppRuntime::new().unwrap();
+    let dir = directory();
+    let (w, s) = crate::workbench_tests::workspace(cx, 471, rt.handle());
+    connect(cx, w, &s, &dir.path().join("conflict.sqlite"));
+    run(
+        cx,
+        w,
+        &s,
+        "CREATE TABLE notes(tenant TEXT NOT NULL, id INTEGER NOT NULL, label TEXT, PRIMARY KEY(tenant,id)); INSERT INTO notes VALUES('a',1,'one'),('b',1,'two')",
+    );
+    cx.update(|cx| {
+        s.update(cx, |s, cx| {
+            s.open_table(
+                TableRef {
+                    schema: "main".into(),
+                    name: "notes".into(),
+                },
+                cx,
+            )
+        })
+    });
+    settle(cx, w, &s);
+    let (shell_tx, commands) = std::sync::mpsc::channel();
+    let profile = cx
+        .update_window(w, |_, w, cx| {
+            s.update(cx, |s, cx| {
+                s.shell_tx = shell_tx;
+                s.select_grid_cell(0, 2, false, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string("must roll back".into()));
+                s.paste_grid(w, cx);
+                s.select_grid_cell(1, 2, false, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string("my edit".into()));
+                s.paste_grid(w, cx);
+                s.review_pending(cx);
+                assert_eq!(s.changes.len(), 2, "{:?}", s.error);
+                s.profile.clone().unwrap()
+            })
+        })
+        .unwrap();
+    let other = rt
+        .handle()
+        .block_on(rowboat_core::Database::connect(&profile, ""))
+        .unwrap();
+    rt.handle()
+        .block_on(other.query("UPDATE notes SET label='new value' WHERE tenant='b'", 1))
+        .unwrap();
+    cx.update(|cx| s.update(cx, |s, cx| s.apply_changes(cx)));
+    commands
+        .try_iter()
+        .find_map(|c| match c {
+            crate::workspace_shell::Command::PersistApply { ack, .. } => Some(ack),
+            _ => None,
+        })
+        .unwrap()
+        .send(Ok(()))
+        .unwrap();
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.recovery.open, "{:?}", s.error);
+        assert!(s.changes.is_empty());
+        assert_eq!(
+            s.recovery.detached[0].phase,
+            crate::recovery_ui::RecoveryPhase::RolledBack
+        );
+    });
+    click(cx, w, "conflict-fresh");
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        let editor = s.row_editor.as_ref().expect("fresh editor");
+        assert_eq!(
+            editor.original.as_ref().unwrap()[2].1,
+            Cell::Text("new value".into())
+        );
+        assert_eq!(
+            editor.fields[2].value.read(cx).value().as_ref(),
+            "new value"
+        );
+        assert_eq!(s.table_result.rows.len(), 1);
+        assert!(s.changes.is_empty());
+        assert_eq!(s.recovery.detached.len(), 1);
+    });
+    let result = rt
+        .handle()
+        .block_on(other.query("SELECT label FROM notes ORDER BY tenant", 2))
+        .unwrap();
+    assert_eq!(result[0].rows[0][0].display(), "one");
+    assert_eq!(result[0].rows[1][0].display(), "new value");
 }
 fn statement(
     s: &crate::app::Workbench,
@@ -181,7 +490,7 @@ fn pass13_explicit_rerun_resets_sort_before_replacement_results(cx: &mut TestApp
     cx.read(|cx| {
         let s = s.read(cx);
         assert_eq!(first_column(s), ["2", "1", "3"]);
-        assert_eq!(s.query_sort, Some((1, false)));
+        assert_eq!(s.query_sort(), Some((1, false)));
         assert_eq!(s.grid_sort_arrow(1, "b"), " ↑");
     });
     // Replace both projection and server ordering. Reset must happen immediately
@@ -199,7 +508,7 @@ fn pass13_explicit_rerun_resets_sort_before_replacement_results(cx: &mut TestApp
             s.run_query_for_editing(cx);
             assert!(s.tabs[0].results.is_empty());
             assert!(
-                s.query_sort.is_none(),
+                s.query_sort().is_none(),
                 "Previous result's sort leaked into new execution"
             );
         })
@@ -210,7 +519,7 @@ fn pass13_explicit_rerun_resets_sort_before_replacement_results(cx: &mut TestApp
         let s = s.read(cx);
         assert!(s.error.is_none(), "{:?}", s.error);
         assert_eq!(first_column(s), ["30", "10", "20"]);
-        assert!(s.query_sort.is_none());
+        assert!(s.query_sort().is_none());
         assert_eq!(s.grid_sort_arrow(0, "value"), "");
         assert_eq!(s.grid_sort_arrow(1, "key"), "");
         serde_json::to_value(s.query_plan().expect("fresh keyed capture").result()).unwrap()
@@ -220,7 +529,7 @@ fn pass13_explicit_rerun_resets_sort_before_replacement_results(cx: &mut TestApp
         let s = s.read(cx);
         assert_eq!(first_column(s), ["20", "10", "30"]);
         assert_eq!(
-            s.query_sort,
+            s.query_sort(),
             Some((1, false)),
             "First click must be ascending"
         );
@@ -272,6 +581,7 @@ fn pass13_sorted_filtered_staged_copy_keeps_proof_and_explicit_apply(cx: &mut Te
             s.shell_tx = shell_tx;
             s.sort_grid_column(1, cx);
             s.sort_grid_column(1, cx);
+            s.find_origin = s.current_origin();
             s.result_filter
                 .update(cx, |e, cx| e.set_value("keep", w, cx));
             s.tabs[0]
@@ -358,7 +668,35 @@ fn pass13_sorted_filtered_staged_copy_keeps_proof_and_explicit_apply(cx: &mut Te
             .display(),
         "keep-z"
     );
-    ack.send(Ok(())).unwrap();
+    ack.send(Err("recovery storage unavailable".into()))
+        .unwrap();
+    settle(cx, w, &s);
+    cx.update(|cx| {
+        s.update(cx, |s, cx| {
+            assert!(s.error.as_deref().unwrap().contains("No edits submitted"));
+            assert!(!s.changes.is_empty());
+            assert!(s.query_plan().is_some());
+            assert!(s.recovery.detached.is_empty());
+            s.apply_changes(cx);
+        })
+    });
+    let retry = commands
+        .try_iter()
+        .find_map(|c| match c {
+            crate::workspace_shell::Command::PersistApply { ack, .. } => Some(ack),
+            _ => None,
+        })
+        .expect("retry requires a fresh durable intent");
+    assert_eq!(
+        runtime
+            .handle()
+            .block_on(db.query("SELECT label FROM items WHERE id=3", 1))
+            .unwrap()[0]
+            .rows[0][0]
+            .display(),
+        "keep-z"
+    );
+    retry.send(Ok(())).unwrap();
     settle(cx, w, &s);
     cx.read(|cx| {
         let s = s.read(cx);
@@ -415,7 +753,7 @@ fn pass13_completed_statements_keep_affected_and_time_after_later_error(cx: &mut
             assert!(view.complete);
             assert_eq!(view.icon, "✓");
             assert!(view.message.contains(if index == 1 {
-                "1 rows affected"
+                "1 row affected"
             } else {
                 "0 rows affected"
             }));
@@ -489,7 +827,7 @@ fn pass13_completed_write_survives_later_cancellation_and_reuse(cx: &mut TestApp
     run(cx, w, &s, "CREATE TABLE effects(id INTEGER PRIMARY KEY)");
     cx.update_window(w, |_, w, cx| s.update(cx, |s, cx| {
         s.tabs[0].editor.update(cx, |e, cx| e.set_value("INSERT INTO effects VALUES(1); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000000000) SELECT sum(x) FROM n", w, cx));
-        s.run_query(cx);
+        s.run_query_scope(rowboat_core::execution::RunScope::All, false, cx);
     })).unwrap();
     let mut completed = false;
     for _ in 0..600 {
@@ -510,17 +848,24 @@ fn pass13_completed_write_survives_later_cancellation_and_reuse(cx: &mut TestApp
     cx.update(|cx| {
         s.update(cx, |s, cx| {
             let view = statement(s, 0);
-            assert!(view.complete && view.message.contains("1 rows affected"));
+            assert!(view.complete && view.message.contains("1 row affected"));
             assert_eq!(view.notice, "Result complete · query still running");
             s.cancel(cx);
+            assert_eq!(s.query_wait_label(), Some("Cancelling…"));
+            assert!(s.busy);
+            if s.tabs[0].results.len() > 1 {
+                s.select_result(1, cx);
+            }
         })
     });
     settle(cx, w, &s);
     cx.read(|cx| {
         let s = s.read(cx);
         let view = statement(s, 0);
-        assert!(view.complete && view.message.contains("1 rows affected"));
+        assert!(view.complete && view.message.contains("1 row affected"));
         assert_eq!(view.notice, "Result complete · query cancelled");
+        assert_eq!(s.visible_status(), "Query cancelled · 1 complete result");
+        assert!(s.query_wait_label().is_none());
         assert!(s.transaction_known && !s.transaction);
         if s.tabs[0].results.len() > 1 {
             assert!(!statement(s, 1).complete);
@@ -655,4 +1000,226 @@ fn pass13_table_copy_uses_staged_values_and_name_based_server_sort(cx: &mut Test
     })
     .unwrap();
     cx.update_window(w, |_, w, _| w.remove_window()).unwrap();
+}
+#[gpui_kit::test]
+fn investigation_table_documents_and_relationship_history_verify_the_row(cx: &mut TestAppContext) {
+    use rowboat_core::RelationshipDirection::*;
+    let rt = crate::app_runtime::AppRuntime::new().unwrap();
+    let dir = directory();
+    let (w, s) = crate::workbench_tests::workspace(cx, 260, rt.handle());
+    connect(cx, w, &s, &dir.path().join("history.sqlite"));
+    run(
+        cx,
+        w,
+        &s,
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY, label TEXT);
+        CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent(id), note TEXT);
+        INSERT INTO parent VALUES (1,'one'),(2,'two');
+        INSERT INTO child VALUES(7,2,'note'),(6,1,'other'),(9,2,'note'),(3,2,'aaa');",
+    );
+    let table = |name: &str| TableRef {
+        schema: "main".into(),
+        name: name.into(),
+    };
+    let open = |cx: &mut TestAppContext, name: &str| {
+        cx.update(|cx| s.update(cx, |s, cx| s.open_table(table(name), cx)));
+        settle(cx, w, &s);
+    };
+    let preview = |cx: &mut TestAppContext, name: &str| {
+        cx.update(|cx| s.update(cx, |s, cx| s.open_table_as(table(name), true, cx)));
+        settle(cx, w, &s);
+    };
+    preview(cx, "parent");
+    preview(cx, "child");
+    cx.read(|cx| {
+        assert_eq!(s.read(cx).table_documents(), [table("child")]);
+        assert_eq!(s.read(cx).table_tabs.preview, Some(0));
+    });
+    open(cx, "child");
+    cx.read(|cx| assert_eq!(s.read(cx).table_tabs.preview, None));
+    for (i, extend) in [(1, false), (2, true)] {
+        cx.update(|cx| s.update(cx, |s, cx| s.change_order(Some(i), extend, cx)));
+        settle(cx, w, &s);
+    }
+    cx.update_window(w, |_, win, cx| {
+        s.update(cx, |s, cx| {
+            assert_eq!(first_column(s), ["6", "3", "7", "9"]);
+            s.select_grid_cell(2, 2, false, cx);
+            s.widths = vec![95., 170., 234.];
+            s.grid.auto_last_width = None;
+            s.column_layout_mut().freeze = true;
+            s.column_layout_mut().hidden.insert(1);
+            s.toggle_record_inspector(win, cx);
+        })
+    })
+    .unwrap();
+    preview(cx, "parent");
+    open(cx, "child");
+    preview(cx, "child");
+    cx.read(|cx| assert_eq!(s.read(cx).table_tabs.preview, Some(1)));
+    open(cx, "parent");
+    open(cx, "child");
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert_eq!(s.table_documents(), [table("child"), table("parent")]);
+        assert_eq!(s.browse_request.then_by, [("note".into(), true)]);
+        assert_eq!(s.selected_cell(), Some((2, 2)));
+        assert_eq!(s.widths[2], 234.);
+        assert_eq!(s.column_order(), (vec![0, 2], 1));
+        assert!(s.record_panel_open());
+    });
+    let follow = |cx: &mut TestAppContext, direction| {
+        cx.update_window(w, |_, win, cx| {
+            s.update(cx, |s, cx| s.show_relationships(win, cx))
+        })
+        .unwrap();
+        settle(cx, w, &s);
+        cx.update(|cx| s.update(cx, |s, cx| s.navigate_relationship(0, direction, cx)));
+        settle(cx, w, &s);
+    };
+    follow(cx, Referenced);
+    cx.update(|cx| {
+        s.update(cx, |s, cx| {
+            assert_eq!(first_column(s), ["2"]);
+            s.select_grid_cell(0, 1, false, cx);
+        })
+    });
+    follow(cx, Referencing);
+    let step = |cx: &mut TestAppContext, forward: bool| {
+        cx.update(|cx| s.update(cx, |s, cx| s.navigate_table_history(forward, cx)));
+        settle(cx, w, &s);
+    };
+    cx.read(|cx| assert_eq!(first_column(s.read(cx)), ["3", "7", "9"]));
+    step(cx, false);
+    cx.read(|cx| assert_eq!(s.read(cx).selected_cell(), Some((0, 1))));
+    step(cx, false);
+    cx.read(|cx| assert_eq!(s.read(cx).selected_cell(), Some((2, 2))));
+    step(cx, true);
+    step(cx, true);
+    cx.read(|cx| assert_eq!(first_column(s.read(cx)), ["3", "7", "9"]));
+    let db = cx.read(|cx| s.read(cx).database.clone().unwrap());
+    rt.handle()
+        .block_on(db.query(
+            "UPDATE parent SET label='changed' WHERE id=2;DELETE FROM child WHERE id=7",
+            0,
+        ))
+        .unwrap();
+    step(cx, false);
+    cx.read(|cx| assert_eq!(s.read(cx).selected_cell(), None));
+    step(cx, false);
+    cx.read(|cx| assert_eq!(s.read(cx).selected_cell(), None));
+    cx.update_window(w, |_, win, _| win.remove_window())
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn investigation_local_order_and_visibility_belong_to_one_result(cx: &mut TestAppContext) {
+    let rt = crate::app_runtime::AppRuntime::new().unwrap();
+    let dir = directory();
+    let (w, s) = crate::workbench_tests::workspace(cx, 261, rt.handle());
+    connect(cx, w, &s, &dir.path().join("local.sqlite"));
+    run(
+        cx,
+        w,
+        &s,
+        "SELECT 3 AS id,2 AS n,0 AS n UNION ALL SELECT 2,1,5 UNION ALL SELECT 1,1,4;SELECT 7 AS id,8 AS n,9 AS n",
+    );
+    cx.update(|cx| {
+        s.update(cx, |s, cx| {
+            s.change_order(Some(1), false, cx);
+            s.change_order(Some(2), true, cx);
+            assert_eq!(first_column(s), ["1", "2", "3"]);
+            s.tabs[0].results[0].columns[2].primary_key = true;
+            s.column_layout_mut().freeze = true;
+            s.select_grid_cell(0, 2, false, cx);
+            s.select_grid_cell(0, 0, true, cx);
+            s.copy_grid(false, cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap().trim(),
+                "4\t1"
+            );
+            s.column_layout_mut().freeze = false;
+            s.column_layout_mut().hidden.insert(1);
+            s.select_grid_cell(0, 0, false, cx);
+            s.select_grid_cell(0, 2, true, cx);
+            s.copy_grid(false, cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap().trim(),
+                "1\t4"
+            );
+            s.navigate_result(true, cx);
+            assert_eq!(s.query_sort(), None);
+            assert_eq!(s.column_order(), (vec![0, 1, 2], 0));
+            s.navigate_result(false, cx);
+            assert_eq!(s.grid_sort_arrow(2, "n"), " ↑2");
+            assert_eq!(s.column_order(), (vec![0, 2], 0));
+            s.change_order(None, false, cx);
+            assert_eq!(first_column(s), ["3", "2", "1"]);
+        })
+    });
+    cx.update_window(w, |_, win, _| win.remove_window())
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn investigation_quick_open_finds_attached_names_without_changing_context(cx: &mut TestAppContext) {
+    let rt = crate::app_runtime::AppRuntime::new().unwrap();
+    let dir = directory();
+    let (w, s) = crate::workbench_tests::workspace(cx, 262, rt.handle());
+    connect(cx, w, &s, &dir.path().join("catalog.sqlite"));
+    run(
+        cx,
+        w,
+        &s,
+        "CREATE TABLE invoices(id INTEGER PRIMARY KEY); ATTACH DATABASE ':memory:' AS archive; CREATE TABLE archive.invoices(id INTEGER PRIMARY KEY); INSERT INTO archive.invoices VALUES (42)",
+    );
+    let count = cx.read(|cx| s.read(cx).shared.borrow().state.history.len());
+    cx.update_window(w, |_, win, cx| {
+        s.update(cx, |s, cx| {
+            assert!(s.error.is_none(), "{:?}", s.error);
+            s.show_palette(win, cx);
+            s.quick_filter
+                .update(cx, |input, cx| input.set_value("archive.invoices", win, cx));
+            s.palette_filter_changed(win, cx);
+        })
+    })
+    .unwrap();
+    // The index is asynchronous but the keystroke path is entirely local.
+    for _ in 0..100 {
+        settle(cx, w, &s);
+        if cx.read(|cx| {
+            s.read(cx)
+                .palette_items(cx)
+                .iter()
+                .any(|i| i.title == "archive.invoices")
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.update_window(w, |_, win, cx| {
+        s.update(cx, |s, cx| {
+            assert!(s.table.is_none());
+            assert_eq!(s.palette_items(cx)[0].title, "archive.invoices");
+            s.accept_quick_open(win, cx);
+        })
+    })
+    .unwrap();
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert_eq!(s.namespace_scope(), Some("main"));
+        assert_eq!(
+            first_column(s),
+            ["42"],
+            "table={:?}, error={:?} status={} palette={}",
+            s.table,
+            s.error,
+            s.status,
+            s.quick_open
+        );
+        assert_eq!(s.shared.borrow().state.history.len(), count);
+    });
+    cx.update_window(w, |_, win, _| win.remove_window())
+        .unwrap();
 }

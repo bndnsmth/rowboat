@@ -1,4 +1,5 @@
 //! Custom scalar cards are explicit one-shot operations; no timer calls this module.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Event, Page, Workbench},
     forms,
@@ -10,7 +11,6 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_admin::metrics::{CustomMetricSample, CustomMetricState};
 use rowboat_services::CustomMetricDefinition;
 use std::collections::BTreeMap;
@@ -320,14 +320,72 @@ impl Workbench {
     }
     pub fn render_custom_editor(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let e = self.custom_metrics.editor.as_ref().unwrap();
-        let body=column().w(px(760.).min(window.viewport_size().width-px(64.))).p_4().gap_3()
-            .child(label("Custom SQL metric · explicit one-shot sampling",cx))
-            .child(ui::input("custom-metric-name",&e.name,window,cx))
-            .child(ui::textarea("custom-metric-sql",&e.sql,window,cx).h(px(180.)))
-            .child(label("One numeric scalar only. Server READ ONLY, row/output/time bounds and rollback are enforced. SELECT functions may still have non-database side effects. SQL definitions are stored locally; do not embed secrets. Samples are never persisted.",cx))
-            .child(action("custom-metric-enabled",if e.enabled{"Enabled · click to disable"}else{"Disabled · click to enable"},false,true,cx,|s,_,cx|{if let Some(e)=&mut s.custom_metrics.editor{e.enabled = !e.enabled;}cx.notify();}))
-            .child(row().flex_wrap().child(action("save-custom-metric","Save definition",true,!self.busy,cx,|s,_,cx|s.save_custom_metric(false,cx)))
-                .child(action("delete-custom-metric","Delete definition and its card references",false,!self.busy&&e.original.is_some(),cx,|s,_,cx|s.save_custom_metric(true,cx))));
-        self.modal(body.into_any_element(), cx)
+        let theme = cx.omarchy().clone();
+        let writable = !self.busy && self.shared.borrow().writable;
+        let note = "Sampling uses a read-only transaction with row, output and time limits, then rolls back. SELECT functions can have external effects. Definitions are saved locally; omit secrets. Samples stay in memory.";
+        let enabled = if e.enabled {
+            base::CheckboxState::Checked
+        } else {
+            base::CheckboxState::Unchecked
+        };
+        let body = column()
+            .p_5()
+            .gap_4()
+            .child(
+                column()
+                    .gap_1()
+                    .child(label("Metric name", cx))
+                    .child(ui::input("custom-metric-name", &e.name, window, cx)),
+            )
+            .child(
+                column()
+                    .gap_1()
+                    .child(label("SQL · one numeric result", cx))
+                    .child(
+                        ui::textarea("custom-metric-sql", &e.sql, window, cx)
+                            .font_family(theme.mono_font.clone())
+                            .h(px(180.)),
+                    ),
+            )
+            .child(
+                ui::checkbox(
+                    "custom-metric-enabled",
+                    "Enable manual sampling",
+                    enabled,
+                    cx,
+                )
+                .on_click(cx.listener(|s, _, _, cx| {
+                    if let Some(e) = &mut s.custom_metrics.editor {
+                        e.enabled = !e.enabled;
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(label(note, cx));
+        let footer = row()
+            .when(e.original.is_some(), |r| {
+                r.child(crate::view::remove_saved(
+                    "delete-custom-metric",
+                    "Delete metric and its dashboard cards",
+                    writable,
+                    cx,
+                    |s, _, cx| s.save_custom_metric(true, cx),
+                ))
+            })
+            .child(div().flex_1())
+            .child(action(
+                "save-custom-metric",
+                "Save definition",
+                true,
+                writable,
+                cx,
+                |s, _, cx| s.save_custom_metric(false, cx),
+            ));
+        self.modal(
+            "custom-metric",
+            "Custom SQL metric",
+            ui::form_panel("metric-scroll", body, footer, window, cx).w(px(720.)),
+            cx,
+        )
     }
 }

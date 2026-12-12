@@ -171,6 +171,7 @@ mod tests {
             ],
             workspaces: vec![
                 WorkspaceBuffer {
+                    view: Default::default(),
                     documents: Default::default(),
                     staged: vec![],
                     connection_id: Some("pg".into()),
@@ -180,6 +181,7 @@ mod tests {
                     open: true,
                 },
                 WorkspaceBuffer {
+                    view: Default::default(),
                     documents: Default::default(),
                     staged: vec![],
                     connection_id: Some("my".into()),

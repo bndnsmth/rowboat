@@ -378,6 +378,62 @@ fn navigation_reconnect_session_dying_in_the_form_requires_explicit_confirmation
 }
 
 #[gpui_kit::test]
+fn navigation_explorer_scroll_keeps_selectors_and_footer_clear(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollWheelEvent, point, px, size};
+    let root = tempfile::tempdir().unwrap();
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let (profile, db) = sqlite(&root.path().join("explorer.sqlite"), &runtime.handle());
+    let (w, entity) = attach(cx, runtime.handle(), profile, db, "main");
+    // Presentation only: show both PostgreSQL selectors over a long list.
+    cx.update_window(w, |_, window, cx| {
+        entity.update(cx, |s, cx| {
+            s.profile.as_mut().unwrap().engine = Engine::Postgres;
+            s.catalog = (1..=23)
+                .map(|i| rowboat_core::TableInfo {
+                    table: crate::pass5_tests::table("main", &format!("sample_{i:03}")),
+                    kind: "BASE TABLE".into(),
+                })
+                .collect();
+            s.explorer_filter
+                .update(cx, |input, cx| input.focus(window, cx));
+        })
+    })
+    .unwrap();
+    for (width, height) in [(1440., 1300.), (960., 640.)] {
+        cx.simulate_window_resize(w, size(px(width), px(height)));
+        draw(cx, w);
+        let mut visual = VisualTestContext::from_window(w, cx);
+        let database = visual.debug_bounds("database-selector").unwrap();
+        let schema = visual.debug_bounds("namespace-selector").unwrap();
+        let footer = visual.debug_bounds("saved-queries-page").unwrap();
+        let tables = visual.debug_bounds("explorer-group-0").unwrap();
+        assert!(
+            database.bottom() <= schema.top() && schema.bottom() <= tables.top(),
+            "Explorer controls overlap: {database:?} {schema:?} {tables:?}"
+        );
+        let first = visual.debug_bounds("explorer-item-0").unwrap();
+        visual.simulate_event(ScrollWheelEvent {
+            position: first.center(),
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        draw(cx, w);
+        assert!(visual.debug_bounds("explorer-item-0").unwrap().top() < first.top());
+        assert_eq!(visual.debug_bounds("namespace-selector").unwrap(), schema);
+        assert_eq!(visual.debug_bounds("saved-queries-page").unwrap(), footer);
+        cx.simulate_keystrokes(w, "end");
+        draw(cx, w);
+        let last = visual.debug_bounds("explorer-item-22").unwrap();
+        assert!(last.top() >= schema.bottom() && last.bottom() <= footer.top());
+        cx.simulate_keystrokes(w, "home");
+        draw(cx, w);
+        assert_eq!(visual.debug_bounds("explorer-group-0").unwrap(), tables);
+        assert_eq!(visual.debug_bounds("explorer-item-0").unwrap(), first);
+    }
+    cx.read(|cx| assert_drafts(entity.read(cx), cx));
+}
+
+#[gpui_kit::test]
 fn navigation_sidebar_shared_paging_collapse_search_and_group_order(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
     let runtime = crate::app_runtime::AppRuntime::new().unwrap();

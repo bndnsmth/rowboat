@@ -1,9 +1,9 @@
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::*,
     view::{action, column, row},
 };
 use gpui_kit::{prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 impl Workbench {
     pub fn reconcile_panes(&mut self) {
         let ids: Vec<_> = self.tabs.iter().map(|t| t.id).collect();
@@ -21,9 +21,10 @@ impl Workbench {
         if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
             if self.active_tab != index {
                 self.dismiss_completions(cx);
+                self.query_edit.review = false;
+                self.results.view = crate::result_snapshots::ResultsView::Live;
                 self.selected = None;
                 self.widths.clear();
-                self.query_sort = None;
             }
             self.active_tab = index;
             self.panes.select(id);
@@ -86,17 +87,24 @@ impl Workbench {
             return left;
         }
         let right = self.render_editor_pane(1, window, cx);
+        let proportion =
+            f32::from(self.view_memory.panes.split.unwrap_or(500)).clamp(50., 950.) / 1000.;
+        let available = (f32::from(window.viewport_size().width)
+            - f32::from(self.view_memory.panes.sidebar.unwrap_or(224))
+            - 16.)
+            .max(480.);
+        let split = (available * proportion).clamp(240., available - 240.);
         ui::resizable("sql-pane-split", Axis::Horizontal, cx)
             .with_state(&self.split_layout)
             .child(
                 ui::resizable_panel()
-                    .size(px(560.))
+                    .size(px(split))
                     .size_range(px(240.)..px(4000.))
                     .child(left),
             )
             .child(
                 ui::resizable_panel()
-                    .size(px(560.))
+                    .size(px(available - split))
                     .size_range(px(240.)..px(4000.))
                     .child(right),
             )
@@ -113,6 +121,16 @@ impl Workbench {
         let editor = tab.editor.clone();
         let t = cx.omarchy().clone();
         let active = self.panes.focused == pane;
+        let scope = if active && !self.query_edit.review {
+            let selection = editor.read(cx).selected_range();
+            if selection.is_empty() {
+                self.current_execution_range(cx).ok()
+            } else {
+                Some(selection)
+            }
+        } else {
+            None
+        };
         column()
             .size_full()
             .min_w_0()
@@ -250,12 +268,59 @@ impl Workbench {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .p_2()
+                    .relative()
+                    .px_2()
+                    .pt_2()
                     .child(crate::sql_editor::render(
                         &editor,
                         self.state.preferences.editor_font_size,
                         cx,
                     ))
+                    .when_some(scope, |d, range| {
+                        // Use the native editor's prepaint geometry so the marker
+                        // tracks scroll and font changes without moving the caret.
+                        let editor = editor.clone();
+                        let color = t.accent;
+                        d.child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, w, cx| {
+                                    let editor = editor.read(cx);
+                                    let Some(g) = editor.prepaint_caret_geometry() else {
+                                        return;
+                                    };
+                                    let sql = editor.value();
+                                    let Some(text) = sql.get(range.clone()) else {
+                                        return;
+                                    };
+                                    let first =
+                                        sql[..range.start].bytes().filter(|&b| b == b'\n').count();
+                                    let rows = text.lines().count();
+                                    let input = g.input_bounds();
+                                    let y = input.top()
+                                        + g.scroll_offset().y
+                                        + g.line_height() * first as f32;
+                                    let top = y.max(input.top());
+                                    let bottom =
+                                        (y + g.line_height() * rows as f32).min(input.bottom());
+                                    if bottom > top {
+                                        w.paint_quad(fill(
+                                            Bounds::new(
+                                                point(bounds.left(), top),
+                                                size(px(2.), bottom - top),
+                                            ),
+                                            color,
+                                        ));
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .left(px(1.))
+                            .top_0()
+                            .w(px(2.))
+                            .h_full(),
+                        )
+                    })
                     .when_some(self.advanced.completion_menus.get(&id), |d, menu| {
                         if self.inline_completion_allowed(id, self.host_epoch) {
                             d.child(crate::completion_popup::render(

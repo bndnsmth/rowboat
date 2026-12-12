@@ -1,7 +1,16 @@
 use crate::app::*;
+use crate::connection_ui::Remedy;
+use crate::theme_controller::interface_size;
+use crate::ui::{self, ActiveTheme, ButtonVariant};
 use gpui_kit::{prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme, ButtonVariant};
-use rowboat_core::{Cell, Engine};
+use rowboat_core::{Cell, Database, Engine};
+#[path = "change_panel.rs"]
+mod change_panel;
+#[path = "documents_ui.rs"]
+mod documents_ui;
+#[path = "workbench_bars.rs"]
+mod workbench_bars;
+pub(crate) use workbench_bars::key_hint;
 
 pub(crate) fn action(
     id: impl Into<ElementId>,
@@ -44,7 +53,6 @@ pub(crate) fn action(
     let destructive = label.starts_with("Drop")
         || label.starts_with("Delete")
         || label.starts_with("Discard")
-        || label == "Clear history"
         || label == "Remove";
     ui::button(
         id,
@@ -61,20 +69,54 @@ pub(crate) fn action(
     .accessibility_label(accessible)
     .when_some(glyph, |b, glyph| b.child(icon(glyph).size(px(14.))))
     .when(!text.is_empty(), |b| b.child(text))
-    .text_size(px(13.))
+    .text_size(interface_size(cx))
+    .font_weight(FontWeight::MEDIUM)
     .min_h(px(28.))
-    .rounded(px(4.))
+    .rounded(px(6.))
+    .when(!primary && !destructive, |b| b.text_color(t.secondary))
     .when(primary, |b| {
-        b.bg(t.accent.opacity(1.))
-            .text_color(t.on_accent)
+        b.bg(t.foreground)
+            .border_color(t.foreground)
+            .text_color(t.background)
             .font_weight(FontWeight::SEMIBOLD)
-            .hover(|s| s.bg(t.accent.opacity(1.)).border_color(t.on_accent))
-            .active(|s| s.bg(t.accent.opacity(1.)).border_color(t.on_accent))
-            .focus_visible(|s| s.bg(t.accent.opacity(1.)).border_color(t.on_accent))
+            .hover(|s| s.bg(t.foreground.opacity(0.9)))
+            .active(|s| s.bg(t.foreground.opacity(0.8)))
+            .focus_visible(|s| s.border_color(t.accent))
     })
     .disabled(!enabled)
     .on_click(cx.listener(move |this, _, window, cx| handler(this, window, cx)))
 }
+/// Destructive actions on locally saved items require a deliberate choice.
+/// Re-check the original item and writer in the callback before mutating.
+pub(crate) fn remove_saved(
+    id: impl Into<ElementId>,
+    confirmation: impl Into<SharedString>,
+    enabled: bool,
+    cx: &mut Context<Workbench>,
+    remove: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+) -> AnyElement {
+    let id = id.into();
+    let trigger = ui::button((id.clone(), "delete"), "Delete", ButtonVariant::Danger, cx)
+        .disabled(!enabled)
+        .min_h(px(28.))
+        .text_size(interface_size(cx));
+    if !enabled {
+        return trigger.into_any_element();
+    }
+    let owner = cx.weak_entity();
+    ui::menu(
+        id,
+        trigger,
+        vec![ui::MenuItem::new("Cancel"), ui::MenuItem::new(confirmation)],
+        move |i, w, cx| {
+            if i == 1 {
+                let _ = owner.update(cx, |s, cx| remove(s, w, cx));
+            }
+        },
+    )
+    .into_any_element()
+}
+
 pub(crate) fn row() -> Div {
     div().flex().items_center().gap_2()
 }
@@ -183,11 +225,12 @@ impl Workbench {
         )
         .accessibility_label(title)
         .debug_selector(move || id.into())
-        .flex_1()
+        .w_full()
+        .flex_shrink_0()
         .min_w_0()
         .h(px(32.))
-        .px_2()
-        .text_size(px(12.))
+        .px_1()
+        .text_size(interface_size(cx))
         .justify_start()
         .bg(if active {
             t.selection.opacity(1.)
@@ -203,7 +246,7 @@ impl Workbench {
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
-            FontWeight::NORMAL
+            FontWeight::MEDIUM
         })
         .child(icon(glyph).text_color(if active { t.accent } else { t.secondary }))
         .child(ui::with_tooltip(
@@ -213,69 +256,90 @@ impl Workbench {
     }
 
     fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use crate::chrome_ui::Command;
-        use crate::namespace_ui::ExplorerItem;
+        use crate::namespace_ui::{EXPLORER_PAGE_SIZE, ExplorerItem};
         self.ensure_sidebar_objects();
         let t = cx.omarchy().clone();
-        let navigation = column()
-            .flex_shrink_0()
-            .p_2()
-            .gap_1()
-            .border_b_1()
-            .border_color(t.divider())
-            .child(
-                row()
-                    .gap_1()
-                    .child(self.destination(
-                        "database-page",
-                        "Database",
-                        ui::IconName::Database,
-                        Command::Database,
-                        self.page == Page::Table
-                            || self.page == Page::Query && self.database_destination,
+        use crate::namespace_ui::Discovery;
+        if self.database.is_some() && self.namespace.discovery != Discovery::Ready {
+            let panel = if self.namespace.discovery != Discovery::Failed {
+                crate::loading_ui::header("Loading Explorer…", window, cx)
+            } else {
+                let retired = self.database.as_ref().is_some_and(Database::is_retired)
+                    || !self.transaction_known;
+                column()
+                    .p_3()
+                    .gap_2()
+                    .child(label(
+                        if retired {
+                            "Session unavailable. Check the connection."
+                        } else if !self.namespace.known {
+                            "Database context unverified."
+                        } else {
+                            "Explorer unavailable. Check catalog access and size."
+                        },
                         cx,
                     ))
-                    .child(self.destination(
-                        "queries-page",
-                        "SQL editor",
-                        ui::IconName::FileCode,
-                        Command::SqlEditor,
-                        self.page == Page::Query && !self.database_destination,
-                        cx,
-                    )),
-            )
-            .child(
-                row()
-                    .gap_1()
-                    .child(self.destination(
-                        "saved-queries-page",
-                        "Saved",
-                        ui::IconName::Bookmark,
-                        Command::SavedQueries,
-                        self.page == Page::History && self.saved_queries_view,
-                        cx,
-                    ))
-                    .child(self.destination(
-                        "history-page",
-                        "History",
-                        ui::IconName::Clock,
-                        Command::History,
-                        self.page == Page::History && !self.saved_queries_view,
-                        cx,
-                    )),
-            );
-        let mut tables = column().gap_0();
+                    .child(
+                        action(
+                            "retry-explorer",
+                            if retired {
+                                "Reconnect…"
+                            } else if !self.namespace.known {
+                                "Verify context"
+                            } else {
+                                "Retry Explorer"
+                            },
+                            false,
+                            if retired {
+                                self.reconnect_available()
+                            } else {
+                                !self.busy
+                                    && self.transaction_known
+                                    && !self.transaction
+                                    && self.changes.is_empty()
+                                    && !self.has_row_draft()
+                            },
+                            cx,
+                            |s, w, cx| {
+                                if s.database.as_ref().is_some_and(Database::is_retired)
+                                    || !s.transaction_known
+                                {
+                                    s.reconnect(w, cx);
+                                } else if !s.namespace.known {
+                                    s.refresh_catalog(cx);
+                                } else {
+                                    s.discover_explorer(cx);
+                                }
+                            },
+                        )
+                        .debug_selector(|| "retry-explorer".into())
+                        .self_start(),
+                    )
+                    .into_any_element()
+            };
+            return self.explorer_rail(None, vec![panel], window, cx);
+        }
+        // GPUI scrolls to direct children. Resolve the keyboard target against
+        // the actual rows, including headers and loading/error messages.
+        let reveal = std::mem::take(&mut self.explorer_reveal).then_some(self.explorer_cursor);
+        let mut rows = Vec::new();
         let visible = self.explorer_items(cx);
         let page = self
             .explorer_page
-            .min(visible.len().saturating_sub(1) / 200);
-        tables = tables.child(
+            .min(visible.len().saturating_sub(1) / EXPLORER_PAGE_SIZE);
+        let start = page * EXPLORER_PAGE_SIZE;
+        let end = (start + EXPLORER_PAGE_SIZE).min(visible.len());
+        let pager = (visible.len() > EXPLORER_PAGE_SIZE).then(|| {
             row()
+                .px_3()
+                .gap_0()
                 .flex_shrink_0()
-                .child(label(
-                    format!("{} matches · page {}", visible.len(), page + 1),
-                    cx,
-                ))
+                .child(
+                    label(format!("{}–{end} of {}", start + 1, visible.len()), cx)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
                 .child(icon_action(
                     "tables-prev",
                     ui::IconName::ChevronLeft,
@@ -283,7 +347,7 @@ impl Workbench {
                     page > 0,
                     cx,
                     move |s, _, cx| {
-                        s.explorer_page = page.saturating_sub(1);
+                        s.select_explorer_page(page.saturating_sub(1));
                         cx.notify();
                     },
                 ))
@@ -291,14 +355,14 @@ impl Workbench {
                     "tables-next",
                     ui::IconName::ChevronRight,
                     "Next explorer page",
-                    (page + 1) * 200 < visible.len(),
+                    end < visible.len(),
                     cx,
                     move |s, _, cx| {
-                        s.explorer_page = page + 1;
+                        s.select_explorer_page(page + 1);
                         cx.notify();
                     },
-                )),
-        );
+                ))
+        });
         // Both section controls remain reachable on every page, including when
         // collapsed. Only their children participate in the shared 200-row page.
         for (index, title) in ["Tables", "Views"].iter().enumerate() {
@@ -307,7 +371,7 @@ impl Workbench {
                 .iter()
                 .filter(|i| usize::from(crate::namespace_ui::is_view(i)) == index)
                 .count();
-            tables = tables.child(
+            rows.push(
                 action(
                     ("explorer-group", index),
                     "",
@@ -330,19 +394,28 @@ impl Workbench {
                     })
                     .size(px(12.)),
                 )
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(*title))
-                .child(label(count.to_string(), cx))
+                .text_color(t.secondary.opacity(0.85))
+                .px(px(7.))
+                .child(div().text_size(px(12.)).child(*title))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::NORMAL)
+                        .child(count.to_string()),
+                )
                 .w_full()
                 .debug_selector(move || format!("explorer-group-{index}"))
                 .flex_shrink_0()
                 .justify_start()
-                .mt_2(),
+                .mt(px(if index == 0 { 1. } else { 16. }))
+                .into_any_element(),
             );
             for (i, info) in visible
                 .iter()
                 .enumerate()
-                .skip(page * 200)
-                .take(200)
+                .skip(start)
+                .take(EXPLORER_PAGE_SIZE)
                 .filter_map(|(i, item)| match item {
                     ExplorerItem::Relation(info)
                         if usize::from(crate::namespace_ui::is_view(info)) == index =>
@@ -365,30 +438,31 @@ impl Workbench {
                 } else {
                     ui::IconName::Table
                 };
-                tables = tables.child(
+                if reveal == Some(i) {
+                    self.explorer_scroll.scroll_to_item(rows.len());
+                }
+                rows.push(
                     ui::button(("table", i), "", ButtonVariant::Secondary, cx)
                         .debug_selector(move || format!("explorer-item-{i}"))
                         .w_full()
                         .flex_shrink_0()
                         .justify_start()
-                        .pl_5()
-                        .h(px(28.))
-                        .text_size(px(13.))
+                        .pl(px(31.))
+                        .gap(px(10.))
+                        .h(px(31.))
+                        .rounded(px(6.))
+                        .text_size(interface_size(cx))
+                        .when(selected, |b| b.font_weight(FontWeight::MEDIUM))
                         .bg(if selected {
-                            t.selection.opacity(1.)
+                            t.hover_fill()
                         } else {
                             transparent_black()
                         })
-                        .border_l_2()
-                        .border_color(if selected {
-                            t.accent
-                        } else {
-                            transparent_black()
-                        })
+                        .text_color(if selected { t.foreground } else { t.secondary })
                         .child(icon(symbol).text_color(if selected {
-                            t.accent
+                            t.foreground
                         } else {
-                            t.secondary
+                            t.secondary.opacity(0.85)
                         }))
                         .child(ui::with_tooltip(
                             div()
@@ -396,9 +470,31 @@ impl Workbench {
                                 .min_w_0()
                                 .truncate()
                                 .child(info.table.name.clone()),
-                            format!("{}.{}", info.table.schema, info.table.name),
+                            format!(
+                                "{}.{} · Alt-click to preview",
+                                info.table.schema, info.table.name
+                            ),
                         ))
-                        .on_click(cx.listener(move |s, _, _, cx| s.open_table(table.clone(), cx))),
+                        .when(
+                            self.table.as_ref() == Some(&info.table)
+                                && !self.table_overlays().is_empty(),
+                            |b| {
+                                b.child(div().flex_1())
+                                    .child(div().size(px(6.)).bg(t.warning).rounded_full())
+                            },
+                        )
+                        .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                            let preview = event.modifiers().alt;
+                            if s.table.as_ref() == Some(&table) {
+                                if !preview {
+                                    s.keep_table();
+                                }
+                                s.open_table_document(w, cx)
+                            } else {
+                                s.open_table_as(table.clone(), preview, cx)
+                            }
+                        }))
+                        .into_any_element(),
                 );
             }
         }
@@ -416,7 +512,7 @@ impl Workbench {
                 .map(|items| items.len().to_string())
                 .unwrap_or_else(|| "—".into());
             let selector = format!("explorer-group-{}", title.to_ascii_lowercase());
-            tables = tables.child(
+            rows.push(
                 row()
                     .gap_0()
                     .flex_shrink_0()
@@ -454,7 +550,8 @@ impl Workbench {
                             cx,
                             move |s, _, cx| s.refresh_sidebar_object_group(group_index, cx),
                         ))
-                    }),
+                    })
+                    .into_any_element(),
             );
             if !expanded {
                 continue;
@@ -466,13 +563,19 @@ impl Workbench {
                 _ => None,
             };
             if let Some(message) = message {
-                tables = tables.child(label(message, cx).pl_5().py_1());
+                rows.push(
+                    label(message, cx)
+                        .flex_shrink_0()
+                        .pl_5()
+                        .py_1()
+                        .into_any_element(),
+                );
             }
             for (i, item) in visible
                 .iter()
                 .enumerate()
-                .skip(page * 200)
-                .take(200)
+                .skip(start)
+                .take(EXPLORER_PAGE_SIZE)
                 .filter(|(_, item)| item.group() == ordinal + 2)
             {
                 let ExplorerItem::Object(identity) = item else {
@@ -487,7 +590,10 @@ impl Workbench {
                             .is_focused(window);
                 let title = crate::objects_ui::identity_label(identity);
                 let target = (*identity).clone();
-                tables = tables.child(
+                if reveal == Some(i) {
+                    self.explorer_scroll.scroll_to_item(rows.len());
+                }
+                rows.push(
                     ui::button(("explorer-object", i), "", ButtonVariant::Secondary, cx)
                         .debug_selector(move || format!("explorer-item-{i}"))
                         .w_full()
@@ -495,7 +601,7 @@ impl Workbench {
                         .justify_start()
                         .pl_5()
                         .h(px(28.))
-                        .text_size(px(13.))
+                        .text_size(interface_size(cx))
                         .bg(if selected {
                             t.selection.opacity(1.)
                         } else {
@@ -522,353 +628,59 @@ impl Workbench {
                         ))
                         .on_click(
                             cx.listener(move |s, _, w, cx| s.inspect_object(target.clone(), w, cx)),
-                        ),
+                        )
+                        .into_any_element(),
                 );
             }
         }
         if self.database.is_some() && visible.is_empty() {
-            tables = tables.child(label("No matching loaded objects", cx).p_3());
+            rows.push(
+                label("No matching loaded objects", cx)
+                    .flex_shrink_0()
+                    .p_3()
+                    .into_any_element(),
+            );
         }
-        column()
-            .size_full()
-            .bg(t.inset.opacity(1.))
-            .child(navigation)
-            .when(self.database.is_some(), |d| {
-                d.child(self.render_namespace_selector(cx))
-            })
-            .child(
-                row()
-                    .px_4()
-                    .mb_2()
-                    .child(label("Database objects", cx).font_weight(FontWeight::SEMIBOLD))
-                    .child(div().flex_1())
-                    .child(icon_action(
-                        "refresh-catalog",
-                        ui::IconName::RefreshCw,
-                        "Refresh database objects",
-                        self.database.is_some() && !self.busy,
-                        cx,
-                        |s, _, cx| s.refresh_catalog(cx),
-                    )),
-            )
-            .child(div().key_context("RowboatExplorer").px_3().child(ui::input(
-                "explorer-search",
-                &self.explorer_filter,
-                window,
-                cx,
-            )))
-            .child(
-                tables
-                    .id("explorer-scroll")
-                    .track_scroll(&self.explorer_scroll)
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_2(),
-            )
-            .child(
-                column()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(t.divider())
-                    .when(!self.changes.is_empty(), |d| {
-                        d.child(action(
-                            "sidebar-review",
-                            format!("Review {} changes", self.changes.len()),
-                            true,
-                            !self.has_row_draft(),
-                            cx,
-                            |s, _, cx| s.review_pending(cx),
-                        ))
-                    })
-                    .child(
-                        row()
-                            .child(self.action_menu(
-                                "navigation-menu",
-                                "Tools",
-                                crate::chrome_ui::Menu::Navigate,
-                                cx,
-                            ))
-                            .child(self.destination(
-                                "sidebar-preferences",
-                                "Preferences",
-                                ui::IconName::Settings,
-                                Command::Preferences,
-                                false,
-                                cx,
-                            )),
-                    ),
-            )
-            .into_any_element()
+        self.explorer_rail(pager, rows, window, cx)
     }
 
     fn render_query(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.query_edit.review {
-            return self.render_changes(cx);
-        }
         let t = cx.omarchy().clone();
-        let mut tabs = row().gap_0().h(px(34.));
-        let workspace = self.tabs[self.active_tab].connection_id.clone();
-        let active_id = self.tabs[self.active_tab].id;
-        let tab_count = self.tabs.len();
-        let index = self.tabs[..self.active_tab]
-            .iter()
-            .filter(|tab| tab.connection_id == workspace)
-            .count();
-        let previous_reveal = self.query_tab_reveal;
-        let tab_scroll = self.query_tab_scroll.clone();
-        let reveal_owner = cx.weak_entity();
-        // GPUI 0.3.9 consumes scroll_to_item before refreshing its viewport and
-        // overflow. Measure after prepaint instead, when both are current. The
-        // actual strip width also catches restored/resized split-pane layouts.
-        tabs = tabs.on_children_prepainted(move |_, _, cx| {
-            let viewport = tab_scroll.bounds();
-            let reveal = (active_id, tab_count, viewport.size.width);
-            if previous_reveal == Some(reveal) || viewport.size.width <= px(0.) {
-                return;
-            }
-            let Some(bounds) = tab_scroll.bounds_for_item(index) else {
-                return;
-            };
-            let mut offset = tab_scroll.offset();
-            if bounds.left() + offset.x < viewport.left() {
-                offset.x = viewport.left() - bounds.left();
-            } else if bounds.right() + offset.x > viewport.right() {
-                offset.x = viewport.right() - bounds.right();
-            }
-            offset.x = offset.x.clamp(-tab_scroll.max_offset().x, px(0.));
-            let owner = reveal_owner.clone();
-            cx.defer(move |cx| {
-                let _ = owner.update(cx, |s, cx| {
-                    if s.page != Page::Query
-                        || s.tabs[s.active_tab].id != active_id
-                        || s.tabs.len() != tab_count
-                        || s.query_tab_reveal == Some(reveal)
-                    {
-                        return;
-                    }
-                    s.query_tab_reveal = Some(reveal);
-                    if s.query_tab_scroll.offset() != offset {
-                        s.query_tab_scroll.set_offset(offset);
-                        cx.notify();
-                    }
-                });
-            });
-        });
-        for (i, tab) in self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.connection_id == workspace)
-        {
-            tabs = tabs.child(
-                ui::button(("query-tab", tab.id), "", ButtonVariant::Secondary, cx)
-                    .h_full()
-                    .px_3()
-                    .min_w(px(112.))
-                    .max_w(px(200.))
-                    .flex_shrink_0()
-                    .text_size(px(13.))
-                    .accessibility_label(tab.title.clone())
-                    .when(i == self.active_tab, |b| {
-                        b.debug_selector(|| "active-query-tab".into())
-                    })
-                    .disabled(!self.menu_enabled(crate::chrome_ui::Command::SqlEditor, cx))
-                    .bg(if i == self.active_tab {
-                        t.background.opacity(1.)
-                    } else {
-                        transparent_black()
-                    })
-                    .text_color(if i == self.active_tab {
-                        t.foreground
-                    } else {
-                        t.secondary
-                    })
-                    .font_weight(if i == self.active_tab {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .border_b_2()
-                    .border_color(if i == self.active_tab {
-                        t.accent
-                    } else {
-                        transparent_black()
-                    })
-                    .child(icon(ui::IconName::FileCode).size(px(14.)))
-                    .child(ui::with_tooltip(
-                        div()
-                            .id(("query-tab-title", tab.id))
-                            .truncate()
-                            .child(tab.title.clone()),
-                        tab.title.clone(),
-                    ))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if !s.menu_enabled(crate::chrome_ui::Command::SqlEditor, cx) {
-                            return;
-                        }
-                        let id = s.tabs[i].id;
-                        s.focus_query_tab(id, cx);
-                        s.database_destination = false;
-                    })),
-            );
-        }
-        let tab_choices = self
-            .tabs
-            .iter()
-            .filter(|tab| tab.connection_id == workspace)
-            .map(|tab| (tab.id, tab.title.clone()))
-            .collect::<Vec<_>>();
-        let tab_owner = cx.weak_entity();
-        let tab_route = self.tx.route;
-        let tab_epoch = self.host_epoch;
-        let tabs_enabled = self.menu_enabled(crate::chrome_ui::Command::SqlEditor, cx);
-        let tab_menu = ui::menu(
-            "query-tabs-overflow",
-            ui::icon_button(
-                "query-tabs-overflow-button",
-                ui::IconName::ChevronDown,
-                "All query tabs",
-                ButtonVariant::Secondary,
-                cx,
-            ),
-            tab_choices
-                .iter()
-                .map(|(id, title)| {
-                    ui::MenuItem::new(if *id == self.tabs[self.active_tab].id {
-                        format!("{title} · Active")
-                    } else {
-                        title.clone()
-                    })
-                    .disabled(!tabs_enabled)
-                })
-                .collect(),
-            move |index, _, cx| {
-                let _ = tab_owner.update(cx, |s, cx| {
-                    if s.tx.route != tab_route
-                        || s.host_epoch != tab_epoch
-                        || !s.menu_enabled(crate::chrome_ui::Command::SqlEditor, cx)
-                    {
-                        return;
-                    }
-                    if let Some((id, _)) = tab_choices.get(index) {
-                        s.query_tab_reveal = None;
-                        s.focus_query_tab(*id, cx);
-                        s.database_destination = false;
-                    }
-                });
-            },
-        );
-        let free = !self.busy;
-        let controls = row()
-            .flex_wrap()
-            .px_3()
-            .py_2()
-            .bg(t.surface.opacity(1.))
-            .border_b_1()
-            .border_color(t.divider())
-            .when(
-                self.database.is_none()
-                    || workspace.as_deref() != self.profile.as_ref().map(|p| p.id.as_str()),
-                |d| {
-                    d.child(action(
-                        "connect-workspace",
-                        if workspace.is_none() && self.database.is_some() {
-                            "Use active connection"
-                        } else {
-                            "Connect workspace"
-                        },
-                        true,
-                        free,
-                        cx,
-                        |s, w, cx| s.connect_workspace(w, cx),
-                    ))
-                },
-            )
-            .child(
-                action(
-                    "run-query",
-                    if self.tabs[self.active_tab]
-                        .editor
-                        .read(cx)
-                        .selected_value()
-                        .is_empty()
-                    {
-                        "Run all"
-                    } else {
-                        "Run selection"
-                    },
-                    true,
-                    free && self.database.is_some()
-                        && self.tabs[self.active_tab].connection_id.as_deref()
-                            == self.profile.as_ref().map(|p| p.id.as_str()),
-                    cx,
-                    |s, _, cx| s.run_query(cx),
-                )
-                .child(icon(ui::IconName::Play).size(px(14.))),
-            )
-            .when(self.busy, |d| {
-                d.child(
-                    action(
-                        "cancel-query",
-                        "Cancel",
-                        false,
-                        self.busy && self.database.is_some() && !self.transfer_running,
-                        cx,
-                        |s, _, cx| s.cancel(cx),
-                    )
-                    .child(icon(ui::IconName::Square).size(px(12.))),
-                )
-            })
-            .child(label(self.shortcut_label("run_query"), cx))
-            .child(
-                action(
-                    "run-current",
-                    "Run current",
-                    false,
-                    self.menu_enabled(crate::chrome_ui::Command::RunCurrent, cx),
-                    cx,
-                    |s, _, cx| {
-                        s.run_query_scope(rowboat_core::execution::RunScope::Current, false, cx)
-                    },
-                )
-                .debug_selector(|| "run-current".into()),
-            )
-            .child(div().flex_1())
-            .child(
-                action(
-                    "save-query",
-                    "Save query",
-                    false,
-                    self.menu_enabled(crate::chrome_ui::Command::Favorite, cx),
-                    cx,
-                    |s, w, cx| s.choose_menu(crate::chrome_ui::Command::Favorite, w, cx),
-                )
-                .child(icon(ui::IconName::Bookmark).size(px(14.))),
-            )
-            .when(self.panes.tabs[1].is_some(), |d| {
-                d.child(label(
-                    format!("Active: {}", self.tabs[self.active_tab].title),
-                    cx,
-                ))
-            })
-            .child(self.action_menu("query-menu", "Query", crate::chrome_ui::Menu::Query, cx));
+        let controls = self.editor_bar(cx);
         let editor_panes = self.render_editor_panes(window, cx);
         let editor_area = column()
             .id("query-editor-region")
             .debug_selector(|| "query-editor-region".into())
+            .relative()
             .size_full()
             .bg(t.background.opacity(1.))
-            .child(controls)
-            .child(self.render_execution_scope(cx))
-            .child(self.render_library_document(cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
+                    .pt(if self.viewport.height < px(700.) {
+                        px(1.)
+                    } else {
+                        px(12.)
+                    })
                     .child(editor_panes),
+            )
+            .child(controls)
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(80.))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(t.secondary.opacity(0.28)),
+                    ),
             );
         let results = column()
             .id("query-results-region")
@@ -880,171 +692,59 @@ impl Workbench {
                     .min_h_0()
                     .child(self.render_results(window, cx)),
             );
-        column()
-            .size_full()
+        let height = (f32::from(window.viewport_size().height) - 90.).max(320.);
+        let editor_height = self
+            .view_memory
+            .panes
+            .editor
+            .map(f32::from)
+            .unwrap_or_else(|| (height * 0.282).clamp(168., 400.))
+            .clamp(120., height - 132.);
+        let split = ui::resizable("query-split", Axis::Vertical, cx)
+            .with_state(&self.editor_split)
             .child(
-                row()
-                    .gap_0()
-                    .h(px(34.))
-                    .bg(t.surface.opacity(1.))
-                    .border_b_1()
-                    .border_color(t.divider())
-                    .flex_shrink_0()
-                    .child(
-                        tabs.id("query-tabs-scroll")
-                            .debug_selector(|| "query-tabs-scroll".into())
-                            .track_scroll(&self.query_tab_scroll)
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_x_scroll(),
-                    )
-                    .child(tab_menu)
-                    .child(icon_action(
-                        "add-query",
-                        ui::IconName::Plus,
-                        "New query",
-                        !self.has_row_draft() && !self.close_requested,
-                        cx,
-                        |s, w, cx| s.new_query(None, w, cx),
-                    )),
+                ui::resizable_panel()
+                    .size(px(editor_height))
+                    .size_range(px(120.)..px(4000.))
+                    .child(editor_area),
             )
             .child(
-                div().flex_1().min_h_0().child(
-                    ui::resizable("query-split", Axis::Vertical, cx)
-                        .with_state(&self.editor_split)
-                        .child(
-                            ui::resizable_panel()
-                                .size(px((f32::from(window.viewport_size().height) - 180.)
-                                    .max(320.)
-                                    * 0.42))
-                                .size_range(px(120.)..px(4000.))
-                                .child(editor_area),
-                        )
-                        .child(
-                            ui::resizable_panel()
-                                .size(px((f32::from(window.viewport_size().height) - 180.)
-                                    .max(320.)
-                                    * 0.58))
-                                .size_range(px(180.)..px(4000.))
-                                .child(results),
-                        ),
-                ),
-            )
-            .into_any_element()
+                ui::resizable_panel()
+                    .size(px(height - editor_height))
+                    .size_range(px(132.)..px(4000.))
+                    .child(results),
+            );
+        self.with_review(split.into_any_element(), self.query_edit.review, cx)
     }
 
     fn render_table(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.omarchy().clone();
-        let free = !self.busy && !self.has_row_draft();
-        let title = self
-            .table
-            .as_ref()
-            .map(|t| format!("{}  /  {}", t.schema, t.name))
-            .unwrap_or_default();
-        let tabs = row()
-            .px_3()
-            .py_1()
-            .min_h(px(40.))
-            .flex_wrap()
-            .bg(t.surface.opacity(1.))
-            .border_b_1()
-            .border_color(t.divider())
-            .child(icon(ui::IconName::Table))
-            .child(ui::with_tooltip(
-                div()
-                    .id("table-title")
-                    .min_w_0()
-                    .max_w(px(260.))
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title.clone()),
-                title,
-            ))
-            .child(div().flex_1())
-            .child(
-                action("table-content", "Data", false, free, cx, |s, w, cx| {
-                    s.table_page = TablePage::Content;
-                    w.focus(&s.grid_focus, cx);
-                    cx.notify();
-                })
-                .selected(self.table_page == TablePage::Content)
-                .border_b_2()
-                .border_color(if self.table_page == TablePage::Content {
-                    t.accent
-                } else {
-                    transparent_black()
-                }),
-            )
-            .child(
-                action(
-                    "table-diagram",
-                    "Diagram",
-                    false,
-                    free && self.database.is_some() && self.changes.is_empty(),
-                    cx,
-                    |s, w, cx| s.show_diagram(w, cx),
-                )
-                .debug_selector(|| "table-diagram".into()),
-            )
-            .child(
-                action(
-                    "table-structure",
-                    "Structure",
-                    false,
-                    free,
-                    cx,
-                    |s, _, cx| {
-                        s.table_page = TablePage::Structure;
-                        cx.notify();
-                    },
-                )
-                .selected(self.table_page == TablePage::Structure)
-                .border_b_2()
-                .border_color(if self.table_page == TablePage::Structure {
-                    t.accent
-                } else {
-                    transparent_black()
-                }),
-            )
-            .child(
-                action(
-                    "table-changes",
-                    format!("Review ({})", self.changes.len()),
-                    false,
-                    free,
-                    cx,
-                    |s, _, cx| {
-                        s.table_page = TablePage::Changes;
-                        cx.notify();
-                    },
-                )
-                .selected(self.table_page == TablePage::Changes)
-                .border_b_2()
-                .border_color(if self.table_page == TablePage::Changes {
-                    t.accent
-                } else {
-                    transparent_black()
-                }),
-            );
-        let body = match self.table_page {
-            TablePage::Content => self.render_results(window, cx),
-            TablePage::Structure => self.render_structure(cx),
-            TablePage::Changes => self.render_changes(cx),
+        if self.table_tabs.pending.is_some() {
+            return self.render_saved_table(cx);
+        }
+        let reviewing = self.table_page == TablePage::Changes;
+        let tabs = self.table_bar(window, cx);
+        let body = if self.table_page == TablePage::Structure {
+            self.render_structure(cx)
+        } else {
+            self.render_results(window, cx)
         };
-        column()
+        let work = column()
             .size_full()
             .child(tabs)
-            .child(div().flex_1().min_h_0().child(body))
-            .into_any_element()
+            .child(div().flex_1().min_h_0().child(body));
+        self.with_review(work.into_any_element(), reviewing, cx)
     }
 
     fn render_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let tools = self.render_results_tools(window, cx);
-        let record_toggle = self.render_record_toolbar(window, cx);
+        let tools = (!self.review_visible()
+            && (!self.results.pins.is_empty()
+                || self.results_read_only()
+                || self.results.error.is_some()))
+        .then(|| self.render_results_tools(window, cx));
         let grid = self
             .render_results_comparison(window, cx)
             .unwrap_or_else(|| self.render_live_results(window, cx));
-        let body = if self.record_panel_open() {
+        let body = if self.record_panel_open() && !self.review_visible() {
             let panel = self.render_record_panel(window, cx);
             let grid = div()
                 .size_full()
@@ -1074,8 +774,7 @@ impl Workbench {
         column()
             .size_full()
             .min_h_0()
-            .child(tools)
-            .child(row().px_3().py_1().child(record_toggle))
+            .children(tools)
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .into_any_element()
     }
@@ -1083,27 +782,68 @@ impl Workbench {
     fn render_live_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.omarchy().clone();
         let table = self.page == Page::Table;
-        let free = !self.busy && !self.has_row_draft();
-        let toolbar = self.compact_grid_toolbar(window, cx);
         let mut content = column()
             .size_full()
-            .bg(t.background.opacity(1.))
-            .child(toolbar)
+            .bg(t.background)
+            .when(!table, |d| d.child(self.result_bar(window, cx)))
             .child(self.render_grid_tools(window, cx));
         if table {
             content = content.child(self.render_filter_toolbar(cx));
-        } else if let Some(context) = self
-            .namespace
-            .result_context
-            .get(&self.tabs[self.active_tab].id)
-        {
-            content = content.child(label(context.clone(), cx).px_3().py_1());
         }
         let tab = &self.tabs[self.active_tab];
+        if !table {
+            if let Some(progress) = &tab.query_progress {
+                if let Some(error) = &tab.error {
+                    let title = progress.failure_summary();
+                    let color = if progress.cancelled() {
+                        t.warning
+                    } else {
+                        t.danger
+                    };
+                    content = content.child(
+                        column()
+                            .id("query-feedback")
+                            .debug_selector(|| "query-feedback".into())
+                            .flex_shrink_0()
+                            .bg(color.opacity(0.065))
+                            .text_size(px(12.))
+                            .px_3()
+                            .py_2()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(title),
+                            )
+                            .when(error != progress.failure_title(), |d| {
+                                d.child(
+                                    div()
+                                        .id("query-diagnostic")
+                                        .max_h(px(64.))
+                                        .overflow_y_scroll()
+                                        .child(error.clone()),
+                                )
+                            }),
+                    );
+                }
+                if progress.unverified && !self.sql_session_ready() {
+                    content = content.child(label("Session check failed after this run. Verify the transaction and database before continuing.", cx)
+                        .debug_selector(|| "query-session-unverified".into())
+                        .text_color(t.warning).px_3().py_1());
+                }
+            }
+            if self.namespace.verifying_tab == Some(tab.id) {
+                content = content.child(crate::loading_ui::rail(window, cx));
+            }
+        }
         let query_loading = (!table && self.query_running_for(tab.id)).then(|| {
-            tab.query_progress
-                .as_ref()
-                .map(|p| p.loading_label(&tab.results))
+            self.query_wait_label()
+                .or_else(|| {
+                    tab.query_progress
+                        .as_ref()
+                        .map(|p| p.loading_label(&tab.results))
+                })
                 .unwrap_or("Waiting for results…")
         });
         if let Some(phase) = query_loading {
@@ -1122,38 +862,14 @@ impl Workbench {
             content = content.child(crate::loading_ui::header(phase, window, cx));
         }
         let Some(result) = self.current_result() else {
+            if !table && (tab.error.is_some() || tab.query_progress.is_some()) {
+                if tab.error.is_none() {
+                    content = content.child(label("No result sets were returned.", cx).p_4());
+                }
+                return content.into_any_element();
+            }
             return content.child(self.empty_results(cx)).into_any_element();
         };
-        if !table && !result.columns.is_empty() {
-            content = content.child(
-                row()
-                    .px_3()
-                    .py_1()
-                    .flex_wrap()
-                    .child(icon(ui::IconName::Info).size(px(12.)).text_color(t.secondary))
-                    .child(
-                        label(self.query_edit_notice(), cx)
-                            .debug_selector(|| "query-edit-notice".into()),
-                    )
-                    .when(self.query_plan().is_none(), |d| {
-                        d.child(ui::with_tooltip(
-                            action(
-                                "run-for-editing",
-                                "Run again for editing",
-                                false,
-                                self.run_for_editing_enabled(),
-                                cx,
-                                |s, _, cx| s.run_query_for_editing(cx),
-                            )
-                            .text_size(px(11.))
-                            .min_h(px(24.))
-                            .py_0()
-                            .debug_selector(|| "run-for-editing".into()),
-                            "Runs current SELECT / selection again for a fresh editable snapshot (up to 64 MiB).",
-                        ))
-                    }),
-            );
-        }
         if result.columns.is_empty() {
             if table {
                 return content
@@ -1175,42 +891,97 @@ impl Workbench {
                 .child(self.render_statement_result(result, cx))
                 .into_any_element();
         }
-        let total_rows = result.rows.len();
         let visible_rows = self.visible_grid_rows(cx);
         let rows = visible_rows.len();
-        let tab = &self.tabs[self.active_tab];
-        let (timing, result_notice) = crate::query_stream_ui::result_presentation(
-            if table {
-                None
-            } else {
-                tab.query_progress.as_ref()
-            },
-            tab.result_index,
-            result,
-            !table && self.query_running_for(tab.id),
-        );
-        let row_count = crate::query_stream_ui::result_row_count(
-            if table {
-                None
-            } else {
-                tab.query_progress.as_ref()
-            },
-            tab.result_index,
-            result,
-        );
+        let empty_query = !table
+            && rows == 0
+            && !result.truncated
+            && tab
+                .query_progress
+                .as_ref()
+                .is_none_or(|p| p.complete(tab.result_index));
+        let filtered_empty = !result.rows.is_empty();
         let columns = result.columns.clone();
+        let grid_font_size = self.state.preferences.grid_font_size;
+        let grid_detail_size = (grid_font_size - 1.).max(10.);
+        let gutter_width = self.grid_gutter();
+        let header_height = 33_f32.max(grid_font_size * 1.6 + 8.);
+        let row_height = self.live_row_height();
+        let numeric: Vec<_> = columns
+            .iter()
+            .map(|c| rowboat_core::sorting::numeric_type(&c.data_type))
+            .collect();
+        let references: Vec<_> = columns
+            .iter()
+            .map(|c| {
+                table
+                    && self
+                        .structure
+                        .foreign_keys
+                        .iter()
+                        .any(|f| f.columns == c.name)
+            })
+            .collect();
+        let json: Vec<_> = columns.iter().enumerate().map(|(i, col)| {
+            col.data_type.to_ascii_uppercase().starts_with("JSON")
+                || matches!(result.rows.first().and_then(|r| r.get(i)), Some(Cell::Text(s))
+                    if s.starts_with('{') && s.ends_with('}') || s.starts_with('[') && s.ends_with(']'))
+        }).collect();
         if self.widths.len() != columns.len() {
             self.widths = columns
                 .iter()
-                .map(|c| {
-                    ((c.name.len().max(c.data_type.len()) as f32 * 8.) + 45.).clamp(150., 290.)
+                .enumerate()
+                .map(|(i, c)| {
+                    let sample = result
+                        .rows
+                        .iter()
+                        .take(32)
+                        .filter_map(|r| r.get(i))
+                        .map(|v| match v {
+                            Cell::Null => 4,
+                            Cell::Binary(v) => v.len().saturating_mul(2).saturating_add(2),
+                            Cell::Text(v) => v.chars().take(48).count(),
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let heading = grid_font_size
+                        * (if table { 0.55 } else { 0.57 })
+                        * c.name.chars().count() as f32
+                        + if table { 51. } else { 67. };
+                    let content = (sample as f32 * grid_font_size * 0.61)
+                        + if table {
+                            26.
+                        } else if numeric[i] {
+                            56.
+                        } else {
+                            74.
+                        };
+                    let minimum = if numeric[i] {
+                        if table { 64. } else { 81. }
+                    } else if table {
+                        104.
+                    } else {
+                        134.
+                    };
+                    heading.max(content).clamp(minimum, 340.)
                 })
                 .collect();
+            self.grid.auto_last_width = self.widths.last().copied();
+            self.resizing = None;
         }
-        let grid_font_size = self.state.preferences.grid_font_size;
-        let grid_detail_size = (grid_font_size - 2.).max(10.);
-        let gutter_width = (52. * grid_font_size / 12.).max(52.);
-        let width = self.widths.iter().sum::<f32>() + gutter_width;
+        self.fit_review_column();
+        let (order, frozen) = self.column_order();
+        let width = order.iter().map(|&i| self.widths[i]).sum::<f32>() + gutter_width;
+        let scroll_x = self.grid_x_scroll.offset().x;
+        let mut frozen_width = 0.;
+        let mut cells = Vec::with_capacity(order.len());
+        // Paint frozen keys last, over the scrolling cells. Both header and
+        // virtual rows use the same offsets, physical ordinals and hit targets.
+        cells.extend(order[frozen..].iter().map(|&i| (i, None)));
+        for &i in &order[..frozen] {
+            cells.push((i, Some(px(gutter_width).max(-scroll_x) + px(frozen_width))));
+            frozen_width += self.widths[i];
+        }
         let mut header = row()
             .id("grid-header")
             .debug_selector(|| "grid-header".into())
@@ -1225,7 +996,7 @@ impl Workbench {
                 }
             }))
             .gap_0()
-            .h(px(44_f32.max(grid_font_size * 3. + 8.)))
+            .h(px(header_height))
             .w(px(width))
             .bg(t.surface.opacity(1.))
             .border_b_1()
@@ -1234,12 +1005,19 @@ impl Workbench {
             .child(
                 div()
                     .w(px(gutter_width))
+                    .flex_shrink_0()
+                    .text_center()
                     .px_3()
+                    .font_family(t.mono_font.clone())
                     .text_size(px(grid_detail_size))
-                    .text_color(t.secondary)
+                    .text_color(t.secondary.opacity(0.85))
                     .child("#"),
             );
-        for (i, col) in columns.iter().enumerate() {
+        if frozen > 0 {
+            header = header.child(div().w(px(frozen_width)).flex_shrink_0());
+        }
+        for &(i, pinned) in &cells {
+            let col = &columns[i];
             let name = col.name.clone();
             let sort = self.grid_sort_arrow(i, &name);
             header = header.child(
@@ -1247,40 +1025,90 @@ impl Workbench {
                     .id(("column-head", i))
                     .debug_selector(move || format!("column-head-{i}"))
                     .relative()
+                    .when_some(pinned, |d, left| {
+                        d.absolute()
+                            .left(left)
+                            .top_0()
+                            .bg(t.surface.opacity(1.))
+                            .occlude()
+                    })
                     .h_full()
                     .w(px(self.widths[i]))
                     .flex_shrink_0()
-                    .px_3()
-                    .py_1()
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
                     .border_r_1()
-                    .border_color(t.divider())
+                    .border_color(t.foreground.opacity(0.07))
                     .cursor_pointer()
-                    .child(
+                    .child(ui::with_tooltip(
                         row()
-                            .gap_1()
+                            .id(("column-type", i))
+                            .min_w_0()
+                            .gap_2()
+                            .text_color(t.secondary.opacity(0.85))
                             .when(col.primary_key, |d| {
                                 d.child(
                                     icon(ui::IconName::KeyRound)
                                         .size(px(12.))
-                                        .text_color(t.accent),
+                                        .text_color(t.secondary.opacity(0.85)),
+                                )
+                            })
+                            .when(!col.primary_key && references[i], |d| {
+                                d.child(icon(ui::IconName::ArrowUpRight).size(px(13.)))
+                            })
+                            .when(!col.primary_key && !references[i], |d| {
+                                d.child(
+                                    div()
+                                        .w(px(10.))
+                                        .whitespace_nowrap()
+                                        .font_family(t.mono_font.clone())
+                                        .text_size(px(11.))
+                                        .child(if numeric[i] {
+                                            "#"
+                                        } else if json[i] {
+                                            "{}"
+                                        } else {
+                                            "T"
+                                        }),
                                 )
                             })
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(grid_font_size))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.secondary)
+                                    .text_size(px((grid_font_size - 0.5).max(10.)))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .child(format!("{name}{sort}")),
                             ),
+                        format!(
+                            "{} · {} · {} order · Shift adds · Ctrl clears",
+                            name,
+                            col.data_type,
+                            if table { "Server" } else { "Local" }
+                        ),
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|s, _, w, cx| {
+                            // The grid's mouse-down focus must not take the
+                            // first keystroke away from the new search field.
+                            w.prevent_default();
+                            cx.stop_propagation();
+                            s.show_grid_columns(w, cx);
+                            if s.quick_open {
+                                s.pending_focus = Some(s.quick_filter.read(cx).focus_handle(cx));
+                            }
+                        }),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(grid_detail_size))
-                            .text_color(t.secondary)
-                            .child(col.data_type.clone()),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| s.sort_grid_column(i, cx)))
+                    .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                        let mods = e.modifiers();
+                        if mods.control || mods.shift {
+                            s.change_order((!mods.control).then_some(i), mods.shift, cx);
+                        } else {
+                            s.sort_grid_column(i, cx);
+                        }
+                    }))
                     .child(
                         div()
                             .id(("resize-column", i))
@@ -1321,39 +1149,43 @@ impl Workbench {
                             let t = cx.omarchy().clone();
                             let mut rendered = Vec::new();
                             let selected_range = s.grid_range(cx);
+                            let mut selected_columns=vec![false;columns.len()];
+                            if let Some(range)=selected_range{
+                                for i in s.projected_columns(range,false){selected_columns[i]=true;}
+                            }
+                            let overlays=s.table_overlays();
                             for position in range {
                                 let r = visible_rows[position];
-                                let Some(values) = s
-                                    .current_result()
-                                    .and_then(|result| result.rows.get(r))
-                                    .cloned()
+                                let Some(values) = s.current_result().and_then(|result| result.rows.get(r))
                                 else {
                                     continue;
                                 };
+                                let edited = table && !overlays.is_empty() && values.iter().enumerate().any(|(i, v)| {
+                                    crate::grid_ui::effective_cell(&s.table_result, overlays, r, i) != v
+                                });
                                 let mut line = row()
                                     .id(("grid-row", r))
                                     .gap_0()
-                                    .h(px(s
-                                        .state
-                                        .preferences
-                                        .grid_row_height
-                                        .max(if s.grid.draft.is_some() { 112. } else { 0. })
-                                        .max(grid_font_size * 1.5 + 2.)))
+                                    .h(px(row_height))
                                     .w(px(width))
                                     .border_b_1()
-                                    .border_color(t.divider().opacity(0.45))
+                                    .border_color(t.foreground.opacity(0.07))
                                     .bg(t.background.opacity(1.))
+                                    .when(edited,|d|d.bg(t.warning.opacity(0.055)))
                                     .child(
                                         div()
                                             .id(("row-header",r)).debug_selector(move||format!("row-header-{r}"))
-                                            .h_full().cursor_pointer()
+                                            .h_full().flex().justify_end().items_center().cursor_pointer()
+                                            .border_r_1().border_color(t.foreground.opacity(0.07))
+                                            .when(edited, |d|d.border_l_2().border_color(t.warning))
+                                            .font_family(t.mono_font.clone())
                                             .bg(if s.grid.row_selection&&selected_range.is_some_and(|range|position>=range.start().row&&position<=range.end().row){t.accent.opacity(0.18)}else{t.background.opacity(0.)})
                                             .on_click(cx.listener(move|s,e:&ClickEvent,w,cx|{s.select_grid_rows(r,e.modifiers().shift,cx);if !s.has_row_draft(){w.focus(&s.grid_focus,cx);}cx.notify();}))
                                             .w(px(gutter_width))
                                             .flex_shrink_0()
                                             .px_3()
                                             .text_size(px(grid_detail_size))
-                                            .text_color(t.secondary)
+                                            .text_color(t.secondary.opacity(0.85))
                                             .child(
                                                 (r + 1
                                                     + if s.page == Page::Table {
@@ -1364,17 +1196,18 @@ impl Workbench {
                                                 .to_string(),
                                             ),
                                     );
-                                for (c, cell) in values.iter().enumerate() {
+                                if frozen>0{line=line.child(div().w(px(frozen_width)).flex_shrink_0());}
+                                for &(c,pinned) in &cells {
+                                    let Some(cell)=values.get(c)else{continue};
                                     let selected = selected_range.is_some_and(|range| {
                                         position >= range.start().row
                                             && position <= range.end().row
-                                            && c >= range.start().column
-                                            && c <= range.end().column
+                                            && selected_columns[c]
                                     });
                                     let effective = if table {
                                         crate::grid_ui::effective_cell(
                                             &s.table_result,
-                                            &s.changes,
+                                            overlays,
                                             r,
                                             c,
                                         )
@@ -1382,39 +1215,61 @@ impl Workbench {
                                         s.query_effective_cell(r,c).unwrap_or(cell)
                                     };
                                     let staged = effective != cell;
-                                    let text =
-                                        effective.display().replace('\n', " ↵ ").replace('\r', "");
-                                    let text = if text.chars().count() > 500 {
-                                        format!("{}…", text.chars().take(500).collect::<String>())
-                                    } else {
-                                        text
+                                    let text = match effective {
+                                        Cell::Text(v) if v.is_empty() => "\"\"".to_string(),
+                                        Cell::Text(v) if v=="\"\"" || v=="NULL" => format!("{v:?}"),
+                                        Cell::Text(v) => {
+                                            let mut text:String=v.chars().take(500).collect();
+                                            if text.len()<v.len(){text.push('…');}
+                                            text.replace('\n', " ↵ ").replace('\r', "")
+                                        }
+                                        Cell::Binary(v) if v.len()>240=>format!("Binary · {} bytes",v.len()),
+                                        _=>effective.display(),
                                     };
                                     line = line.child(
                                         div()
                                             .id(("grid-cell", r * columns.len() + c))
+                                            .when_some(pinned,|d,left|d.absolute().left(left).top_0().occlude())
                                             .h_full()
                                             .w(px(s.widths.get(c).copied().unwrap_or(170.)))
                                             .flex_shrink_0()
                                             .px_3()
                                             .flex()
                                             .items_center()
-                                            .border_r_1()
-                                            .border_color(t.divider().opacity(0.5))
-                                            .bg(if selected {
+                                            .border_r_1().border_color(t.foreground.opacity(0.07))
+                                            .when(staged||selected,|d|d.border_1().border_color(if staged{t.warning}else{t.accent}))
+                                            .when(numeric[c],|d|d.justify_end())
+                                            .bg(if pinned.is_some(){
+                                                if staged{t.background.blend(t.warning.opacity(0.115))}
+                                                else if selected{t.background.blend(t.selection)}
+                                                else{t.background.opacity(1.)}
+                                            }else if staged {t.warning.opacity(0.115)} else if selected {
                                                 t.selection
                                             } else {
                                                 gpui_kit::transparent_black()
                                             })
                                             .text_color(if staged {
                                                 t.warning
-                                            } else if matches!(effective, Cell::Null) {
+                                            } else if matches!(effective, Cell::Null) || matches!(effective,Cell::Text(v) if v.is_empty()) {
+                                                t.secondary.opacity(0.85)
+                                            } else if json[c] {
                                                 t.secondary
                                             } else {
                                                 t.foreground
                                             })
                                             .font_family(t.mono_font.clone())
                                             .text_size(px(grid_font_size))
+                                            .when(matches!(effective,Cell::Null), |d|d.font_family(t.font.clone()).font_weight(FontWeight::MEDIUM).text_size(px((grid_font_size - 2.).max(10.))))
                                             .cursor_pointer()
+                                            .when(references[c]&&!staged,|d|d.child(ui::with_tooltip(
+                                                div().id(("fk-cell",r*columns.len()+c)).child(icon(ui::IconName::ArrowUpRight).size(px(13.)).text_color(t.secondary))
+                                                .on_click(cx.listener(move|s,_,w,cx|{
+                                                    cx.stop_propagation();
+                                                    if !s.has_row_draft() {
+                                                        s.select_grid_cell(r,c,false,cx);
+                                                        s.show_relationships(w,cx);
+                                                    }
+                                                })),"Related rows…")).child(div().flex_1()))
                                             .child(
                                                 if let Some(draft) =
                                                     s.grid.draft.as_ref().filter(|d| {
@@ -1463,22 +1318,32 @@ impl Workbench {
                                                 } else {
                                                     div()
                                                         .truncate()
-                                                        .child(if staged {
-                                                            format!("● {text}")
-                                                        } else {
-                                                            text
-                                                        })
+                                                        .child(text)
                                                         .into_any_element()
                                                 },
                                             )
+                                            .when(staged,|d|d.child(div().flex_1()).child(icon(ui::IconName::Pencil).size(px(12.))))
+                                            .on_mouse_down(MouseButton::Right,cx.listener(move|s,e:&MouseDownEvent,w,cx|{
+                                                if s.has_row_draft() || s.busy {return;}
+                                                let in_selection=s.grid_range(cx).is_some_and(|range|
+                                                    (range.start().row..=range.end().row).contains(&position)
+                                                    && s.projected_columns(range,false).contains(&c));
+                                                if !in_selection {s.select_grid_cell(r,c,false,cx);}
+                                                s.open_grid_context(e.position-s.grid_x_scroll.bounds().origin,w,cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .on_mouse_down(MouseButton::Left,cx.listener(move |s,e:&MouseDownEvent,w,cx|{
+                                                if s.has_row_draft() || s.busy || s.modal_open() {return;}
+                                                s.select_grid_cell(r,c,e.modifiers.shift,cx);
+                                                s.grid.dragging = Some(e.position);
+                                                w.focus(&s.grid_focus,cx);
+                                                cx.notify();
+                                            }))
                                             .on_click(cx.listener(
                                                 move |s, e: &ClickEvent, w, cx| {
-                                                    s.select_grid_cell(
-                                                        r,
-                                                        c,
-                                                        e.modifiers().shift,
-                                                        cx,
-                                                    );
+                                                    if matches!(e, ClickEvent::Keyboard(_)) {
+                                                        s.select_grid_cell(r,c,e.modifiers().shift,cx);
+                                                    }
                                                     if s.grid.draft.is_none(){w.focus(&s.grid_focus,cx);}
                                                     if e.click_count() == 2 {
                                                         if s.grid_writable() {
@@ -1504,82 +1369,69 @@ impl Workbench {
                     .w(px(width)),
                 ),
             );
-        let mut footer = row()
-            .min_h(px(36.))
-            .flex_wrap()
-            .py_1()
-            .px_3()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(t.divider())
-            .bg(t.surface.opacity(1.))
-            .text_size(px(11.))
-            .child(if rows == total_rows {
-                format!("{row_count} · {timing}")
-            } else {
-                format!("{rows} shown · {row_count} · {timing}")
-            })
-            .when(!result_notice.is_empty(), |d| {
-                d.child(div().text_color(t.warning).child(result_notice))
-            })
-            .child(div().flex_1());
-        if table {
-            footer = footer
-                .child(action(
-                    "previous-page",
-                    "← Previous",
-                    false,
-                    free && self.changes.is_empty() && self.browse_request.offset > 0,
-                    cx,
-                    |s, _, cx| {
-                        s.browse_request.offset = s
-                            .browse_request
-                            .offset
-                            .saturating_sub(s.browse_request.limit as u64);
-                        s.refresh_table(cx);
-                    },
-                ))
-                .child(label(
-                    format!(
-                        "Page {} · {} / page",
-                        self.browse_request.offset / self.browse_request.limit as u64 + 1,
-                        self.browse_request.limit
-                    ),
-                    cx,
-                ))
-                .child(action(
-                    "next-page",
-                    "Next →",
-                    false,
-                    free && self.changes.is_empty() && rows >= self.browse_request.limit as usize,
-                    cx,
-                    |s, _, cx| {
-                        s.browse_request.offset += s.browse_request.limit as u64;
-                        s.refresh_table(cx);
-                    },
-                ));
-        } else {
-            footer = footer.child(label("F6 focus · Shift+Space row · Enter inspect", cx));
-        }
         // Scrolling alone does not paint scrollbars in GPUI. Keep both overlays
         // outside the horizontally scrolled content so the vertical track stays
         // at the visible right edge, even when the grid is thousands of pixels wide.
-        let header_height = 44_f32.max(grid_font_size * 3. + 8.);
         let grid = div()
             .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .pr(px(12.))
-                    .pb(px(12.))
-                    .flex()
-                    .flex_col()
-                    .child(grid),
-            )
+            .child(div().absolute().inset_0().flex().flex_col().child(grid))
+            .when(empty_query, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(header_height + 12.))
+                        .left(px(16.))
+                        .debug_selector(|| "empty-query-rows".into())
+                        .child(label(
+                            if filtered_empty {
+                                "No loaded rows match Find."
+                            } else {
+                                "This result returned no rows."
+                            },
+                            cx,
+                        )),
+                )
+            })
+            .when(self.column_layout().freeze, |d| {
+                let owner = cx.weak_entity();
+                let handle = self.grid_x_scroll.clone();
+                let viewport = handle.bounds().size.width;
+                d.on_children_prepainted(move |_, _, cx| {
+                    if handle.offset().x != scroll_x || handle.bounds().size.width != viewport {
+                        let owner = owner.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                })
+            })
+            .when(self.review_visible() || self.record_panel_open(), |d| {
+                let owner = cx.weak_entity();
+                let scroll = self.grid_x_scroll.clone();
+                let size = scroll.bounds().size;
+                d.on_children_prepainted(move |_, _, cx| {
+                    if size != scroll.bounds().size {
+                        let owner = owner.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |s, cx| {
+                                if s.review_visible() {
+                                    s.fit_review_column();
+                                } else if s.record_panel_open() {
+                                    s.reveal_inspected_cell(cx);
+                                } else {
+                                    return;
+                                }
+                                s.reveal_selected_cell();
+                                cx.notify();
+                            });
+                        });
+                    }
+                })
+            })
+            .children(self.grid_context(cx))
             .child(
                 div()
                     .absolute()
@@ -1596,6 +1448,7 @@ impl Workbench {
                             window,
                             cx,
                         )
+                        .mode(gpui_kit::base::ScrollbarMode::Hover)
                         .viewport_from_layout(),
                     ),
             )
@@ -1615,14 +1468,38 @@ impl Workbench {
                             window,
                             cx,
                         )
+                        .mode(gpui_kit::base::ScrollbarMode::Hover)
                         .viewport_from_layout(),
                     ),
             );
-        content.child(grid).child(footer).into_any_element()
+        content.child(grid).into_any_element()
     }
 
     fn empty_results(&self, cx: &App) -> AnyElement {
         let t = cx.omarchy();
+        let (title, hint) = if self.database.is_some() {
+            (
+                "Run a query to see results",
+                "Open a table in the explorer, or run a SQL query above.",
+            )
+        } else if self.owner.is_some() {
+            if self.busy {
+                (
+                    "Connecting…",
+                    "You can keep editing while Rowboat connects.",
+                )
+            } else {
+                (
+                    "Workspace offline",
+                    "You can edit SQL offline. Connect to run it.",
+                )
+            }
+        } else {
+            (
+                "Connect to get started",
+                "Add a PostgreSQL, MySQL or SQLite connection.",
+            )
+        };
         column()
             .flex_1()
             .items_center()
@@ -1635,19 +1512,14 @@ impl Workbench {
                     .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.bright)
-                    .child(if self.database.is_some() {
-                        "Run a query to see results"
-                    } else {
-                        "Connect to get started"
-                    }),
+                    .child(title),
             )
-            .child(div().text_size(px(13.)).text_color(t.secondary).child(
-                if self.database.is_some() {
-                    "Open a table in the explorer, or run a SQL query above."
-                } else {
-                    "Add a PostgreSQL, MySQL or SQLite connection."
-                },
-            ))
+            .child(
+                div()
+                    .text_size(interface_size(cx))
+                    .text_color(t.secondary)
+                    .child(hint),
+            )
             .into_any_element()
     }
 
@@ -1945,213 +1817,6 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn render_changes(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.omarchy().clone();
-        let query = self.query_edit.review;
-        let header=column().id("review-actions").debug_selector(||"review-actions".into()).px_4().py_3().gap_2().flex_shrink_0().bg(t.surface.opacity(1.)).border_b_1().border_color(t.divider())
-            .child(row().flex_wrap().child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(format!("Review {} changes",self.changes.len()))).child(div().flex_1())
-                .child(action("back-content",if query{"Back to query result"}else{"Back to data"},false,!self.busy,cx,|s,w,cx|{s.query_edit.review=false;s.table_page=TablePage::Content;w.focus(&s.grid_focus,cx);cx.notify();}))
-                .child(action("revert-changes","Discard all",false,!self.busy&&!self.has_row_draft()&&!self.changes.is_empty(),cx,|s,_,cx|{s.changes.clear();s.change_target=None;s.query_edit.batch=None;s.review_details.clear();s.status="Staged changes discarded".into();cx.notify();}))
-                .child(action("apply-changes",if self.busy{"Applying…"}else{"Apply changes"},true,self.grid_writable()&&!self.has_row_draft()&&!self.changes.is_empty(),cx,|s,_,cx|s.apply_changes(cx)).debug_selector(||"apply-changes".into())))
-            .child(label("Not yet applied. Original values are checked for conflicts before any row changes.",cx));
-        let mut list = column().p_4().gap_2();
-        if self.changes.is_empty() {
-            list =
-                list.child(div().py_8().child(
-                    "No pending changes. Edit, insert, delete, or import rows from Content.",
-                ));
-        } else if let (Some(target), Some(profile)) = (&self.change_target, &self.profile) {
-            let offset = self
-                .review_offset
-                .min((self.changes.len().saturating_sub(1) / 50) * 50);
-            list = list.child(label(
-                format!(
-                    "Bound target: {} / {}.{} · changes {}–{} of {}",
-                    profile.name,
-                    target.table.schema,
-                    target.table.name,
-                    offset + 1,
-                    (offset + 50).min(self.changes.len()),
-                    self.changes.len()
-                ),
-                cx,
-            ));
-            for (i, change) in self.changes.iter().enumerate().skip(offset).take(50) {
-                let summary = crate::review_ui::summary(change, &self.editing_structure().columns);
-                let expanded = self.review_details.contains(&i);
-                let sql = if query {
-                    self.query_plan()
-                        .ok_or_else(|| anyhow::anyhow!("Query proof no longer available"))
-                        .and_then(|p| p.preview_changes(std::slice::from_ref(change)))
-                } else {
-                    rowboat_core::sql::preview_changes(
-                        profile.engine,
-                        &target.table,
-                        std::slice::from_ref(change),
-                    )
-                }
-                .unwrap_or_else(|e| e.to_string());
-                let preview = if !query && sql.chars().count() > 4000 {
-                    format!(
-                        "{}…\n-- Preview shortened; Copy SQL includes the entire statement.",
-                        sql.chars().take(4000).collect::<String>()
-                    )
-                } else {
-                    sql.clone()
-                };
-                list = list.child(
-                    column()
-                        .p_3()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(t.divider())
-                        .child(
-                            row()
-                                .child(label(format!("{} · change {}", match change {
-                                    rowboat_core::RowChange::Insert { .. } => "Insert",
-                                    rowboat_core::RowChange::Update { .. } => "Update",
-                                    rowboat_core::RowChange::Delete { .. } => "Delete",
-                                }, i + 1), cx).font_weight(FontWeight::SEMIBOLD).text_color(match change {
-                                    rowboat_core::RowChange::Delete { .. } => t.danger,
-                                    rowboat_core::RowChange::Insert { .. } => t.success,
-                                    rowboat_core::RowChange::Update { .. } => t.accent,
-                                }))
-                                .child(div().flex_1())
-                                .child(
-                                    action(
-                                        ("change-details", i),
-                                        if expanded {
-                                            "Hide details ▴"
-                                        } else if query {
-                                            "Originals ▾"
-                                        } else {
-                                            "SQL & originals ▾"
-                                        },
-                                        false,
-                                        true,
-                                        cx,
-                                        move |s, _, cx| {
-                                            if !s.review_details.remove(&i) {
-                                                s.review_details.insert(i);
-                                            }
-                                            cx.notify();
-                                        },
-                                    )
-                                    .debug_selector(move || format!("change-details-{i}")),
-                                )
-                                .child(action(
-                                    ("copy-change", i),
-                                    "Copy SQL",
-                                    false,
-                                    true,
-                                    cx,
-                                    move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            sql.clone(),
-                                        ))
-                                    },
-                                ))
-                                .child(action(
-                                    ("remove-change", i),
-                                    "Remove",
-                                    false,
-                                    !self.busy,
-                                    cx,
-                                    move |s, _, cx| {
-                                        s.changes.remove(i);
-                                        s.review_details.clear();
-                                        if s.changes.is_empty() {
-                                            s.change_target = None;
-                                            s.query_edit.batch=None;
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                        )
-                        .child(div().text_size(px(12.)).child(summary))
-                        .when(query,|d|d.child(label("UPDATE PREVIEW · Apply executes bound values against this captured source",cx))
-                            .child(div().id(("query-update-preview",i)).overflow_x_scroll().min_w_0().debug_selector(move||format!("query-update-preview-{i}")).font_family(t.mono_font.clone()).text_size(px(11.)).child(preview.clone())))
-                        .when(expanded, |d| {
-                            d.child(label("Original / draft values (preview)", cx))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .child(crate::staging::readable(change)),
-                                )
-                                .child(
-                                    action(
-                                        ("copy-change-evidence", i),
-                                        "Copy full original / draft JSON",
-                                        false,
-                                        true,
-                                        cx,
-                                        {
-                                            let evidence = serde_json::to_string_pretty(change)
-                                                .unwrap_or_default();
-                                            move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    evidence.clone(),
-                                                ))
-                                            }
-                                        },
-                                    )
-                                    .debug_selector(move || format!("copy-change-evidence-{i}")),
-                                )
-                                .when(!query, |d| d.child(label(
-                                    "SQL PREVIEW · literal illustration; Apply uses bound values",
-                                    cx,
-                                ))
-                                .child(
-                                    div()
-                                        .font_family(t.mono_font.clone())
-                                        .text_size(px(11.))
-                                        .text_color(t.secondary)
-                                        .child(preview),
-                                ))
-                        }),
-                );
-            }
-            list = list.child(
-                row()
-                    .child(action(
-                        "changes-prev",
-                        "← Previous",
-                        false,
-                        offset > 0,
-                        cx,
-                        |s, _, cx| {
-                            s.review_offset = s.review_offset.saturating_sub(50);
-                            cx.notify();
-                        },
-                    ))
-                    .child(div().flex_1())
-                    .child(action(
-                        "changes-next",
-                        "Next →",
-                        false,
-                        offset + 50 < self.changes.len(),
-                        cx,
-                        move |s, _, cx| {
-                            s.review_offset = offset + 50;
-                            cx.notify();
-                        },
-                    )),
-            );
-        }
-        column()
-            .size_full()
-            .child(header)
-            .child(
-                div()
-                    .id("changes-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(list),
-            )
-            .into_any_element()
-    }
-
     fn render_connection_form(
         &mut self,
         window: &mut Window,
@@ -2175,23 +1840,28 @@ impl Workbench {
                 .find(|(field, _)| *field == key)
                 .map(|(_, message)| *message);
             let reveal = form.reveal_field == Some(key);
+            let input = if key == "connection-password" {
+                &form.password
+            } else {
+                &form.fields[key]
+            };
             let owner = cx.weak_entity();
             let instance = form.instance;
             column()
                 .flex_1()
-                .gap_2()
+                .gap_1()
                 .child(label(title, cx))
                 .child(
                     div()
                         .border_1()
+                        .rounded(px(7.))
                         .border_color(if error.is_some() {
                             t.danger
                         } else {
                             transparent_black()
                         })
                         .child(
-                            ui::input(key, &form.fields[key], window, cx)
-                                .debug_selector(move || key.into()),
+                            ui::input(key, input, window, cx).debug_selector(move || key.into()),
                         ),
                 )
                 .when_some(error, |d, message| {
@@ -2234,6 +1904,13 @@ impl Workbench {
                     })
                 })
         };
+        let new_profile = !self
+            .shared
+            .borrow()
+            .state
+            .connections
+            .iter()
+            .any(|p| p.id == form.id);
         let mut engines = row().gap_3();
         for (id, engine) in [
             ("engine-postgres", Engine::Postgres),
@@ -2251,124 +1928,122 @@ impl Workbench {
                         if let Some(f) = &mut s.form
                             && f.engine != engine
                         {
+                            let name = &f.fields["name"];
+                            if new_profile
+                                && name.read(cx).value().as_ref()
+                                    == format!("Local {}", f.engine.descriptor().name)
+                            {
+                                name.update(cx, |n, cx| {
+                                    n.set_value(
+                                        format!("Local {}", engine.descriptor().name),
+                                        w,
+                                        cx,
+                                    )
+                                });
+                            }
                             f.select_engine(engine, w, cx);
-                            s.startup_connect = None;
+                            s.connection_flow.issue = None;
                         }
                         cx.notify();
                     },
                 )
                 .debug_selector(move || id.into())
-                .selected(form.engine == engine)
+                .h(px(33.))
+                .border_color(t.border)
+                .when(form.engine == engine, |b| {
+                    b.bg(t.hover_fill())
+                        .border_color(t.foreground.opacity(0.32))
+                        .text_color(t.foreground)
+                })
                 .flex_1(),
             );
         }
         let mut body = column()
-            .gap_4()
-            .p_4()
-            .child(
-                row()
-                    .pb_4()
-                    .border_b_1()
-                    .border_color(t.divider())
-                    .child(
-                        column()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Connect to a database"),
-                            )
-                            .child(label("A direct, native connection to your data.", cx)),
-                    )
-                    .child(div().flex_1())
-                    .child(icon_action(
-                        "close-connection",
-                        ui::IconName::Close,
-                        "Close connection form",
-                        free,
-                        cx,
-                        |s, _, cx| {
-                            s.form = None;
-                            s.connection_flow.reconnecting = false;
-                            cx.notify();
-                        },
-                    )),
-            )
+            .gap_3()
+            .p_5()
             .child(engines)
-            .child(
-                column()
-                    .gap_2()
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .child(label("CONNECTION URL (OPTIONAL)", cx))
-                            .child(div().flex_1())
-                            .child(
-                                action(
-                                    "paste-connection-url",
-                                    "Paste URL",
-                                    false,
-                                    free,
-                                    cx,
-                                    |s, w, cx| s.paste_connection_url(w, cx),
-                                )
-                                .debug_selector(|| "paste-connection-url".into()),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                                        if e.keystroke.key == "enter"
-                                            && !e.keystroke.modifiers.modified()
-                                        {
-                                            s.fill_connection_from_url(w, cx);
-                                            cx.stop_propagation();
-                                        }
-                                    }))
-                                    .child(
-                                        ui::input("connection-url-input", &form.url, window, cx)
+            .when(!form.is_file(), |d| {
+                d.child(
+                    column()
+                        .gap_2()
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .child(label("Connection URL · optional", cx))
+                                .child(div().flex_1())
+                                .child(
+                                    action(
+                                        "paste-connection-url",
+                                        "Paste URL",
+                                        false,
+                                        free,
+                                        cx,
+                                        |s, w, cx| s.paste_connection_url(w, cx),
+                                    )
+                                    .debug_selector(|| "paste-connection-url".into()),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .capture_key_down(cx.listener(
+                                            |s, e: &KeyDownEvent, w, cx| {
+                                                if e.keystroke.key == "enter"
+                                                    && !e.keystroke.modifiers.modified()
+                                                {
+                                                    s.fill_connection_from_url(w, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            ui::input(
+                                                "connection-url-input",
+                                                &form.url,
+                                                window,
+                                                cx,
+                                            )
                                             .border_color(if form.url_error.is_some() {
                                                 t.danger
                                             } else {
-                                                t.control_border()
+                                                t.foreground.opacity(0.16)
                                             })
                                             .debug_selector(|| "connection-url-input".into()),
-                                    ),
-                            )
-                            .child(
-                                action(
-                                    "fill-connection-url",
-                                    "Fill fields",
-                                    false,
-                                    free,
-                                    cx,
-                                    |s, w, cx| {
-                                        s.fill_connection_from_url(w, cx);
-                                    },
+                                        ),
                                 )
-                                .debug_selector(|| "fill-connection-url".into()),
-                            ),
-                    )
-                    .when_some(form.url_error.clone(), |d, error| {
-                        d.child(div().text_color(t.danger).child(error))
-                    }),
-            )
+                                .child(
+                                    action(
+                                        "fill-connection-url",
+                                        "Fill fields",
+                                        false,
+                                        free,
+                                        cx,
+                                        |s, w, cx| {
+                                            s.fill_connection_from_url(w, cx);
+                                        },
+                                    )
+                                    .debug_selector(|| "fill-connection-url".into()),
+                                ),
+                        )
+                        .when_some(form.url_error.clone(), |d, error| {
+                            d.child(div().text_color(t.danger).child(error))
+                        }),
+                )
+            })
             .child(
                 row()
                     .gap_4()
-                    .child(field("name", "CONNECTION NAME", window, cx))
-                    .child(field("group", "GROUP", window, cx)),
+                    .child(field("name", "Connection name", window, cx))
+                    .child(field("group", "Group", window, cx)),
             );
         if form.is_file() {
             use rowboat_core::SqliteOpenMode;
             let create = form.file_mode == SqliteOpenMode::CreateIfMissing;
             body = body
-                .child(field("file_path", "DATABASE FILE PATH", window, cx))
+                .child(field("file_path", "Database file path", window, cx))
                 .child(
                     row()
                         .child(
@@ -2429,32 +2104,39 @@ impl Workbench {
                     },
                     cx,
                 ))
-                .child(action(
-                    "toggle-read-only",
-                    if form.read_only {
-                        "☑  Read-only file"
-                    } else {
-                        "☐  Read-only file"
-                    },
-                    false,
-                    free,
-                    cx,
-                    |s, _, cx| {
-                        if let Some(f) = &mut s.form {
-                            f.read_only = !f.read_only;
-                            if f.read_only {
-                                f.file_mode = SqliteOpenMode::OpenExisting;
+                .child(
+                    action(
+                        "toggle-read-only",
+                        if form.read_only {
+                            "☑  Read-only file"
+                        } else {
+                            "☐  Read-only file"
+                        },
+                        false,
+                        free,
+                        cx,
+                        |s, _, cx| {
+                            if let Some(f) = &mut s.form {
+                                f.read_only = !f.read_only;
+                                if f.read_only {
+                                    f.file_mode = SqliteOpenMode::OpenExisting;
+                                }
+                                f.file_request = None;
+                                f.draft_changed();
                             }
-                            f.file_request = None;
-                            f.draft_changed();
-                        }
-                        cx.notify();
-                    },
-                ));
+                            cx.notify();
+                        },
+                    )
+                    .self_start(),
+                );
         } else {
-            body = body.child(row().gap_4().child(field("host","HOST",window,cx)).child(div().w(px(125.)).child(field("port","PORT",window,cx))))
-            .child(row().gap_4().child(field("database","DATABASE",window,cx)).child(field("username","USERNAME",window,cx)))
-            .child(column().gap_2().child(label("PASSWORD",cx)).child(ui::input("connection-password",&form.password,window,cx).debug_selector(||"connection-password".into())).child(label("Memory-only by default. Remembered passwords use the system keyring, never connection or recovery JSON files.",cx)))
+            body = body.child(row().gap_4().child(field("host","Host",window,cx)).child(div().w(px(125.)).child(field("port","Port",window,cx))))
+            .child(row().gap_4().child(field("database","Database",window,cx)).child(field("username","Username",window,cx)))
+            .child(column().gap_2().child(field("connection-password", "Password", window, cx).flex_none()).child(label(if self.connection_flow.reconnecting {
+                "For this session only. Saved credentials won’t change."
+            } else {
+                "For this session only, unless you choose to save it in your system keyring."
+            },cx)))
             .child(row().child(action("toggle-read-only",if form.read_only{"☑  Read-only session"}else{"☐  Read-only session"},false,free,cx,|s,_,cx|{if let Some(f)=&mut s.form{f.read_only = !f.read_only;f.draft_changed();}cx.notify();})).child(div().flex_1())
                 .child(action("toggle-advanced",if form.advanced{"▴  TLS & SSH"}else{"▾  TLS & SSH"},false,true,cx,|s,_,cx|{if let Some(f)=&mut s.form{f.advanced = !f.advanced;}cx.notify();})));
         }
@@ -2466,16 +2148,16 @@ impl Workbench {
                 .child(section("TLS / SSL", cx))
                 .child(field(
                     "ssl_mode",
-                    "MODE · disable / prefer / require / verify-ca / verify-full",
+                    "Mode · disable / prefer / require / verify-ca / verify-full",
                     window,
                     cx,
                 ))
-                .child(field("ssl_ca", "CA CERTIFICATE PATH", window, cx))
+                .child(field("ssl_ca", "CA certificate path", window, cx))
                 .child(
                     row()
                         .gap_4()
-                        .child(field("ssl_cert", "CLIENT CERTIFICATE PATH", window, cx))
-                        .child(field("ssl_key", "CLIENT KEY PATH", window, cx)),
+                        .child(field("ssl_cert", "Client certificate path", window, cx))
+                        .child(field("ssl_key", "Client key path", window, cx)),
                 )
                 .child(action(
                     "toggle-ssh",
@@ -2496,8 +2178,8 @@ impl Workbench {
                     },
                 ));
             if form.ssh {
-                body=body.child(row().gap_4().child(field("ssh_host","SSH HOST",window,cx)).child(div().w(px(125.)).child(field("ssh_port","SSH PORT",window,cx))))
-                .child(row().gap_4().child(field("ssh_username","SSH USERNAME",window,cx)).child(field("ssh_identity","IDENTITY FILE (OPTIONAL)",window,cx))).child(label("Uses your SSH agent or identity file and existing trusted known_hosts entries.",cx));
+                body=body.child(row().gap_4().child(field("ssh_host","SSH host",window,cx)).child(div().w(px(125.)).child(field("ssh_port","SSH port",window,cx))))
+                .child(row().gap_4().child(field("ssh_username","SSH username",window,cx)).child(field("ssh_identity","Identity file · optional",window,cx))).child(label("Uses your SSH agent or identity file and existing trusted known_hosts entries.",cx));
             }
         }
         if !form.is_file() && !self.connection_flow.reconnecting {
@@ -2533,19 +2215,20 @@ impl Workbench {
                         cx,
                     )),
             );
-            body=body.child(action("copy-connection-url","Copy password-free URL",false,free,cx,|s,_,cx|s.copy_connection_url(cx)))
-            .child(label("Portable file export excludes passwords and machine-local TLS/SSH key paths; configure those locally after import.",cx));
-        }
-        if !self.transaction_known {
-            body = body.child(label("The previous session is unavailable or its transaction state is unknown. Replacement cannot confirm whether earlier writes committed. SQL and parameters stay open; staged edits become detached evidence. Nothing is replayed.", cx))
-                .child(action("confirm-session-replacement", if form.confirm_replace { "☑ I understand the previous outcome is unconfirmed" } else { "☐ I understand the previous outcome is unconfirmed" }, false, free, cx, |s, _, cx| {
-                    if let Some(form) = &mut s.form { form.confirm_replace = !form.confirm_replace; }
-                    cx.notify();
-                }).debug_selector(|| "confirm-session-replacement".into()));
+            body = body.child(
+                action(
+                    "copy-connection-url",
+                    "Copy password-free URL",
+                    false,
+                    free,
+                    cx,
+                    |s, _, cx| s.copy_connection_url(cx),
+                )
+                .self_start(),
+            );
         }
         let footer = row()
             .p_4()
-            .bg(t.surface.opacity(1.))
             .flex_shrink_0()
             .flex_wrap()
             .border_t_1()
@@ -2604,7 +2287,12 @@ impl Workbench {
             .child(
                 action(
                     "connect",
-                    if self.connection_flow.reconnecting && self.transaction_known {
+                    if self.connection_flow.reconnecting
+                        && self.recovery_action() == Some(Remedy::Retry)
+                        && self.transaction_known
+                    {
+                        "Retry"
+                    } else if self.connection_flow.reconnecting && self.transaction_known {
                         "Reconnect"
                     } else if self.connection_flow.reconnecting {
                         "Replace session & reconnect"
@@ -2634,14 +2322,33 @@ impl Workbench {
                 )
                 .debug_selector(|| "connect".into()),
             );
-        let mut footer = column()
-            .flex_shrink_0()
-            .when(self.profile_editor, |d| {
-                d.when_some(self.error.clone(), |d, error| {
-                    d.child(div().px_4().py_2().text_color(t.danger).child(error))
-                })
-            })
-            .child(footer);
+        // The replacement acknowledgement belongs next to its action, even
+        // when the form has scrolled to a validation error.
+        let mut footer = column().flex_shrink_0().when_some(self.error.clone(), |d, error| {
+            d.child(row().px_4().py_2()
+                .child(div().id("connection-error").flex_1().min_w_0().max_h(px(80.)).overflow_y_scroll()
+                    .text_color(t.danger).child(error))
+                .when_some(self.recovery_action().filter(|r| *r != Remedy::Retry), |d, remedy| {
+                    d.child(action("fix-connection", remedy.label(), false, free && form.file_request.is_none(), cx,
+                        Self::recover_connection).debug_selector(|| "fix-connection".into()))
+                }))
+        }).when(!self.transaction_known, |footer| {
+            let message = "Replacing this session cannot confirm whether earlier writes committed. SQL and parameters stay open; staged edits are detached. Nothing is replayed.";
+            let acknowledgement = if form.confirm_replace {
+                "☑ I understand the previous outcome is unconfirmed"
+            } else {
+                "☐ I understand the previous outcome is unconfirmed"
+            };
+            footer.child(column().px_4().py_2().gap_1()
+                .border_t_1().border_color(t.border)
+                .bg(t.warning.opacity(0.06))
+                .child(label(message, cx))
+                .child(action("confirm-session-replacement", acknowledgement, false, free, cx,
+                    |s,_,cx| {
+                        if let Some(form) = &mut s.form { form.confirm_replace = !form.confirm_replace; }
+                        cx.notify();
+                    }).self_start().debug_selector(||"confirm-session-replacement".into())))
+        }).child(footer);
         if let Some(success) = feedback
             && let Some((_, message)) = &form.test_result
         {
@@ -2700,28 +2407,31 @@ impl Workbench {
             );
         }
         self.modal(
+            "connection",
+            if self.connection_flow.reconnecting {
+                "Reconnect"
+            } else if !new_profile {
+                "Connection settings"
+            } else {
+                "New connection"
+            },
             column()
                 .id("connection-form-frame")
                 .debug_selector(|| "connection-form-frame".into())
-                .border_2()
-                .border_color(match feedback {
-                    Some(true) => t.success.opacity(0.8),
-                    Some(false) => t.danger.opacity(0.8),
-                    None => t.divider(),
+                .w(px(664.))
+                .h(if form.is_file() && self.transaction_known {
+                    px(416.)
+                } else {
+                    px(684.)
                 })
-                .w(px(680.).min(window.viewport_size().width - px(64.)))
-                .h((window.viewport_size().height - px(120.)).max(px(240.)))
-                .child(
-                    div()
-                        .id("connection-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&form.scroll)
-                        .child(body),
-                )
-                .child(footer)
-                .into_any_element(),
+                .child(ui::scroll_view(
+                    "connection-scroll",
+                    &form.scroll,
+                    body,
+                    window,
+                    cx,
+                ))
+                .child(footer),
             cx,
         )
     }
@@ -2730,38 +2440,14 @@ impl Workbench {
         let t = cx.omarchy().clone();
         let editor = self.row_editor.as_ref().unwrap();
         let insert = editor.original.is_none();
-        let mut body = column()
-            .p_6()
-            .gap_3()
-            .child(
-                row()
-                    .child(
-                        div()
-                            .text_size(px(21.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if insert { "Insert row" } else { "Edit row" }),
-                    )
-                    .child(div().flex_1())
-                    .child(action(
-                        "close-row-editor",
-                        "✕",
-                        false,
-                        true,
-                        cx,
-                        |s, _, cx| {
-                            s.row_editor = None;
-                            cx.notify();
-                        },
-                    )),
-            )
-            .child(label(
-                if insert {
-                    "Enable columns to supply a value. Omitted columns use server defaults."
-                } else {
-                    "Changes are staged first. SQL NULL is distinct from empty text."
-                },
-                cx,
-            ));
+        let mut body = column().p_5().gap_3().child(label(
+            if insert {
+                "Typing includes a column. Uncheck it to use the database default. Check an empty field to send empty text."
+            } else {
+                "Changes are staged first. SQL NULL is distinct from empty text."
+            },
+            cx,
+        ));
         for (i, field) in editor.fields.iter().enumerate() {
             body = body.child(
                 row()
@@ -2773,19 +2459,23 @@ impl Workbench {
                             .child(div().truncate().child(field.name.clone()))
                             .child(label(field.data_type.clone(), cx)),
                     )
-                    .child(action(
-                        ("row-include", i),
-                        if field.include { "☑" } else { "☐" },
-                        false,
-                        true,
-                        cx,
-                        move |s, _, cx| {
-                            if let Some(e) = &mut s.row_editor {
-                                e.fields[i].include = !e.fields[i].include;
-                            }
-                            cx.notify();
-                        },
-                    ))
+                    .child(
+                        action(
+                            ("row-include", i),
+                            if field.include { "☑" } else { "☐" },
+                            false,
+                            true,
+                            cx,
+                            move |s, _, cx| {
+                                if let Some(e) = &mut s.row_editor {
+                                    e.fields[i].include = !e.fields[i].include;
+                                }
+                                cx.notify();
+                            },
+                        )
+                        .accessibility_label(format!("Include {}", field.name))
+                        .debug_selector(move || format!("row-include-{i}")),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2797,7 +2487,8 @@ impl Workbench {
                             .child(
                                 ui::textarea(("row-value", i), &field.value, window, cx)
                                     .min_h(px(36.))
-                                    .h(px(62.)),
+                                    .h(px(56.))
+                                    .debug_selector(move || format!("row-value-{i}")),
                             ),
                     )
                     .child(
@@ -2808,152 +2499,155 @@ impl Workbench {
                             }
                             cx.notify();
                         })
-                        .selected(field.null),
+                        .accessibility_label(format!("Set {} to NULL", field.name))
+                        .selected(field.include && field.null),
                     ),
             );
         }
-        body = body
+        body = body.child(label(
+            "Text preserves line breaks. Enter binary values as hex (0x00ff). Empty is distinct from NULL.",
+            cx,
+        ));
+        let footer = row()
+            .flex_shrink_0()
+            .px_5()
+            .py_3()
+            .border_t_1()
+            .border_color(t.border)
             .child(label(
-                "Text preserves line breaks. Binary columns accept hexadecimal bytes, e.g. 0x00ff. Empty binary and SQL NULL are distinct.",
+                format!(
+                    "{} of {} columns included",
+                    editor.fields.iter().filter(|f| f.include).count(),
+                    editor.fields.len()
+                ),
                 cx,
             ))
+            .child(div().flex_1())
             .child(
-                row()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(t.divider())
-                    .child(div().flex_1())
-                    .child(action(
-                        "stage-row",
-                        "Stage change",
-                        true,
-                        true,
-                        cx,
-                        |s, _, cx| s.stage_editor(cx),
-                    )),
+                action("stage-row", "Stage change", true, true, cx, |s, _, cx| {
+                    s.stage_editor(cx)
+                })
+                .debug_selector(|| "stage-row".into()),
             );
+        let title = if insert { "Insert row" } else { "Edit row" };
         self.modal(
-            div()
-                .id("row-edit-scroll")
-                .w(px(800.))
-                .max_h(px(750.))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element(),
+            "row-editor",
+            format!(
+                "{title} · {}.{}",
+                editor.target.table.schema, editor.target.table.name
+            ),
+            column()
+                .w(px(752.))
+                .h(px(178. + 68. * editor.fields.len().min(8) as f32))
+                .child(ui::scroll_panel("row-edit-scroll", body, window, cx).flex_1())
+                .child(footer),
             cx,
         )
     }
 
-    pub(crate) fn modal(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let kind = self.modal_kind();
+    /// Title and resize controls are outside the content viewport. The palette
+    /// and plan viewer supply a custom header containing their primary tools.
+    pub(crate) fn modal(
+        &self,
+        kind: &'static str,
+        title: impl Into<SharedString>,
+        content: impl Styled + IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = title.into();
+        let t = cx.omarchy().clone();
+        let viewport = size(self.viewport.width, self.viewport.height - px(40.));
+        let custom = title.is_empty();
+        let explicit = self.dialogs.size(kind, viewport);
+        let bounds = explicit.unwrap_or(viewport - size(px(32.), px(32.)));
+        let height = (bounds.height - if custom { px(2.) } else { px(50.) }).max(px(88.));
+        let width = bounds.width - px(2.);
+        let close_id = match kind {
+            "relationships-diagram" => "diagram-close",
+            "schema-change" => "management-close",
+            "backup-restore" => "close-transfer",
+            _ => "modal-dismiss",
+        };
         let surface = column()
-            .max_w((self.viewport.width - px(32.)).max(px(240.)))
-            .key_context("RowboatModal")
-            // The workbench sits below the 40px workspace band. Reserve
-            // that band as well as margins when clamping window-sized dialogs.
-            .max_h((self.viewport.height - px(80.)).max(px(160.)))
-            .min_h_0()
-            .bg(cx.omarchy().surface.opacity(1.))
-            .when(kind == "performance", |surface| {
-                surface
-                    .w(px(960.).min(self.viewport.width - px(48.)))
-                    .h(px(720.).min(self.viewport.height - px(104.)))
-            })
-            .when(kind != "performance", |surface| {
+            .max_w(width)
+            .max_h(bounds.height - px(2.))
+            .text_size(interface_size(cx))
+            .when(!custom, |surface| {
                 surface.child(
                     row()
+                        .h(px(48.))
                         .flex_shrink_0()
-                        .h(px(28.))
-                        .px_2()
+                        .pl_5()
+                        .pr_3()
+                        .gap_1()
                         .border_b_1()
-                        .border_color(cx.omarchy().divider())
-                        .child(label("Esc to close", cx))
-                        .child(div().flex_1())
+                        .border_color(t.border)
                         .child(
-                            action("modal-dismiss", "✕", false, !self.busy, cx, |_, w, cx| {
-                                w.dispatch_action(Box::new(Dismiss), cx)
-                            })
-                            .accessibility_label("Close dialog")
-                            .debug_selector(|| "modal-dismiss".into())
-                            .size(px(24.))
-                            .p_1(),
-                        ),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(16.))
+                                .child(title),
+                        )
+                        .child(self.dialogs.maximize_button(kind, cx))
+                        .child(ui::with_tooltip(
+                            ui::icon_button(
+                                close_id,
+                                ui::IconName::Close,
+                                "Close dialog",
+                                ui::ButtonVariant::Secondary,
+                                cx,
+                            )
+                            .size(px(28.))
+                            .text_color(t.secondary)
+                            .disabled(self.busy && kind != "relationships-diagram")
+                            .debug_selector(move || close_id.into())
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                if s.profile_editor {
+                                    s.form = None;
+                                    cx.notify();
+                                } else {
+                                    w.dispatch_action(Box::new(Dismiss), cx);
+                                }
+                            })),
+                            "Close · Esc",
+                        )),
                 )
             })
             .child(
                 div()
                     .id("modal-viewport-scroll")
                     .min_h_0()
+                    .min_w_0()
                     .flex_1()
                     .overflow_scroll()
-                    .child(content),
+                    .child(
+                        content
+                            .when(explicit.is_some(), |s| s.w_full().h_full())
+                            .max_w(width)
+                            .max_h(height),
+                    ),
             );
-        self.dialogs.overlay(
-            kind,
-            size(self.viewport.width, self.viewport.height - px(40.)),
-            &self.modal_focus,
-            surface,
-            cx,
-        )
-    }
-    fn modal_kind(&self) -> &'static str {
-        if self.explain.as_ref().is_some_and(|e| e.open) {
-            "performance"
-        } else if self.preferences_form.is_some() {
-            "preferences"
-        } else if self.form.is_some() {
-            "connection"
-        } else if self.row_editor.is_some() {
-            "row-editor"
-        } else if self.grid.inspector.is_some() {
-            "value-inspector"
-        } else if self.quick_open {
-            "command-palette"
-        } else if self.namespace.picker.is_some() {
-            "namespace"
-        } else if self.diagram.open {
-            "relationships-diagram"
-        } else if self.library.form.is_some() {
-            "query-library"
-        } else if self.custom_metrics.editor.is_some() {
-            "custom-metric"
-        } else if self.column_form.is_some() {
-            "column"
-        } else if self.access_matrix.is_some() {
-            "access"
-        } else if self.snippet_form.is_some() {
-            "snippets"
-        } else if self.recovery.open {
-            "recovery"
-        } else if self.filters.editor.is_some() {
-            "filters"
-        } else if self.relationships.is_some() {
-            "related-rows"
-        } else if self.objects.dialog.is_some() {
-            "database-object"
-        } else if self.data_transfer.is_some() {
-            "data-transfer"
-        } else if self.transfer.is_some() {
-            "backup-restore"
-        } else if self.dashboards.editor.is_some() {
-            "dashboard"
-        } else if self.management.is_some() {
-            "schema-change"
-        } else if self.advanced.designer.is_some() {
-            "table-designer"
-        } else if self.url_input.is_some() {
-            "connection-url"
-        } else if self.close_tab_requested.is_some() {
-            "close-query"
-        } else {
-            "query-parameters"
-        }
+        self.dialogs
+            .overlay(kind, viewport, &self.modal_focus, surface, cx)
     }
 }
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.viewport = window.viewport_size();
+        if self.page != Page::History || self.saved_queries_view {
+            self.cancel_history_delete();
+        }
+        if !self.grid_is_rendered()
+            || self.selected_cell().is_none()
+            || self.modal_open()
+            || self.busy
+        {
+            self.grid.context = None;
+        }
         self.sync_assistant_scope();
         if !self.modal_open() {
             self.dialogs.stop_drag();
@@ -2992,8 +2686,11 @@ impl Render for Workbench {
             window.focus(&self.focus, cx);
         }
         let t = cx.omarchy().clone();
-        let header = self.compact_header(cx);
+        let header = (!self.in_shell).then(|| self.standalone_header(cx));
         let sidebar = self.render_sidebar(window, cx);
+        let sidebar_width =
+            px(f32::from(self.view_memory.panes.sidebar.unwrap_or(224)).clamp(184., 450.))
+                .min((window.viewport_size().width - px(416.)).max(px(184.)));
         let body = match self.page {
             Page::Query => self.render_query(window, cx),
             Page::Table => self.render_table(window, cx),
@@ -3027,105 +2724,25 @@ impl Render for Workbench {
         } else {
             body
         };
-        let free = !self.busy;
-        let connected = self.database.is_some();
-        let status = row()
-            .h(px(33.))
-            .px_4()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(t.divider())
-            .bg(t.surface.opacity(1.))
-            .text_size(px(11.))
-            .when(self.busy, |d| {
-                d.child(crate::loading_ui::status(window, cx))
-            })
-            .when(!self.busy, |d| {
-                d.child(
-                    div()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(if self.error.is_some() {
-                            t.danger
-                        } else if connected {
-                            t.success
-                        } else {
-                            t.secondary
-                        }),
-                )
-            })
-            .child(div().truncate().flex_1().child(self.status.clone()))
-            .when_some(
-                (self.page == Page::Query)
-                    .then(|| {
-                        self.tabs[self.active_tab]
-                            .query_progress
-                            .as_ref()
-                            .and_then(|p| p.timing.as_ref())
-                            .map(|t| t.detail())
-                    })
-                    .flatten(),
-                |d, detail| {
-                    d.child(ui::with_tooltip(
-                        div()
-                            .id("query-timing-detail")
-                            .debug_selector(|| "query-timing-detail".into())
-                            .cursor_pointer()
-                            .child(
-                                row()
-                                    .gap_1()
-                                    .child(icon(ui::IconName::Clock).size(px(12.)))
-                                    .child("Timing"),
-                            ),
-                        detail,
-                    ))
-                },
-            )
-            .when(connected && !self.transaction, |d| {
-                d.child(action(
-                    "begin",
-                    "Begin",
-                    false,
-                    connected && free && !self.transaction,
-                    cx,
-                    |s, _, cx| s.transaction("BEGIN", cx),
-                ))
-            })
-            .when(
-                connected && (self.transaction || !self.transaction_known),
-                |d| {
-                    d.child(action(
-                        "commit",
-                        "Commit",
-                        self.transaction,
-                        connected && free,
-                        cx,
-                        |s, _, cx| s.transaction("COMMIT", cx),
-                    ))
-                    .child(action(
-                        "rollback",
-                        "Rollback",
-                        false,
-                        connected && free,
-                        cx,
-                        |s, _, cx| s.transaction("ROLLBACK", cx),
-                    ))
-                },
-            );
+        let status = self.status_bar(window, cx);
+        let body = column()
+            .size_full()
+            .child(div().flex_1().min_h_0().overflow_hidden().child(body))
+            .child(status);
         let mut root = column()
             .id("rowboat-workbench")
             .relative()
             .key_context("Rowboat")
             .track_focus(&self.focus)
             .size_full()
-            .bg(t.background.opacity(1.))
+            .bg(t.inset)
             .text_color(t.foreground)
             .font_family(t.font.clone())
-            .text_size(px(13.))
+            .text_size(interface_size(cx))
             .capture_action(cx.listener(|s, _: &Dismiss, window, cx| {
                 if s.dismiss_diagram(window, cx) {
                     cx.stop_propagation();
-                } else if s.preferences_theme_open(cx) {
+                } else if s.preferences_picker_open(cx) {
                     window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
                     cx.stop_propagation();
                 } else {
@@ -3134,7 +2751,7 @@ impl Render for Workbench {
             }))
             .capture_action(
                 cx.listener(|s, _: &gpui_kit::base::actions::Cancel, window, cx| {
-                    if s.preferences_form.is_some() && !s.preferences_theme_open(cx) {
+                    if s.preferences_form.is_some() && !s.preferences_picker_open(cx) {
                         s.dismiss_preferences(window, cx);
                         cx.stop_propagation();
                     } else {
@@ -3143,7 +2760,7 @@ impl Render for Workbench {
                 }),
             )
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
-                if s.preferences_theme_open(cx) {
+                if s.preferences_picker_open(cx) {
                     if event.keystroke.key == "escape" {
                         window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
                         cx.stop_propagation();
@@ -3165,8 +2782,30 @@ impl Render for Workbench {
                     cx.stop_propagation();
                     return;
                 }
+                let mods = event.keystroke.modifiers;
+                if mods.alt
+                    && !mods.control
+                    && !mods.platform
+                    && !mods.shift
+                    && matches!(event.keystroke.key.as_str(), "left" | "right")
+                    && s.page == Page::Table
+                    && (s.focus.is_focused(window) || s.grid_focus.is_focused(window))
+                    && !s.modal_open()
+                    && !s.busy
+                    && !s.close_requested
+                    && !s.has_row_draft()
+                    && !s.shared.borrow().shell_modal_open
+                {
+                    s.navigate_table_history(event.keystroke.key == "right", cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if s.cell_edit_key(event, window, cx) {
                     cx.stop_propagation();
+                    return;
+                }
+                // A menu inside a dialog owns its first Escape.
+                if event.keystroke.key == "escape" && ui::menu_open(window) {
                     return;
                 }
                 if s.modal_open() && event.keystroke.key == "escape" {
@@ -3209,16 +2848,8 @@ impl Render for Workbench {
                     );
                 }
             }))
-            .on_action(cx.listener(|s, _: &RunQuery, _, cx| s.run_query(cx)))
-            .on_action(cx.listener(|s, _: &RunCurrent, _, cx| {
-                s.run_query_scope(rowboat_core::execution::RunScope::Current, false, cx)
-            }))
-            .on_action(cx.listener(|s, _: &RunSelection, _, cx| {
-                s.run_query_scope(rowboat_core::execution::RunScope::Selection, false, cx)
-            }))
-            .on_action(cx.listener(|s, _: &RunAll, _, cx| {
-                s.run_query_scope(rowboat_core::execution::RunScope::All, false, cx)
-            }))
+            // Only the focused SQL pane handles run actions. Never route a
+            // shortcut from a grid, explorer or form to the last active editor.
             .on_action(cx.listener(|s, _: &NamespaceUp, w, cx| s.namespace_key("up", w, cx)))
             .on_action(cx.listener(|s, _: &NamespaceDown, w, cx| s.namespace_key("down", w, cx)))
             .on_action(cx.listener(|s, _: &NamespaceFirst, w, cx| s.namespace_key("home", w, cx)))
@@ -3238,14 +2869,14 @@ impl Render for Workbench {
                 s.cell_edit_command("escape", false, false, w, cx);
             }))
             .on_action(cx.listener(|s, _: &ModalNext, w, cx| {
-                if s.preferences_theme_open(cx) {
+                if s.preferences_picker_open(cx) {
                     w.dispatch_action(Box::new(gpui_kit::base::input::IndentInline), cx);
                 } else {
                     crate::keyboard_ui::modal_focus(false, &s.modal_focus, w, cx)
                 }
             }))
             .on_action(cx.listener(|s, _: &ModalPrevious, w, cx| {
-                if s.preferences_theme_open(cx) {
+                if s.preferences_picker_open(cx) {
                     w.dispatch_action(Box::new(gpui_kit::base::input::OutdentInline), cx);
                 } else {
                     crate::keyboard_ui::modal_focus(true, &s.modal_focus, w, cx)
@@ -3274,20 +2905,21 @@ impl Render for Workbench {
             .on_action(cx.listener(|s, _: &NewConnection, w, cx| s.show_connection(None, w, cx)))
             .on_action(cx.listener(|s, _: &CopyCell, _, cx| s.copy_cell(cx)))
             .on_action(cx.listener(|s, _: &CompleteSql, w, cx| s.complete_sql(w, cx)))
-            .on_action(cx.listener(|s, _: &CloseQuery, w, cx| s.close_query(w, cx)))
+            .on_action(cx.listener(|s, _: &CloseQuery, w, cx| s.close_document(w, cx)))
+            .on_action(cx.listener(|s, _: &ReopenTab, w, cx| s.reopen_tab(w, cx)))
             .on_action(cx.listener(|s, _: &QuickOpen, w, cx| {
                 s.show_palette(w, cx);
             }))
-            .on_action(cx.listener(|s, _: &CommandPalette, w, cx| s.show_palette(w, cx)))
+            .on_action(cx.listener(|s, _: &CommandPalette, w, cx| s.show_commands(w, cx)))
             .on_action(cx.listener(|s, _: &ShowPreferences, w, cx| s.show_preferences(w, cx)))
             .on_action(cx.listener(|s, _: &Dismiss, w, cx| {
                 if s.dismiss_diagram(w, cx) {
                     return;
                 }
-                if s.busy || s.close_requested {
+                if s.dismiss_palette(w, cx) {
                     return;
                 }
-                if s.dismiss_palette(w, cx) {
+                if s.busy || s.close_requested {
                     return;
                 }
                 if s.dismiss_library(w, cx) {
@@ -3316,6 +2948,11 @@ impl Render for Workbench {
                 }
                 if s.dashboards.editor.take().is_some() {
                     w.focus(&s.focus, cx);
+                    cx.notify();
+                    return;
+                }
+                if s.grid.paste.take().is_some() {
+                    w.focus(&s.grid_focus, cx);
                     cx.notify();
                     return;
                 }
@@ -3365,7 +3002,7 @@ impl Render for Workbench {
                     return;
                 }
                 if s.recovery.open && !s.busy {
-                    s.recovery.open = false;
+                    s.close_recovery();
                     w.focus(&s.focus, cx);
                     cx.notify();
                     return;
@@ -3383,6 +3020,11 @@ impl Render for Workbench {
                 }
                 if s.url_input.is_some() {
                     s.url_input = None;
+                    w.focus(&s.focus, cx);
+                    cx.notify();
+                    return;
+                }
+                if s.transfer.take().is_some() {
                     w.focus(&s.focus, cx);
                     cx.notify();
                     return;
@@ -3416,7 +3058,31 @@ impl Render for Workbench {
                 w.focus(&s.focus, cx);
                 cx.notify();
             }))
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
+                if let Some((dock, start, initial)) = s.view_memory.resizing {
+                    if e.dragging() {
+                        let panes = &mut s.view_memory.panes;
+                        if dock == crate::grid_ui::record_inspector::RecordDock::Right {
+                            panes.inspector_width =
+                                Some(f32::from(initial + start - e.position.x).clamp(300., 720.)
+                                    as u16);
+                        } else {
+                            panes.inspector_height =
+                                Some(f32::from(initial + start - e.position.y).clamp(124., 600.)
+                                    as u16);
+                        }
+                        cx.notify();
+                    } else {
+                        s.view_memory.resizing = None;
+                    }
+                }
+                if s.grid.dragging.is_some() {
+                    if e.dragging() {
+                        s.drag_grid_selection(w, cx);
+                    } else {
+                        s.grid.dragging = None;
+                    }
+                }
                 if let Some((start, width)) = s.assistant.resize {
                     if e.dragging() {
                         s.assistant.width =
@@ -3427,7 +3093,10 @@ impl Render for Workbench {
                     }
                 }
                 if let Some((i, start, width)) = s.resizing {
-                    if e.dragging() {
+                    if e.dragging() && i < s.widths.len() {
+                        if i + 1 == s.widths.len() {
+                            s.grid.auto_last_width = None;
+                        }
                         s.widths[i] = (width + f32::from(e.position.x) - start).clamp(75., 800.);
                         cx.notify();
                     } else {
@@ -3438,30 +3107,44 @@ impl Render for Workbench {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, _, _, _| {
+                    s.grid.dragging = None;
                     s.resizing = None;
                     s.assistant.resize = None;
+                    s.view_memory.resizing = None;
                 }),
             )
-            .child(header)
+            .children(header)
             .child(
-                div().flex_1().min_h_0().child(
-                    ui::resizable("workspace-split", Axis::Horizontal, cx)
-                        .with_state(&self.sidebar_split)
-                        .child(
-                            ui::resizable_panel()
-                                .size(px(280.))
-                                .size_range(px(245.)..px(450.))
-                                .child(sidebar),
-                        )
-                        .child(
-                            ui::resizable_panel()
-                                .size(px(1195.))
-                                .size_range(px(400.)..px(4000.))
-                                .child(body),
-                        ),
-                ),
-            )
-            .child(status);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .mx(px(7.))
+                    .mb(px(7.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(t.border)
+                    .overflow_hidden()
+                    .bg(t.background)
+                    .child(
+                        ui::resizable("workspace-split", Axis::Horizontal, cx)
+                            .with_state(&self.sidebar_split)
+                            .child(
+                                ui::resizable_panel()
+                                    .size(sidebar_width)
+                                    .size_range(px(184.)..px(450.))
+                                    .child(sidebar),
+                            )
+                            .child(
+                                ui::resizable_panel()
+                                    .size(
+                                        (window.viewport_size().width - sidebar_width - px(16.))
+                                            .max(px(400.)),
+                                    )
+                                    .size_range(px(400.)..px(4000.))
+                                    .child(body),
+                            ),
+                    ),
+            );
         if assistant_overlay {
             root = root.child(
                 div()
@@ -3512,7 +3195,7 @@ impl Render for Workbench {
             root = root.child(self.render_diagram(window, cx));
         }
         if self.recovery.open {
-            root = root.child(self.render_recovery(cx));
+            root = root.child(self.render_recovery(window, cx));
         }
         if self.snippet_form.is_some() {
             root = root.child(self.render_snippets(window, cx));
@@ -3530,7 +3213,7 @@ impl Render for Workbench {
             root = root.child(self.render_filters(window, cx));
         }
         if self.relationships.is_some() {
-            root = root.child(self.render_relationships(cx));
+            root = root.child(self.render_relationships(window, cx));
         }
         if self.dashboards.editor.is_some() {
             root = root.child(self.render_dashboard_editor(window, cx));
@@ -3553,6 +3236,9 @@ impl Render for Workbench {
         if self.grid.inspector.is_some() {
             root = root.child(self.render_cell_inspector(window, cx));
         }
+        if self.grid.paste.is_some() {
+            root = root.child(self.render_paste(window, cx));
+        }
         if self.transfer.is_some() {
             root = root.child(self.render_transfer(window, cx));
         }
@@ -3569,15 +3255,21 @@ impl Render for Workbench {
             root = root.child(self.render_parameters(window, cx));
         }
         if self.close_tab_requested.is_some() {
-            root = root.child(self.render_close_guard(cx));
+            root = root.child(self.render_close_guard(window, cx));
         }
-        if let Some(error) = self.error.clone() {
+        if let Some(error) = self
+            .error
+            .clone()
+            .filter(|_| self.preferences_form.is_none() && self.form.is_none())
+            .filter(|_| self.execution.inline_error.is_none())
+        {
             root = root.child(
                 div()
                     .absolute()
                     .bottom(px(45.))
                     .right(px(18.))
-                    .w(px(620.))
+                    .w(px(568.).min(self.viewport.width - px(36.)))
+                    .rounded(px(10.))
                     .max_h(px(240.))
                     .border_1()
                     .border_color(t.danger)
@@ -3591,22 +3283,43 @@ impl Render for Workbench {
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.danger)
-                                    .child("Unable to complete operation"),
+                                    .child(if self.recovery_action().is_some() {
+                                        "Connection failed"
+                                    } else {
+                                        "Unable to complete operation"
+                                    }),
                             )
                             .child(div().flex_1())
-                            .when(self.owner.is_some(), |d| {
+                            .when_some(self.recovery_action(), |d, remedy| {
                                 d.child(
                                     action(
-                                        "reconnect-error",
-                                        "Reconnect…",
-                                        false,
+                                        "fix-connection",
+                                        remedy.label(),
+                                        true,
                                         self.reconnect_available(),
                                         cx,
-                                        |s, w, cx| s.reconnect(w, cx),
+                                        Self::recover_connection,
                                     )
-                                    .debug_selector(|| "reconnect-error".into()),
+                                    .debug_selector(|| "fix-connection".into()),
                                 )
                             })
+                            .when(
+                                self.owner.is_some()
+                                    && self.recovery_action().is_none_or(|r| r == Remedy::Retry),
+                                |d| {
+                                    d.child(
+                                        action(
+                                            "reconnect-error",
+                                            "Reconnect…",
+                                            false,
+                                            self.reconnect_available(),
+                                            cx,
+                                            |s, w, cx| s.reconnect(w, cx),
+                                        )
+                                        .debug_selector(|| "reconnect-error".into()),
+                                    )
+                                },
+                            )
                             .child(action(
                                 "dismiss-error",
                                 "✕",
@@ -3615,6 +3328,7 @@ impl Render for Workbench {
                                 cx,
                                 |s, _, cx| {
                                     s.error = None;
+                                    s.connection_flow.issue = None;
                                     cx.notify();
                                 },
                             )),

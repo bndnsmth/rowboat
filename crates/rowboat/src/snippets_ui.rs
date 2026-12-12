@@ -1,4 +1,5 @@
 //! Reusable literal templates and native linked multi-selection placeholder editing.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::Workbench,
     forms,
@@ -10,11 +11,12 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_services::{SnippetTabstop, SnippetTemplate};
 use std::{collections::BTreeMap, ops::Range};
 
 pub struct SnippetForm {
+    library_scroll: ScrollHandle,
+    editor_scroll: ScrollHandle,
     original: Option<String>,
     id: String,
     name: Entity<InputState>,
@@ -113,13 +115,21 @@ impl Workbench {
             body: "SELECT ${column:*} FROM ${table} WHERE ${column} = ${1:value};${0}".into(),
         });
         self.snippet_form = Some(SnippetForm {
+            library_scroll: self
+                .snippet_form
+                .as_ref()
+                .map(|f| f.library_scroll.clone())
+                .unwrap_or_default(),
+            editor_scroll: ScrollHandle::new(),
             original,
             id: template.id,
             name: forms::input(template.name, "Name", window, cx),
             trigger: forms::input(template.trigger, "ASCII trigger", window, cx),
             body: forms::textarea(template.body, window, cx),
         });
-        window.focus(&self.focus, cx);
+        self.error = None;
+        let form = self.snippet_form.as_ref().unwrap();
+        form.name.update(cx, |n, cx| n.focus(window, cx));
         cx.notify();
     }
     fn save_snippet(&mut self, cx: &mut Context<Self>) {
@@ -167,6 +177,7 @@ impl Workbench {
                 if let Some(form) = &mut self.snippet_form {
                     form.original = Some(original);
                 }
+                self.error = None;
                 self.status = "Reusable snippet template saved".into();
             }
             Err(e) => self.fail(format!("{e:#}")),
@@ -333,101 +344,241 @@ impl Workbench {
     pub fn render_snippets(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let form = self.snippet_form.as_ref().unwrap();
         let theme = cx.omarchy().clone();
-        let mut body = column().gap_3().p_4().text_size(px(13.))
-            .child(row().child(ui::icon(ui::IconName::Code).text_color(theme.accent)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("SQL templates")))
-            .child(label("Reusable text with linked placeholders. Saved-query favorites keep complete SQL; templates insert text into the active editor without running it.",cx))
-            .child(div().h(px(1.)).bg(theme.divider()))
-            .child(row().flex_wrap().gap_3()
-                .child(column().flex_1().min_w(px(220.)).gap_1().child(label("Template name", cx)).child(ui::input("snippet-name",&form.name,window,cx)))
-                .child(column().flex_1().min_w(px(180.)).gap_1().child(label("Trigger · ASCII text", cx)).child(ui::input("snippet-trigger",&form.trigger,window,cx))))
-            .child(label("SQL template", cx))
-            .child(ui::textarea("snippet-body",&form.body,window,cx).h(px(180.)))
-            .child(label("${name:default}, ${1:value}, ${0} final caret, $$ literal dollar. Repeated names create linked selections. Insertion replaces only the active selection; Tab navigates while editing a snippet.",cx))
-            .child(row().flex_wrap().py_2().child(action("save-snippet","Save template",true,true,cx,|s,_,cx|s.save_snippet(cx)))
-                .child(action("new-snippet","New",false,true,cx,|s,w,cx|s.edit_snippet(None,w,cx)))
-                .child(div().flex_1())
-                .child(action("close-snippets","Close",false,true,cx,|s,w,cx|{s.snippet_form=None;w.focus(&s.focus,cx);cx.notify();})))
-            .child(div().pt_3().border_t_1().border_color(theme.divider()).font_weight(FontWeight::SEMIBOLD).child("Saved templates"));
-        if self.state.snippet_templates.is_empty() {
-            body = body.child(label("Save your first template above, then insert it here or expand its trigger in the editor.", cx));
+        let saved = &self.state.snippet_templates;
+        let writable = self.shared.borrow().writable;
+        let mut library = column().p_2().gap_1();
+        if saved.is_empty() {
+            library = library.child(
+                column()
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("No templates yet"),
+                    )
+                    .child(label("Save a template to reuse it in any SQL editor.", cx)),
+            );
         }
-        for template in self.state.snippet_templates.iter().take(256) {
+        for template in saved.iter().take(256) {
             let edit = template.clone();
             let insert = template.id.clone();
-            let delete = template.clone();
-            body = body.child(
+            let active = form.id == template.id;
+            library = library.child(
                 row()
-                    .flex_wrap()
-                    .py_2()
+                    .gap_1()
                     .child(
-                        label(format!("{} · {}", template.name, template.trigger), cx)
-                            .flex_1()
-                            .min_w(px(180.))
-                            .text_size(px(13.))
-                            .text_color(theme.foreground),
+                        action(
+                            format!("edit-template-{}", template.id),
+                            "",
+                            false,
+                            true,
+                            cx,
+                            move |s, w, cx| s.edit_snippet(Some(edit.clone()), w, cx),
+                        )
+                        .accessibility_label(template.name.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .justify_start()
+                        .px_2()
+                        .when(active, |b| {
+                            b.bg(theme.hover_fill()).text_color(theme.foreground)
+                        })
+                        .child(
+                            column()
+                                .flex_1()
+                                .gap_1()
+                                .child(div().truncate().child(template.name.clone()))
+                                .child(
+                                    label(template.trigger.clone(), cx)
+                                        .font_family(theme.mono_font.clone())
+                                        .truncate(),
+                                ),
+                        ),
                     )
-                    .child(action(
-                        format!("edit-template-{}", template.id),
-                        "Edit",
-                        false,
-                        true,
-                        cx,
-                        move |s, w, cx| s.edit_snippet(Some(edit.clone()), w, cx),
-                    ))
-                    .child(action(
+                    .child(crate::view::icon_action(
                         format!("insert-template-{}", template.id),
-                        "Insert",
-                        false,
+                        ui::IconName::ArrowRight,
+                        "Insert saved template without running it",
                         true,
                         cx,
                         move |s, w, cx| s.insert_snippet(&insert, w, cx),
-                    ))
-                    .child(action(
-                        format!("delete-template-{}", template.id),
-                        "Delete",
-                        false,
-                        true,
-                        cx,
-                        move |s, _, cx| {
-                            let current = s
-                                .shared
-                                .borrow()
-                                .state
-                                .snippet_templates
-                                .iter()
-                                .find(|t| t.id == delete.id)
-                                .cloned();
-                            if current
-                                .as_ref()
-                                .map(serde_json::to_value)
-                                .transpose()
-                                .ok()
-                                .flatten()
-                                != serde_json::to_value(&delete).ok()
-                            {
-                                s.fail(
-                                    "Template changed in another window; reopen before deleting"
-                                        .into(),
-                                );
-                                cx.notify();
-                                return;
-                            }
-                            s.edit_state(|state| {
-                                state.snippet_templates.retain(|t| t.id != delete.id)
-                            });
-                            cx.notify();
-                        },
                     )),
             );
         }
+        let rail = column()
+            .w(px(218.))
+            .flex_shrink_0()
+            .h_full()
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                row()
+                    .pl_4()
+                    .pr_2()
+                    .pt_3()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Saved"))
+                    .child(div().flex_1())
+                    .child(
+                        action("new-snippet", "New", false, true, cx, |s, w, cx| {
+                            s.edit_snippet(None, w, cx)
+                        })
+                        .child(ui::icon(ui::IconName::Plus).size(px(14.))),
+                    ),
+            )
+            .child(ui::scroll_view(
+                "templates-list",
+                &form.library_scroll,
+                library,
+                window,
+                cx,
+            ));
+        let editor = column()
+            .gap_4()
+            .p_5()
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .gap_1()
+                            .child(label("Template name", cx))
+                            .child(ui::input("snippet-name", &form.name, window, cx)),
+                    )
+                    .child(
+                        column()
+                            .w(px(150.))
+                            .gap_1()
+                            .child(label("Trigger · ASCII", cx))
+                            .child(ui::input("snippet-trigger", &form.trigger, window, cx)),
+                    ),
+            )
+            .child(
+                column().gap_1().child(label("SQL template", cx)).child(
+                    ui::textarea("snippet-body", &form.body, window, cx)
+                        .font_family(theme.mono_font.clone())
+                        .h(px(174.)),
+                ),
+            )
+            .child(
+                column()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::MEDIUM).child("Placeholders"))
+                    .children(
+                        [
+                            ("${name:default}", "Repeat a name to link edits."),
+                            ("${1:value}", "Tab moves between numbered fields."),
+                            (
+                                "${0}   $$",
+                                "Final cursor position and a literal dollar sign.",
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(code, hint)| {
+                            row()
+                                .child(
+                                    div()
+                                        .w(px(128.))
+                                        .flex_shrink_0()
+                                        .font_family(theme.mono_font.clone())
+                                        .text_color(theme.accent)
+                                        .child(code),
+                                )
+                                .child(label(hint, cx))
+                        }),
+                    ),
+            );
+        let footer = row()
+            .flex_wrap()
+            .flex_shrink_0()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .when_some(form.original.clone(), |r, original| {
+                let id = form.id.clone();
+                r.child(crate::view::remove_saved(
+                    "delete-template",
+                    "Delete saved template",
+                    writable,
+                    cx,
+                    move |s, w, cx| {
+                        if !s.shared.borrow().writable
+                            || s.snippet_form.as_ref().is_none_or(|f| f.id != id)
+                        {
+                            return;
+                        }
+                        let current = s
+                            .shared
+                            .borrow()
+                            .state
+                            .snippet_templates
+                            .iter()
+                            .find(|t| t.id == id)
+                            .and_then(|t| serde_json::to_string(t).ok());
+                        if current.as_deref() != Some(&original) {
+                            s.fail(
+                                "Template changed in another window; reopen before deleting".into(),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        s.edit_state(|state| state.snippet_templates.retain(|t| t.id != id));
+                        s.edit_snippet(None, w, cx);
+                    },
+                ))
+            })
+            .child(div().flex_1())
+            .child(
+                action(
+                    "save-snippet",
+                    if form.original.is_some() {
+                        "Save changes"
+                    } else {
+                        "Save template"
+                    },
+                    true,
+                    writable,
+                    cx,
+                    |s, _, cx| s.save_snippet(cx),
+                )
+                .debug_selector(|| "save-snippet".into()),
+            );
+        let compact = self
+            .dialogs
+            .size(
+                "snippets",
+                size(self.viewport.width, self.viewport.height - px(40.)),
+            )
+            .map_or(self.viewport.width - px(32.), |s| s.width)
+            < px(680.);
         self.modal(
+            "snippets",
+            "SQL templates",
             div()
-                .id("templates-scroll")
-                .w(px(880.).min(window.viewport_size().width - px(48.)))
-                .max_h(window.viewport_size().height - px(70.))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element(),
+                .flex()
+                .w(px(840.))
+                .h(px(508.))
+                .min_h_0()
+                .when(compact, |d| d.flex_col())
+                .child(rail.when(compact, |r| {
+                    r.w_full().h(px(104.)).border_r_0().border_b_1()
+                }))
+                .child(
+                    column()
+                        .flex_1()
+                        .child(ui::scroll_view(
+                            "templates-scroll",
+                            &form.editor_scroll,
+                            editor,
+                            window,
+                            cx,
+                        ))
+                        .child(footer),
+                ),
             cx,
         )
     }

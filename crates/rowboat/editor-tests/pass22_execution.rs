@@ -21,12 +21,14 @@ fn setup(
         ..Default::default()
     };
     let db = runtime.block_on(Database::connect(&profile, "")).unwrap();
+    let context = runtime.block_on(db.namespace_catalog(None)).unwrap();
     let (w, _, tabs) = crate::pass14_tools::workspace(cx, runtime, vec![profile.clone()]);
     let s = tabs[0].clone();
     cx.update(|cx| {
-        s.update(cx, |s, _| {
+        s.update(cx, |s, cx| {
             s.database = Some(db);
             s.profile = Some(profile);
+            s.accept_namespace(context, None, cx);
             s.loaded = true;
         })
     });
@@ -91,7 +93,7 @@ fn click(cx: &mut TestAppContext, w: AnyWindowHandle, id: &'static str) {
 }
 
 #[gpui_kit::test]
-fn pass22_actual_current_selection_all_and_legacy_scope(cx: &mut TestAppContext) {
+fn pass22_actual_current_selection_all_and_primary_scope(cx: &mut TestAppContext) {
     let runtime = crate::app_runtime::AppRuntime::new().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let (w, s) = setup(cx, runtime.handle(), &temp.path().join("scopes.sqlite"));
@@ -136,7 +138,160 @@ fn pass22_actual_current_selection_all_and_legacy_scope(cx: &mut TestAppContext)
     set_sql(cx, w, &s, sql, 0..0);
     dispatch(cx, w, RunQuery);
     settle(cx, w, &s);
-    cx.read(|cx| assert_eq!(s.read(cx).tabs[0].results.len(), 3));
+    cx.read(|cx| {
+        let tab = &s.read(cx).tabs[0];
+        assert_eq!(tab.results.len(), 1);
+        assert_eq!(tab.results[0].rows[0][0].display(), "11");
+    });
+}
+
+#[gpui_kit::test]
+fn pass22_find_is_local_to_one_result_and_escape_clears_it(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("find.sqlite"));
+    set_sql(
+        cx,
+        w,
+        &s,
+        "SELECT 'open' UNION ALL SELECT 'paid'; SELECT 42;",
+        0..0,
+    );
+    dispatch(cx, w, RunAll);
+    settle(cx, w, &s);
+    click(cx, w, "find-result");
+    draw(cx, w);
+    cx.run_until_parked();
+    cx.simulate_input(w, "open");
+    cx.update(|cx| {
+        s.update(cx, |s, cx| {
+            assert_eq!(s.visible_grid_rows(cx), [0]);
+            s.navigate_result(true, cx);
+            assert_eq!(s.current_result().unwrap().rows[0][0].display(), "42");
+            assert_eq!(s.visible_grid_rows(cx), [0]);
+            assert!(s.loaded_find(cx).is_empty());
+            s.navigate_result(false, cx);
+            assert_eq!(s.loaded_find(cx), "open");
+        })
+    });
+    draw(cx, w);
+    cx.simulate_keystrokes(w, "escape");
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let state = s.read(cx);
+        assert!(state.find_origin.is_none());
+        assert_eq!(state.visible_grid_rows(cx), [0, 1]);
+        assert_eq!(state.query_run_invocations, 1);
+    });
+}
+
+#[gpui_kit::test]
+fn pass22_result_commands_never_retarget_to_new_parameters_or_another_statement(
+    cx: &mut TestAppContext,
+) {
+    use crate::chrome_ui::Command::{RunResultForEditing, StreamCsv};
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("source.sqlite"));
+    set_sql(
+        cx,
+        w,
+        &s,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES(1),(2);",
+        0..0,
+    );
+    dispatch(cx, w, RunAll);
+    settle(cx, w, &s);
+    let sql = "SELECT id FROM items WHERE id=:id;\nSELECT id FROM items WHERE id=2;";
+    set_sql(cx, w, &s, sql, 0..0);
+    cx.update_window(w, |_, w, cx| {
+        s.update(cx, |s, cx| {
+            s.tabs[0]
+                .parameters
+                .update(cx, |e, cx| e.set_value(r#"{"id":"1"}"#, w, cx));
+        })
+    })
+    .unwrap();
+    dispatch(cx, w, RunQuery);
+    settle(cx, w, &s);
+    cx.update_window(w, |_, w, cx| {
+        s.update(cx, |s, cx| {
+            assert_eq!(s.current_result().unwrap().rows[0][0].display(), "1");
+            assert!(s.menu_enabled(RunResultForEditing, cx));
+            s.choose_menu(StreamCsv, w, cx);
+            assert!(s.data_transfer.is_some());
+            let source = s.stream_result_source(cx).unwrap();
+            assert!(!source.submitted_sql.contains("id=2"));
+            s.dismiss_data_transfer();
+            let before = s.query_run_invocations;
+            s.namespace.known = false;
+            assert!(!s.menu_enabled(RunResultForEditing, cx));
+            assert!(!s.menu_enabled(StreamCsv, cx));
+            s.namespace.known = true;
+            for (id, caret) in [("2", 0), ("1", sql.len())] {
+                s.tabs[0].parameters.update(cx, |e, cx| {
+                    e.set_value(format!(r#"{{"id":"{id}"}}"#), w, cx)
+                });
+                s.tabs[0]
+                    .editor
+                    .update(cx, |e, cx| e.set_selected_range(caret..caret, cx));
+                s.choose_menu(StreamCsv, w, cx);
+                s.choose_menu(RunResultForEditing, w, cx);
+                assert!(s.data_transfer.is_none());
+                assert_eq!(s.query_run_invocations, before);
+            }
+        })
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pass22_grid_and_empty_search_never_submit_editor_sql(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("routing.sqlite"));
+    set_sql(cx, w, &s, "SELECT 1 AS answer", 0..0);
+    dispatch(cx, w, RunQuery);
+    settle(cx, w, &s);
+    let before = cx.read(|cx| s.read(cx).query_run_invocations);
+    set_sql(cx, w, &s, "SELECT 734 AS hidden_draft", 0..10);
+    cx.update_window(w, |_, w, cx| {
+        s.update(cx, |s, cx| {
+            s.select_grid_cell(0, 0, false, cx);
+            w.focus(&s.grid_focus, cx);
+            assert!(s.matching_result_scope(cx).is_none());
+        })
+    })
+    .unwrap();
+    draw(cx, w);
+    cx.simulate_keystrokes(w, "ctrl-enter");
+    dispatch(cx, w, RunQuery);
+    dispatch(cx, w, RunAll);
+    dispatch(cx, w, RunSelection);
+    dispatch(cx, w, RunCurrent);
+    cx.read(|cx| {
+        let state = s.read(cx);
+        assert_eq!(state.query_run_invocations, before);
+        assert_eq!(state.tabs[0].results[0].rows[0][0].display(), "1");
+    });
+    cx.update_window(w, |_, w, cx| s.update(cx, |s, cx| s.show_palette(w, cx)))
+        .unwrap();
+    draw(cx, w);
+    cx.read(|cx| {
+        use crate::palette::{Command, Target};
+        let state = s.read(cx);
+        assert!(state.quick_open);
+        assert!(state.palette_items(cx).iter().all(|i| !matches!(
+            i.target,
+            Target::Command(Command::Run | Command::RunForEditing)
+        )));
+    });
+    cx.simulate_keystrokes(w, "enter");
+    cx.read(|cx| {
+        let state = s.read(cx);
+        assert_eq!(state.query_run_invocations, before);
+        assert_eq!(state.shared.borrow().state.history.len(), 1);
+    });
 }
 
 #[gpui_kit::test]
@@ -167,7 +322,7 @@ fn pass22_server_error_maps_selection_unicode_and_refuses_changed_or_parameteriz
     cx.read(|cx| {
         assert_eq!(
             s.read(cx).tabs[0].editor.read(cx).selected_range(),
-            position..position + 1
+            position..position
         )
     });
     set_sql(cx, w, &s, "SELECT 'changed'", 0..0);
@@ -286,5 +441,92 @@ fn pass22_budget_admission_cancels_without_claiming_complete(cx: &mut TestAppCon
         );
         assert!(s.tabs[0].results.is_empty());
         assert!(s.query_stream.is_none() && !s.busy);
+    });
+}
+
+#[gpui_kit::test]
+fn palette_requires_plain_enter_and_separates_selection_current_and_all(cx: &mut TestAppContext) {
+    use crate::palette::{Command, Target};
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("palette.sqlite"));
+    cx.update(|cx| {
+        crate::preferences_ui::bind_shortcuts(&Default::default(), &Default::default(), cx)
+            .unwrap();
+    });
+    let sql = "SELECT 10; SELECT 20;";
+    set_sql(cx, w, &s, sql, 11..20);
+    cx.simulate_keystrokes(w, "ctrl-shift-p");
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.quick_open);
+        let items = s.palette_items(cx);
+        assert!(
+            items
+                .iter()
+                .all(|item| matches!(item.target, Target::Command(_)))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| item.target == Target::Command(Command::Run) && !item.enabled)
+        );
+    });
+    cx.simulate_input(w, "run");
+    cx.simulate_keystrokes(w, "ctrl-enter shift-enter");
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.quick_open);
+        assert_eq!(s.query_run_invocations, 0);
+        assert!(s.shared.borrow().state.history.is_empty());
+        assert_eq!(s.palette_items(cx)[0].title, "Run selection");
+    });
+    cx.simulate_keystrokes(w, "enter");
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert_eq!(s.query_run_invocations, 1);
+        assert_eq!(s.tabs[0].results.len(), 1);
+        assert_eq!(s.tabs[0].results[0].rows[0][0].display(), "20");
+    });
+
+    set_sql(cx, w, &s, sql, 0..0);
+    cx.simulate_keystrokes(w, "ctrl-p");
+    cx.simulate_input(w, ">execute");
+    cx.simulate_keystrokes(w, "enter");
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert_eq!(s.query_run_invocations, 2);
+        assert_eq!(s.tabs[0].results.len(), 1);
+        assert_eq!(s.tabs[0].results[0].rows[0][0].display(), "10");
+    });
+    cx.simulate_keystrokes(w, "ctrl-shift-p");
+    cx.simulate_input(w, "run all");
+    cx.simulate_keystrokes(w, "enter");
+    settle(cx, w, &s);
+    cx.simulate_keystrokes(w, "ctrl-shift-p");
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert_eq!(s.tabs[0].results.len(), 2);
+        assert_eq!(s.query_run_invocations, 3);
+        // Even the most recent command must not arm Run All on an empty search.
+        let items = s.palette_items(cx);
+        assert!(!items[s.palette.cursor.index].title.starts_with("Run"));
+    });
+    cx.simulate_input(w, "run");
+    cx.update(|cx| {
+        s.update(cx, |s, cx| {
+            s.tabs[0]
+                .editor
+                .update(cx, |e, cx| e.set_selected_range(11..20, cx))
+        })
+    });
+    cx.simulate_keystrokes(w, "enter");
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert_eq!(s.query_run_invocations, 3);
+        assert!(!s.quick_open);
+        assert!(s.status.contains("source changed"));
     });
 }

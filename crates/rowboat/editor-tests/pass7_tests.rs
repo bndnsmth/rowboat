@@ -177,7 +177,9 @@ fn pass7_satellite_minimum_keeps_query_menu_reachable_after_large_resize(cx: &mu
             && popup.right() <= minimum.width
             && popup.bottom() <= minimum.height
     );
-    cx.simulate_keystrokes(new, "down down down enter");
+    // The popup overlaps the pointer at this height. Start at its first
+    // enabled command regardless of which item the pointer is hovering.
+    cx.simulate_keystrokes(new, "home down down down enter");
     cx.read(|cx| assert!(entity.read(cx).tabs[0].show_parameters));
 }
 
@@ -206,6 +208,7 @@ fn pass7_grid_navigation_respects_filtered_display_order_and_input_ownership(
                 ],
                 ..Default::default()
             }];
+            s.find_origin = s.current_origin();
             s.result_filter
                 .update(cx, |e, cx| e.set_value("keep", w, cx));
             w.focus(&s.grid_focus, cx);

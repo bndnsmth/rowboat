@@ -41,9 +41,69 @@ fn item2_pending_file_save_blocks_direct_tab_close_and_closed_bindings_are_remov
             assert!(!s.tabs.iter().any(|tab| tab.id == id));
             assert!(!s.library.documents.contains_key(&id));
             assert!(!s.tabs.is_empty());
+            s.reopen_tab(w, cx);
+            let reopened = s.tabs[s.active_tab].id;
+            assert_ne!(reopened, id);
+            assert_eq!(
+                s.library.documents.get(&reopened),
+                Some(&SqlDocument::Saved { baseline: saved() })
+            );
+            assert!(
+                !s.tabs[s.active_tab]
+                    .editor
+                    .read(cx)
+                    .value()
+                    .contains("original")
+            );
+            assert_eq!(s.query_run_invocations, 0);
         });
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn item2_history_delete_is_bound_to_visible_matches_and_writer_revision(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, VisualTestContext};
+    use rowboat_services::HistoryEntry;
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let (w, entity) = crate::workbench_tests::workspace(cx, 229, runtime.handle());
+    let entry = |id: &str| HistoryEntry {
+        connection_id: id.to_owned(),
+        sql: "SELECT 1".into(),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        entity.update(cx, |s, _| {
+            s.edit_state(|state| state.history = vec![entry("A"), entry("B")]);
+            s.page = crate::app::Page::History;
+            s.saved_queries_view = false;
+            s.library.connection = Some("A".into());
+        })
+    });
+    let click = |cx: &mut TestAppContext, selector: &'static str| {
+        cx.update_window(w, |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        let mut visual = VisualTestContext::from_window(w, cx);
+        let position = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_click(position, Modifiers::default());
+    };
+    click(cx, "clear-history");
+    cx.update(|cx| {
+        entity.update(cx, |s, _| {
+            assert_eq!(s.shared.borrow().state.history.len(), 2);
+            s.shared
+                .borrow_mut()
+                .edit(|state| state.history.push(entry("A")));
+        })
+    });
+    click(cx, "clear-history");
+    cx.read(|cx| assert_eq!(entity.read(cx).shared.borrow().state.history.len(), 3));
+    click(cx, "confirm-history-delete");
+    cx.read(|cx| {
+        let shared = entity.read(cx).shared.borrow();
+        assert_eq!(shared.state.history.len(), 1);
+        assert_eq!(shared.state.history[0].connection_id, "B");
+    });
 }
 
 #[gpui_kit::test]
@@ -430,4 +490,74 @@ fn item2_session_restores_file_identity_and_unsaved_sql_without_reading_changed_
         });
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn saved_query_menu_owns_first_escape_and_labels_without_switching_workspaces(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{Modifiers, VisualTestContext};
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let (window, entity) = crate::workbench_tests::workspace(cx, 246, runtime.handle());
+    cx.update_window(window, |_, w, cx| {
+        entity.update(cx, |s, cx| {
+            s.edit_state(|state| {
+                state.connections.push(rowboat_core::ConnectionProfile {
+                    id: "label-only".into(),
+                    name: "Other workspace".into(),
+                    ..Default::default()
+                })
+            });
+            s.save_library_query_as(w, cx);
+            s.library
+                .form
+                .as_ref()
+                .unwrap()
+                .name
+                .update(cx, |e, cx| e.set_value("A label only", w, cx));
+        });
+    })
+    .unwrap();
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap()
+    };
+    let click = |cx: &mut TestAppContext, selector: &'static str| {
+        draw(cx);
+        let mut v = VisualTestContext::from_window(window, cx);
+        let at = v.debug_bounds(selector).unwrap().center();
+        v.simulate_click(at, Modifiers::default());
+        draw(cx);
+    };
+    click(cx, "library-association");
+    cx.simulate_keystrokes(window, "escape");
+    draw(cx);
+    assert!(
+        VisualTestContext::from_window(window, cx)
+            .debug_bounds("omarchy-menu-content")
+            .is_none()
+    );
+    cx.read(|cx| assert!(entity.read(cx).library.form.is_some()));
+    click(cx, "library-association");
+    cx.simulate_keystrokes(window, "end enter");
+    click(cx, "library-submit");
+    cx.read(|cx| {
+        let s = entity.read(cx);
+        let shared = s.shared.borrow();
+        let query = shared
+            .state
+            .snippets
+            .iter()
+            .find(|s| s.name == "A label only")
+            .unwrap();
+        assert_eq!(
+            shared.state.query_metadata[&query.id]
+                .connection_id
+                .as_deref(),
+            Some("label-only")
+        );
+        assert_eq!(s.owner.as_deref(), Some("profile-246"));
+        assert!(s.database.is_none());
+        assert_eq!(s.query_run_invocations, 0);
+    });
 }

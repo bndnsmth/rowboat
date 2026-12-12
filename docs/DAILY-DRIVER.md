@@ -5,38 +5,78 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
 
 ## Native workflow entry points
 
+### Quick Open and the Command Palette
+
+- **Ctrl+P** finds open SQL tabs, tables and views across accessible schemas,
+  saved queries, connections and snippets. Try a qualified name like
+  `billing.invoices` or a few letters like `invcs`. Saved queries also match
+  folder names and SQL text. Opening one brings it up for review.
+  Quick Open loads names on demand, then searches locally. It includes PostgreSQL
+  schemas in this database, visible MySQL databases and attached SQLite files.
+  Choosing a qualified table leaves the SQL database and Explorer scope alone.
+  **Current scope only** means broader discovery is unavailable (for example,
+  in a transaction or above the 10,000-name limit). Refresh the catalog to reindex.
+- **Ctrl+Shift+P** opens commands. You can also start with `>` in Quick Open.
+  Try `fmt` for **Format SQL**, `query plan` for **Explain query** or `split`
+  for **Toggle split editors**. Rows show current shortcuts and explain why
+  unavailable actions are disabled. Recent commands rise to the top of an
+  empty search during this app session.
+- **↑/↓** and **Home/End** move between available items. Press **Enter** to
+  choose. In a picker, **Escape** or **Backspace** in an empty field returns
+  to the previous search. Escape again closes it and restores focus.
+- **Switch workspace…** (`ws`) focuses a retained workspace, including one
+  in a separate window. Offline workspaces stay offline. Use **Quick Open**
+  for a saved connection that isn't open yet.
+- **Open table…** uses the same cross-schema index. **Export results…**
+  offers selection, loaded and streaming scopes. **Change theme…** opens a preview in
+  Preferences; choose **Save changes** to apply it.
+- Search for `run` to see the current scope. **Run selection** uses the
+  highlighted SQL, **Run current statement** uses the caret, and **Run all**
+  submits the entire editor. An empty search never arms Run. **Ctrl+Enter**
+  in the search field doesn't choose an action or submit SQL.
+
 ### SQL, results and exploration
 
-- **Run current** executes the statement under the caret. The **Current** line
-  shows its source range; **Reveal current** selects that range in the editor.
-  **Query** also provides explicit Selection and All actions. Existing Ctrl+Enter
-  keeps selection-or-whole-buffer behavior, and its button label reflects which
-  will run. Current uses a dialect-aware local boundary service with no database
+- **Ctrl+Enter** in SQL and the primary Run button execute the selected text
+  or, without a selection, the statement under the caret. The gutter marks the
+  scope; hover Run for its exact range. Ctrl+Enter on a grid cell does not run SQL.
+  Use the arrow beside Run for **Run all** (the entire buffer), explicit Selection or Current,
+  and **Select current statement**. Startup `--connection … --query …` runs the
+  whole supplied file on a successful initial connection if that draft is still
+  active and unchanged. A failed connection cancels that automatic run.
+  Current uses a dialect-aware local boundary service with no database
   preflight. Ambiguous quoting, unsupported stored-program grammar and client
   directives produce an explanation rather than expanding execution scope.
-- **Go to error** navigates a reliable PostgreSQL source position when the editor
-  still matches the executed SQL. Parameter substitution or unavailable engine
+- **Go to error** moves the caret without selecting text at a reliable PostgreSQL
+  source position when the editor still matches the executed SQL. Parameter substitution or unavailable engine
   coordinates preserve the error message without guessing a location. Current
   understands PostgreSQL dollar quotes and SQLite trigger bodies; MySQL stored
   program definitions require an explicit complete selection without DELIMITER.
-- **Save query** names a new draft or updates the same saved-query identity.
-  **Save query as…** creates a separate copy. **Saved** supports Rename, folders,
+- **Save** writes the current file or saves a named query. It never applies
+  database edits. **Save query as…** creates a separate copy. **Saved queries** supports Rename, folders,
   optional connection associations and SQL/name/folder search. Associations are
-  descriptive; opening a saved copy does not connect or execute it.
+  descriptive; opening a saved copy does not connect or execute it. To remove
+  a copy, choose **Delete → Delete saved query**. Open SQL drafts stay open.
 - **History** searches all retained executions (up to 1,000), with connection,
-  success/failure and inclusive UTC-date filters. Open loads SQL for review in its
-  original connection workspace.
+  success/failure and inclusive UTC-date filters. Hover a UTC timestamp for the
+  full recorded time. Open loads SQL for review in its
+  original connection workspace. **Delete matches…** shows the number to delete
+  before confirmation. With no filters this includes all connections. If the
+  filters or shared state change, review the matches again.
 - **Open SQL file**, **Save file**, and **Save file as…** retain a real file path
   and modified/saved state. Save checks the opened file's fingerprint before
   replacement; external changes preserve both the external file and editor draft.
-  Save As requires a new destination. Version-5 session recovery retains document
+  Save As requires a new destination. Session recovery retains document
   identity and baselines without rereading files or running SQL on restart.
 - **Pin result** retains an immutable database-result snapshot, including the
-  captured run source and connection. Use **Name**, **Left**, **Right**, then
-  **Map / compare pins** to choose column mappings and composite keys. Comparison
-  uses loaded rows only, performs no query and highlights added/removed/changed
-  rows and changed cells. Duplicate/NULL keys and incompatible types are rejected.
-  Table pages and interrupted/retention-limited results are explicitly partial.
+  captured run source and connection. Use **Name** to label a pin, then
+  **Compare snapshots** to choose **Before** and **After**. Check the proposed
+  columns and keys. Rowboat matches unique names and compatible types, preferring
+  the complete primary key. Without key metadata, it can suggest a unique,
+  non-NULL `id` present in both inputs. Override any mapping before comparing.
+  Comparisons run locally and reject duplicate/NULL keys and incompatible types.
+  Table pages and interrupted/limited results are partial: **Only before**
+  means missing from the other snapshot, not necessarily deleted.
 - Pins are memory-only, at most eight and 32 MiB per copy, within the workspace's
   configured shared result budget. Active results, pins and comparison work all
   count toward that budget. **Close comparison** releases its output; **Close pin**
@@ -49,7 +89,9 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
   incoming discovery scans at most 32 other tables per expansion and labels partial
   metadata. Close cancels further work; an in-flight metadata read must drain.
   Reopen to refresh; diagram layout persistence/export are follow-up work.
-- **Inspect record** opens a dockable whole-row panel. Search fields and values,
+- **Inspect record** opens a dockable whole-row panel beside the grid or below
+  it in a narrow window. With no inspector search, it follows the selected column
+  to its field page and brings the field and cell into view. Search fields and values,
   expand JSON objects/arrays, copy exact values or JSON Pointer paths, and use the
   existing cell/hex inspector for raw data. It follows live row or pinned-snapshot
   selection and labels staged table/query values separately from original data.
@@ -59,7 +101,34 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
 
 ### Workspaces and general controls
 
-- **Close** needs no confirmation when idle with no pending edits or transactions.
+- Reopening Rowboat restores workspaces **offline**. Table tabs, the selected
+  Data or Structure view, SQL drafts, carets, split panes and the preview slot
+  return in place. The offline tab shows its qualified name and view settings.
+- Choose **Connect workspace** when you're ready. Rowboat checks the destination,
+  object and columns before loading the visible tab. **Data** opens a fresh
+  first page with the saved order, widths, hidden columns, frozen keys and
+  inspector. **Structure** loads metadata only. Other tabs wait until selected.
+  No SQL draft or staged edit runs on restore.
+- You can run SQL while **Loading Explorer…** is visible once the destination
+  is verified. **Retry Explorer** reloads metadata without reconnecting or
+  rerunning SQL. A failed connection offers [recovery actions](CONNECTIONS.md#native-connection-checks)
+  next to the error. Locating a moved SQLite file keeps the saved path intact.
+- Use **Save filter** followed by **Apply filter** to bring a filter back on
+  restart. Rowboat remembers its ID, not a copy of the values. A temporary
+  filter, missing saved filter or changed table pauses the tab. **Open without
+  filter** loads the current table; changed columns also reset the old layout
+  and sort. If the target differs or the object is missing, reconnect to the
+  original target or close the tab. Other tabs remain usable.
+- **Ctrl+W** closes the active tab. Closing a nonempty SQL tab asks for
+  confirmation because it removes the draft from disk recovery.
+  **Ctrl+Shift+T** or **Reopen closed tab** in the Command Palette restores the
+  most recently closed tab in this workspace. Repeat to go further back.
+  Undo keeps up to 24 tabs in memory, with an 8 MiB total limit. A tab larger
+  than that limit is skipped. Closing the workspace clears its undo history.
+- Drag the Explorer divider, editor dividers or the inside edge of the docked
+  record inspector to resize. Sizes adapt to the available window space.
+- Closing a **workspace or window** needs no confirmation when idle with no
+  pending edits or transactions.
   SQL tabs recover automatically; this does not save a named query or write an SQL
   file. Closing never stages input or applies edits to the database.
 - With pending row edits, **Keep drafts & close** stores recoverable edits locally;
@@ -70,27 +139,41 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
   and recovery failures remain guarded. **Close without saving**, when recovery
   is unavailable, can lose recent SQL/edits and leave older recovery records.
   See [FEATURES.md](FEATURES.md) for recovery limits.
-- The top band switches retained **connection workspaces**; the tab strip beneath
-  it switches **SQL documents**. The query-tab arrow lists every open document.
-- Top-right **Connections** manages saved profiles. **New workspace** opens this
+- The top strip holds the current connection, table and SQL documents. The
+  chevrons step between documents. The top-right **…** menu switches retained
+  workspaces, compares schemas, moves windows and closes a workspace.
+- Click the top-left target or Rowboat mark to manage profiles. **New workspace** opens this
   browser first: search, Open/Switch, Edit, New, confirmed Remove and Import/Export.
   **Save** edits a profile without connecting; cancelling leaves workspaces alone.
   **SQL draft workspace** is the explicit disconnected option. See `CONNECTIONS.md`.
-- Sidebar **Database** returns to the selected table; **SQL editor** returns to
-  retained SQL and results. **Saved** and **History** are separate local lists.
-  **Save query** keeps a local copy. Opening either kind of entry loads SQL for
+- Open a table to keep it in the document strip. Selecting the same table
+  returns to its tab. Switching tables re-reads the saved page with its filters
+  and order, restores column layout, scroll and inspector, and checks the selected
+  row before restoring focus. Up to 24 tables stay open in a session. Close the
+  active tab with **×**. Apply or revert pending edits before changing tables.
+- To look through several tables in one tab, **Alt-click** an Explorer table
+  or press **Alt+Enter** on a Quick Open table. The eye marks the reusable
+  preview. Click its pin to keep it. Opening normally, following a relationship
+  or staging a change also keeps the preview.
+- A SQL tab returns to retained SQL and results. **Saved queries** and **History** are separate local lists.
+  **Save named query** keeps a local copy. Opening either kind of entry loads SQL for
   review without executing it; history retains the original connection owner.
-  Snippet templates remain a separate feature under the Query menu.
+  For reusable placeholders use **…** beside Save → **Snippet templates…**.
 - **Tools** and **Preferences** remain visible at the bottom of the sidebar.
-  Preferences groups appearance, typography, result limits and keyboard overrides; its Save
-  footer stays visible while the form scrolls.
+  Use **…** beside Tools for object definitions, metrics and staged-edit recovery.
+  On SQLite, **Tools** opens **File tools** with table creation, backup, restore
+  and staged-edit recovery. Preferences keeps **Cancel** and **Save changes**
+  visible as you scroll. The section rail shrinks to icons in narrow dialogs.
 - Expand **Procedures**, **Functions**, **Triggers** or PostgreSQL **Sequences**
-  beneath Tables/Views in the left **Database objects** sidebar. These groups load
+  beneath Tables/Views in the **Explorer**. These groups load
   on demand. Click a routine to inspect/copy its definition; this never calls it.
-  **Filter loaded objects…** searches loaded groups, including routine signatures
-  and trigger parent tables. Reload a group or use the sidebar refresh button to
-  pick up external catalog changes. All groups share the 200-object page controls.
-- If an idle session dies, click **Reconnect** in the workspace header or
+  **Find object** searches loaded groups, including routine signatures
+  and trigger parent tables. While the field has focus, use ↑/↓ or Home/End
+  to move through matches and Enter to open one. Scroll the object list with
+  the wheel or drag its scrollbar. The database and schema pickers stay in place,
+  as do the page arrows when there are more than 200 matches across groups.
+  Reload a group or use the sidebar refresh button to pick up catalog changes.
+- If an idle session dies, click the engine name in the status bar or
   **Reconnect…** in the error panel. The Connection menu and command palette offer
   the same action. Review the target/credentials and click **Reconnect** in the
   form; changes there apply only to this session, not saved profiles or the keyring.
@@ -100,10 +183,11 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
   storage to acknowledge preserved evidence; unavailable recovery storage blocks
   it. Staged edits become detached evidence and are not applied to the new session.
   Temporary objects and other session-local settings must be recreated manually.
-- **Preferences → Appearance** offers **System (default)** plus 22 embedded stock
-  themes. System follows Omarchy live when available, otherwise desktop light/dark.
-  Explicit choices persist across launches; Save applies across all windows and
-  Cancel keeps the previous choice. See [THEMES.md](THEMES.md).
+- **Preferences → Appearance** offers Rowboat Light and Dark (default follows
+  desktop light/dark), optional Omarchy following and 22 embedded palettes.
+  Try **System**, **Light** or **Dark** directly, or open the palette menu.
+  **Save changes** applies the preview across all windows and persists it;
+  **Cancel** keeps the previous choice. See [THEMES.md](THEMES.md).
 
 - Live work has a theme-accent wave while awaiting results and a compact sweeping
   rail during row delivery. Existing rows and Cancel remain usable; indicators
@@ -113,11 +197,15 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
 SQLite backup/restore, streaming-import Apply and token-preserving SQL formatting
 are described in [SQLITE-TOOLS.md](SQLITE-TOOLS.md).
 
-- The grid's **SQL/fetch** time measures query execution/result streaming, including
-  network reads. **Finished … total** measures time until the workspace is ready,
-  including state/context checks. Hover **Timing ⓘ** for first result schema,
-  queue wait, source proof, execution/streaming, cleanup, transaction and namespace verification. These are
-  different scopes; neither should be interpreted as server-only CPU time.
+- The time beside the result count measures SQL execution and fetching, including
+  network reads. Hover the count for the captured scope, first result schema,
+  first row batch when available, queue wait, source checks, streaming, cleanup
+  and total time through transaction and database checks.
+- **Cancel** requests a stop. Wait for **Cancelling…**, **Finishing query…**
+  and **Verifying session…** to clear before running again. SQL errors stay with
+  their tab. If session verification fails, check the transaction in the footer.
+  For an aborted PostgreSQL transaction use **Rollback**. Otherwise use **Verify
+  context** or **Reconnect…** as indicated.
 - SQL completion appears **inline as you type identifiers or a qualified dot**.
   **Enter adds a newline** unless you deliberately choose with Up/Down first.
   Tab immediately inserts the best candidate; first Down selects the first item,
@@ -130,11 +218,16 @@ are described in [SQLITE-TOOLS.md](SQLITE-TOOLS.md).
 - Ordinary **Run** streams results without preparing edit-source metadata. Grid
   results initially support inspection/copy; this does not prevent intentionally
   running write SQL in a writable connection. Editing is an explicit separate run
-  that captures a new, safe result snapshot; it never silently replays a previous
-  query or certifies old results using later metadata.
+  that captures a fresh snapshot. Use **…** beside Save → **Run for editing** to
+  run the current SELECT or selection. **Grid: view only → Rerun this SELECT for
+  editing** uses the original scope and requires the same editor text, parameters,
+  range, connection, session and verified database/schema. It cannot substitute
+  a newly typed query. If verification fails, the previous grid stays labeled
+  read-only. Check the source, permissions and complete key before trying again.
+  At compact widths use the editor menu.
 - After an explicit editing run, supported single-base-table SELECT results with
-  the complete primary key can be edited: double-click a cell or use **Selection →
-  Edit row**, stage, then **Review → Apply**. Query Review displays the generated
+  the complete primary key can be edited: double-click a cell or use **…** beside
+  Export → **Edit row**, stage, then **Review → Apply**. Query Review displays the generated
   UPDATE and key/original predicates immediately. Aliases map to real source
   columns. Apply does not rerun SQL; results become stale until explicitly refreshed.
 - A query-result notice explains unsupported editing (missing keys, joins,
@@ -144,7 +237,7 @@ are described in [SQLITE-TOOLS.md](SQLITE-TOOLS.md).
   execution proof is not persisted; it cannot silently become table recovery.
 - Click a **row number** to select the whole row; Shift-click another row number
   to extend across rows. With grid focus, **Shift+Space** selects the row and
-  **Shift+Up/Down** extends. Use **Selection → Copy selected range** to copy it.
+  **Shift+Up/Down** extends. Use **Ctrl+C** to copy it.
   Clicking an ordinary cell returns to cell selection.
 - The explorer's **Database** picker on MySQL changes the actual SQL database.
   **Open database in new workspace** creates a separate connection/profile using
@@ -152,12 +245,16 @@ are described in [SQLITE-TOOLS.md](SQLITE-TOOLS.md).
   In-session switches do not overwrite the original profile's saved default DB.
 - PostgreSQL's **Schema** picker filters explorer objects within the connected
   database; it does not change SQL `search_path`. Both pickers include accessible
-  empty contexts. Query results retain a **Run started** context caption.
+  empty contexts. Hover the result count for timing and captured run context.
 - Drag the horizontal editor/results divider to give SQL or data more room.
   Layout is retained while the workspace is open, including moves between windows.
-- **Query**, **Selection**, **Transfer**, **Connection**, and **Tools** menus
-  group secondary actions. Tab to a menu and press Enter; arrows select and Escape
-  dismisses. Run/Cancel and table Refresh/Add/Filter/Review remain directly visible.
+- Use **…** beside Save for query actions, **…** beside Export for selection
+  actions, and **Export** for transfers. The arrow beside the connection
+  opens its menu. Tab to a menu and press Enter. Use ↑/↓ or Home/End to move,
+  Enter to choose and Escape to close the menu before the dialog.
+- Drag the lower-right grip to resize a dialog, or focus the grip and use the
+  arrow keys (Shift for smaller steps). Maximize and restore from the top right.
+  Each window remembers the size per dialog while it is open.
 - Click a cell or press **F6** to focus the grid; arrows navigate, Shift+arrows
   extend selection, and Enter edits writable table cells or inspects query cells.
   F6 toggles between query editor and visible results, selecting the first visible
@@ -166,22 +263,79 @@ are described in [SQLITE-TOOLS.md](SQLITE-TOOLS.md).
   selection. Navigation scrolls the selected cell into view on both axes.
   Text fields retain their own keys. Escape from an inspector restores grid focus;
   cancelling the command palette restores the initiating editor/grid focus.
+- Click a column header to sort, **Shift-click** to add or reverse a sort key,
+  **Ctrl-click** to clear. Arrows show direction and priority. Table tabs fetch
+  server-sorted pages with primary-key tie-breaks. SQL results sort only the rows
+  loaded in that result. Clear restores the original fetch order.
+- Use **Columns**, right-click a header, or search Commands for **Grid columns**.
+  Search for a field to jump to it, type `hide memo` to hide it, or choose
+  **Show all columns**. **Freeze primary keys** keeps known keys at the leading
+  edge while there is room to scroll. Copy follows the visible column order;
+  selection exports do too. Other export scopes include hidden fields. Restore source order and
+  show hidden columns before pasting or filling across gaps.
 - Duplicate query-column names are sorted by their actual column position, so
   joined `id` columns can be sorted independently. Copy operates on the selected
   rectangle, including displayed staged values, rather than cloning every result.
-- In a multiple-statement query, each result reports its own completion and
-  affected-row count. A later error/cancellation does not imply an earlier write
+- In a multiple-statement query, open the **1 / N** menu beside the result
+  chevrons. Use arrows or Home/End and Enter to jump to a result or affected-row
+  count. Your choice stays selected as later results arrive. A partial display
+  means a retention limit was reached; an incomplete result never reported
+  completion. A later error/cancellation does not imply an earlier write
   failed or was rolled back. Statement completion is not transaction commit;
   transaction controls and batch errors remain visible. SQL is never replayed
   automatically to recover a result.
-- Review shows row keys and old→new values first. Expand **SQL & originals** for
-  evidence; **Copy SQL** and full JSON copying retain complete values. Apply still
-  checks the bound target and original values before writing.
-- **Ctrl+Shift+P** opens the searchable command palette; **Ctrl+P** uses the same
-  search for commands, tables, saved SQL and connections. Disabled actions stay
-  visible. Saved queries open for review rather than executing immediately.
-- **Ctrl+,** opens application preferences. Independent editor/grid font sizes, grid row height,
-  page size, retained-query row limit and application shortcuts are stored in
+- Drag between cells to select a rectangle. Hold near an edge to keep scrolling.
+  **Ctrl+C** copies TSV. Right-click for TSV with headers, CSV, JSON or Markdown.
+  CSV and JSON require unique, nonempty column names. Lossless TSV and CSV use
+  `\N` for NULL and `\x` followed by hex for binary. Plain TSV pastes as text.
+  **Ctrl+V** stages a single cell or opens **Preview paste** for a rectangle.
+  Check the top-left destination and dimensions. If the first row matches the
+  destination headings, the preview skips it. Choose **Include first row** to keep it.
+  **Stage paste** updates the draft only; **Apply** is a separate step.
+  The grid magnifier searches the loaded rows of one SQL result without issuing
+  SQL. Escape in Find or **×** restores all loaded rows. Rerunning clears Find.
+- Right-click a table cell or press **Shift+F10** → **Filter by this value** or
+  **Exclude this value**. This runs a parameterized table fetch from the first
+  page. Excluding a non-NULL value keeps NULLs. Click the predicate above the
+  grid to edit it or **×** to clear it. **Columns** jumps to a field. The arrow
+  in a foreign-key cell opens related rows. **Related rows…** shows the column
+  mappings and lets you follow a parent or children from the original row.
+  **Alt+Left** and **Alt+Right** (or **Back** and **Forward**) retrace up to
+  24 steps per tab. Following another link after Back replaces the forward path.
+  Changed, missing or unverified rows return without a selection.
+- In **Insert row**, typing includes a column automatically. Uncheck it to
+  omit it and use the database default. Check a blank field for empty text;
+  use **NULL** for SQL NULL. **Stage change** adds it to Review.
+- **Review** shows the target, row keys, original and staged values beside the
+  grid. **Jump** selects the original row if uniquely visible. **Undo** removes a staged change. Expand **SQL preview** to inspect the
+  statement or copy full original/draft JSON. One staged batch belongs to its
+  source table or query execution; Review returns there from another document.
+  **Apply** rechecks the target and original values. In an open transaction,
+  table edits still need Commit. Query results are marked stale after Apply.
+  **No edits submitted** leaves changes staged. **Rollback confirmed** means
+  the database acknowledged rollback. Compare **Original**, **Staged** and
+  **Database now** one change at a time. **Edit fresh row** fetches again and
+  starts from current values only if the row still matches. For **Apply outcome
+  unknown**, verify actual rows via **Recover staged edits → Compare current row**
+  on the original connection. The saved evidence cannot be replayed.
+- **Export selection** saves visible cells in display order, including staged
+  updates. A row marked for deletion remains in the selection. No SQL runs.
+- **Export → Loaded rows** saves the current table page or retained SQL result,
+  including local Find and sort, without running SQL. It uses original values.
+- **All matching rows** runs one read-only table query with the active filters,
+  sort and primary-key tie-breakers, starting at the beginning and streaming
+  every matching row. **Entire table** makes a new, unfiltered read, ignoring sort and
+  paging. **Rerun SQL** executes the captured SQL again, ignoring local Find and
+  sort. Only a single read-only SELECT up to 64 KiB can stream. PostgreSQL and
+  MySQL need idle autocommit. Use **Loaded rows** for a returning write, batch
+  or open server transaction. A changed scope or session blocks the rerun.
+  Choose the format and a new destination, then confirm **Export to new file**.
+- **Ctrl+,** opens application preferences. In [Appearance → Typography](THEMES.md#typography),
+  preview separate interface and monospace fonts, adjust interface, editor and grid
+  sizes, or reset typography. **Shortcuts** searches by action, default binding
+  or override. Clearing an override restores the default on save. Filtering
+  the list keeps edits to hidden shortcuts. These settings, grid row height, page size,
+  retained-query row limit and application shortcuts are stored in
   Rowboat's app-data directory. New limits apply on the next query/page refresh.
   Ordinary query results also have a configurable data budget: 256 MiB by default,
   adjustable from 16 to 512 MiB, shared across each workspace's retained query/table
@@ -193,9 +347,10 @@ are described in [SQLITE-TOOLS.md](SQLITE-TOOLS.md).
   limit is reached; use streaming export when all data is needed. Reading/draining
   the server response can continue after retention stops, so total query time can
   exceed time to first displayed results. Changing limits affects the next run.
-- Table filtering supports nested AND/OR groups and typed comparisons, NULL,
-  IN and BETWEEN. Editing a draft does not change displayed rows until **Apply
-  filter**. Saved filters belong to their connection/table.
+- In **Filter**, choose AND/OR, a column, an operator and a value type from the
+  menus. Add conditions or nested groups as needed. NULL, IN and BETWEEN are
+  supported. **Apply filter** reloads the table; **Save filter** keeps a
+  reusable copy for that connection and table.
 - **Object explorer** groups native objects by schema and kind. Inspect a full
   definition before selecting a supported typed edit, **Review generated SQL**,
   then **Apply reviewed object change**. Changed definitions invalidate review.
@@ -217,7 +372,7 @@ are described in [SQLITE-TOOLS.md](SQLITE-TOOLS.md).
   forward/back through linked placeholders. Completion reloads the actual PG
   search path or MySQL current database on each explicit request.
 
-Native acceptance evidence is recorded separately from these UI entry points.
+See the [native walkthrough and screenshots](ux/README.md#redesigned-workbench).
 
 ## Compound filters and relationships
 
@@ -284,6 +439,11 @@ uses a transaction and blocks dependencies/attributes it cannot faithfully retai
 See [schema tools](SCHEMA-TOOLS.md) for supported operations and fidelity limits.
 
 ### Scoped schema comparisons
+
+From the destination workspace, use **… → Compare schemas…** and choose a
+connected source on the same engine. Check both workspace names and namespaces
+in the fixed header. **Compare schemas** reads the catalogs. Only the reviewed
+Apply action can change the destination.
 
 The ordinary `compare-live` remains a conservative full-table/schema comparison.
 Two explicit scopes extend it:
@@ -357,7 +517,7 @@ the connection's real transaction/read-only rules, with no automatic rollback.
 Explicit writes, data-changing CTEs, INTO and locking clauses are currently
 rejected by this query-profiling entry point. Ctrl+C requests server cancellation.
 
-Configure **Settings → AI**, then use the top-right sparkles button for the
+Configure **Preferences → AI assistant**, then use the top-right sparkles button for the
 resizable **Workspace AI** sidebar. Ask questions or author SQL using the selected
 database/table/query/result context; values are excluded unless shared explicitly.
 **Review context** allows redaction before Send. Suggestions open in new SQL tabs
@@ -367,6 +527,12 @@ enables agent shell/read tools with rowboatctl read-only instructions, not an
 enforced sandbox. See [AI assistance](AI.md) for scope, privacy and CLI limitations.
 
 ## Effective access
+
+In **Tools → Effective permissions…**, type a principal or use **Choose
+principal**. Set the namespace, optional table/column and role context, then
+**Inspect permissions**. **Review grant** and **Review revoke** open a
+separate SQL preview. Return with **Permissions** or use **Apply reviewed
+permission change** to recheck the evidence and execute.
 
 ```sh
 rowboatctl --connection 'Development' principals --limit 100 --offset 0
@@ -410,6 +576,10 @@ current database. It recognizes aliases,
 local query scopes, and supported CTE/derived-table projections; literals/comments
 suppress suggestions. It never executes the supplied SQL. `--caret` defaults to
 the end; `--limit` is 1–200. The original `complete PREFIX` command is retained.
+
+In **SQL templates**, use **New** to start a draft or select a saved name to
+edit it. Save the name, ASCII trigger and SQL together. The arrow beside a
+saved entry inserts its saved text into the SQL editor without running it.
 
 Snippet templates are separate from literal SQL favorites. `${name:default}` or
 `${1:default}` defines a placeholder, repeated names share the initial value,
@@ -471,7 +641,9 @@ a leading BOM. CSV retains Rowboat's lossless NULL/binary/backslash encoding.
 
 Export writes a private temporary file, publishes it only after successful
 completion, and refuses to overwrite an existing destination. It uses the
-supplied live connection, including its current session/transaction context.
+supplied live connection. PostgreSQL and MySQL exports require idle autocommit
+and run in their own read-only transaction. SQLite checks native read-only
+status and can include the current transaction's uncommitted rows.
 
 Import preview scans the complete file and hashes it but retains only a bounded
 sample. Apply re-reads the same file, verifies metadata and full fingerprint,

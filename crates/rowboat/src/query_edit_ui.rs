@@ -16,6 +16,7 @@ pub struct Binding {
 pub struct ResultEdit {
     pub binding: Binding,
     pub capture_requested: bool,
+    pub stale: bool,
     pub plan: Option<QueryEditPlan>,
     pub reason: String,
 }
@@ -29,7 +30,7 @@ pub struct State {
 }
 pub struct Applied {
     pub binding: Binding,
-    pub result: Result<u64, String>,
+    pub result: rowboat_core::ApplyReport,
 }
 impl Workbench {
     pub fn begin_query_edit_capture(&mut self, tab: usize, for_editing: bool) {
@@ -44,6 +45,7 @@ impl Workbench {
             ResultEdit {
                 binding,
                 capture_requested: for_editing,
+                stale: false,
                 plan: None,
                 reason: if for_editing {
                     "Run for editing · capturing a fresh editable snapshot"
@@ -149,6 +151,9 @@ impl Workbench {
                 Some(b) == self.query_entry().map(|e| &e.binding)
             })
     }
+    pub fn owns_staged_query(&self, tab: usize) -> bool {
+        self.query_edit.batch.as_ref().is_some_and(|b| b.tab == tab)
+    }
     pub fn query_edit_notice(&self) -> String {
         if self.busy {
             return "Read-only while an operation is running".into();
@@ -182,13 +187,12 @@ impl Workbench {
     }
     pub fn run_for_editing_enabled(&self) -> bool {
         self.page == Page::Query
-            && self.database.is_some()
+            && self.sql_session_ready()
             && self.session_ready
             && !self.busy
             && !self.close_requested
             && !self.has_row_draft()
             && self.changes.is_empty()
-            && self.transaction_known
             && !self.transaction
             && self.profile.as_ref().is_some_and(|p| {
                 !p.read_only
@@ -303,6 +307,8 @@ impl Workbench {
                 self.query_binding()
             };
             self.query_edit.draft = None;
+        } else if !self.changes.is_empty() {
+            self.keep_table();
         }
     }
     pub fn query_draft_current(&self) -> bool {
@@ -393,12 +399,26 @@ impl Workbench {
         let Some(b) = self.query_edit.batch.clone() else {
             return false;
         };
-        if b.route != self.tx.route {
-            self.fail("Staged query belongs to an older session".into());
+        if b.route != self.tx.route
+            || !self.tabs.iter().any(|tab| tab.id == b.tab)
+            || self
+                .query_edit
+                .results
+                .get(&b.tab)
+                .is_none_or(|entry| entry.binding != b)
+        {
+            self.fail("The source of these staged changes is no longer available.".into());
+            cx.notify();
             return true;
+        }
+        if self.page != Page::Query {
+            self.suspend_table_grid();
+            self.selected = None;
+            self.widths.clear();
         }
         self.focus_query_tab(b.tab, cx);
         self.tabs[self.active_tab].result_index = 0;
+        self.results.view = crate::result_snapshots::ResultsView::Live;
         self.page = Page::Query;
         self.query_edit.review = true;
         self.dismiss_completions(cx);
@@ -440,7 +460,7 @@ impl Workbench {
             })
             .is_err()
         {
-            self.finish_apply_marker(false);
+            self.complete_apply(rowboat_core::ApplyState::NotSubmitted);
             self.fail("Apply did not start: recovery coordinator unavailable".into());
             return;
         }
@@ -452,11 +472,10 @@ impl Workbench {
         self.error = None;
         self.runtime.spawn(async move {
             let result = crate::recovery_ui::after_durable_intent(persisted, async {
-                db.apply_query_changes(&plan, &changes)
-                    .await
-                    .map_err(|e| format!("{e:#}"))
+                Ok(db.apply_query_changes_report(&plan, &changes).await)
             })
-            .await;
+            .await
+            .unwrap_or_else(rowboat_core::ApplyReport::not_submitted);
             let _ = tx.send(Event::TransactionState(
                 db.in_transaction().await.map_err(|e| format!("{e:#}")),
             ));
@@ -466,20 +485,31 @@ impl Workbench {
     }
     pub fn receive_query_applied(&mut self, applied: Applied, cx: &mut Context<Self>) {
         self.busy = false;
-        let confirmed = applied.result.is_ok() && self.transaction_known && !self.transaction;
-        self.finish_apply_marker(confirmed);
-        self.query_edit.batch = None;
-        self.query_edit.draft = None;
-        self.query_edit.review = false;
-        if let Some(e) = self.query_edit.results.get_mut(&applied.binding.tab)
+        let state = applied.result.state;
+        self.complete_apply(state);
+        let confirmed = state == rowboat_core::ApplyState::Committed;
+        if state != rowboat_core::ApplyState::NotSubmitted
+            && let Some(e) = self.query_edit.results.get_mut(&applied.binding.tab)
             && e.binding == applied.binding
         {
             e.plan = None;
-            e.reason=if confirmed{"Applied · displayed result is stale; explicitly rerun SQL to refresh"}else{"Apply requires reconciliation · displayed result is stale; inspect before rerunning"}.into();
+            e.stale = true;
+            e.reason = if confirmed {
+                "Applied · displayed result is stale; explicitly rerun SQL to refresh"
+            } else if state == rowboat_core::ApplyState::RolledBack {
+                "Rollback confirmed · stale result; refresh and review"
+            } else {
+                "Apply requires reconciliation · displayed result is stale; inspect before rerunning"
+            }.into();
         }
-        match applied.result {
+        match applied.result.result {
+            Ok(rows) if state == rowboat_core::ApplyState::InTransaction => {
+                self.status = format!(
+                    "Applied {rows} query updates in the open transaction · Commit or roll back"
+                )
+            }
             Ok(rows) => self.status = format!("Applied {rows} query updates · SQL was not rerun"),
-            Err(e) => self.fail(e),
+            Err(e) => self.offer_conflict_review(state, applied.result.conflict, e, cx),
         }
         cx.notify();
     }

@@ -1,4 +1,5 @@
 //! Native review/apply dialogs for schema and access management.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::*,
     forms,
@@ -10,7 +11,6 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_core::{Engine, QueryResult, Structure};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -617,8 +617,7 @@ impl Workbench {
                 self.change_target = None;
                 self.grid = Default::default();
                 self.relationships = None;
-                self.relationship_origin = None;
-                self.relationship_return = None;
+                self.table_tabs = Default::default();
                 self.namespace.result_context.clear();
                 self.explain = None;
                 for tab in &mut self.tabs {
@@ -702,7 +701,7 @@ impl Workbench {
                 self.activity_revision = self.activity_revision.wrapping_add(1);
                 if result.target.engine == Engine::Sqlite && self.transaction_known {
                     // Refresh completion scope/catalog metadata only. Never execute an editor buffer.
-                    self.load_namespace(self.namespace.selected.clone(), false, cx);
+                    self.reload_namespace(cx);
                 }
             }
         }
@@ -717,26 +716,6 @@ impl Workbench {
             .p_4()
             .gap_3()
             .text_size(px(13.))
-            .child(
-                row()
-                    .flex_wrap()
-                    .child(ui::icon(ui::IconName::Database).text_color(theme.accent))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(dialog.operation.label()),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        action("management-close", "Close", false, free, cx, |s, w, cx| {
-                            s.management = None;
-                            w.focus(&s.focus, cx);
-                            cx.notify();
-                        })
-                        .debug_selector(|| "management-close".into()),
-                    ),
-            )
             .child(label(
                 format!(
                     "{} · {} · session {}",
@@ -756,9 +735,10 @@ impl Workbench {
                     .child(message.clone()),
             );
         }
+        let footer;
         if let Some(review) = &dialog.review {
             body = body
-                .child(section("Review · nothing has been executed", cx))
+                .child(section("Review SQL", cx))
                 .child(label(review.execution_note(), cx));
             for warning in &review.display.warnings {
                 body = body.child(div().text_color(theme.warning).child(warning.clone()));
@@ -769,7 +749,7 @@ impl Workbench {
                         format!(
                             "{}{}",
                             if statement.destructive {
-                                "DESTRUCTIVE · "
+                                "Destructive · "
                             } else {
                                 ""
                             },
@@ -780,6 +760,7 @@ impl Workbench {
                     .child(
                         div()
                             .p_3()
+                            .rounded(px(7.))
                             .bg(theme.inset)
                             .font_family(theme.mono_font.clone())
                             .text_size(px(12.))
@@ -789,38 +770,32 @@ impl Workbench {
             if dialog.operation.secret() {
                 body = body.child(label("Password literals are redacted here. Real credentials execute from memory only; no management SQL is added to query tabs, history, or recovery.", cx));
             }
-            body = body.child(
-                row()
-                    .flex_wrap()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme.divider())
-                    .child(action(
-                        "management-back",
-                        "Edit form",
-                        false,
+            footer = row()
+                .child(action(
+                    "management-back",
+                    "Edit form",
+                    false,
+                    free,
+                    cx,
+                    |s, _, cx| {
+                        if let Some(d) = &mut s.management {
+                            d.review = None;
+                        }
+                        cx.notify();
+                    },
+                ))
+                .child(div().flex_1())
+                .child(
+                    action(
+                        "management-apply",
+                        "Apply reviewed change",
+                        true,
                         free,
                         cx,
-                        |s, _, cx| {
-                            if let Some(d) = &mut s.management {
-                                d.review = None;
-                            }
-                            cx.notify();
-                        },
-                    ))
-                    .child(div().flex_1())
-                    .child(
-                        action(
-                            "management-apply",
-                            "Apply reviewed change",
-                            true,
-                            free,
-                            cx,
-                            |s, _, cx| s.apply_management(cx),
-                        )
-                        .debug_selector(|| "management-apply".into()),
-                    ),
-            );
+                        |s, _, cx| s.apply_management(cx),
+                    )
+                    .debug_selector(|| "management-apply".into()),
+                );
         } else {
             let mut choices = row().flex_wrap().p_2().bg(theme.surface);
             for operation in management_operations(dialog.operation, engine) {
@@ -1124,38 +1099,26 @@ impl Workbench {
                     }
                 }
             }
-            body = body.child(
-                row()
-                    .flex_wrap()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme.divider())
-                    .child(div().flex_1())
-                    .child(
-                        action(
-                            "management-preview",
-                            if dialog.operation.inspection() {
-                                "Inspect current database state"
-                            } else {
-                                "Review SQL"
-                            },
-                            true,
-                            free,
-                            cx,
-                            |s, _, cx| s.preview_management(cx),
-                        )
-                        .debug_selector(|| "management-preview".into()),
-                    ),
+            footer = row().child(div().flex_1()).child(
+                action(
+                    "management-preview",
+                    if dialog.operation.inspection() {
+                        "Inspect current database state"
+                    } else {
+                        "Review SQL"
+                    },
+                    true,
+                    free,
+                    cx,
+                    |s, _, cx| s.preview_management(cx),
+                )
+                .debug_selector(|| "management-preview".into()),
             );
         }
         self.modal(
-            div()
-                .id("management-scroll")
-                .w(px(940.).min(window.viewport_size().width - px(48.)))
-                .max_h((window.viewport_size().height - px(64.)).min(px(920.)))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element(),
+            "schema-change",
+            dialog.operation.label(),
+            ui::form_panel("management-scroll", body, footer, window, cx).w(px(940.)),
             cx,
         )
     }

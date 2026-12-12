@@ -130,6 +130,7 @@ fn pass8_row_gutter_shift_range_copy_and_cell_mode_are_display_order_owned(
                 }
             }
             s.tabs[0].results = vec![rows];
+            s.find_origin = s.current_origin();
             s.result_filter
                 .update(cx, |input, cx| input.set_value("keep", w, cx));
         });
@@ -367,7 +368,8 @@ fn pass8_live_namespace_picker_empty_scope_guards_and_failed_use_refresh(cx: &mu
                                 cx,
                             )
                         });
-                        s.run_query(cx);
+                        // Exercise both the successful USE and the later failure.
+                        s.run_query_scope(rowboat_core::execution::RunScope::All, false, cx);
                         assert!(s.busy);
                     })
                 })

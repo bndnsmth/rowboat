@@ -22,6 +22,12 @@ retain their identity. Recovery never restores a live session, reruns SQL or
 reuses persisted query-edit authorization. SQL/history can contain sensitive
 user-authored literals even though credential fields are excluded.
 
+Session format 6 reads versions 1–5. Older files default to SQL-only document
+layout until the next normal checkpoint. New checkpoints include table names,
+sort columns, saved filter IDs, layout and destination/schema fingerprints;
+they do not include table pages or temporary filter values. Binaries supporting
+only earlier versions will refuse a version-6 session rather than overwrite it.
+
 AI preferences are additive and default to disabled when absent. Saving the new
 preferences writes an `ai` section; older releases that reject unknown preference
 fields may refuse that newer state rather than discard it. Use an isolated

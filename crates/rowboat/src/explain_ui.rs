@@ -2,13 +2,20 @@
 use crate::{
     app::{Event, Workbench},
     forms,
-    view::{action, ai_action, column, icon, label, outlined_action, row},
+    view::{action, column, icon, label, outlined_action, row},
     workspace_model::Route,
 };
 use gpui_kit::{prelude::*, *};
 use gpui_omarchy::ActiveTheme;
 use rowboat_admin::explain::{AnalyzeIntent, ExplainReport, PlanNode, ReportMode};
 use std::collections::BTreeSet;
+
+fn count_nodes(nodes: &[PlanNode]) -> usize {
+    nodes
+        .iter()
+        .map(|node| 1 + count_nodes(&node.children))
+        .sum()
+}
 
 pub struct ExplainState {
     request: uuid::Uuid,
@@ -362,28 +369,35 @@ impl Workbench {
         };
         let mut body = column()
             .gap_2()
-            .pl_3()
-            .border_l_2()
-            .border_color(theme.accent.opacity(0.4))
+            .when(path.len() > 1, |d| {
+                d.pl_3().border_l_1().border_color(theme.border)
+            })
             .child(
                 row()
                     .flex_wrap()
                     .p_2()
-                    .bg(theme.inset)
-                    .rounded(px(6.))
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(px(8.))
                     .child(heading)
-                    .when_some(node.access.as_ref(), |row, access| {
-                        row.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(4.))
-                                .bg(theme.accent.opacity(0.1))
-                                .text_color(theme.accent)
-                                .text_size(px(11.))
-                                .child(access.clone()),
-                        )
-                    })
+                    .when_some(
+                        node.access
+                            .as_ref()
+                            .filter(|access| !node.operation.starts_with(access.as_str())),
+                        |row, access| {
+                            row.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.))
+                                    .bg(theme.accent.opacity(0.1))
+                                    .text_color(theme.accent)
+                                    .text_size(px(11.))
+                                    .child(access.clone()),
+                            )
+                        },
+                    )
                     .child(div().flex_1())
                     .child(
                         outlined_action(
@@ -448,7 +462,8 @@ impl Workbench {
             }
             body = body.child(
                 div()
-                    .p_2()
+                    .p_3()
+                    .rounded(px(7.))
                     .bg(theme.inset)
                     .font_family(theme.mono_font.clone())
                     .text_size(px(12.))
@@ -465,7 +480,7 @@ impl Workbench {
         body.into_any_element()
     }
     pub fn render_explain(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_omarchy as ui;
+        use crate::ui;
         let theme = cx.omarchy().clone();
         let state = self.explain.as_ref().unwrap();
         let sqlite = self
@@ -479,7 +494,7 @@ impl Workbench {
             .min_w_0()
             .child(
                 div()
-                    .text_size(px(18.))
+                    .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Query performance"),
             )
@@ -498,7 +513,8 @@ impl Workbench {
             .flex_shrink_0()
             .px_4()
             .py_3()
-            .gap_3()
+            .gap_2()
+            .flex_wrap()
             .child(
                 div()
                     .p_2()
@@ -517,17 +533,6 @@ impl Workbench {
             .child(title);
         if state.page == ExplainPage::Plan {
             header = header.child(
-                ai_action(
-                    "prepare-ai-analysis",
-                    "Ask AI",
-                    true,
-                    !state.pending && state.report.is_some(),
-                    cx,
-                    |s, w, cx| s.show_plan_ai(w, cx),
-                )
-                .debug_selector(|| "prepare-ai-analysis".into()),
-            );
-            header = header.child(
                 outlined_action(
                     "plan-to-sidebar",
                     "Ask in sidebar",
@@ -538,24 +543,30 @@ impl Workbench {
                 .debug_selector(|| "plan-to-sidebar".into()),
             );
         }
-        header = header.child(
-            outlined_action(
-                "close-visual-explain",
-                "Close",
-                !state.pending,
-                cx,
-                |s, w, cx| {
+        header = header
+            .child(self.dialogs.maximize_button("performance", cx))
+            .child(
+                ui::icon_button(
+                    "close-visual-explain",
+                    ui::IconName::Close,
+                    "Close query performance",
+                    ui::ButtonVariant::Secondary,
+                    cx,
+                )
+                .size(px(28.))
+                .disabled(state.pending)
+                .on_click(cx.listener(|s, _, w, cx| {
                     s.dismiss_explain();
                     w.focus(&s.focus, cx);
                     cx.notify();
-                },
-            )
-            .debug_selector(|| "close-visual-explain".into()),
-        );
+                }))
+                .debug_selector(|| "close-visual-explain".into()),
+            );
         let mut tabs = row()
             .flex_shrink_0()
             .px_4()
-            .gap_3()
+            .gap_1()
+            .pb_2()
             .border_b_1()
             .border_color(theme.divider());
         for (page, id, title, glyph) in [
@@ -568,7 +579,7 @@ impl Workbench {
             (
                 ExplainPage::Ai,
                 "performance-tab-ai",
-                "AI assistant",
+                "Ask AI",
                 ui::IconName::Sparkles,
             ),
         ] {
@@ -582,28 +593,29 @@ impl Workbench {
                     }
                 })
                 .accessibility_label(title)
-                .rounded_none()
                 .px_3()
-                .h(px(38.))
-                .border_b_2()
-                .border_color(if state.page == page {
-                    theme.accent
-                } else {
-                    transparent_black()
-                })
-                .text_color(if state.page == page {
-                    theme.accent
-                } else {
-                    theme.secondary
+                .h(px(32.))
+                .when(state.page == page, |b| {
+                    b.bg(theme.hover_fill()).text_color(theme.foreground)
                 })
                 .child(icon(glyph).size(px(14.)))
                 .child(title)
                 .debug_selector(move || id.into()),
             );
         }
+        let small_plan = state
+            .report
+            .as_ref()
+            .is_some_and(|report| count_nodes(&report.roots) <= 3);
         let mut body = column()
-            .w_full()
-            .h_full()
+            .w(px(900.))
+            .h(
+                if small_plan && (state.page == ExplainPage::Plan || state.ai.is_none()) {
+                    px(500.)
+                } else {
+                    px(680.)
+                },
+            )
             .text_size(px(13.))
             .child(header)
             .child(tabs);
@@ -615,21 +627,25 @@ impl Workbench {
                 .flex_shrink_0()
                 .px_4()
                 .py_3()
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.))
-                        .bg(theme.inset)
-                        .text_size(px(11.))
-                        .child(if sqlite {
-                            "SQLite query strategy"
-                        } else if state.analyzing {
-                            "Actual execution"
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(if sqlite {
+                    "Query strategy"
+                } else if state.analyzing {
+                    "Actual execution"
+                } else {
+                    "Estimated plan"
+                }))
+                .when_some(state.report.as_ref(), |bar, report| {
+                    let n = count_nodes(&report.roots);
+                    bar.child(label(
+                        if n == 1 {
+                            "1 operation".to_owned()
                         } else {
-                            "Estimated plan"
-                        }),
-                )
+                            format!("{n} operations")
+                        },
+                        cx,
+                    ))
+                })
+                .child(div().flex_1())
                 .child(outlined_action(
                     "show-captured-sql",
                     if state.show_sql {
@@ -645,8 +661,7 @@ impl Workbench {
                         }
                         cx.notify();
                     },
-                ))
-                .child(div().flex_1());
+                ));
             if let Some(report) = &state.report {
                 let raw = report.raw_report.clone();
                 toolbar = toolbar.child(
@@ -681,13 +696,13 @@ impl Workbench {
             }
             body = body.child(toolbar);
             let mut plan = column().p_4().pt_0().gap_3()
-                .child(div().p_3().rounded(px(6.)).bg(theme.inset).child(label(if sqlite {
+                .child(label(if sqlite {
                     "Query strategy only. SQLite does not report actual runtime or row-count estimates here."
                 } else if state.analyzing {
                     "Actual times are milliseconds (often per-loop averages). Optimizer costs are not time; node timings cannot be added."
                 } else {
                     "Estimates only. EXPLAIN ANALYZE really runs the captured SQL; SELECT functions can have side effects. Cancellation does not prove rollback."
-                }, cx)));
+                }, cx));
             if state.show_sql {
                 plan = plan.child(
                     column()
@@ -772,6 +787,6 @@ impl Workbench {
                     .child(plan),
             );
         }
-        self.modal(body.into_any_element(), cx)
+        self.modal("performance", "", body, cx)
     }
 }

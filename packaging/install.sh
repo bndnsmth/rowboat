@@ -29,6 +29,7 @@ for binary in rowboat rowboatctl; do
   install -m755 "$source_dir/bin/$binary" "$prefix/bin/$binary"
 done
 install -m644 "$source_dir/LICENSE" "$prefix/share/licenses/rowboat/LICENSE"
+install -m644 "$source_dir"/docs/*-OFL.txt "$prefix/share/licenses/rowboat/"
 install -m644 "$source_dir/README.md" "$prefix/share/doc/rowboat/README.md"
 install -m644 "$source_dir"/docs/*.md "$prefix/share/doc/rowboat/docs/"
 

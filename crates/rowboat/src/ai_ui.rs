@@ -1,5 +1,6 @@
 //! Reviewable, workspace-bound local-agent advice. This module never executes
 //! suggested SQL or refreshes database evidence on behalf of an agent.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Event, Workbench},
     forms,
@@ -10,7 +11,6 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_services::ai::{self, AgentControl};
 
 pub struct Analysis {
@@ -366,8 +366,8 @@ impl Workbench {
         let Some(ai) = &state.ai else {
             let mut card = column().p_6().gap_4().max_w(px(660.)).w_full()
                 .child(div().size(px(44.)).flex().items_center().justify_center().rounded(px(12.)).bg(theme.accent.opacity(0.12)).child(icon(ui::IconName::Sparkles).size(px(24.)).text_color(theme.accent)))
-                .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(if allowed { "Find out what's slowing this query down." } else { "Your agent. Your query. You're in control." }))
-                .child(div().text_color(theme.secondary).child(if allowed { "Review a query and its execution plan with your installed agent. Get explanations, rewrite ideas and index candidates—not automatic changes." } else { "Connect an installed Codex, Claude Code or OpenCode agent in AI settings. Rowboat never applies the agent's suggestions for you." }));
+                .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(if allowed { "Review the execution plan" } else { "Connect an AI assistant" }))
+                .child(div().text_color(theme.secondary).child(if allowed { "Ask your agent to explain the plan, suggest a rewrite or identify possible indexes. Review suggestions before applying them." } else { "Choose an installed Codex, Claude Code or OpenCode agent in Preferences. You can review the query and plan before sending them." }));
             if !allowed {
                 card = card.child(
                     ai_action(

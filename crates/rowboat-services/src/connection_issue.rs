@@ -11,6 +11,7 @@ pub enum ConnectionStage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionIssue {
+    Keyring,
     Authentication,
     Refused,
     Dns,
@@ -30,6 +31,7 @@ pub enum ConnectionIssue {
 impl fmt::Display for ConnectionIssue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Keyring => "Keyring lookup failed. Enter a password for this session or unlock the system keyring.",
             Self::Authentication => "Authentication failed. Check the database username/password and whether that account is allowed to connect.",
             Self::Refused => "Connection refused. Check the host and port, and that the database server is listening and reachable from this machine (or the SSH host).",
             Self::Dns => "Host could not be resolved. Check the hostname and your DNS/VPN connection.",

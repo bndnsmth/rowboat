@@ -5,6 +5,7 @@ mod connection_manager_ui;
 mod live_diff_ui;
 #[path = "restore_coordinator.rs"]
 mod restore_coordinator;
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Startup, Workbench},
     session::{SessionState, TabBuffer, WorkspaceBuffer},
@@ -13,7 +14,6 @@ use crate::{
     workspace_storage::{Event, Write, Writers},
 };
 use gpui_kit::{prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_core::ConnectionProfile;
 use rowboat_services::AppState;
 use std::{
@@ -36,6 +36,11 @@ pub(crate) fn satellite_min_size() -> Size<Pixels> {
     size(px(800.), px(480.))
 }
 pub enum Command {
+    Activate {
+        route: crate::workspace_model::Route,
+        host_epoch: u64,
+        target: u64,
+    },
     Connections {
         new_connection: bool,
     },
@@ -302,6 +307,7 @@ impl WorkspaceShell {
             saved_revision: 0,
             next_tab: 0,
             active_workspace: 0,
+            palette: Default::default(),
             shell_modal_open: false,
             save,
         }));
@@ -399,6 +405,7 @@ impl WorkspaceShell {
                 .cloned()
         });
         entity.update(cx, |s, cx| {
+            s.in_shell = true;
             s.profile = profile;
             s.restore_buffers(tabs, layout, window, cx);
         });
@@ -467,6 +474,8 @@ impl WorkspaceShell {
             .iter()
             .find(|t| t.id == recovery.active_tab)
             .and_then(|t| t.connection_id.clone());
+        // Preserve the strip order recorded by snapshot(), including unassigned
+        // drafts; a profile's UUID is unrelated to where its tab belongs.
         let mut groups: BTreeMap<Option<String>, Vec<TabBuffer>> = BTreeMap::new();
         for tab in recovery.tabs {
             groups
@@ -477,7 +486,14 @@ impl WorkspaceShell {
         if has_startup {
             groups.entry(startup_owner.clone()).or_default();
         }
-        for (owner, tabs) in groups {
+        let mut ordered = Vec::new();
+        for layout in &recovery.workspaces {
+            if let Some(group) = groups.remove_entry(&layout.connection_id) {
+                ordered.push(group);
+            }
+        }
+        ordered.extend(groups);
+        for (owner, tabs) in ordered {
             let layout = recovery
                 .workspaces
                 .iter()
@@ -658,7 +674,7 @@ impl WorkspaceShell {
             }
             cx.notify();
         }
-        crate::theme_controller::set_choice(&self.shared.borrow().state.preferences.theme, cx);
+        crate::theme_controller::sync(&self.shared.borrow().state.preferences, cx);
         self.initialize(window, cx);
         for command in self.commands.try_iter().collect::<Vec<_>>() {
             if self.reject_during_restore(&command, cx) {
@@ -804,6 +820,34 @@ impl WorkspaceShell {
                     database,
                 } => self.open_database_workspace(route, host_epoch, database, window, cx),
                 Command::OpenWindow { profile } => self.open_window_workspace(*profile, window, cx),
+                Command::Activate {
+                    route,
+                    host_epoch,
+                    target,
+                } => {
+                    // Only focus retained sessions. Never reopen a closed profile
+                    // or create a second session in response to a stale choice.
+                    if !self.initialized
+                        || self.closing.is_some()
+                        || self.restore.is_some()
+                        || self.live_diff.is_some()
+                        || self.connection_manager_blocks_workspaces()
+                        || !self.workspaces.iter().any(|w| {
+                            let s = w.entity.read(cx);
+                            (w.host.is_some() || self.active == w.id)
+                                && s.tx.route == route
+                                && s.host_epoch == host_epoch
+                        })
+                    {
+                        continue;
+                    }
+                    if let Some(destination) = self.workspaces.iter().find(|w| w.id == target) {
+                        if destination.host.is_none() {
+                            window.activate_window();
+                        }
+                        self.activate(target, window, cx);
+                    }
+                }
                 Command::Move { route, host_epoch } => {
                     if self.workspaces.iter().any(|w| {
                         w.id == route.workspace
@@ -1335,7 +1379,10 @@ impl WorkspaceShell {
         if let Some(old) = workspace.host {
             self.connection_manager = None;
             self.shared.borrow_mut().shell_modal_open = false;
-            entity.update(cx, |s, cx| s.rehost(window, cx));
+            entity.update(cx, |s, cx| {
+                s.in_shell = true;
+                s.rehost(window, cx)
+            });
             self.workspaces[index].host = None;
             self.active = id;
             let _ = old.update(cx, |_, w, _| w.remove_window());
@@ -1368,7 +1415,12 @@ impl WorkspaceShell {
             }) {
                 Ok((host, _)) => {
                     if host
-                        .update(cx, |_, w, cx| entity.update(cx, |s, cx| s.rehost(w, cx)))
+                        .update(cx, |_, w, cx| {
+                            entity.update(cx, |s, cx| {
+                                s.in_shell = false;
+                                s.rehost(w, cx)
+                            })
+                        })
                         .is_ok()
                     {
                         self.workspaces[index].host = Some(host);
@@ -1399,20 +1451,257 @@ impl Drop for WorkspaceShell {
 }
 
 impl WorkspaceShell {
+    fn open_search(&mut self, commands: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.connection_manager.is_none()
+            && self.closing.is_none()
+            && self.live_diff.is_none()
+            && let Some(workspace) = self
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.id == self.active && workspace.host.is_none())
+        {
+            workspace.update_in(w, cx, |s, w, cx| {
+                if commands {
+                    s.show_commands(w, cx);
+                } else {
+                    s.show_palette(w, cx);
+                }
+            });
+        }
+    }
+    fn window_strip(
+        &self,
+        available: bool,
+        ai_available: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = cx.omarchy().clone();
+        let current = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == self.active && w.host.is_none());
+        let can_compare = current.is_some_and(|w| {
+            w.entity
+                .read(cx)
+                .admin_supported(rowboat_admin::providers::Operation::SchemaComparison)
+        });
+        let mut items = vec![
+            ui::MenuItem::new("New workspace…").disabled(!available),
+            ui::MenuItem::new("Compare schemas…").disabled(!available || !can_compare),
+            ui::MenuItem::new("Move workspace to new window")
+                .disabled(!available || current.is_none()),
+            ui::MenuItem::new("Close workspace").disabled(!available || current.is_none()),
+        ];
+        let mut ids = Vec::new();
+        let mut attention = false;
+        let mut open = Vec::with_capacity(self.workspaces.len());
+        for w in &self.workspaces {
+            let s = w.entity.read(cx);
+            let name = s.target_title();
+            let mut status = Vec::new();
+            if w.host.is_some() {
+                status.push("separate window".to_owned());
+            }
+            if s.busy {
+                status.push("running".to_owned());
+            }
+            if s.database.is_none() {
+                status.push("offline".to_owned());
+            }
+            if !s.transaction_known {
+                status.push("TX unknown".to_owned());
+            } else if s.transaction {
+                status.push("TX open".to_owned());
+            }
+            if !s.changes.is_empty() {
+                status.push(format!("{} edits", s.changes.len()));
+            }
+            if s.error.is_some() {
+                status.push("error".to_owned());
+            }
+            let status = status.join(" · ");
+            let title = if status.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} · {status}")
+            };
+            open.push(crate::palette::WorkspaceEntry {
+                id: w.id,
+                name,
+                status,
+            });
+            let active = w.id == self.active && w.host.is_none();
+            attention |= !active
+                && (s.busy
+                    || s.transaction
+                    || !s.transaction_known
+                    || !s.changes.is_empty()
+                    || s.error.is_some());
+            items.push(
+                ui::MenuItem::new(title)
+                    .checked(active)
+                    .disabled(!available),
+            );
+            ids.push((w.id, false));
+            if w.host.is_some() {
+                items.push(
+                    ui::MenuItem::new(format!("Move {} here", s.target_title()))
+                        .disabled(!available),
+                );
+                ids.push((w.id, true));
+            }
+        }
+        self.shared.borrow_mut().palette.workspaces = open;
+        let weak = cx.weak_entity();
+        let active = self.active;
+        let menu = ui::menu(
+            "workspace-menu",
+            ui::with_tooltip(
+                ui::button(
+                    "workspace-menu-trigger",
+                    "",
+                    ui::ButtonVariant::Secondary,
+                    cx,
+                )
+                .size(px(30.))
+                .p_0()
+                .accessibility_label("Workspace actions")
+                .debug_selector(|| "workspace-menu-trigger".into())
+                .child(ui::icon(ui::IconName::Ellipsis).text_color(if attention {
+                    t.warning
+                } else {
+                    t.secondary
+                })),
+                "Workspaces and windows",
+            ),
+            items,
+            move |index, w, cx| {
+                let _ = weak.update(cx, |s, cx| {
+                    if !s.initialized
+                        || s.closing.is_some()
+                        || s.restore.is_some()
+                        || s.live_diff.is_some()
+                        || s.connection_manager.is_some()
+                        || s.active != active
+                    {
+                        return;
+                    }
+                    match index {
+                        0 => s.show_connection_manager(w, cx),
+                        1 => s.show_live_diff(w, cx),
+                        2 => s.move_workspace(active, w, cx),
+                        3 => s.request_close(Closing::Workspace(active), w, cx),
+                        i => {
+                            if let Some(&(id, move_here)) = ids.get(i - 4) {
+                                if move_here {
+                                    s.move_workspace(id, w, cx)
+                                } else {
+                                    s.activate(id, w, cx)
+                                }
+                            }
+                        }
+                    }
+                });
+            },
+        );
+        let documents =
+            current.map(|workspace| workspace.entity.update(cx, |s, cx| s.document_strip(cx)));
+        let target = current.map(|w| w.entity.read(cx));
+        let (title, profile_end) = target.map_or_else(
+            || ("Connections".into(), "Connections".len()),
+            Workbench::target_caption,
+        );
+        let detail = target.map_or_else(
+            || "Manage connections".into(),
+            Workbench::connection_context_label,
+        );
+        let online = target.is_some_and(|s| s.database.as_ref().is_some_and(|db| !db.is_retired()));
+        let compact = target.is_some_and(|s| s.viewport.width < px(1050.));
+        let count = self.workspaces.len();
+        crate::view::row()
+            .gap_1()
+            .h(px(44.))
+            .flex_shrink_0()
+            .px(px(10.))
+            .bg(t.inset)
+            .child(ui::with_tooltip(
+                ui::button("new-workspace", "", ui::ButtonVariant::Secondary, cx)
+                    .size(px(30.))
+                    .p_0()
+                    .accessibility_label("New workspace")
+                    .debug_selector(|| "new-workspace".into())
+                    .disabled(!available)
+                    .child(
+                        svg()
+                            .path(crate::brand::LOGO_PATH)
+                            .size(px(25.))
+                            .text_color(t.foreground),
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.show_connection_manager(w, cx))),
+                "New workspace",
+            ))
+            .child(ui::with_tooltip(
+                ui::button("manage-connections", "", ui::ButtonVariant::Secondary, cx)
+                    .h(px(30.))
+                    .min_w_0()
+                    .max_w(px(if compact { 148. } else { 230. }))
+                    .px_1()
+                    .gap_2()
+                    .text_size(crate::theme_controller::interface_size(cx))
+                    .font_weight(FontWeight::MEDIUM)
+                    .accessibility_label(format!("Connections · {title}"))
+                    .debug_selector(|| "manage-connections".into())
+                    .disabled(!available)
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(if online { t.success } else { t.secondary }),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .debug_selector(|| "active-connection-context".into())
+                            .text_color(t.secondary)
+                            .child(StyledText::new(title).with_highlights([(
+                                0..profile_end,
+                                HighlightStyle {
+                                    color: Some(t.foreground),
+                                    font_weight: Some(FontWeight::SEMIBOLD),
+                                    ..Default::default()
+                                },
+                            )])),
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.show_connection_manager(w, cx))),
+                detail,
+            ))
+            .when(documents.is_none(), |d| d.child(div().flex_1()))
+            .children(documents)
+            .child(self.global_ai_button(ai_available, cx))
+            .when(count > 1, |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(if attention { t.warning } else { t.secondary })
+                        .child(count.to_string()),
+                )
+            })
+            .child(menu)
+            .into_any_element()
+    }
     fn global_ai_button(&self, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.omarchy().clone();
         ui::with_tooltip(
-            ui::button("global-ai", "", ui::ButtonVariant::Outline, cx)
+            ui::button("global-ai", "", ui::ButtonVariant::Secondary, cx)
                 .accessibility_label("Open AI assistant")
                 .debug_selector(|| "global-ai".into())
                 .h(px(30.))
-                .px_3()
-                .rounded(px(5.))
-                .border_color(theme.accent.opacity(0.5))
-                .bg(theme.accent.opacity(0.1))
-                .text_color(theme.accent)
-                .child(ui::icon(ui::IconName::Sparkles).size(px(15.)))
-                .child("AI")
+                .w(px(32.))
+                .p_0()
+                .text_color(theme.secondary)
+                .child(ui::icon(ui::IconName::Sparkles).size(px(17.)))
                 .disabled(!enabled)
                 .on_click(cx.listener(|s, _, w, cx| {
                     if s.closing.is_some()
@@ -1456,6 +1745,7 @@ impl Workbench {
                 || self.recovery.error.is_some()
                 || self.tabs.iter().any(|t| t.error.is_some()),
             drafts: self.has_row_draft()
+                || self.grid.paste.is_some()
                 || self.tabs.iter().any(|tab| tab.show_parameters)
                 || self.library.form.is_some()
                 || self.diagram.open
@@ -1505,246 +1795,7 @@ impl Render for WorkspaceShell {
             && self.live_diff.is_none()
             && self.restore.is_none()
             && self.connection_manager.is_none();
-        let mut tabs = div().flex().items_end().gap_1().h(px(39.));
-        for workspace in &self.workspaces {
-            let id = workspace.id;
-            let s = workspace.entity.read(cx);
-            let name = s
-                .owner
-                .as_ref()
-                .map(|id| s.connection_label(Some(id)))
-                .unwrap_or_else(|| "Draft workspace".into());
-            let target = s
-                .profile
-                .as_ref()
-                .map(crate::profiles_ui::connection_target);
-            let name = if let Some(target) = target.as_ref().filter(|_| {
-                s.profile.as_ref().is_some_and(|p| {
-                    p.engine.descriptor().connection_kind == rowboat_core::ConnectionKind::File
-                })
-            }) {
-                format!("{} / {}", name, target.compact)
-            } else if let Some(context) = &s.namespace.snapshot {
-                format!("{} / {}", name, context.database)
-            } else {
-                name
-            };
-            let mut statuses = Vec::new();
-            if s.busy {
-                statuses.push(("Running".to_string(), theme.accent));
-            } else if s.database.is_none() {
-                statuses.push(("Offline".to_string(), theme.secondary));
-            }
-            if s.transaction {
-                statuses.push(("TX".to_string(), theme.warning));
-            } else if !s.transaction_known {
-                statuses.push(("TX?".to_string(), theme.warning));
-            }
-            if !s.changes.is_empty() {
-                statuses.push((format!("{} edits", s.changes.len()), theme.warning));
-            }
-            if s.error.is_some() {
-                statuses.push(("Error".to_string(), theme.danger));
-            }
-            let active = id == self.active && workspace.host.is_none();
-            let engine = s.profile.as_ref().map(|p| p.engine.descriptor().name);
-            let mut tooltip = name.clone();
-            for (status, _) in &statuses {
-                tooltip.push_str(&format!(" · {status}"));
-            }
-            if let Some(engine) = engine {
-                tooltip.push_str(&format!("\n{engine}"));
-            }
-            if let Some(path) = target.and_then(|target| target.file_path) {
-                tooltip.push_str(&format!("\n{path}"));
-            }
-            if let Some(profile) = s.profile.as_ref().filter(|p| {
-                p.engine.descriptor().connection_kind == rowboat_core::ConnectionKind::Network
-            }) {
-                tooltip.push_str(&format!(
-                    "\nHost: {}\nPort: {}\nDatabase: {}",
-                    profile.host, profile.port, profile.database,
-                ));
-            }
-            if workspace.host.is_some() {
-                tooltip.push_str("\nOpen in another window — click to activate");
-            }
-            // The title and close action are siblings: closing never activates a tab.
-            let tab = ui::Button::new(("workspace", id))
-                .accessibility_label(tooltip.clone())
-                .selected(active)
-                .flex()
-                .items_center()
-                .gap_2()
-                .h_full()
-                .min_w_0()
-                .max_w(px(340.))
-                .px_2()
-                .text_size(px(12.))
-                .text_color(theme.foreground)
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .hover(|style| style.bg(theme.background))
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
-                .child(
-                    ui::icon(if workspace.host.is_some() {
-                        ui::IconName::ExternalLink
-                    } else {
-                        ui::IconName::LayoutDashboard
-                    })
-                    .size(px(14.)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(px(210.))
-                        .truncate()
-                        .child(name.clone()),
-                )
-                // Status always keeps its width; only the title may ellipsize.
-                .when(!statuses.is_empty(), |tab| {
-                    tab.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .whitespace_nowrap()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .children(statuses.iter().map(|(status, color)| {
-                                div()
-                                    .flex_shrink_0()
-                                    .text_color(*color)
-                                    .child(status.clone())
-                            })),
-                    )
-                })
-                // Engine is still in the tooltip when live state needs this space.
-                .when_some(engine.filter(|_| statuses.is_empty()), |tab, engine| {
-                    tab.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_1()
-                            .rounded(px(3.))
-                            .bg(theme.inset)
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(theme.secondary)
-                            .child(engine),
-                    )
-                })
-                .on_click(cx.listener(move |s, _, w, cx| s.activate(id, w, cx)));
-            tabs = tabs.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .h(px(if active { 36. } else { 32. }))
-                    .rounded_t(px(6.))
-                    .border_t_2()
-                    .border_color(if active { theme.accent } else { theme.inset })
-                    .bg(if active { theme.surface } else { theme.inset })
-                    .child(ui::with_tooltip(tab, tooltip))
-                    .when(workspace.host.is_some(), |tab| {
-                        tab.child(ui::with_tooltip(
-                            ui::icon_button(
-                                ("move-workspace", id),
-                                ui::IconName::ArrowLeft,
-                                "Move workspace here",
-                                ui::ButtonVariant::Secondary,
-                                cx,
-                            )
-                            .size(px(28.))
-                            .disabled(
-                                self.closing.is_some()
-                                    || self.live_diff.is_some()
-                                    || s.modal_open(),
-                            )
-                            .on_click(cx.listener(move |s, _, w, cx| s.move_workspace(id, w, cx))),
-                            "Move this live workspace into this window",
-                        ))
-                    })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .border_l_1()
-                            .border_color(theme.border)
-                            .mx_1()
-                            .child(ui::with_tooltip(
-                                ui::icon_button(
-                                    ("close-workspace", id),
-                                    ui::IconName::Close,
-                                    format!("Close workspace {name}"),
-                                    ui::ButtonVariant::Secondary,
-                                    cx,
-                                )
-                                .size(px(28.))
-                                .on_click(cx.listener(
-                                    move |s, _, w, cx| {
-                                        s.request_close(Closing::Workspace(id), w, cx)
-                                    },
-                                )),
-                                format!("Close workspace {name}"),
-                            )),
-                    ),
-            );
-        }
-        let weak = cx.weak_entity();
-        let comparison_available = self
-            .workspaces
-            .iter()
-            .find(|w| w.id == self.active)
-            .is_some_and(|w| {
-                w.entity
-                    .read(cx)
-                    .admin_supported(rowboat_admin::providers::Operation::SchemaComparison)
-            });
-        let workspace_menu = ui::menu(
-            "workspace-menu",
-            ui::with_tooltip(
-                ui::button(
-                    "workspace-menu-trigger",
-                    "",
-                    ui::ButtonVariant::Secondary,
-                    cx,
-                )
-                .h(px(30.))
-                .accessibility_label("Workspace actions")
-                .debug_selector(|| "workspace-menu-trigger".into())
-                .child(ui::icon(ui::IconName::Menu).size(px(14.)))
-                .child("Workspace")
-                .child(ui::icon(ui::IconName::ChevronDown).size(px(12.))),
-                "Workspace actions",
-            ),
-            vec![
-                ui::MenuItem::new("New workspace").disabled(!available),
-                ui::MenuItem::new("Compare schemas…").disabled(!available || !comparison_available),
-                ui::MenuItem::new("Move active workspace to other window")
-                    .disabled(!available || self.active == 0),
-            ],
-            move |index, w, cx| {
-                let _ = weak.update(cx, |s, cx| {
-                    if !s.initialized
-                        || s.closing.is_some()
-                        || s.live_diff.is_some()
-                        || s.restore.is_some()
-                        || s.connection_manager.is_some()
-                    {
-                        return;
-                    }
-                    match index {
-                        0 => s.show_connection_manager(w, cx),
-                        1 => s.show_live_diff(w, cx),
-                        2 => s.move_workspace(s.active, w, cx),
-                        _ => {}
-                    }
-                });
-            },
-        );
+        let header = self.window_strip(available, ai_available, cx);
         let mut root = div()
             .relative()
             .key_context("Rowboat")
@@ -1754,19 +1805,14 @@ impl Render for WorkspaceShell {
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font.clone())
+            .text_size(crate::theme_controller::interface_size(cx))
             .track_focus(&self.focus)
-            .on_action(cx.listener(|s, _: &crate::app::CommandPalette, w, cx| {
-                if s.connection_manager.is_none()
-                    && s.closing.is_none()
-                    && s.live_diff.is_none()
-                    && let Some(workspace) = s
-                        .workspaces
-                        .iter()
-                        .find(|workspace| workspace.id == s.active)
-                {
-                    workspace.update_in(w, cx, |s, w, cx| s.show_palette(w, cx));
-                }
-            }))
+            .on_action(
+                cx.listener(|s, _: &crate::app::QuickOpen, w, cx| s.open_search(false, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &crate::app::CommandPalette, w, cx| s.open_search(true, w, cx)),
+            )
             .on_action(cx.listener(|s, _: &crate::app::NewConnection, w, cx| {
                 s.show_connection_manager(w, cx);
                 s.manager_edit(None, w, cx);
@@ -1824,88 +1870,7 @@ impl Render for WorkspaceShell {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .h(px(40.))
-                    .gap_2()
-                    .px_2()
-                    .bg(theme.inset)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .gap_2()
-                            .px_1()
-                            .child(
-                                svg()
-                                    .path(crate::brand::LOGO_PATH)
-                                    .size(px(24.))
-                                    .flex_shrink_0()
-                                    .text_color(theme.accent),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Rowboat"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("live-workspace-tabs")
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .child(tabs),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .child(ui::with_tooltip(
-                                ui::icon_button(
-                                    "new-workspace",
-                                    ui::IconName::Plus,
-                                    "New workspace",
-                                    ui::ButtonVariant::Secondary,
-                                    cx,
-                                )
-                                .size(px(30.))
-                                .debug_selector(|| "new-workspace".into())
-                                .disabled(!available)
-                                .on_click(
-                                    cx.listener(|s, _, w, cx| s.show_connection_manager(w, cx)),
-                                ),
-                                "New workspace",
-                            ))
-                            .child(workspace_menu)
-                            .child(
-                                ui::button(
-                                    "manage-connections",
-                                    "Connections",
-                                    ui::ButtonVariant::Secondary,
-                                    cx,
-                                )
-                                .text_size(px(13.))
-                                .h(px(30.))
-                                .disabled(!available)
-                                .debug_selector(|| "manage-connections".into())
-                                .child(ui::icon(ui::IconName::Database).size(px(14.)))
-                                .on_click(
-                                    cx.listener(|s, _, w, cx| s.show_connection_manager(w, cx)),
-                                ),
-                            )
-                            .child(self.global_ai_button(ai_available, cx)),
-                    ),
-            );
+            .child(header);
         if let Some(workspace) = self
             .workspaces
             .iter()
@@ -1994,11 +1959,13 @@ impl Render for WorkspaceShell {
                 .iter()
                 .filter(|w| self.close_affects(w.id))
                 .any(|w| {
-                    w.entity
-                        .read(cx)
-                        .recovery_batches()
-                        .iter()
-                        .any(|batch| batch.phase == crate::recovery_ui::RecoveryPhase::ApplyStarted)
+                    w.entity.read(cx).recovery_batches().iter().any(|batch| {
+                        matches!(
+                            batch.phase,
+                            crate::recovery_ui::RecoveryPhase::ApplyStarted
+                                | crate::recovery_ui::RecoveryPhase::InTransaction
+                        )
+                    })
                 })
             {
                 details = details.child(
@@ -2037,7 +2004,6 @@ impl Render for WorkspaceShell {
                 .py_3()
                 .border_t_1()
                 .border_color(theme.border)
-                .bg(theme.surface)
                 .child(
                     ui::button(
                         "keep-workspaces",
@@ -2082,13 +2048,13 @@ impl Render for WorkspaceShell {
                             ui::ButtonVariant::Primary,
                             cx,
                         )
-                        .bg(theme.accent)
-                        .text_color(theme.on_accent)
-                        .hover(|style| style.bg(theme.accent).border_color(theme.foreground))
+                        .bg(theme.foreground)
+                        .text_color(theme.background)
+                        .hover(|style| style.bg(theme.foreground.opacity(0.9)))
                         .focus_visible(|style| {
-                            style.bg(theme.accent).border_color(theme.foreground)
+                            style.bg(theme.foreground).border_color(theme.accent)
                         })
-                        .active(|style| style.bg(theme.accent))
+                        .active(|style| style.bg(theme.foreground.opacity(0.8)))
                         .debug_selector(|| "confirm-workspace-close".into())
                         .disabled(blocked || (storage_ready && capture_failed))
                         .on_click(cx.listener(move |s, _, w, cx| {
@@ -2109,31 +2075,30 @@ impl Render for WorkspaceShell {
                 .debug_selector(|| "workspace-close-guard".into())
                 .w(px(480.).min(window.viewport_size().width - px(32.)))
                 .max_h(window.viewport_size().height - px(60.))
-                .overflow_y_scroll()
-                .bg(theme.background)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(8.))
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .child(
                     div()
-                        .p_5()
                         .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if matches!(self.closing, Some(Closing::Window)) {
-                                    "Close Rowboat?"
-                                } else {
-                                    "Close workspace?"
-                                }),
-                        )
-                        .child(details),
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .h(px(48.))
+                        .pl_5()
+                        .pr_3()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if matches!(self.closing, Some(Closing::Window)) {
+                            "Close Rowboat?"
+                        } else {
+                            "Close workspace?"
+                        })
+                        .child(self.dialogs.maximize_button("close-workspace", cx)),
                 )
+                .child(ui::scroll_panel("close-details", details.p_5(), window, cx))
                 .child(buttons);
             root = root.child(self.dialogs.overlay(
                 "close-workspace",

@@ -301,7 +301,7 @@ fn pass11_live_queue_timing_raw_result_proof_and_relation_metadata_budget(cx: &m
                 .unwrap();
             let mut visual = gpui_kit::VisualTestContext::from_window(w, cx);
             assert!(
-                visual.debug_bounds("omarchy-tooltip-surface").is_some(),
+                visual.debug_bounds("rowboat-tooltip-surface").is_some(),
                 "Timing explanation is not reachable"
             );
             cx.update_window(w, |_, w, _| w.remove_window()).unwrap();

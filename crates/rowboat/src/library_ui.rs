@@ -1,12 +1,12 @@
 //! Saved-query library and file documents. Each workspace owns its drafts;
 //! mutations consult the shared writer rather than its cached AppState.
+use crate::ui::{self, ActiveTheme};
 use crate::{
-    app::{Page, Workbench},
+    app::Workbench,
     forms,
     view::{action, column, label, row},
 };
 use gpui_kit::{base::input::InputState, prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use library::{HistoryFilter, HistoryStatus, QueryMetadata, SavedQuery, SqlDocument};
 use rowboat_services::{Snippet, query_library as library};
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
@@ -18,6 +18,8 @@ pub struct LibraryState {
     pub through: Entity<InputState>,
     pub connection: Option<String>,
     pub status: HistoryStatus,
+    /// Capture scope and writer revision, without duplicating sensitive history.
+    pending_delete: Option<(u64, HistoryFilter)>,
     pub form: Option<QueryForm>,
     pub file_pending: bool,
     tx: mpsc::Sender<FileEvent>,
@@ -71,6 +73,7 @@ impl LibraryState {
             through,
             connection: None,
             status: HistoryStatus::All,
+            pending_delete: None,
             form: None,
             file_pending: false,
             tx,
@@ -446,41 +449,6 @@ impl Workbench {
         }
     }
 
-    fn library_connection_cycle(&mut self, association: bool, cx: &mut Context<Self>) {
-        let state = self.shared.borrow();
-        let mut ids = state
-            .state
-            .connections
-            .iter()
-            .map(|p| p.id.clone())
-            .collect::<Vec<_>>();
-        if !association {
-            ids.extend(state.state.history.iter().map(|h| h.connection_id.clone()));
-        }
-        ids.sort();
-        ids.dedup();
-        let current = if association {
-            self.library
-                .form
-                .as_ref()
-                .and_then(|f| f.connection.as_ref())
-        } else {
-            self.library.connection.as_ref()
-        };
-        let next = current
-            .and_then(|id| ids.iter().position(|candidate| candidate == id))
-            .map_or(0, |i| i + 1);
-        let next = ids.get(next).cloned();
-        if association {
-            if let Some(form) = &mut self.library.form {
-                form.connection = next;
-            }
-        } else {
-            self.library.connection = next;
-        }
-        cx.notify();
-    }
-
     fn library_history_filter(&self, cx: &App) -> anyhow::Result<HistoryFilter> {
         let parse = |input: &Entity<InputState>| -> anyhow::Result<_> {
             let text = input.read(cx).value();
@@ -506,6 +474,29 @@ impl Workbench {
             through,
             status: self.library.status,
         })
+    }
+
+    pub(crate) fn cancel_history_delete(&mut self) {
+        self.library.pending_delete = None;
+    }
+
+    fn delete_history_matches(&mut self, cx: &mut Context<Self>) {
+        let Some((revision, expected)) = self.library.pending_delete.take() else {
+            return;
+        };
+        let Ok(filter) = self.library_history_filter(cx) else {
+            return;
+        };
+        if filter != expected
+            || !self.shared.borrow().writable
+            || self.shared.borrow().revision != revision
+        {
+            self.fail("History or filters changed. Review the matches again.".into());
+        } else {
+            self.edit_state(|state| state.history.retain(|entry| !filter.matches(entry)));
+            self.status = "Matching history entries deleted".into();
+        }
+        cx.notify();
     }
 
     pub fn render_library(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -598,10 +589,9 @@ impl Workbench {
                                         move || selector.clone()
                                     }),
                                 )
-                                .child(action(
+                                .child(crate::view::remove_saved(
                                     format!("library-delete-{}", query.snippet.id),
-                                    "Remove",
-                                    false,
+                                    "Delete saved query",
                                     enabled && shared.writable,
                                     cx,
                                     move |s, _, cx| s.delete_library_query(delete.clone(), cx),
@@ -628,75 +618,179 @@ impl Workbench {
                 );
             }
         } else {
+            let mut ids = state
+                .connections
+                .iter()
+                .map(|p| &p.id)
+                .chain(state.history.iter().map(|h| &h.connection_id))
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids.dedup();
+            let mut choices = ids
+                .into_iter()
+                .map(|id| (Some(id.clone()), self.connection_label(Some(id))))
+                .collect::<Vec<_>>();
+            choices.sort_by(|a, b| a.1.cmp(&b.1));
+            choices.insert(0, (None, "All connections".into()));
+            let name = self
+                .library
+                .connection
+                .as_deref()
+                .map(|id| self.connection_label(Some(id)))
+                .unwrap_or_else(|| "All connections".into());
+            let owner = cx.weak_entity();
+            let connection = ui::menu(
+                "history-connection",
+                ui::menu_button("history-connection-trigger", "Connection", name, cx)
+                    .max_w(px(220.))
+                    .debug_selector(|| "history-connection".into()),
+                choices
+                    .iter()
+                    .map(|(id, name)| {
+                        ui::MenuItem::new(name.clone()).checked(id == &self.library.connection)
+                    })
+                    .collect(),
+                move |index, _, cx| {
+                    let _ = owner.update(cx, |s, cx| {
+                        s.cancel_history_delete();
+                        s.library.connection = choices[index].0.clone();
+                        cx.notify();
+                    });
+                },
+            );
+            let statuses = [
+                (HistoryStatus::All, "All statuses"),
+                (HistoryStatus::Success, "Succeeded"),
+                (HistoryStatus::Failure, "Failed"),
+            ];
+            let owner = cx.weak_entity();
+            let status = ui::menu(
+                "history-status",
+                ui::menu_button(
+                    "history-status-trigger",
+                    "Query status",
+                    statuses
+                        .iter()
+                        .find(|(s, _)| *s == self.library.status)
+                        .unwrap()
+                        .1,
+                    cx,
+                )
+                .debug_selector(|| "history-status".into()),
+                statuses
+                    .iter()
+                    .map(|(s, label)| ui::MenuItem::new(*label).checked(self.library.status == *s))
+                    .collect(),
+                move |index, _, cx| {
+                    let _ = owner.update(cx, |s, cx| {
+                        s.cancel_history_delete();
+                        s.library.status = statuses[index].0;
+                        cx.notify();
+                    });
+                },
+            );
             body = body.child(
                 row()
                     .flex_shrink_0()
                     .flex_wrap()
                     .gap_2()
-                    .child(action(
-                        "history-connection",
-                        format!(
-                            "Connection: {} · next",
-                            self.library
-                                .connection
-                                .as_deref()
-                                .map(|id| self.connection_label(Some(id)))
-                                .unwrap_or_else(|| "All".into())
-                        ),
-                        false,
-                        true,
-                        cx,
-                        |s, _, cx| s.library_connection_cycle(false, cx),
-                    ))
-                    .child(action(
-                        "history-status",
-                        format!("Status: {:?} · next", self.library.status),
-                        false,
-                        true,
-                        cx,
-                        |s, _, cx| {
-                            s.library.status = match s.library.status {
-                                HistoryStatus::All => HistoryStatus::Success,
-                                HistoryStatus::Success => HistoryStatus::Failure,
-                                HistoryStatus::Failure => HistoryStatus::All,
-                            };
-                            cx.notify();
-                        },
-                    ))
+                    .child(connection)
+                    .child(status)
                     .child(ui::input("history-from", &self.library.from, window, cx).w(px(220.)))
                     .child(
                         ui::input("history-through", &self.library.through, window, cx).w(px(220.)),
                     ),
             );
-            body = body.child(action(
-                "clear-history",
-                "Clear history",
-                false,
-                shared.writable && !state.history.is_empty(),
-                cx,
-                |s, _, cx| {
-                    if s.shared.borrow().writable {
-                        s.edit_state(|state| state.history.clear());
-                    }
-                    cx.notify();
-                },
-            ));
             match self.library_history_filter(cx) {
                 Err(error) => {
                     body = body.child(label(error.to_string(), cx).text_color(theme.danger))
                 }
                 Ok(filter) => {
                     let entries = library::history_matches(state, &filter).collect::<Vec<_>>();
-                    body = body.child(label(
-                        format!(
-                            "{} matches across all {} retained executions (limit {})",
-                            entries.len(),
-                            state.history.len(),
-                            rowboat_services::HISTORY_LIMIT
-                        ),
-                        cx,
-                    ));
+                    let n = entries.len();
+                    let total = state.history.len();
+                    let count = if total == 1 {
+                        "execution"
+                    } else {
+                        "executions"
+                    };
+                    let revision = shared.revision;
+                    let mut summary = row()
+                        .flex_shrink_0()
+                        .child(label(
+                            format!(
+                                "{n} of {total} {count} · limit {}",
+                                rowboat_services::HISTORY_LIMIT
+                            ),
+                            cx,
+                        ))
+                        .child(div().flex_1());
+                    if shared.writable && n > 0 {
+                        if self
+                            .library
+                            .pending_delete
+                            .as_ref()
+                            .is_some_and(|(rev, scope)| *rev == revision && scope == &filter)
+                        {
+                            let label = if total == 1 {
+                                "Delete the only history entry".into()
+                            } else if n == total {
+                                format!("Delete all {n} across connections")
+                            } else if n == 1 {
+                                "Delete 1 matching entry".into()
+                            } else {
+                                format!("Delete {n} matching entries")
+                            };
+                            summary = summary
+                                .child(
+                                    action(
+                                        "confirm-history-delete",
+                                        label,
+                                        false,
+                                        true,
+                                        cx,
+                                        |s, _, cx| s.delete_history_matches(cx),
+                                    )
+                                    .debug_selector(|| "confirm-history-delete".into()),
+                                )
+                                .child(action(
+                                    "cancel-history-delete",
+                                    "Cancel",
+                                    false,
+                                    true,
+                                    cx,
+                                    |s, _, cx| {
+                                        s.cancel_history_delete();
+                                        cx.notify();
+                                    },
+                                ));
+                        } else {
+                            let scope = filter.clone();
+                            summary = summary.child(
+                                action(
+                                    "clear-history",
+                                    "Delete matches…",
+                                    false,
+                                    true,
+                                    cx,
+                                    move |s, _, cx| {
+                                        s.library.pending_delete = Some((revision, scope.clone()));
+                                        cx.notify();
+                                    },
+                                )
+                                .debug_selector(|| "clear-history".into()),
+                            );
+                        }
+                    }
+                    body = body.child(summary);
                     for entry in entries {
+                        let timestamp = chrono::DateTime::parse_from_rfc3339(&entry.executed_at)
+                            .map(|time| {
+                                time.with_timezone(&chrono::Utc)
+                                    .format("%Y-%m-%d %H:%M:%S UTC")
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|_| entry.executed_at.clone());
                         let sql = entry.sql.clone();
                         let owner = entry.connection_id.clone();
                         body = body.child(
@@ -712,25 +806,16 @@ impl Workbench {
                                     row()
                                         .flex_shrink_0()
                                         .flex_wrap()
-                                        .child(
-                                            label(
-                                                format!(
-                                                    "{} · {} · {} · {} ms",
-                                                    entry.executed_at,
-                                                    self.connection_label(Some(
-                                                        &entry.connection_id
-                                                    )),
-                                                    if entry.error.is_some() {
-                                                        "Failed"
-                                                    } else {
-                                                        "Succeeded"
-                                                    },
-                                                    entry.elapsed_ms
-                                                ),
-                                                cx,
-                                            )
-                                            .flex_1(),
-                                        )
+                                        .child(div().font_weight(FontWeight::MEDIUM)
+                                            .child(self.connection_label(Some(&entry.connection_id))))
+                                        .child(ui::with_tooltip(
+                                            label(timestamp, cx).id(format!("history-time-{}",entry.id)),
+                                            entry.executed_at.clone(),
+                                        ))
+                                        .child(label(if entry.error.is_some() { "Failed" } else { "Succeeded" }, cx)
+                                            .when(entry.error.is_some(), |d| d.text_color(theme.danger)))
+                                        .child(label(format!("{} ms", entry.elapsed_ms),cx))
+                                        .child(div().flex_1())
                                         .child(action(
                                             format!("library-history-{}", entry.id),
                                             "Open",
@@ -763,74 +848,117 @@ impl Workbench {
 
     pub fn render_library_form(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let form = self.library.form.as_ref().unwrap();
-        self.modal(column().id("saved-query-form").w(px(640.).min(window.viewport_size().width-px(48.))).p_4().gap_3()
-            .child(label(if form.expected.is_some() {"Rename / organize saved query"} else {"Save SQL as a named copy"},cx))
-            .child(ui::input("library-name",&form.name,window,cx))
-            .child(ui::input("library-folder",&form.folder,window,cx))
-            .child(action("library-association",format!("Association: {} · next",form.connection.as_deref().map(|id|self.connection_label(Some(id))).unwrap_or_else(||"None".into())),false,true,cx,|s,_,cx|s.library_connection_cycle(true,cx)))
-            .child(label("Association is a label only. SQL opens in the chosen workspace and never auto-connects or runs.",cx))
-            .child(row().child(action("library-submit","Save",true,self.shared.borrow().writable,cx,|s,w,cx|s.submit_library_form(w,cx)).debug_selector(||"library-submit".into()))
-                .child(action("library-cancel","Cancel",false,true,cx,|s,w,cx|{s.dismiss_library(w,cx);}).debug_selector(||"library-cancel".into()))).into_any_element(),cx)
-    }
-
-    /// Render alongside the SQL editor toolbar: file path and dirty state are
-    /// deliberately distinct from a named saved copy and from an unbound draft.
-    pub fn render_library_document(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tab = &self.tabs[self.active_tab];
-        let sql = tab.editor.read(cx).value();
-        let text = match self.library.documents.get(&tab.id) {
-            Some(document) => format!(
-                "{}{}",
-                match document {
-                    SqlDocument::Saved { baseline } =>
-                        format!("Saved copy: {}", baseline.snippet.name),
-                    SqlDocument::File { path, .. } => format!("File: {}", path.display()),
-                },
-                if document.dirty(&sql) {
-                    " · modified"
-                } else {
-                    " · saved"
-                }
-            ),
-            None => "SQL draft · no saved-copy identity or file path".into(),
-        };
-        let enabled = self.library_navigation_allowed() && self.page == Page::Query;
-        row()
-            .flex_wrap()
-            .gap_2()
-            .child(label(text, cx).flex_1())
-            .child(action(
-                "library-save-query",
-                "Save query",
-                false,
-                enabled,
-                cx,
-                |s, w, cx| s.save_library_query(w, cx),
-            ))
-            .child(action(
-                "library-save-as",
-                "Save query as…",
-                false,
-                enabled,
-                cx,
-                |s, w, cx| s.save_library_query_as(w, cx),
-            ))
-            .child(action(
-                "library-save-file",
-                "Save file",
-                false,
-                enabled,
-                cx,
-                |s, _, cx| s.save_library_file(false, cx),
-            ))
-            .child(action(
-                "library-save-file-as",
-                "Save file as…",
-                false,
-                enabled,
-                cx,
-                |s, _, cx| s.save_library_file(true, cx),
-            ))
-            .into_any_element()
+        let theme = cx.omarchy().clone();
+        let mut choices = vec![(None, "No connection".to_owned())];
+        choices.extend(
+            self.shared
+                .borrow()
+                .state
+                .connections
+                .iter()
+                .map(|profile| (Some(profile.id.clone()), profile.name.clone())),
+        );
+        let selected = form
+            .connection
+            .as_deref()
+            .map(|id| self.connection_label(Some(id)))
+            .unwrap_or_else(|| "No connection".into());
+        let items = choices
+            .iter()
+            .map(|(id, name)| ui::MenuItem::new(name.clone()).checked(id == &form.connection))
+            .collect();
+        let owner = cx.weak_entity();
+        let draft = form.name.clone();
+        let association = ui::menu(
+            "library-association",
+            ui::button("association-trigger", "", ui::ButtonVariant::Secondary, cx)
+                .accessibility_label("Connection label")
+                .debug_selector(|| "library-association".into())
+                .w_full()
+                .h(px(34.))
+                .bg(theme.background)
+                .border_color(theme.foreground.opacity(0.16))
+                .child(div().flex_1().min_w_0().truncate().child(selected))
+                .child(ui::icon(ui::IconName::ChevronDown).size(px(14.))),
+            items,
+            move |index, _, cx| {
+                let _ = owner.update(cx, |s, cx| {
+                    if let Some(f) = s.library.form.as_mut().filter(|f| f.name == draft)
+                        && let Some((id, _)) = choices.get(index)
+                    {
+                        f.connection = id.clone();
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .w_full();
+        self.modal(
+            "query-library",
+            if form.expected.is_some() {
+                "Edit saved query"
+            } else {
+                "Save query as"
+            },
+            column()
+                .id("saved-query-form")
+                .w(px(540.))
+                .p_5()
+                .gap_4()
+                .child(
+                    column()
+                        .gap_1()
+                        .child(label("Query name", cx))
+                        .child(ui::input("library-name", &form.name, window, cx)),
+                )
+                .child(
+                    row()
+                        .gap_3()
+                        .items_start()
+                        .child(
+                            column()
+                                .flex_1()
+                                .gap_1()
+                                .child(label("Folder · optional", cx))
+                                .child(ui::input("library-folder", &form.folder, window, cx)),
+                        )
+                        .child(
+                            column()
+                                .flex_1()
+                                .gap_1()
+                                .child(label("Connection label", cx))
+                                .child(association),
+                        ),
+                )
+                .child(label(
+                    "The label helps you find this query. Opening it never connects or runs SQL.",
+                    cx,
+                ))
+                .child(
+                    row()
+                        .justify_end()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            action("library-cancel", "Cancel", false, true, cx, |s, w, cx| {
+                                s.dismiss_library(w, cx);
+                            })
+                            .debug_selector(|| "library-cancel".into()),
+                        )
+                        .child(
+                            action(
+                                "library-submit",
+                                "Save query",
+                                true,
+                                self.shared.borrow().writable,
+                                cx,
+                                |s, w, cx| s.submit_library_form(w, cx),
+                            )
+                            .debug_selector(|| "library-submit".into()),
+                        ),
+                ),
+            cx,
+        )
     }
 }

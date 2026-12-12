@@ -35,6 +35,12 @@ clean "$package/bin/rowboatctl" --database-file "$temporary/test.sqlite" --read-
 # Spaces and desktop Exec metacharacters exercise the actual installer escaping.
 prefix="$temporary/install space % dollar\$"
 bash "$package/install.sh" --prefix "$prefix"
+for notice in Inter-OFL.txt JetBrainsMono-OFL.txt; do
+  cmp "$package/docs/$notice" "$prefix/share/licenses/rowboat/$notice"
+  if [[ "$(uname -s)" == Darwin ]]; then
+    cmp "$package/docs/$notice" "$prefix/Applications/Rowboat.app/Contents/Resources/$notice"
+  fi
+done
 clean "$prefix/bin/rowboat" --version
 mcp_smoke "$prefix/bin/rowboatctl"
 clean "$prefix/bin/rowboatctl" --database-file "$temporary/test.sqlite" --read-only query \

@@ -11,6 +11,9 @@ pub struct RunSource {
     pub editor_snapshot: SharedString,
     pub source_range: Range<usize>,
     pub submitted_sql: String,
+    parameter_snapshot: SharedString,
+    pub table_label: Option<String>,
+    namespace: Option<(String, Option<String>)>,
     pub connection_id: String,
     pub engine: Engine,
     pub session_generation: u64,
@@ -28,6 +31,9 @@ struct Preview {
 #[derive(Default)]
 pub struct State {
     pub launches: HashMap<usize, RunSource>,
+    /// Stream failures are shown with their result, not as a second workspace toast.
+    pub inline_error: Option<usize>,
+    pub document_status: Option<String>,
     preview: RefCell<Option<Preview>>,
 }
 fn coordinates(text: &str, byte: usize) -> (usize, usize) {
@@ -37,12 +43,69 @@ fn coordinates(text: &str, byte: usize) -> (usize, usize) {
         before.rsplit('\n').next().unwrap_or("").chars().count() + 1,
     )
 }
-fn range_label(text: &str, range: &Range<usize>) -> String {
+pub(crate) fn range_label(text: &str, range: &Range<usize>) -> String {
     let (line, col) = coordinates(text, range.start);
     let (end_line, end_col) = coordinates(text, range.end);
     format!("L{line}:{col}–L{end_line}:{end_col}")
 }
 impl Workbench {
+    pub(crate) fn sql_session_ready(&self) -> bool {
+        self.transaction_known
+            && self.namespace.known
+            && self.namespace.snapshot.is_some()
+            && self.database.as_ref().is_some_and(|db| !db.is_retired())
+    }
+    fn execution_namespace(&self) -> Option<(String, Option<String>)> {
+        if !self.namespace.known {
+            return None;
+        }
+        let catalog = self.namespace.snapshot.as_ref()?;
+        Some((catalog.database.clone(), catalog.current_schema.clone()))
+    }
+    /// Bind the action to the exact editor and parameter inputs from submission.
+    /// Comparing the snapshots keeps parameter expansion out of the paint path.
+    pub(crate) fn matching_result_scope(&self, cx: &App) -> Option<RunScope> {
+        let source = self.stream_result_source(cx)?;
+        source.table_label.as_ref()?;
+        Some(source.scope)
+    }
+    pub(crate) fn stream_result_source(&self, cx: &App) -> Option<&RunSource> {
+        // An offline or paused table has no data source. Never substitute the
+        // last SQL document just because its editor still matches its result.
+        if self.page != crate::app::Page::Query {
+            return None;
+        }
+        let tab = &self.tabs[self.active_tab];
+        let source = self.execution_source(tab.id)?;
+        let editor = tab.editor.read(cx);
+        if self.results_read_only()
+            || tab.results.len() != 1
+            || tab.error.is_some()
+            || tab.query_progress.as_ref().is_some_and(|p| p.previous)
+            || tab.results[0].columns.is_empty()
+            || tab.connection_id.as_ref() != Some(&source.connection_id)
+            || source.connection_id != self.profile.as_ref()?.id
+            || source.engine != self.execution_engine()
+            || self.session_generation != source.session_generation
+            || source.namespace.as_ref()? != &self.execution_namespace()?
+            || source.editor_snapshot != editor.value()
+            || source.parameter_snapshot != tab.parameters.read(cx).value()
+        {
+            return None;
+        }
+        let range = match source.scope {
+            RunScope::Current => self.current_execution_range(cx).ok()?,
+            RunScope::Selection => editor.selected_range(),
+            RunScope::All => 0..source.editor_snapshot.len(),
+            RunScope::SelectionOrAll => return None,
+        };
+        if source.source_range != range
+            || (!editor.selected_range().is_empty() && editor.selected_range() != range)
+        {
+            return None;
+        }
+        Some(source)
+    }
     pub fn execution_source(&self, tab: usize) -> Option<&RunSource> {
         self.execution.launches.get(&tab)
     }
@@ -120,6 +183,12 @@ impl Workbench {
                 editor_snapshot: snapshot,
                 source_range: range,
                 submitted_sql: submitted_sql.to_owned(),
+                parameter_snapshot: tab.parameters.read(cx).value(),
+                table_label: rowboat_core::database::select_table_label(
+                    self.execution_engine(),
+                    submitted_sql,
+                ),
+                namespace: self.execution_namespace(),
                 connection_id: self.profile.as_ref().unwrap().id.clone(),
                 engine: self.execution_engine(),
                 session_generation: self.session_generation,
@@ -165,12 +234,8 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let end = source.editor_snapshot[offset..]
-            .chars()
-            .next()
-            .map_or(offset, |c| offset + c.len_utf8());
         tab.editor.update(cx, |e, cx| {
-            e.set_selected_range(offset..end, cx);
+            e.set_selected_range(offset..offset, cx);
             e.focus(window, cx);
         });
         cx.notify();
@@ -187,69 +252,5 @@ impl Workbench {
             });
             cx.notify();
         }
-    }
-    pub(crate) fn render_execution_scope(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tab = &self.tabs[self.active_tab];
-        let editor = tab.editor.read(cx);
-        let current = self.current_execution_range(cx);
-        let text = match &current {
-            Ok(range) => format!("Current: {}", range_label(&editor.value(), range)),
-            Err(error) => format!(
-                "Current unavailable: {} · use an explicit Selection or All",
-                error.message
-            ),
-        };
-        let source = self.execution_source(tab.id);
-        let last = source.map(|s| {
-            format!(
-                "Last {:?}: {} · {}",
-                s.scope,
-                range_label(&s.editor_snapshot, &s.source_range),
-                s.started_at.format("%H:%M:%S")
-            )
-        });
-        let error_available = source.is_some_and(|s| {
-            s.error_offset.is_some()
-                && s.editor_snapshot == editor.value()
-                && s.session_generation == self.session_generation
-        });
-        crate::view::row()
-            .id("execution-scope")
-            .debug_selector(|| "execution-scope".into())
-            .flex_wrap()
-            .px_3()
-            .py_1()
-            .gap_2()
-            .child(crate::view::label(text, cx))
-            .child(
-                crate::view::action(
-                    "reveal-current-sql",
-                    if current.is_ok() {
-                        "Reveal current"
-                    } else {
-                        "Locate issue"
-                    },
-                    false,
-                    !self.modal_open(),
-                    cx,
-                    |s, w, cx| s.reveal_current_execution(w, cx),
-                )
-                .debug_selector(|| "reveal-current-sql".into()),
-            )
-            .when_some(last, |d, last| d.child(crate::view::label(last, cx)))
-            .when(source.is_some_and(|s| s.error_offset.is_some()), |d| {
-                d.child(
-                    crate::view::action(
-                        "goto-query-error",
-                        "Go to error",
-                        false,
-                        error_available && !self.modal_open(),
-                        cx,
-                        |s, w, cx| s.reveal_execution_error(w, cx),
-                    )
-                    .debug_selector(|| "goto-query-error".into()),
-                )
-            })
-            .into_any_element()
     }
 }

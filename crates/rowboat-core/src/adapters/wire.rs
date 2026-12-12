@@ -97,8 +97,23 @@ pub(crate) async fn stream(
     {
         sink.start(columns, true).await?;
     }
+    let parameters = std::mem::take(&mut sink.parameters);
+    let raw = parameters.is_empty();
     macro_rules! pump {($connection:expr,$decode:expr,$wire:expr)=>{{
-        let mut stream=sqlx::raw_sql(sql).fetch_many(&mut *$connection);
+        #[allow(deprecated)]
+        let mut stream = if raw {
+            sqlx::raw_sql(sql).fetch_many(&mut *$connection)
+        } else {
+            let mut query = sqlx::query(sql);
+            for value in &parameters {
+                query = match value {
+                    Cell::Null => query.bind(Option::<String>::None),
+                    Cell::Text(s) => query.bind(s),
+                    Cell::Binary(b) => query.bind(b),
+                };
+            }
+            query.fetch_many(&mut *$connection)
+        };
         loop {
             let deadline=sink.deadline();
             let next=tokio::select! {next=stream.try_next()=>next,_=tokio::time::sleep_until(deadline),if sink.pending()&&sink.control.reason().is_none()=>{if let Err(error)=sink.flush().await {if sink.control.reason().is_none(){sink.control.fail(&format!("{error:#}"));}}continue;},};
@@ -131,7 +146,7 @@ pub(crate) async fn stream(
         }),
         Conn::My(c) => pump!(
             c,
-            |row, i| super::mysql::cell(row, i, true),
+            |row, i| super::mysql::cell(row, i, raw),
             |row: &MySqlRow, i| -> Result<usize> {
                 Ok(if row.try_get_raw(i)?.is_null() {
                     0

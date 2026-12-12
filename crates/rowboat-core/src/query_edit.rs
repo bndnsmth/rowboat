@@ -4,6 +4,13 @@ use adapters::source::{self, Target, inspect_target};
 #[path = "query_edit_parser.rs"]
 mod parser;
 
+/// A presentation hint from the written SQL, never an edit target or proof
+/// of the resolved database object. Complex and multi-result SQL has no hint.
+pub fn select_table_label(engine: Engine, sql: &str) -> Option<String> {
+    let select = parser::parse(engine, sql, LexMode::default()).ok()?;
+    Some(select.table)
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryEditColumn {
     pub result_index: usize,
@@ -355,6 +362,7 @@ impl Database {
                     completion: sender,
                     required: false,
                 }),
+                None,
             )
             .await?;
         Ok((stream, QueryEditCapture { completion }))
@@ -380,6 +388,7 @@ impl Database {
                     completion: sender,
                     required: true,
                 }),
+                None,
             )
             .await?;
         Ok((stream, QueryEditCapture { completion }))
@@ -485,6 +494,27 @@ impl Database {
         plan: &QueryEditPlan,
         changes: &[RowChange],
     ) -> Result<u64> {
+        let mut state = ApplyState::NotSubmitted;
+        self.apply_query_changes_inner(plan, changes, &mut state)
+            .await
+    }
+    pub async fn apply_query_changes_report(
+        &self,
+        plan: &QueryEditPlan,
+        changes: &[RowChange],
+    ) -> ApplyReport {
+        let mut state = ApplyState::NotSubmitted;
+        let result = self
+            .apply_query_changes_inner(plan, changes, &mut state)
+            .await;
+        ApplyReport::new(state, result)
+    }
+    async fn apply_query_changes_inner(
+        &self,
+        plan: &QueryEditPlan,
+        changes: &[RowChange],
+        state: &mut ApplyState,
+    ) -> Result<u64> {
         ensure!(!self.inner.read_only, "This connection is read-only");
         ensure!(
             plan.captured
@@ -532,6 +562,7 @@ impl Database {
                 changes,
                 Some((&plan.captured.target, &plan.result, &plan.captured.native)),
                 adapters::EditCancellation {
+                    state,
                     requested: &self.inner.cancel_requested,
                     gate: &self.inner.cancel_gate,
                 },
@@ -552,16 +583,17 @@ impl Database {
             let columns: Vec<_> = actual.columns.iter().map(|c| c.column.clone()).collect();
             let statements = change_statements(self.engine(), plan.table(), &columns, changes)?;
             let mut affected = 0;
-            for (sql, params) in statements {
+            for (index, (sql, params)) in statements.into_iter().enumerate() {
                 ensure!(
                     !self.inner.cancel_requested.load(Ordering::Acquire),
                     "Query edits cancelled"
                 );
+                *state = ApplyState::Unknown;
                 let result = bound_results(&mut lease.session.conn, &sql, &params, 0).await?;
-                ensure!(
-                    result.rows_affected == 1,
-                    "Conflict: original query row changed or disappeared; no query edits applied"
-                );
+                if result.rows_affected != 1 {
+                    return Err(anyhow!("Original query row changed or disappeared")
+                        .context(super::RowConflict(index)));
+                }
                 affected += result.rows_affected;
             }
             Ok(affected)
@@ -580,6 +612,7 @@ impl Database {
                 end_owned_transaction(&mut lease.session.conn, true)
                     .await
                     .context("Finalizing query edits; commit outcome unknown on connection loss")?;
+                *state = ApplyState::Committed;
                 lease.armed = false;
                 Ok(count)
             }
@@ -587,6 +620,7 @@ impl Database {
                 end_owned_transaction(&mut lease.session.conn, false)
                     .await
                     .context("Query edit rollback failed; session retired")?;
+                *state = ApplyState::RolledBack;
                 lease.armed = false;
                 Err(error)
             }

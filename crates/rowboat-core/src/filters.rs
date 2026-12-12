@@ -15,6 +15,18 @@ impl FilterExpr {
 }
 
 pub(crate) fn validate_filters(flat: &[Filter], expression: Option<&FilterExpr>) -> Result<()> {
+    filter_budget(flat, expression).map(|_| ())
+}
+impl BrowseRequest {
+    /// Account for validated filter data retained by parked table documents.
+    pub fn filter_bytes(&self, expression: Option<&FilterExpr>) -> Result<usize> {
+        let budget = filter_budget(&self.filters, expression)?;
+        Ok(budget.bytes
+            + budget.nodes * std::mem::size_of::<FilterExpr>()
+            + budget.values * std::mem::size_of::<Cell>())
+    }
+}
+fn filter_budget(flat: &[Filter], expression: Option<&FilterExpr>) -> Result<Budget> {
     let mut budget = Budget::default();
     for filter in flat {
         budget.node(1)?;
@@ -24,7 +36,7 @@ pub(crate) fn validate_filters(flat: &[Filter], expression: Option<&FilterExpr>)
     if let Some(expr) = expression {
         budget.walk(expr, 1)?;
     }
-    Ok(())
+    Ok(budget)
 }
 
 #[derive(Default)]

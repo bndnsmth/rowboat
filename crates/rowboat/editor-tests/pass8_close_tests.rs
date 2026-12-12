@@ -102,7 +102,8 @@ fn pass8_terminal_namespace_sync_survives_close_and_keep_working(cx: &mut TestAp
                             cx,
                         )
                     });
-                    s.run_query(cx);
+                    // Exercise both the successful USE and the later failure.
+                    s.run_query_scope(rowboat_core::execution::RunScope::All, false, cx);
                     assert!(s.busy);
                 });
                 shell.update(cx, |s, cx| s.test_close_dialog(w, cx));

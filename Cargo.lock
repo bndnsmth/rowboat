@@ -5494,7 +5494,7 @@ dependencies = [
 
 [[package]]
 name = "rowboat"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5514,7 +5514,7 @@ dependencies = [
 
 [[package]]
 name = "rowboat-admin"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "rowboat-core",
@@ -5525,7 +5525,7 @@ dependencies = [
 
 [[package]]
 name = "rowboat-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "rowboat-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5561,7 +5561,7 @@ dependencies = [
 
 [[package]]
 name = "rowboat-services"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5586,7 +5586,7 @@ dependencies = [
 
 [[package]]
 name = "rowboat-tests"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "rowboat-admin",

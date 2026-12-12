@@ -1,4 +1,5 @@
 //! Selected-principal effective ACLs and immutable, freshness-checked grant reviews.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Event, Workbench},
     forms,
@@ -6,7 +7,6 @@ use crate::{
     workspace_model::Route,
 };
 use gpui_kit::{base::input::InputState, prelude::*, *};
-use gpui_omarchy as ui;
 use rowboat_admin::{
     access::Privilege,
     access_matrix::{
@@ -90,6 +90,29 @@ fn state_label(state: AccessState) -> &'static str {
         AccessState::Granted => "Granted",
         AccessState::Denied => "Denied",
         AccessState::Unknown => "Unknown (not proven)",
+    }
+}
+fn principal_label(principal: &Principal) -> String {
+    match principal {
+        Principal::Postgres(name) => format!("{name:?}"),
+        Principal::MySql(user) => format!("{:?}@{:?}", user.user, user.host),
+    }
+}
+fn context_label(context: AccessContext) -> &'static str {
+    match context {
+        AccessContext::Principal => "Principal",
+        AccessContext::DefaultRoles => "Default roles",
+        AccessContext::CurrentSession => "Current session",
+        AccessContext::AvailableRoles => "Available roles (hypothetical)",
+    }
+}
+fn object_label(object: &AccessObject) -> String {
+    match object {
+        AccessObject::Namespace(name) => format!("Namespace {name:?}"),
+        AccessObject::Table(t) => format!("Table {:?}.{:?}", t.schema, t.name),
+        AccessObject::Column { table, column } => {
+            format!("Column {:?}.{:?}.{column:?}", table.schema, table.name)
+        }
     }
 }
 impl AccessDialog {
@@ -429,224 +452,25 @@ impl Workbench {
             && !self.transaction
             && self.transaction_known
             && self.profile.as_ref().is_some_and(|p| !p.read_only);
-        let header = row()
-            .p_4()
-            .flex_shrink_0()
-            .child(label(
-                "Effective permissions · selected principal / exact objects",
-                cx,
-            ))
-            .child(div().flex_1())
-            .child(action(
-                "close-access-matrix",
-                "Close · Esc",
-                false,
-                !self.busy,
-                cx,
-                |s, w, cx| {
-                    s.dismiss_access(w, cx);
-                },
-            ));
-        let mut body=column().p_5().gap_3()
-            .child(label("ACLs do not prove SQL execution: schema prerequisites, RLS, definer security and login restrictions still apply. Inactive provenance is membership evidence only. Unknown is not Denied.",cx));
-        let mut fields = row().flex_wrap().gap_3();
-        for (key, input) in &dialog.fields {
-            if *key == "host"
-                && !self.profile.as_ref().is_some_and(|p| {
-                    matches!(
-                        p.engine.descriptor().tools.administration,
-                        rowboat_core::ToolSupport::Supported(rowboat_core::ToolProvider::MySql)
-                    )
-                })
-            {
-                continue;
-            }
-            fields = fields.child(
-                column()
-                    .w(px(260.))
-                    .min_w(px(240.))
-                    .flex_shrink_0()
-                    .child(label(*key, cx))
-                    .child(ui::input(format!("access-{key}"), input, window, cx)),
-            );
-        }
-        body = body.child(fields);
-        let mut contexts = row().flex_wrap();
-        for (index, context) in [
-            AccessContext::Principal,
-            AccessContext::DefaultRoles,
-            AccessContext::CurrentSession,
-            AccessContext::AvailableRoles,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            contexts = contexts.child(action(
-                ("access-context", index),
-                format!(
-                    "{context:?}{}",
-                    if context == AccessContext::AvailableRoles {
-                        " (hypothetical)"
-                    } else {
-                        ""
-                    }
-                ),
-                context == dialog.context,
-                !self.busy,
-                cx,
-                move |s, _, cx| {
-                    if let Some(d) = &mut s.access_matrix {
-                        d.context = context;
-                        d.review = None;
-                    }
-                    cx.notify();
-                },
-            ));
-        }
-        body = body.child(contexts).child(action(
-            "inspect-access",
-            "Inspect selected principal / objects",
-            true,
-            !self.busy,
-            cx,
-            |s, _, cx| s.inspect_access(cx),
-        ));
-        if let Some(page) = &dialog.principals {
-            let mut principals = row().flex_wrap();
-            for (i, principal) in page.principals.iter().enumerate() {
-                let principal = principal.clone();
-                principals = principals.child(action(
-                    ("matrix-principal", i),
-                    format!("{principal:?}"),
-                    false,
-                    !self.busy,
-                    cx,
-                    move |s, w, cx| {
-                        if let Some(d) = &mut s.access_matrix {
-                            let (name, host) = match &principal {
-                                Principal::Postgres(name) => (name.clone(), String::new()),
-                                Principal::MySql(a) => (a.user.clone(), a.host.clone()),
-                            };
-                            d.fields["principal"].update(cx, |v, cx| v.set_value(name, w, cx));
-                            d.fields["host"].update(cx, |v, cx| v.set_value(host, w, cx));
-                            d.review = None;
-                        }
-                        cx.notify();
-                    },
-                ));
-            }
-            body = body.child(principals);
-            for warning in &page.warnings {
-                body = body.child(label(warning.clone(), cx));
-            }
-            if let Some(offset) = page.next_offset {
-                body = body.child(action(
-                    "next-principals",
-                    "Next principal page",
-                    false,
-                    !self.busy,
-                    cx,
-                    move |s, _, cx| s.load_principals(offset, cx),
-                ));
-            }
-            body = body.child(action(
-                "first-principals",
-                "First principal page",
-                false,
-                !self.busy,
-                cx,
-                |s, _, cx| s.load_principals(0, cx),
-            ));
-        }
-        if let Some((request, report)) = &dialog.report {
-            body = body.child(label(
-                format!(
-                    "Inspected: {:?} · {:?} · {:?}",
-                    request.principal, request.context, request.objects
-                ),
-                cx,
-            ));
-            for warning in &report.warnings {
-                body = body.child(label(warning.clone(), cx));
-            }
-            for (i, entry) in report.rows.iter().enumerate() {
-                body = body.child(
-                    row()
-                        .child(label(
-                            format!(
-                                "{:?} · {} · effective: {} · grantable: {}",
-                                entry.object,
-                                entry.privilege,
-                                state_label(entry.effective),
-                                state_label(entry.grantable)
-                            ),
-                            cx,
-                        ))
-                        .child(action(
-                            ("matrix-grant", i),
-                            "Review Grant",
-                            false,
-                            writable && privilege(&entry.privilege).is_some(),
-                            cx,
-                            move |s, _, cx| s.review_access(i, false, cx),
-                        ))
-                        .child(action(
-                            ("matrix-revoke", i),
-                            "Review Revoke",
-                            false,
-                            writable && privilege(&entry.privilege).is_some(),
-                            cx,
-                            move |s, _, cx| s.review_access(i, true, cx),
-                        )),
-                );
-                for evidence in &entry.provenance {
-                    body = body.child(label(
-                        format!(
-                            "  {:?} · {:?} · {} · {} · grant option: {}",
-                            evidence.kind,
-                            evidence.principal,
-                            evidence.scope,
-                            if evidence.active {
-                                "ACTIVE"
-                            } else {
-                                "INACTIVE evidence only"
-                            },
-                            evidence.grantable
-                        ),
-                        cx,
-                    ));
-                }
-            }
-            for role in &report.roles {
-                body = body.child(label(
-                    format!(
-                        "Role {:?} · inherited {} · SET ROLE {} · default {} · active {}",
-                        role.principal,
-                        state_label(role.inherited),
-                        state_label(role.can_set_role),
-                        state_label(role.default_role),
-                        state_label(role.active)
-                    ),
-                    cx,
-                ));
-            }
-        }
-        body = body.child(action(
-            "matrix-grant-option",
-            format!("Grant option: {}", dialog.grant_option),
-            dialog.grant_option,
-            !self.busy,
-            cx,
-            |s, _, cx| {
-                if let Some(d) = &mut s.access_matrix {
-                    d.grant_option = !d.grant_option;
-                    d.review = None;
-                }
-                cx.notify();
-            },
-        ));
+        let theme = cx.omarchy().clone();
+        let target = self.connection_label(self.owner.as_deref());
         if let Some(review) = &dialog.review {
-            body = body.child(label(review.plan.sql(), cx));
+            let mut body = column()
+                .p_5()
+                .gap_3()
+                .child(div().font_weight(FontWeight::MEDIUM).child(format!(
+                    "{} · {}",
+                    principal_label(&review.request.principal),
+                    object_label(&review.change.object)
+                )))
+                .child(
+                    div()
+                        .p_3()
+                        .bg(theme.inset)
+                        .rounded(px(7.))
+                        .font_family(theme.mono_font.clone())
+                        .child(review.plan.sql()),
+                );
             if let Some(profile) = &self.profile {
                 body = body.child(label(
                     crate::provider_ui::plan_note(
@@ -658,30 +482,309 @@ impl Workbench {
                 ));
             }
             for warning in &review.plan.warnings {
+                body = body.child(label(warning.clone(), cx).text_color(theme.warning));
+            }
+            let hint = "Apply rechecks effective access and the exact SQL. Revoking a direct grant may leave access through roles, PUBLIC or ownership. Concurrent external changes are not locked.";
+            let actions = row()
+                .child(action(
+                    "back-to-access",
+                    "← Permissions",
+                    false,
+                    !self.busy,
+                    cx,
+                    |s, _, cx| {
+                        if let Some(d) = &mut s.access_matrix {
+                            d.review = None;
+                        }
+                        cx.notify();
+                    },
+                ))
+                .child(div().flex_1())
+                .child(action(
+                    "apply-access-review",
+                    "Apply reviewed permission change",
+                    true,
+                    writable,
+                    cx,
+                    |s, _, cx| s.apply_access_review(cx),
+                ));
+            return self.modal(
+                "access-review",
+                format!("Review permission change · {target}"),
+                ui::form_panel(
+                    "access-review-scroll",
+                    body.child(label(hint, cx)),
+                    actions,
+                    window,
+                    cx,
+                )
+                .w(px(760.)),
+                cx,
+            );
+        }
+        let hint = "Schema access, row security, definer rights and login rules can still restrict execution. Inactive roles are evidence only. Unknown does not mean denied.";
+        let mut body = column()
+            .p_5()
+            .gap_3()
+            .when(dialog.report.is_none(), |d| d.child(label(hint, cx)));
+        let mut fields = row().flex_wrap().gap_3();
+        for (key, title) in [
+            ("principal", "Principal"),
+            ("host", "Account host"),
+            ("schema", "Namespace"),
+            ("table", "Table · optional"),
+            ("column", "Column · optional"),
+        ] {
+            let input = &dialog.fields[key];
+            if key == "host"
+                && !self.profile.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.engine.descriptor().tools.administration,
+                        rowboat_core::ToolSupport::Supported(rowboat_core::ToolProvider::MySql)
+                    )
+                })
+            {
+                continue;
+            }
+            fields = fields.child(
+                column()
+                    .flex_1()
+                    .min_w(px(155.))
+                    .gap_1()
+                    .child(label(title, cx))
+                    .child(ui::input(format!("access-{key}"), input, window, cx)),
+            );
+        }
+        body = body.child(fields);
+        let mut contexts = row().flex_wrap().gap_1();
+        for (index, context) in [
+            AccessContext::Principal,
+            AccessContext::DefaultRoles,
+            AccessContext::CurrentSession,
+            AccessContext::AvailableRoles,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            contexts = contexts.child(
+                action(
+                    ("access-context", index),
+                    context_label(context),
+                    false,
+                    !self.busy,
+                    cx,
+                    move |s, _, cx| {
+                        if let Some(d) = &mut s.access_matrix {
+                            d.context = context;
+                            d.review = None;
+                        }
+                        cx.notify();
+                    },
+                )
+                .when(context == dialog.context, |b| {
+                    b.bg(theme.hover_fill()).text_color(theme.foreground)
+                }),
+            );
+        }
+        if let Some(page) = &dialog.principals {
+            let principals = page.principals.clone();
+            let mut options: Vec<_> = principals
+                .iter()
+                .map(|p| ui::MenuItem::new(principal_label(p)))
+                .collect();
+            let next = page.next_offset;
+            options.push(ui::MenuItem::new("Reload from first page").separator_before());
+            if next.is_some() {
+                options.push(ui::MenuItem::new("Next page"));
+            }
+            let owner = cx.weak_entity();
+            let dialog_id = dialog.id;
+            let picker = ui::menu(
+                "matrix-principals",
+                ui::menu_button("matrix-principal-list", "Principal", "Choose principal", cx)
+                    .disabled(self.busy),
+                options,
+                move |i, w, cx| {
+                    let _ = owner.update(cx, |s, cx| {
+                        if s.busy || s.access_matrix.as_ref().is_none_or(|d| d.id != dialog_id) {
+                            return;
+                        }
+                        if i >= principals.len() {
+                            let offset = if i == principals.len() {
+                                0
+                            } else {
+                                next.unwrap_or_default()
+                            };
+                            s.load_principals(offset, cx);
+                            return;
+                        }
+                        let (name, host) = match &principals[i] {
+                            Principal::Postgres(name) => (name.clone(), String::new()),
+                            Principal::MySql(a) => (a.user.clone(), a.host.clone()),
+                        };
+                        if let Some(d) = &mut s.access_matrix {
+                            d.fields["principal"].update(cx, |v, cx| v.set_value(name, w, cx));
+                            d.fields["host"].update(cx, |v, cx| v.set_value(host, w, cx));
+                            d.review = None;
+                        }
+                        cx.notify();
+                    });
+                },
+            );
+            contexts = contexts.child(div().flex_1()).child(picker);
+        }
+        body = body.child(contexts);
+        if let Some(page) = &dialog.principals {
+            for warning in &page.warnings {
                 body = body.child(label(warning.clone(), cx));
             }
-            body=body.child(label("Apply re-inspects effective access and regenerates the exact reviewed SQL. Revoking direct grants may leave inherited/PUBLIC/owner access. External concurrent DDL is not locked.",cx)).child(action("apply-access-review","Apply reviewed permission change",true,writable,cx,|s,_,cx|s.apply_access_review(cx)));
         }
-        if let Some(error) = &dialog.error {
+
+        let mut footer = row()
+            .child(action(
+                "matrix-grant-option",
+                if dialog.grant_option {
+                    "☑ With grant option"
+                } else {
+                    "☐ With grant option"
+                },
+                false,
+                !self.busy,
+                cx,
+                |s, _, cx| {
+                    if let Some(d) = &mut s.access_matrix {
+                        d.grant_option = !d.grant_option;
+                        d.review = None;
+                    }
+                    cx.notify();
+                },
+            ))
+            .child(div().flex_1())
+            .child(action(
+                "inspect-access",
+                if self.busy {
+                    "Working…"
+                } else {
+                    "Inspect permissions"
+                },
+                true,
+                !self.busy,
+                cx,
+                |s, _, cx| s.inspect_access(cx),
+            ));
+        if let Some((request, report)) = &dialog.report {
             body = body.child(label(
-                format!("Inspection/change failed (not a denial): {error}"),
+                format!(
+                    "Inspected: {} · {} · {}",
+                    principal_label(&request.principal),
+                    context_label(request.context),
+                    request
+                        .objects
+                        .iter()
+                        .map(object_label)
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                ),
                 cx,
             ));
+            for warning in &report.warnings {
+                body = body.child(label(warning.clone(), cx));
+            }
+            for (i, entry) in report.rows.iter().enumerate() {
+                body = body.child(
+                    row()
+                        .flex_wrap()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            label(
+                                format!(
+                                    "{} · {} · effective: {} · grantable: {}",
+                                    object_label(&entry.object),
+                                    entry.privilege,
+                                    state_label(entry.effective),
+                                    state_label(entry.grantable)
+                                ),
+                                cx,
+                            )
+                            .flex_1()
+                            .min_w(px(200.))
+                            .text_color(theme.foreground),
+                        )
+                        .child(action(
+                            ("matrix-grant", i),
+                            "Review grant",
+                            false,
+                            writable && privilege(&entry.privilege).is_some(),
+                            cx,
+                            move |s, _, cx| s.review_access(i, false, cx),
+                        ))
+                        .child(action(
+                            ("matrix-revoke", i),
+                            "Review revoke",
+                            false,
+                            writable && privilege(&entry.privilege).is_some(),
+                            cx,
+                            move |s, _, cx| s.review_access(i, true, cx),
+                        )),
+                );
+                for evidence in &entry.provenance {
+                    body = body.child(label(
+                        format!(
+                            "{:?} · {} · {} · {} · grant option: {}",
+                            evidence.kind,
+                            evidence
+                                .principal
+                                .as_ref()
+                                .map(principal_label)
+                                .unwrap_or_else(|| "No principal listed".into()),
+                            evidence.scope,
+                            if evidence.active {
+                                "Active"
+                            } else {
+                                "Inactive evidence only"
+                            },
+                            if evidence.grantable { "Yes" } else { "No" }
+                        ),
+                        cx,
+                    ));
+                }
+            }
+            for role in &report.roles {
+                body = body.child(label(
+                    format!(
+                        "Role {} · inherited {} · SET ROLE {} · default {} · active {}",
+                        principal_label(&role.principal),
+                        state_label(role.inherited),
+                        state_label(role.can_set_role),
+                        state_label(role.default_role),
+                        state_label(role.active)
+                    ),
+                    cx,
+                ));
+            }
+        }
+        if let Some(error) = &dialog.error {
+            footer = footer.child(
+                div()
+                    .id("access-error")
+                    .w_full()
+                    .max_h(px(68.))
+                    .overflow_y_scroll()
+                    .child(
+                        label(
+                            format!("Inspection or change failed (not a denial): {error}"),
+                            cx,
+                        )
+                        .text_color(theme.danger),
+                    ),
+            );
         }
         self.modal(
-            column()
-                .w(window.viewport_size().width - px(70.))
-                .h(window.viewport_size().height - px(60.))
-                .child(header)
-                .child(
-                    div()
-                        .id("matrix-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(body),
-                )
-                .into_any_element(),
+            "access",
+            format!("Effective permissions · {target}"),
+            ui::form_panel("matrix-scroll", body, footer, window, cx).w(px(960.)),
             cx,
         )
     }

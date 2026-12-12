@@ -5,11 +5,31 @@ use crate::{
 };
 use gpui_kit::*;
 use rowboat_core::{Database, SqliteOpenMode};
-use rowboat_services::Tunnel;
+use rowboat_services::{ConnectionIssue, Tunnel};
 use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Remedy {
+    Locate,
+    Password,
+    Retry,
+    Settings,
+}
+impl Remedy {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Locate => "Locate file…",
+            Self::Password => "Enter password…",
+            Self::Retry => "Retry",
+            Self::Settings => "Review settings…",
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct State {
+    pub(crate) issue: Option<ConnectionIssue>,
+    pub(crate) initiator: Option<(u64, usize)>,
     pub reconnecting: bool,
     pub replacement: Option<uuid::Uuid>,
     pub replaced_unknown: bool,
@@ -36,6 +56,93 @@ pub enum ConnectionEvent {
 }
 
 impl Workbench {
+    pub(crate) fn fail_connection(&mut self, issue: ConnectionIssue) {
+        self.fail(issue.to_string());
+        self.connection_flow.issue = Some(issue);
+        self.status = "Connection needs attention".into();
+    }
+
+    pub(crate) fn recovery_action(&self) -> Option<Remedy> {
+        self.error.as_ref()?;
+        Some(match self.connection_flow.issue? {
+            ConnectionIssue::File => Remedy::Locate,
+            ConnectionIssue::Authentication | ConnectionIssue::Keyring => Remedy::Password,
+            ConnectionIssue::Refused
+            | ConnectionIssue::Dns
+            | ConnectionIssue::Timeout
+            | ConnectionIssue::Unknown
+            | ConnectionIssue::Catalog => Remedy::Retry,
+            _ => Remedy::Settings,
+        })
+    }
+
+    pub(crate) fn recover_connection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(issue) = self.connection_flow.issue else {
+            return;
+        };
+        if self.busy || self.close_requested || self.error.is_none() {
+            return;
+        }
+        self.startup.autorun = false;
+        let password = matches!(
+            issue,
+            ConnectionIssue::Keyring | ConnectionIssue::Authentication
+        );
+        if self.form.is_none() {
+            if !self.reconnect_available() || self.database.is_some() || !self.transaction_known {
+                return;
+            }
+            let Some(mut profile) = self
+                .profile
+                .clone()
+                .filter(|p| Some(&p.id) == self.owner.as_ref())
+            else {
+                return;
+            };
+            if let Some(file) = &mut profile.file {
+                file.mode = SqliteOpenMode::OpenExisting;
+            }
+            if self.recovery_action() == Some(Remedy::Retry) {
+                let supplied = self.passwords.get(&profile.id).cloned();
+                self.connect_profile(profile, supplied, cx);
+                return;
+            }
+            // Keep the attempted target and its read-only policy. Manual
+            // password entry must not launch a second failing keyring read.
+            self.open_connection_form(Some(profile), !password, w, cx);
+            self.connection_flow.reconnecting = true;
+        }
+        let Some(form) = &mut self.form else { return };
+        if password && !form.is_file() {
+            form.credential_request = None;
+            form.keyring_loading = false;
+            if issue == ConnectionIssue::Authentication || !form.password_dirty {
+                form.set_password(String::new(), w, cx);
+                form.draft_changed();
+            }
+            form.reveal_field = Some("connection-password");
+            form.password.update(cx, |p, cx| p.focus(w, cx));
+        } else if issue == ConnectionIssue::File && form.is_file() {
+            form.file_mode = SqliteOpenMode::OpenExisting;
+            form.draft_changed();
+            self.choose_database_file(w, cx);
+        } else if !form.is_file() {
+            form.advanced = true;
+            let key = if form.ssh {
+                "ssh_host"
+            } else if issue == ConnectionIssue::Tls {
+                "ssl_mode"
+            } else {
+                "database"
+            };
+            form.reveal_field = Some(key);
+            form.fields[key].update(cx, |i, cx| i.focus(w, cx));
+        }
+        self.error = None;
+        self.connection_flow.issue = None;
+        cx.notify();
+    }
+
     pub(crate) fn reconnect_available(&self) -> bool {
         !self.busy
             && !self.close_requested
@@ -73,7 +180,7 @@ impl Workbench {
         let had_session = self.database.is_some();
         // Use the active database and original credentials, not a saved default
         // database. Opening this form neither saves settings nor replays SQL.
-        self.edit_connection(profile, window, cx);
+        self.open_connection_form(profile, !had_session, window, cx);
         if let Some(form) = &mut self.form {
             self.connection_flow.reconnecting = true;
             if !form.is_file() && had_session {

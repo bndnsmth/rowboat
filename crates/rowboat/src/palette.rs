@@ -1,121 +1,124 @@
-//! One search/dispatch model for keyboard and mouse command selection.
+//! Quick Open finds destinations; Command Palette dispatches explicit actions.
+//! Typing searches local metadata only. All selections are revalidated when accepted.
+use crate::ui::{self, ActiveTheme, IconName as I};
 use crate::{
-    app::{Page, Workbench},
-    view::{action, column, label, row},
+    app::{Page, TablePage, Workbench},
+    view::{action, column, key_hint, label, row},
     workspace_model::Route,
 };
 use gpui_kit::{prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_core::TableRef;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command {
-    Run,
-    RunForEditing,
-    NewQuery,
-    Format,
-    Complete,
-    Split,
-    OpenSql,
-    CloseTab,
-    Favorite,
-    SaveQueryAs,
-    SavedQueries,
-    SaveSqlFile,
-    SaveSqlFileAs,
-    NewConnection,
-    Connections,
-    Reconnect,
-    Disconnect,
-    RefreshCatalog,
-    Cancel,
-    QueryPage,
-    History,
-    Tools,
-    ReviewRows,
-    Recovery,
-    Snippets,
-    ExpandTrigger,
-    MoveWorkspace,
-    Explorer,
-    FocusGrid,
-    AccessMatrix,
-    CopyRange,
-    Preferences,
-    Objects,
-    Dashboard,
-    Explain,
-    Ai,
+#[path = "palette/commands.rs"]
+mod commands;
+pub use commands::Command;
+
+const MAX_MATCHES: usize = 80;
+
+// Shared by the main window and satellites, never serialized to profile storage.
+#[derive(Default)]
+pub struct SharedPalette {
+    pub workspaces: Vec<WorkspaceEntry>,
+    recent: Vec<Command>,
 }
-impl Command {
-    fn all() -> &'static [(Self, &'static str)] {
-        &[
-            (Self::Run, "Run query in active SQL pane"),
-            (
-                Self::RunForEditing,
-                "Run for editing · run current SELECT / selection again for a fresh snapshot",
-            ),
-            (Self::NewQuery, "New SQL tab"),
-            (Self::Format, "Format active SQL editor"),
-            (Self::Complete, "Complete SQL from live catalog"),
-            (Self::Split, "Toggle split SQL editors"),
-            (Self::OpenSql, "Open SQL file…"),
-            (Self::CloseTab, "Close SQL tab…"),
-            (Self::Favorite, "Save active SQL query"),
-            (Self::SaveQueryAs, "Save SQL query as a named copy…"),
-            (Self::SavedQueries, "Show saved SQL query library"),
-            (Self::SaveSqlFile, "Save file-backed SQL document"),
-            (Self::SaveSqlFileAs, "Save SQL file as a new path…"),
-            (Self::NewConnection, "New saved connection…"),
-            (Self::Connections, "Manage saved connections…"),
-            (Self::Reconnect, "Reconnect current workspace…"),
-            (Self::Disconnect, "Disconnect this workspace"),
-            (Self::RefreshCatalog, "Refresh database catalog"),
-            (Self::Cancel, "Cancel running query"),
-            (Self::QueryPage, "Show SQL editor"),
-            (Self::History, "Show query history"),
-            (Self::Tools, "Show database tools"),
-            (Self::ReviewRows, "Review staged row changes"),
-            (Self::Recovery, "Detached staged-edit recovery…"),
-            (Self::Snippets, "Reusable snippet templates…"),
-            (
-                Self::ExpandTrigger,
-                "Expand exact snippet trigger at SQL caret · Ctrl+Shift+Space",
-            ),
-            (
-                Self::MoveWorkspace,
-                "Move this live workspace between main / satellite window",
-            ),
-            (Self::Explorer, "Focus table explorer · arrows and Enter"),
-            (Self::FocusGrid, "Focus results / data grid · F6"),
-            (
-                Self::AccessMatrix,
-                "Effective permissions matrix / reviewed grants…",
-            ),
-            (Self::CopyRange, "Copy selected grid range"),
-            (Self::Preferences, "Application preferences / shortcuts…"),
-            (Self::Objects, "Show grouped object explorer"),
-            (Self::Dashboard, "Show saved metrics dashboards"),
-            (Self::Explain, "Explain query / AI performance review…"),
-            (Self::Ai, "Open AI query assistant…"),
-        ]
+
+pub struct WorkspaceEntry {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Quick,
+    Commands,
+    Workspaces,
+    Tables,
+    Columns,
+    Export,
+    Themes,
+}
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Quick => "Quick Open",
+            Self::Commands => "Commands",
+            Self::Workspaces => "Switch workspace",
+            Self::Tables => "Open table",
+            Self::Columns => "Columns",
+            Self::Export => "Export results",
+            Self::Themes => "Change theme",
+        }
+    }
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Quick => "Find a table, tab, query or connection…",
+            Self::Commands => "Search commands…",
+            Self::Workspaces => "Find an open workspace…",
+            Self::Tables => "Find schema.table or view…",
+            Self::Columns => "Jump to a field, hide, freeze, clear sort…",
+            Self::Export => "Choose rows or a file format…",
+            Self::Themes => "Find a theme to preview…",
+        }
     }
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Command(Command),
+    Tab(usize),
     Table(TableRef),
+    Column(usize, String, bool),
+    Freeze,
+    ShowAll,
+    ClearOrder,
     Favorite(String),
     Connection(String),
     WindowConnection(String),
     Snippet(String),
+    Workspace(u64),
+    Theme(usize),
 }
+impl Target {
+    fn icon(&self) -> I {
+        match self {
+            Self::Command(c) => c.icon(),
+            Self::Table(_) | Self::Column(..) | Self::Freeze | Self::ShowAll | Self::ClearOrder => {
+                I::Table
+            }
+            Self::Tab(_) => I::Code,
+            Self::Favorite(_) => I::Bookmark,
+            Self::Connection(_) => I::Database,
+            Self::WindowConnection(_) => I::ArrowUpRight,
+            Self::Snippet(_) => I::FileCode,
+            Self::Workspace(_) => I::Layers,
+            Self::Theme(_) => I::Palette,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Item {
     pub target: Target,
     pub title: String,
     pub detail: String,
     pub enabled: bool,
+}
+impl Item {
+    fn new(
+        target: Target,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        reason: Option<&str>,
+    ) -> Self {
+        Self {
+            target,
+            title: title.into(),
+            detail: reason.map_or_else(|| detail.into(), str::to_owned),
+            enabled: reason.is_none(),
+        }
+    }
 }
 #[derive(Default)]
 pub struct Cursor {
@@ -146,7 +149,46 @@ pub struct PaletteState {
     pub cursor: Cursor,
     pub route: Option<Route>,
     pub scroll: ScrollHandle,
+    mode: Mode,
+    parent: Option<(Command, String)>,
+    host_epoch: u64,
+    selected: Option<Target>,
+    source: Option<SqlSource>,
+    origin: Option<crate::staging::GridOrigin>,
+    recent_tables: Vec<TableRef>,
+    pub(crate) relations: RelationIndex,
     return_focus: Option<ReturnFocus>,
+}
+#[derive(Default)]
+pub(crate) struct RelationIndex {
+    route: Option<Route>,
+    pending: Option<uuid::Uuid>,
+    extra: Vec<rowboat_core::TableInfo>,
+    partial: bool,
+}
+// A palette can outlive a refresh or a change of host. Bind SQL actions to
+// the original pane, text and selection; Rope clones share their storage.
+#[derive(PartialEq)]
+struct SqlSource {
+    tab: usize,
+    text: gpui_kit::base::input::Rope,
+    selection: std::ops::Range<usize>,
+    parameters: gpui_kit::base::input::Rope,
+}
+impl SqlSource {
+    fn capture(s: &Workbench, cx: &App) -> Option<Self> {
+        if s.page != Page::Query || s.query_edit.review {
+            return None;
+        }
+        let tab = &s.tabs[s.active_tab];
+        let editor = tab.editor.read(cx);
+        Some(Self {
+            tab: tab.id,
+            text: editor.text().clone(),
+            selection: editor.selected_range(),
+            parameters: tab.parameters.read(cx).text().clone(),
+        })
+    }
 }
 struct ReturnFocus {
     handle: FocusHandle,
@@ -156,165 +198,386 @@ struct ReturnFocus {
     table_page: crate::app::TablePage,
     tab: usize,
 }
-fn search(items: Vec<Item>, filter: &str) -> Vec<Item> {
-    let filter = filter.trim().to_lowercase();
-    let words = filter.split_whitespace().collect::<Vec<_>>();
-    let mut found = items
-        .into_iter()
-        .filter_map(|item| {
-            let title = item.title.to_lowercase();
-            let text = format!("{title} {}", item.detail.to_lowercase());
-            if words.iter().all(|word| text.contains(word)) {
-                let rank = if title == filter {
-                    0
-                } else if title.starts_with(&filter) {
-                    1
-                } else {
-                    2
-                };
-                Some((rank, item))
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    found.sort_by_key(|(rank, _)| *rank);
-    found.into_iter().take(80).map(|(_, item)| item).collect()
-}
+
+#[path = "palette/search.rs"]
+mod search;
+use search::search;
+
 impl Workbench {
-    fn command_enabled(&self, command: Command, cx: &App) -> bool {
-        if self.library.file_pending {
-            return false;
+    fn load_relation_index(&mut self) {
+        let Some(db) = self.database.clone() else {
+            return;
+        };
+        if self.palette.relations.route == Some(self.tx.route) && !self.palette.relations.partial {
+            return;
         }
-        let idle = !self.busy && !self.close_requested && !self.has_row_draft();
-        let clean = idle && self.changes.is_empty();
-        let connected = self.database.is_some();
-        match command {
-            Command::RunForEditing => self.run_for_editing_enabled(),
-            Command::Run => clean && connected && self.page == Page::Query,
-            Command::Cancel => self.busy && connected && !self.transfer_running,
-            Command::Reconnect => self.reconnect_available(),
-            Command::Disconnect => {
-                clean
-                    && self.transaction_known
-                    && !self.transaction
-                    && (connected || self.owner.is_some())
+        if self.busy || !self.namespace.known || self.transaction || !self.transaction_known {
+            return;
+        }
+        let request = uuid::Uuid::new_v4();
+        self.palette.relations = RelationIndex {
+            route: Some(self.tx.route),
+            pending: Some(request),
+            ..Default::default()
+        };
+        let tx = self.tx.clone();
+        self.runtime.spawn(async move {
+            let result = db.search_relations().await.map_err(|e| e.to_string());
+            let _ = tx.send(crate::app::Event::RelationIndex { request, result });
+        });
+    }
+    pub(crate) fn receive_relation_index(
+        &mut self,
+        request: uuid::Uuid,
+        result: Result<Vec<rowboat_core::TableInfo>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let index = &mut self.palette.relations;
+        if index.pending != Some(request) || index.route != Some(self.tx.route) {
+            return;
+        }
+        index.pending = None;
+        index.partial = result.is_err();
+        let loaded: std::collections::HashSet<_> = self
+            .catalog
+            .iter()
+            .map(|t| (&t.table.schema, &t.table.name))
+            .collect();
+        index.extra = result
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !loaded.contains(&(&t.table.schema, &t.table.name)))
+            .collect();
+        if self.quick_open && matches!(self.palette.mode, Mode::Quick | Mode::Tables) {
+            let items = self.palette_items(cx);
+            if let Some(i) = items
+                .iter()
+                .position(|i| Some(&i.target) == self.palette.selected.as_ref())
+            {
+                self.select_palette_item(&items, i);
+            } else if self.palette.selected.is_none() {
+                self.reset_palette_cursor(cx);
             }
-            Command::RefreshCatalog => clean && connected,
-            Command::CopyRange => self.grid_range(cx).is_some(),
-            Command::ReviewRows => idle && !self.changes.is_empty(),
-            Command::Recovery => idle,
-            Command::Snippets => idle && self.page == Page::Query,
-            Command::ExpandTrigger => idle && self.page == Page::Query,
-            Command::MoveWorkspace => !self.close_requested,
-            Command::Explorer => !self.close_requested,
-            Command::FocusGrid => {
-                !self.close_requested && !self.has_row_draft() && self.grid_is_rendered()
-            }
-            Command::AccessMatrix => clean && connected,
-            Command::Favorite
-            | Command::SaveQueryAs
-            | Command::SaveSqlFile
-            | Command::SaveSqlFileAs => idle && self.loaded,
-            Command::CloseTab | Command::Format | Command::Complete | Command::Split => {
-                idle && self.page == Page::Query
-            }
-            Command::NewQuery
-            | Command::OpenSql
-            | Command::QueryPage
-            | Command::History
-            | Command::SavedQueries
-            | Command::Tools => clean,
-            Command::NewConnection => self.loaded && !self.close_requested,
-            Command::Connections => !self.close_requested && !self.has_row_draft(),
-            Command::Preferences => !self.close_requested,
-            Command::Objects => clean && connected,
-            Command::Dashboard => clean && connected,
-            Command::Explain => {
-                clean
-                    && connected
-                    && self.page == Page::Query
-                    && self.admin_supported(rowboat_admin::providers::Operation::Explain)
-            }
-            Command::Ai => self.ai_entry_enabled(),
+            cx.notify();
         }
     }
-    pub fn palette_items(&self, cx: &App) -> Vec<Item> {
-        let navigation = !self.busy
-            && !self.has_row_draft()
-            && self.changes.is_empty()
-            && !self.close_requested
-            && !self.library.file_pending;
-        let mut items = Command::all()
+    fn table_items(&self, reason: Option<&str>) -> Vec<Item> {
+        let mut rows = self
+            .catalog
             .iter()
-            .map(|(command, title)| Item {
-                target: Target::Command(*command),
-                title: (*title).into(),
-                detail: "Command".into(),
-                enabled: self.command_enabled(*command, cx),
+            .chain(self.palette.relations.extra.iter().filter(|_| {
+                self.palette.relations.route == Some(self.tx.route) && self.namespace.known
+            }))
+            .map(|t| {
+                let kind = if self.namespace_behavior()
+                    == rowboat_core::NamespaceBehavior::Databases
+                    && Some(t.table.schema.as_str()) != self.namespace_scope()
+                {
+                    "Other database · qualified"
+                } else if crate::namespace_ui::is_view(t) {
+                    "View"
+                } else {
+                    "Table"
+                };
+                Item::new(
+                    Target::Table(t.table.clone()),
+                    format!("{}.{}", t.table.schema, t.table.name),
+                    kind,
+                    reason,
+                )
             })
             .collect::<Vec<_>>();
-        items.extend(self.catalog.iter().map(|t| Item {
-            target: Target::Table(t.table.clone()),
-            title: format!("{}.{}", t.table.schema, t.table.name),
-            detail: format!("{} · current workspace", t.kind),
-            enabled: navigation,
-        }));
-        let shared = self.shared.borrow();
-        items.extend(shared.state.snippets.iter().map(|s| Item {
-            target: Target::Favorite(s.id.clone()),
-            title: s.name.clone(),
-            detail: format!(
-                    "Saved query · {} · {} · opens for review",
-                    shared
-                        .state
-                        .query_metadata
-                        .get(&s.id)
-                        .map(|m| m.folder.as_str())
-                        .unwrap_or(""),
-                    s.sql
-                ),
-            enabled: navigation,
-        }));
-        items.extend(self.state.connections.iter().map(|p| Item {
-            target: Target::Connection(p.id.clone()),
-            title: p.name.clone(),
-            detail: format!(
-                "Connection · {:?} · {}",
-                p.engine,
-                crate::profiles_ui::connection_target(p).compact
-            ),
-            enabled: !self.close_requested,
-        }));
-        items.extend(self.state.connections.iter().map(|p| Item {
-            target: Target::WindowConnection(p.id.clone()),
-            title: format!("Open window: {}", p.name),
-            detail: "Existing workspace is focused instead of duplicating its session".into(),
-            enabled: self.loaded && !self.close_requested,
-        }));
-        items.extend(self.state.snippet_templates.iter().map(|t| Item {
-            target: Target::Snippet(t.id.clone()),
-            title: format!("Snippet: {} · {}", t.name, t.trigger),
-            detail: "Expand literal template at the active editor selection".into(),
-            enabled: !self.busy && !self.close_requested && self.page == Page::Query,
-        }));
-        search(items, &self.quick_filter.read(cx).value())
+        if !self.palette.recent_tables.is_empty() {
+            rows.sort_by_key(|item| {
+                self.palette
+                    .recent_tables
+                    .iter()
+                    .position(|t| matches!(&item.target, Target::Table(table) if t == table))
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        rows
     }
+
+    fn open_palette_table(&mut self, table: TableRef, preview: bool, cx: &mut Context<Self>) {
+        self.open_table_as(table.clone(), preview, cx);
+        if self.table.as_ref() != Some(&table) {
+            return;
+        }
+        self.palette.recent_tables.retain(|t| t != &table);
+        self.palette.recent_tables.insert(0, table.clone());
+        self.palette.recent_tables.truncate(8);
+        // Follow the picked object when visible without discarding the
+        // user's Explorer filter or expanding unrelated groups.
+        if let Some(index) = self.explorer_items(cx).iter().position(|item| {
+            matches!(item, crate::namespace_ui::ExplorerItem::Relation(info) if info.table == table)
+        }) {
+            self.explorer_cursor = index;
+            self.explorer_page = index / crate::namespace_ui::EXPLORER_PAGE_SIZE;
+            self.explorer_reveal = true;
+        }
+    }
+    fn navigation_blocker(&self) -> Option<&'static str> {
+        if self.busy {
+            Some("Operation in progress")
+        } else if !self.changes.is_empty() {
+            Some("Review staged edits first")
+        } else {
+            None
+        }
+    }
+    fn quick_items(&self, empty: bool) -> Vec<Item> {
+        let mut items = Vec::new();
+        let reason = self.navigation_blocker();
+        let active = &self.tabs[self.active_tab];
+        items.extend(
+            self.tabs
+                .iter()
+                .filter(|tab| tab.connection_id == active.connection_id)
+                .enumerate()
+                .map(|(index, tab)| {
+                    let detail = if tab.id == active.id && self.page == Page::Query {
+                        format!("SQL tab {} · Current", index + 1)
+                    } else {
+                        format!("SQL tab {}", index + 1)
+                    };
+                    Item::new(Target::Tab(tab.id), &tab.title, detail, None)
+                }),
+        );
+        let shared = self.shared.borrow();
+        items.extend(shared.state.connections.iter().map(|p| {
+            Item::new(
+                Target::Connection(p.id.clone()),
+                &p.name,
+                format!(
+                    "Connection · {:?} · {}",
+                    p.engine,
+                    crate::profiles_ui::connection_target(p).compact
+                ),
+                None,
+            )
+        }));
+        items.extend(shared.state.snippets.iter().map(|s| {
+            let folder = shared
+                .state
+                .query_metadata
+                .get(&s.id)
+                .map_or("", |m| m.folder.as_str());
+            let detail = if folder.is_empty() {
+                "Saved query".to_owned()
+            } else {
+                format!("Saved query · {folder}")
+            };
+            Item::new(Target::Favorite(s.id.clone()), &s.name, detail, reason)
+        }));
+        items.extend(self.table_items(reason));
+        items.extend(shared.state.snippet_templates.iter().map(|t| {
+            Item::new(
+                Target::Snippet(t.id.clone()),
+                format!("{} · {}", t.name, t.trigger),
+                "Snippet",
+                (self.busy || self.page != Page::Query).then_some("Open an idle SQL editor"),
+            )
+        }));
+        if !empty {
+            items.extend(shared.state.connections.iter().map(|p| {
+                Item::new(
+                    Target::WindowConnection(p.id.clone()),
+                    format!("Open window: {}", p.name),
+                    "Focus or open workspace",
+                    (!self.loaded).then_some("Loading connections"),
+                )
+            }));
+        }
+        items
+    }
+
+    pub(crate) fn show_grid_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.grid_is_rendered() && !self.busy && !self.results_read_only() {
+            self.open_palette(Mode::Columns, window, cx);
+        }
+    }
+    fn column_items(&self) -> Vec<Item> {
+        if self.busy || !self.grid_is_rendered() || self.results_read_only() {
+            return Vec::new();
+        }
+        let Some(result) = self.current_result() else {
+            return Vec::new();
+        };
+        let layout = self.column_layout();
+        let mut items = vec![];
+        if (0..result.columns.len()).any(|i| self.key_column(i)) {
+            items.push(Item::new(
+                Target::Freeze,
+                if layout.freeze {
+                    "Unfreeze primary keys"
+                } else {
+                    "Freeze primary keys"
+                },
+                "Keep keys visible",
+                None,
+            ));
+        }
+        if !layout.hidden.is_empty() {
+            items.push(Item::new(
+                Target::ShowAll,
+                "Show all columns",
+                format!("{} hidden", layout.hidden.len()),
+                None,
+            ));
+        }
+        if (self.page == Page::Query && self.query_sort().is_some())
+            || (self.page == Page::Table && self.browse_request.sort.is_some())
+        {
+            items.push(Item::new(
+                Target::ClearOrder,
+                "Clear sorting",
+                if self.page == Page::Table {
+                    "Server · primary key order"
+                } else {
+                    "Local · original result order"
+                },
+                None,
+            ));
+        }
+        for (i, col) in result.columns.iter().enumerate() {
+            let hidden = layout.hidden.contains(&i);
+            items.push(Item::new(
+                Target::Column(i, col.name.clone(), false),
+                col.name.clone(),
+                format!(
+                    "#{} · {} · {}",
+                    i + 1,
+                    col.data_type,
+                    if hidden { "Show and jump" } else { "Jump" }
+                ),
+                None,
+            ));
+            if !hidden {
+                items.push(Item::new(
+                    Target::Column(i, col.name.clone(), true),
+                    format!("Hide {}", col.name),
+                    format!("Column {}", i + 1),
+                    (layout.hidden.len() + 1 >= result.columns.len())
+                        .then_some("Keep one visible column"),
+                ));
+            }
+        }
+        items
+    }
+    pub fn palette_items(&self, cx: &App) -> Vec<Item> {
+        use crate::chrome_ui::Command as M;
+        let filter = self.quick_filter.read(cx).value();
+        let empty = filter.trim().is_empty();
+        let items = match self.palette.mode {
+            Mode::Quick => self.quick_items(empty),
+            Mode::Commands => self.command_items(empty, cx),
+            Mode::Tables => self.table_items(self.navigation_blocker()),
+            Mode::Columns => self.column_items(),
+            Mode::Workspaces => self
+                .shared
+                .borrow()
+                .palette
+                .workspaces
+                .iter()
+                .map(|entry| {
+                    let current = entry.id == self.workspace_id;
+                    let detail = if entry.status.is_empty() {
+                        "Open workspace"
+                    } else {
+                        entry.status.as_str()
+                    };
+                    Item::new(
+                        Target::Workspace(entry.id),
+                        &entry.name,
+                        detail,
+                        current.then_some("Current workspace"),
+                    )
+                })
+                .collect(),
+            Mode::Themes => {
+                let shared = self.shared.borrow();
+                crate::preferences_ui::theme_choices()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, choice)| {
+                        let detail = if choice.value.as_ref() == shared.state.preferences.theme {
+                            "Current theme"
+                        } else {
+                            "Preview"
+                        };
+                        let name = if choice.value.as_ref() == "system" {
+                            "Follow system appearance".to_owned()
+                        } else {
+                            choice.label.to_string()
+                        };
+                        Item::new(Target::Theme(index), name, detail, None)
+                    })
+                    .collect()
+            }
+            Mode::Export => [
+                (M::Csv, "CSV"),
+                (M::Json, "JSON"),
+                (M::Sql, "SQL inserts"),
+                (M::ExportSelection, "Selection"),
+                (M::ExportMatching, "All matching"),
+                (
+                    M::StreamCsv,
+                    if self.page == Page::Table {
+                        "Entire table"
+                    } else {
+                        "Rerun SELECT"
+                    },
+                ),
+            ]
+            .into_iter()
+            .map(|(command, name)| {
+                let available = self.grid_is_rendered() && self.command_available(command, cx);
+                let reason =
+                    if matches!(command, M::Sql | M::ExportMatching) && self.page != Page::Table {
+                        "Open a table"
+                    } else if command == M::ExportSelection {
+                        "Select grid cells"
+                    } else if !self.changes.is_empty() {
+                        "Review staged edits first"
+                    } else {
+                        "Show a live result"
+                    };
+                Item::new(
+                    Target::Command(Command::Menu(command)),
+                    name,
+                    match command {
+                        M::ExportSelection => "Displayed values",
+                        M::ExportMatching => "Run with filters and sort",
+                        M::StreamCsv => "Run read-only SQL",
+                        _ => "Loaded rows",
+                    },
+                    (!available).then_some(reason),
+                )
+            })
+            .collect(),
+        };
+        let shared = self.shared.borrow();
+        let saved = if self.palette.mode == Mode::Quick {
+            shared.state.snippets.as_slice()
+        } else {
+            &[]
+        };
+        search(items, &filter, saved)
+    }
+
     pub fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.library.file_pending {
-            return;
-        }
-        if self.has_extension_dialog() {
-            return;
-        }
-        if self.url_input.is_some()
-            || self.management.is_some()
+        self.open_palette(Mode::Quick, window, cx);
+    }
+    pub fn show_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(Mode::Commands, window, cx);
+    }
+    fn open_palette(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.library.file_pending
+            || self.other_modal_open()
             || self.has_row_draft()
-            || self.form.is_some()
             || self.close_requested
-            || self.transfer.is_some()
-            || self.grid.inspector.is_some()
-            || self.advanced.designer.is_some()
+            || self.shared.borrow().shell_modal_open
         {
             return;
         }
@@ -328,20 +591,77 @@ impl Workbench {
                 tab: self.tabs[self.active_tab].id,
             });
         }
-        self.tabs[self.active_tab].show_parameters = false;
         self.dismiss_completions(cx);
         self.quick_open = true;
         self.palette.route = Some(self.tx.route);
-        self.palette.cursor.index = 0;
-        self.quick_filter.update(cx, |s, cx| {
-            s.set_value("", window, cx);
-            s.focus(window, cx);
+        self.palette.host_epoch = self.host_epoch;
+        self.palette.source = SqlSource::capture(self, cx);
+        self.palette.origin = self.current_origin();
+        self.palette.parent = None;
+        self.set_palette_mode(mode, "", window, cx);
+    }
+
+    fn set_palette_mode(
+        &mut self,
+        mode: Mode,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(mode, Mode::Quick | Mode::Tables) {
+            self.load_relation_index();
+        }
+        self.palette.mode = mode;
+        self.quick_filter.update(cx, |input, cx| {
+            input.set_placeholder(mode.placeholder(), window, cx);
+            input.set_value(query.to_owned(), window, cx);
+            input.focus(window, cx);
         });
-        self.palette.cursor.index = self
-            .palette_items(cx)
-            .iter()
-            .position(|item| item.enabled)
-            .unwrap_or(0);
+        self.reset_palette_cursor(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn palette_filter_changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let text = self.quick_filter.read(cx).value();
+        if self.palette.mode == Mode::Quick
+            && let Some(query) = text.strip_prefix('>')
+        {
+            self.set_palette_mode(Mode::Commands, query.trim_start(), w, cx);
+            return;
+        }
+        self.reset_palette_cursor(cx);
+    }
+
+    fn reset_palette_cursor(&mut self, cx: &App) {
+        let items = self.palette_items(cx);
+        // Never fall through an unavailable search hit to a different action
+        // (e.g. "export" on an empty grid mustn't export connections).
+        let index = if self.quick_filter.read(cx).value().trim().is_empty() {
+            items.iter().position(|i| i.enabled).unwrap_or(0)
+        } else {
+            0
+        };
+        self.palette.scroll.set_offset(Default::default());
+        self.select_palette_item(&items, index);
+    }
+
+    fn select_palette_item(&mut self, items: &[Item], index: usize) {
+        self.palette.cursor.index = index;
+        self.palette.selected = items
+            .get(index)
+            .filter(|i| i.enabled)
+            .map(|i| i.target.clone());
+        self.palette.scroll.scroll_to_item(index);
+    }
+
+    fn palette_edge(&mut self, last: bool, cx: &mut Context<Self>) {
+        let items = self.palette_items(cx);
+        let index = if last {
+            items.iter().rposition(|i| i.enabled)
+        } else {
+            items.iter().position(|i| i.enabled)
+        };
+        self.select_palette_item(&items, index.unwrap_or(0));
         cx.notify();
     }
     /// Cancellation restores the initiator. Executing a command deliberately
@@ -350,7 +670,19 @@ impl Workbench {
         if !self.quick_open {
             return false;
         }
+        if let Some((command, query)) = self.palette.parent.take() {
+            self.set_palette_mode(Mode::Commands, &query, window, cx);
+            let items = self.palette_items(cx);
+            if let Some(index) = items
+                .iter()
+                .position(|i| i.target == Target::Command(command))
+            {
+                self.select_palette_item(&items, index);
+            }
+            return true;
+        }
         self.quick_open = false;
+        self.palette.source = None;
         let target = self.palette.return_focus.take().filter(|saved| {
             saved.route == self.tx.route
                 && saved.host_epoch == self.host_epoch
@@ -373,166 +705,161 @@ impl Workbench {
         if !self.quick_open {
             return;
         }
-        if let Some(item) = self
-            .palette_items(cx)
-            .get(self.palette.cursor.index)
-            .cloned()
-        {
-            self.dispatch_palette(item.target, window, cx);
+        // Revalidate the highlighted identity, never a freshly populated row
+        // at the same index (e.g. after closing a workspace in another window).
+        if let Some(target) = self.palette.selected.clone() {
+            self.dispatch_palette(target, false, window, cx);
         }
     }
-    fn dispatch_palette(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.quick_open || self.palette.route != Some(self.tx.route) {
+
+    fn dispatch_palette(
+        &mut self,
+        target: Target,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.quick_open {
+            return;
+        }
+        let changed_source = matches!(target, Target::Command(c) if c.executes_sql())
+            && self.palette.source != SqlSource::capture(self, cx);
+        if self.palette.route != Some(self.tx.route)
+            || self.palette.host_epoch != self.host_epoch
+            || self.palette.origin != self.current_origin()
+            || changed_source
+        {
             self.quick_open = false;
+            self.palette.source = None;
             self.palette.return_focus = None;
+            self.status = "Workspace or source changed; reopen the palette.".into();
             window.focus(&self.focus, cx);
-            self.status = "Workspace session changed; reopen the command palette.".into();
             cx.notify();
             return;
         }
-        if !self
-            .palette_items(cx)
-            .iter()
-            .any(|item| item.target == target && item.enabled)
+        if self.library.file_pending
+            || self.close_requested
+            || self.has_row_draft()
+            || self.other_modal_open()
+            || self.shared.borrow().shell_modal_open
+            || !self
+                .palette_items(cx)
+                .iter()
+                .any(|item| item.target == target && item.enabled)
         {
-            self.status =
-                "Command unavailable with the current connection, operation or pending edits."
-                    .into();
-            cx.notify();
             return;
+        }
+        if let Target::Command(command) = target
+            && let Some(mode) = command.picker()
+        {
+            self.palette.parent = Some((command, self.quick_filter.read(cx).value().to_string()));
+            self.set_palette_mode(mode, "", window, cx);
+            return;
+        }
+
+        let recent = self.palette.parent.take().map(|p| p.0).or(match target {
+            Target::Command(c) => Some(c),
+            _ => None,
+        });
+        if let Some(command) = recent {
+            let mut shared = self.shared.borrow_mut();
+            shared
+                .palette
+                .recent
+                .retain(|&previous| previous != command);
+            shared.palette.recent.insert(0, command);
+            shared.palette.recent.truncate(6);
         }
         self.quick_open = false;
+        self.palette.source = None;
         self.palette.return_focus = None;
         window.focus(&self.focus, cx);
         match target {
+            Target::Command(c) => self.perform_command(c, window, cx),
+            Target::Tab(id) => self.open_sql_document(id, window, cx),
+            Target::Theme(index) => self.preview_theme(index, window, cx),
+            Target::Workspace(target) => {
+                let _ = self
+                    .shell_tx
+                    .send(crate::workspace_shell::Command::Activate {
+                        route: self.tx.route,
+                        host_epoch: self.host_epoch,
+                        target,
+                    });
+            }
             Target::Snippet(id) => self.insert_snippet(&id, window, cx),
-            Target::WindowConnection(id) => {
-                if let Some(profile) = self.state.connections.iter().find(|p| p.id == id).cloned() {
-                    let _ = self
-                        .shell_tx
-                        .send(crate::workspace_shell::Command::OpenWindow {
-                            profile: Box::new(profile),
-                        });
+            Target::Column(i, _, hide) => {
+                let r = self
+                    .selected_cell()
+                    .map(|p| p.0)
+                    .or_else(|| self.visible_grid_rows(cx).first().copied());
+                if hide {
+                    self.column_layout_mut().hidden.insert(i);
+                    self.selected = None;
+                } else {
+                    self.column_layout_mut().hidden.remove(&i);
+                    if let Some(r) = r {
+                        self.select_grid_cell(r, i, false, cx);
+                        self.reveal_selected_cell();
+                    } else {
+                        self.reveal_grid_cell(0, i);
+                    }
                 }
+                window.focus(&self.grid_focus, cx);
             }
-            Target::Table(table) => self.open_table(table, cx),
+            Target::Freeze => {
+                let layout = self.column_layout_mut();
+                layout.freeze = !layout.freeze;
+                self.selected = None;
+                self.grid_x_scroll.set_offset(Default::default());
+                window.focus(&self.grid_focus, cx);
+            }
+            Target::ShowAll => {
+                self.column_layout_mut().hidden.clear();
+                self.selected = None;
+                window.focus(&self.grid_focus, cx);
+            }
+            Target::ClearOrder => {
+                self.change_order(None, false, cx);
+                window.focus(&self.grid_focus, cx);
+            }
+            Target::Table(table) => {
+                self.open_palette_table(table, preview, cx);
+                window.focus(&self.grid_focus, cx);
+            }
             Target::Favorite(id) => self.open_library_query(&id, window, cx),
-            Target::Connection(id) => {
-                if let Some(profile) = self.state.connections.iter().find(|p| p.id == id).cloned() {
-                    self.show_connection(Some(profile), window, cx);
+            Target::Connection(ref id) | Target::WindowConnection(ref id) => {
+                let profile = self
+                    .shared
+                    .borrow()
+                    .state
+                    .connections
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .cloned();
+                if let Some(profile) = profile {
+                    if matches!(target, Target::WindowConnection(_)) {
+                        let _ = self
+                            .shell_tx
+                            .send(crate::workspace_shell::Command::OpenWindow {
+                                profile: Box::new(profile),
+                            });
+                    } else {
+                        self.show_connection(Some(profile), window, cx);
+                    }
                 }
             }
-            Target::Command(command) => match command {
-                Command::Run => self.run_query(cx),
-                Command::RunForEditing => self.run_query_for_editing(cx),
-                Command::NewQuery => self.new_query(None, window, cx),
-                Command::Format => self.format_query(window, cx),
-                Command::Complete => self.complete_sql(window, cx),
-                Command::Split => self.toggle_editor_split(window, cx),
-                Command::OpenSql => self.import_sql(window, cx),
-                Command::CloseTab => self.close_query(window, cx),
-                Command::Favorite => self.favorite(window, cx),
-                Command::SaveQueryAs => self.save_library_query_as(window, cx),
-                Command::SaveSqlFile => self.save_library_file(false, cx),
-                Command::SaveSqlFileAs => self.save_library_file(true, cx),
-                Command::SavedQueries => {
-                    self.choose_menu(crate::chrome_ui::Command::SavedQueries, window, cx)
-                }
-                Command::NewConnection => self.show_connection(None, window, cx),
-                Command::Connections => {
-                    self.choose_menu(crate::chrome_ui::Command::Connections, window, cx)
-                }
-                Command::Reconnect => self.reconnect(window, cx),
-                Command::Disconnect => self.disconnect(cx),
-                Command::RefreshCatalog => self.refresh_catalog(cx),
-                Command::Cancel => self.cancel(cx),
-                Command::QueryPage => {
-                    self.choose_menu(crate::chrome_ui::Command::SqlEditor, window, cx)
-                }
-                Command::History => {
-                    self.choose_menu(crate::chrome_ui::Command::History, window, cx)
-                }
-                Command::Tools => self.page = Page::Tools,
-                Command::ReviewRows => self.review_pending(cx),
-                Command::Recovery => self.show_recovery(window, cx),
-                Command::Snippets => self.show_snippets(window, cx),
-                Command::ExpandTrigger => self.expand_snippet_trigger(window, cx),
-                Command::MoveWorkspace => self.request_move(cx),
-                Command::FocusGrid => self.focus_grid(window, cx),
-                Command::Explorer => {
-                    self.explorer_filter.update(cx, |e, cx| e.focus(window, cx));
-                }
-                Command::AccessMatrix => self.show_access_matrix(window, cx),
-                Command::CopyRange => self.copy_grid(false, cx),
-                Command::Preferences => self.show_preferences(window, cx),
-                Command::Objects => self.show_objects_page(cx),
-                Command::Dashboard => self.show_dashboards(cx),
-                Command::Explain => self.explain_query(window, cx),
-                Command::Ai => self.open_ai_assistant(window, cx),
-            },
         }
         cx.notify();
     }
-    pub fn render_palette(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.omarchy().clone();
-        let entries = self.palette_items(cx);
-        let mut items = column().gap_1();
-        for (index, item) in entries.iter().enumerate() {
-            let target = item.target.clone();
-            items = items.child(
-                action(
-                    ("palette-item", index),
-                    item.title.clone(),
-                    false,
-                    item.enabled,
-                    cx,
-                    move |s, w, cx| s.dispatch_palette(target.clone(), w, cx),
-                )
-                .w_full()
-                .justify_start()
-                .selected(index == self.palette.cursor.index)
-                .child(div().flex_1())
-                .child(label(
-                    if item.enabled {
-                        item.detail
-                            .replace(['\r', '\n'], " ")
-                            .chars()
-                            .take(160)
-                            .collect::<String>()
-                    } else {
-                        format!(
-                            "{} · unavailable",
-                            item.detail
-                                .replace(['\r', '\n'], " ")
-                                .chars()
-                                .take(160)
-                                .collect::<String>()
-                        )
-                    },
-                    cx,
-                )),
-            );
-        }
-        if entries.is_empty() {
-            items = items.child(label("No matching commands or database objects", cx));
-        }
-        self.modal(column().id("command-palette").key_context("RowboatPalette").w(px(780.)).max_h(px(650.)).p_4().gap_3()
-            .capture_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|{
-                if !e.keystroke.modifiers.control&&!e.keystroke.modifiers.alt && matches!(e.keystroke.key.as_str(),"up"|"down"){
-                    cx.stop_propagation();let items=s.palette_items(cx);s.palette.cursor.step(&items,e.keystroke.key=="down");s.palette.scroll.scroll_to_item(s.palette.cursor.index);cx.notify();
-                }
-            }))
-            .child(row().child(label("COMMAND PALETTE",cx)).child(div().flex_1()).child(action("close-palette","Esc",false,true,cx,|s,w,cx|{s.dismiss_palette(w,cx);}).debug_selector(||"close-palette".into())))
-            .child(ui::input("quick-filter",&self.quick_filter,window,cx))
-            .child(items.id("palette-results").min_h_0().overflow_y_scroll().track_scroll(&self.palette.scroll))
-            .child(label("↑ / ↓ select · Enter run · Esc close · Commands, tables, favorites, connections · first 80 matches",cx).border_t_1().border_color(theme.divider()).pt_2())
-            .into_any_element(),cx)
-    }
 }
+
+#[path = "palette/render.rs"]
+mod render;
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Cursor, Item, Target, search};
+    use super::{Command, Cursor, Item, Target};
     fn item(title: &str, enabled: bool) -> Item {
         Item {
             target: Target::Command(Command::Run),
@@ -553,31 +880,5 @@ mod tests {
         assert_eq!(cursor.index, 2);
         cursor.step(&[], true);
         assert_eq!(cursor.index, 0);
-    }
-    #[test]
-    fn palette_search_ranks_exact_then_prefix_and_matches_all_words_without_reordering_equal_scores()
-     {
-        let result = search(
-            vec![
-                item("Show query history", true),
-                item("Query", true),
-                item("Query tools", false),
-                item("Other", true),
-            ],
-            "query",
-        );
-        assert_eq!(
-            result.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
-            vec!["Query", "Query tools", "Show query history", "Other"]
-        );
-        assert!(!result[1].enabled);
-        assert_eq!(
-            search(
-                vec![item("Show query history", true), item("Query tools", true)],
-                "HISTORY query"
-            )
-            .len(),
-            1
-        );
     }
 }

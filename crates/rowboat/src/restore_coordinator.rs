@@ -232,12 +232,17 @@ impl WorkspaceShell {
         let lease = self.restore.take().unwrap();
         for workspace in &self.workspaces {
             workspace.update_in(window, cx, |s, _, cx| {
+                s.close_requested = false;
                 if attempted && lease.matching.contains(&workspace.id) {
                     s.invalidate_restore_results();
                     s.status =
                         "Database restore finished · rerun explicitly for fresh results".into();
+                    // The owner's TransferFinished refreshes its session. Each
+                    // live alias also needs a verified context before Run returns.
+                    if s.tx.route != lease.owner && s.database.is_some() {
+                        s.load_namespace(None, false, cx);
+                    }
                 }
-                s.close_requested = false;
                 for tab in &s.tabs {
                     crate::sql_editor::set_frozen(&tab.editor, false, cx);
                 }

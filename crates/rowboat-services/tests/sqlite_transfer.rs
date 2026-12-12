@@ -140,3 +140,70 @@ async fn sqlite_large_file_is_sample_bounded_and_apply_cancellation_rolls_back()
     assert_eq!(count(&db).await?, "20000");
     Ok(())
 }
+#[tokio::test]
+async fn streaming_rejects_returning_writes_and_batches_on_a_writable_session() -> Result<()> {
+    use rowboat_services::{ExportRequest, export_query};
+    let dir = tempfile::tempdir()?;
+    let db = database(dir.path()).await?;
+    let out = tempfile::tempdir()?;
+    let mut request = ExportRequest {
+        sql: String::new(),
+        destination: out.path().join("output.csv"),
+        table: None,
+        format: TransferFormat::Csv,
+        options: TransferOptions::default(),
+    };
+    for sql in [
+        "INSERT INTO items(id) VALUES(42) RETURNING id",
+        "SELECT 1; INSERT INTO items(id) VALUES(1)",
+        "WITH v AS (SELECT 1) INSERT INTO items(id) SELECT * FROM v RETURNING id",
+        "PRAGMA user_version=5",
+    ] {
+        request.sql = sql.into();
+        assert!(
+            export_query(&db, &request, &TransferControl::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(count(&db).await?, "0");
+        assert!(std::fs::read_dir(out.path())?.next().is_none());
+    }
+    request.sql = "WITH v AS (SELECT 'a;b' AS value) SELECT * FROM v;".into();
+    let summary = export_query(&db, &request, &TransferControl::default()).await?;
+    assert_eq!(summary.rows, 1);
+    assert!(std::fs::read_to_string(&request.destination)?.contains("a;b"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn edit_reports_distinguish_commit_rollback_and_caller_ownership() -> Result<()> {
+    use rowboat_core::{ApplyState, RowChange};
+    let dir = tempfile::tempdir()?;
+    let db = database(dir.path()).await?;
+    let insert = |id: &str| RowChange::Insert {
+        values: vec![("id".into(), Cell::Text(id.into()))],
+    };
+    let apply = |changes: Vec<RowChange>| {
+        let db = db.clone();
+        async move { db.apply_changes_report(&table(), &changes).await }
+    };
+    assert_eq!(apply(vec![insert("1")]).await.state, ApplyState::Committed);
+    assert_eq!(
+        apply(vec![insert("2"), insert("1")]).await.state,
+        ApplyState::RolledBack
+    );
+    assert_eq!(count(&db).await?, "1");
+    db.begin().await?;
+    assert_eq!(
+        apply(vec![insert("2")]).await.state,
+        ApplyState::InTransaction
+    );
+    assert_eq!(
+        apply(vec![insert("3"), insert("2")]).await.state,
+        ApplyState::RolledBack
+    );
+    assert_eq!(count(&db).await?, "2");
+    db.rollback().await?;
+    assert_eq!(count(&db).await?, "1");
+    Ok(())
+}

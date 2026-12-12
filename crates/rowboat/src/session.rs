@@ -1,4 +1,4 @@
-//! SQL-buffer and bounded detached staged-edit recovery. No passwords, parameters or result sets.
+//! Offline document and detached staged-edit recovery. No passwords, parameters or result sets.
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,10 +8,17 @@ use std::{
     path::PathBuf,
 };
 
+#[path = "workspace_view.rs"]
+mod workspace_view;
+pub(crate) use workspace_view::{
+    FilterRef, Inspector, TableCheck, TableView, ViewMemory, WorkspaceView,
+};
+
+// Version 6 adds offline table documents, cursors and pane geometry.
 // Version 5 retains saved-query identity and original file fingerprints. Older
 // binaries must not silently discard document bindings while saving recovery.
 // Version 4 also requires stale/ApplyStarted handling for staged changes.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
@@ -23,6 +30,8 @@ pub struct SessionState {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceBuffer {
+    #[serde(default)]
+    pub(crate) view: WorkspaceView,
     #[serde(default)]
     pub documents: std::collections::BTreeMap<usize, rowboat_services::query_library::SqlDocument>,
     #[serde(default)]
@@ -82,6 +91,10 @@ impl SessionStore {
             .set_permissions(fs::Permissions::from_mode(0o600))?;
         serde_json::to_writer_pretty(&mut file, state)?;
         file.write_all(b"\n")?;
+        ensure!(
+            file.as_file().metadata()?.len() <= 64 * 1024 * 1024,
+            "Recovery file exceeds 64 MiB limit"
+        );
         file.as_file().sync_all()?;
         file.persist(self.directory.join("session.json"))?;
         fs::File::open(&self.directory)?.sync_all()?;
@@ -136,6 +149,7 @@ fn validate(state: &SessionState) -> Result<()> {
     let mut owners = std::collections::HashSet::new();
     let mut batch_ids = std::collections::HashSet::new();
     for layout in &state.workspaces {
+        layout.view.validate(layout, &state.tabs)?;
         for (id, document) in &layout.documents {
             ensure!(
                 state
@@ -196,6 +210,7 @@ impl Workbench {
         SessionState {
             version: FORMAT_VERSION,
             workspaces: vec![WorkspaceBuffer {
+                view: self.workspace_view(cx),
                 documents: self.library_document_snapshot(),
                 staged: self.recovery_batches(),
                 connection_id: self.owner.clone(),
@@ -267,7 +282,7 @@ impl Workbench {
         self.panes.tabs = [Some(self.tabs[self.active_tab].id), None];
         self.panes.focused = 0;
         if self.startup.sql.is_none()
-            && let Some(layout) = layout
+            && let Some(layout) = &layout
         {
             self.panes.tabs = [Some(layout.active_tab), layout.split_tab];
             self.panes.focused = layout.focused_pane.min(1);
@@ -285,7 +300,10 @@ impl Workbench {
                 .insert(tab.id, cx.observe(&tab.editor, |_, _, cx| cx.notify()));
         }
         self.restore_library_documents(&documents);
-        self.maybe_startup(window, cx);
+        if let Some(layout) = layout {
+            self.restore_workspace_view(layout.view, window, cx);
+        }
+        self.maybe_startup(cx);
         cx.notify();
     }
     pub fn select_connection_workspace(
@@ -316,7 +334,6 @@ impl Workbench {
         self.panes.select(self.tabs[self.active_tab].id);
         self.selected = None;
         self.widths.clear();
-        self.query_sort = None;
         self.queue_session_save(cx);
     }
     pub fn connection_label(&self, id: Option<&str>) -> String {
@@ -333,8 +350,16 @@ impl Workbench {
     pub fn connect_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = self.tabs[self.active_tab].connection_id.clone();
         if let Some(id) = owner {
-            if let Some(profile) = self.state.connections.iter().find(|p| p.id == id).cloned() {
-                self.show_connection(Some(profile), window, cx);
+            if let Some(mut profile) = self.state.connections.iter().find(|p| p.id == id).cloned() {
+                if self.owner.as_ref() != Some(&id) || !self.transaction_known {
+                    self.show_connection(Some(profile), window, cx);
+                } else if self.database.is_none() && self.reconnect_available() {
+                    if let Some(file) = &mut profile.file {
+                        file.mode = rowboat_core::SqliteOpenMode::OpenExisting;
+                    }
+                    self.startup.autorun = false;
+                    self.connect_profile(profile, self.passwords.get(&id).cloned(), cx);
+                }
             } else {
                 self.fail("This workspace's saved connection no longer exists. Copy its SQL into an explicitly chosen connection workspace.".into());
             }
@@ -392,7 +417,7 @@ mod tests {
         assert_eq!(store.load().unwrap(), state);
     }
     #[test]
-    fn legacy_directory_lock_blocks_rowboat_and_recovery_versions_remain_unchanged() {
+    fn legacy_directory_lock_blocks_rowboat_and_loading_old_sessions_does_not_rewrite_them() {
         use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
         let base = tempfile::tempdir().unwrap();
         let old = base.path().join("keel");
@@ -412,7 +437,7 @@ mod tests {
         assert!(!base.path().join("rowboat").exists());
         drop(old_lock);
         let store = SessionStore::at(&selected).unwrap();
-        for version in 1..=4 {
+        for version in 1..=5 {
             let raw = format!(
                 r#"{{"version":{version},"active_tab":7,"tabs":[{{"id":7,"connection_id":"keel-profile","title":"Keel draft","sql":"SELECT 'keel'"}}],"workspaces":[]}}"#
             );
@@ -427,7 +452,7 @@ mod tests {
             assert_eq!(fs::read_to_string(old.join("session.json")).unwrap(), raw);
         }
         assert_eq!(fs::metadata(lock_path).unwrap().ino(), inode);
-        assert_eq!(super::FORMAT_VERSION, 5);
+        assert_eq!(super::FORMAT_VERSION, 6);
     }
     #[test]
     fn second_gui_cannot_write_metadata_in_either_initialization_order() {
@@ -448,6 +473,7 @@ mod tests {
                 next_tab: 0,
                 active_workspace: 0,
                 shell_modal_open: false,
+                palette: Default::default(),
                 save,
             };
             let mut gate = StorageReadiness::default();
@@ -611,6 +637,7 @@ mod tests {
             ],
             workspaces: vec![
                 WorkspaceBuffer {
+                    view: Default::default(),
                     documents: Default::default(),
                     staged: vec![],
                     connection_id: Some("pg".into()),
@@ -620,6 +647,7 @@ mod tests {
                     open: true,
                 },
                 WorkspaceBuffer {
+                    view: Default::default(),
                     documents: Default::default(),
                     staged: vec![],
                     connection_id: Some("my".into()),

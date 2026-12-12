@@ -3,7 +3,7 @@ use crate::{
     app::{Event, Page, TablePage, Workbench},
     filters_ui::BoundFilter,
     forms::RowTarget,
-    view::{action, column, label, row},
+    view::{action, column, label},
 };
 use gpui_kit::{prelude::*, *};
 use gpui_omarchy::ActiveTheme;
@@ -20,12 +20,9 @@ pub struct Navigation {
     relationships: Vec<ForeignKeyRelationship>,
     error: Option<String>,
 }
-pub struct Origin {
-    target: RowTarget,
-    request: BrowseRequest,
-    expression: Option<rowboat_core::FilterExpr>,
-    row: Vec<(String, Cell)>,
-}
+#[path = "table_tabs.rs"]
+mod table_tabs;
+pub(crate) use table_tabs::{MAX_TABS, TableTabs};
 pub struct Loaded {
     request: uuid::Uuid,
     target: RowTarget,
@@ -113,7 +110,7 @@ impl Workbench {
         }
         cx.notify();
     }
-    fn navigate_relationship(
+    pub(crate) fn navigate_relationship(
         &mut self,
         index: usize,
         direction: RelationshipDirection,
@@ -156,14 +153,7 @@ impl Workbench {
         })();
         match result {
             Ok(Some(RelationshipTarget { table, filter })) => {
-                if let Some(dialog) = &self.relationships {
-                    self.relationship_origin = Some(Origin {
-                        target: dialog.target.clone(),
-                        request: self.browse_request.clone(),
-                        expression: self.filter_expression(),
-                        row: dialog.row.clone(),
-                    });
-                }
+                self.remember_relationship();
                 let target = RowTarget {
                     table: table.clone(),
                     ..self.current_target().unwrap()
@@ -171,6 +161,7 @@ impl Workbench {
                 self.filters.active = Some(BoundFilter {
                     target,
                     expression: filter,
+                    saved: None,
                 });
                 self.filters.editor = None;
                 self.relationships = None;
@@ -207,70 +198,11 @@ impl Workbench {
             false
         }
     }
-    pub fn return_relationship_origin(&mut self, cx: &mut Context<Self>) {
-        if !self.can_leave() {
-            cx.notify();
-            return;
-        }
-        let Some(origin) = self.relationship_origin.take() else {
-            return;
-        };
-        if origin.target.session_generation != self.session_generation
-            || Some(&origin.target.connection_id) != self.owner.as_ref()
-        {
-            self.fail("The relationship origin belongs to an earlier connection session.".into());
-            cx.notify();
-            return;
-        }
-        self.table = Some(origin.target.table.clone());
-        self.browse_request = origin.request.clone();
-        self.filters.active = origin.expression.clone().map(|expression| BoundFilter {
-            target: origin.target.clone(),
-            expression,
-        });
-        self.table_result = Default::default();
-        self.structure = Default::default();
-        self.selected = None;
-        self.page = Page::Table;
-        self.table_page = TablePage::Content;
-        self.status = format!(
-            "Returning to relationship origin ({} original columns)",
-            origin.row.len()
-        );
-        self.relationship_return = Some(origin);
-        self.refresh_table(cx);
-    }
-    pub fn restore_relationship_selection(&mut self, cx: &App) {
-        let Some(origin) = self.relationship_return.take() else {
-            return;
-        };
-        if self.current_target() != Some(origin.target) {
-            return;
-        }
-        if let Some(index) = self.table_result.rows.iter().position(|values| {
-            self.table_result.columns.len() == origin.row.len()
-                && self
-                    .table_result
-                    .columns
-                    .iter()
-                    .zip(values)
-                    .all(|(col, value)| {
-                        origin
-                            .row
-                            .iter()
-                            .any(|(name, old)| name == &col.name && old == value)
-                    })
-        }) {
-            self.select_grid_cell(index, 0, false, cx);
-        }
-    }
-    pub fn render_relationships(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_relationships(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let dialog = self.relationships.as_ref().unwrap();
         let theme = cx.omarchy().clone();
         let mut body=column().w(px(820.)).max_h(px(650.)).p_5().gap_3()
-            .child(row().child(div().text_size(px(21.)).child(format!("Related rows · {}.{}",dialog.target.table.schema,dialog.target.table.name))).child(div().flex_1())
-                .child(action("close-relationships","Close",false,!dialog.pending,cx,|s,w,cx|{s.dismiss_relationships();w.focus(&s.focus,cx);cx.notify();})))
-            .child(label("Uses every typed key component from the original selected row. Navigation executes one parameterized browse; NULL keys never navigate to unrelated NULL rows.",cx));
+            .child(label("Follow a complete foreign key from the original row. Keys containing NULL cannot be followed.",cx));
         if dialog.pending {
             body = body.child("Loading relationships…");
         } else if dialog.relationships.is_empty() && dialog.error.is_none() {
@@ -279,7 +211,7 @@ impl Workbench {
         if let Some(error) = &dialog.error {
             body = body.child(div().text_color(theme.danger).child(error.clone()));
         }
-        let mut items = column().gap_3();
+        let mut items = column().gap_2();
         for (index, relationship) in dialog.relationships.iter().enumerate() {
             let columns = relationship
                 .columns
@@ -287,21 +219,41 @@ impl Workbench {
                 .map(|c| format!("{} → {}", c.source, c.referenced))
                 .collect::<Vec<_>>()
                 .join(" · ");
-            let mut item = column()
-                .gap_1()
-                .child(format!("{} · {columns}", relationship.name));
+            let mut item = crate::view::row()
+                .flex_wrap()
+                .flex_shrink_0()
+                .p_3()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(
+                    column()
+                        .gap_1()
+                        .flex_1()
+                        .min_w(px(160.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(relationship.name.clone()),
+                        )
+                        .child(label(columns, cx).font_family(theme.mono_font.clone())),
+                );
             if relationship.source == dialog.target.table {
                 item = item.child(action(
                     ("fk-parent", index),
                     format!(
-                        "Open parent {}.{}",
+                        "Open parent · {}.{} →",
                         relationship.referenced.schema, relationship.referenced.name
                     ),
                     false,
                     true,
                     cx,
-                    move |s, _, cx| {
-                        s.navigate_relationship(index, RelationshipDirection::Referenced, cx)
+                    move |s, w, cx| {
+                        s.navigate_relationship(index, RelationshipDirection::Referenced, cx);
+                        if s.relationships.is_none() {
+                            w.focus(&s.grid_focus, cx);
+                        }
                     },
                 ));
             }
@@ -309,27 +261,37 @@ impl Workbench {
                 item = item.child(action(
                     ("fk-children", index),
                     format!(
-                        "Open referencing rows {}.{}",
+                        "Open children · {}.{} →",
                         relationship.source.schema, relationship.source.name
                     ),
                     false,
                     true,
                     cx,
-                    move |s, _, cx| {
-                        s.navigate_relationship(index, RelationshipDirection::Referencing, cx)
+                    move |s, w, cx| {
+                        s.navigate_relationship(index, RelationshipDirection::Referencing, cx);
+                        if s.relationships.is_none() {
+                            w.focus(&s.grid_focus, cx);
+                        }
                     },
                 ));
             }
             items = items.child(item);
         }
-        body = body.child(
-            div()
-                .id("relationship-list")
-                .overflow_y_scroll()
-                .min_h_0()
-                .child(items),
-        );
-        self.modal(body.into_any_element(), cx)
+        body = body.child(crate::ui::scroll_panel(
+            "relationship-list",
+            items,
+            window,
+            cx,
+        ));
+        self.modal(
+            "related-rows",
+            format!(
+                "Related rows · {}.{}",
+                dialog.target.table.schema, dialog.target.table.name
+            ),
+            body,
+            cx,
+        )
     }
 }
 #[cfg(test)]

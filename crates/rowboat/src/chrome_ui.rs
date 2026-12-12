@@ -1,21 +1,21 @@
 //! Compact daily-driver menus. Commands are revalidated at selection time.
-use crate::{
-    app::*,
-    view::{action, icon, icon_action, label, row},
-};
+use crate::ui::{self, ActiveTheme};
+use crate::{app::*, view::icon};
 use gpui_kit::{prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_services::TransferFormat;
 
 #[derive(Clone, Copy)]
 pub enum Menu {
     Connection,
     Query,
+    Run,
+    Save,
+    EditResult,
     Selection,
     Transfer,
     Navigate,
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     NewConnection,
     Connections,
@@ -30,6 +30,7 @@ pub enum Command {
     Recovery,
     Format,
     RunForEditing,
+    RunResultForEditing,
     RunCurrent,
     RunSelection,
     RunAll,
@@ -38,14 +39,24 @@ pub enum Command {
     Parameters,
     Explain,
     Favorite,
+    SaveAs,
+    SaveFile,
+    SaveFileAs,
+    Reveal,
+    Pin,
     OpenSql,
     Snippets,
     Split,
     CloseQuery,
+    ReopenTab,
     CopyCell,
     CopyRow,
     SelectRow,
     CopyRange,
+    CopyHeaders,
+    CopyCsv,
+    CopyJson,
+    CopyMarkdown,
     Lossless,
     Inspect,
     EditRow,
@@ -54,9 +65,13 @@ pub enum Command {
     Paste,
     Null,
     Related,
+    OnlyValue,
+    ExcludeValue,
     Csv,
     Json,
     Sql,
+    ExportSelection,
+    ExportMatching,
     StreamCsv,
     StreamJson,
     StreamSql,
@@ -73,7 +88,7 @@ pub enum Command {
     Drafts,
 }
 impl Menu {
-    fn entries(self) -> &'static [(Command, &'static str)] {
+    pub(crate) fn entries(self) -> &'static [(Command, &'static str)] {
         use Command::*;
         match self {
             Self::Connection => &[
@@ -89,46 +104,63 @@ impl Menu {
                 (Preferences, "Preferences & shortcuts…"),
                 (Recovery, "Recover staged edits…"),
             ],
+            Self::Save => &[
+                (Favorite, "Save named query"),
+                (SaveAs, "Save query as…"),
+                (SaveFile, "Save file"),
+                (SaveFileAs, "Save file as…"),
+            ],
+            Self::Run => &[
+                (RunCurrent, "Run current statement"),
+                (RunSelection, "Run selection"),
+                (RunAll, "Run all · entire SQL buffer"),
+                (Reveal, "Select current statement"),
+            ],
+            Self::EditResult => &[(RunResultForEditing, "Rerun this SELECT for editing")],
             Self::Query => &[
-                (RunCurrent, "Run Current · statement at cursor"),
-                (RunSelection, "Run Selection · selected SQL only"),
-                (RunAll, "Run All · entire SQL buffer"),
                 (
                     RunForEditing,
-                    "Run for editing · selection or all, single SELECT",
+                    "Run for editing · selection or current SELECT",
                 ),
                 (Format, "Format SQL"),
                 (Complete, "Complete SQL · Ctrl+Space"),
                 (RefreshCompletions, "Refresh SQL suggestions"),
                 (Parameters, "Query parameters…"),
                 (Explain, "Explain query…"),
-                (Favorite, "Save query"),
                 (OpenSql, "Open SQL file…"),
                 (Snippets, "Snippet templates…"),
                 (Split, "Toggle split editors"),
-                (CloseQuery, "Close query tab"),
+                (CloseQuery, "Close active tab"),
+                (ReopenTab, "Reopen closed tab"),
             ],
             Self::Selection => &[
                 (CopyCell, "Copy cell"),
                 (CopyRow, "Copy row"),
                 (SelectRow, "Select whole row · Shift+Space"),
                 (CopyRange, "Copy selected range"),
+                (CopyHeaders, "Copy with headers · TSV"),
+                (CopyCsv, "Copy as CSV"),
+                (CopyJson, "Copy as JSON"),
+                (CopyMarkdown, "Copy as Markdown"),
                 (Inspect, "Inspect full cell…"),
                 (EditRow, "Edit row…"),
                 (Fill, "Edit / fill selected cells"),
-                (Paste, "Paste selection → staged"),
+                (Paste, "Paste cells…"),
                 (Null, "Set NULL → staged"),
                 (DeleteRow, "Delete row → staged"),
                 (Related, "Related rows…"),
+                (Pin, "Pin database result"),
                 (Lossless, "Lossless TSV copy / paste"),
             ],
             Self::Transfer => &[
+                (ExportSelection, "Export selection…"),
                 (Csv, "Loaded rows → CSV…"),
                 (Json, "Loaded rows → JSON…"),
                 (Sql, "Loaded rows → SQL…"),
-                (StreamCsv, "Stream all → CSV…"),
-                (StreamJson, "Stream all → JSON Lines…"),
-                (StreamSql, "Stream all → INSERT SQL…"),
+                (ExportMatching, "All matching rows…"),
+                (StreamCsv, "Entire table → CSV…"),
+                (StreamJson, "Entire table → JSON Lines…"),
+                (StreamSql, "Entire table → INSERT SQL…"),
                 (ImportCsv, "Import CSV…"),
                 (ImportJson, "Import JSON Lines…"),
                 (ImportArray, "Import JSON array…"),
@@ -136,6 +168,7 @@ impl Menu {
             Self::Navigate => &[
                 (Database, "Database"),
                 (SqlEditor, "SQL editor"),
+                (ReopenTab, "Reopen closed tab"),
                 (SavedQueries, "Saved queries"),
                 (History, "History"),
                 (Objects, "Views, routines & objects"),
@@ -150,10 +183,16 @@ impl Menu {
 }
 impl Workbench {
     pub fn menu_enabled(&self, command: Command, cx: &App) -> bool {
+        !self.quick_open && self.command_available(command, cx)
+    }
+
+    // A palette can inspect the same guards as the menus while it owns focus.
+    // The final dispatch still goes through choose_menu after dismissal.
+    pub(crate) fn command_available(&self, command: Command, cx: &App) -> bool {
         use Command::*;
         if self.close_requested
             || self.shared.borrow().shell_modal_open
-            || self.modal_open()
+            || self.other_modal_open()
             || self.library.file_pending
         {
             return false;
@@ -166,6 +205,12 @@ impl Workbench {
                     | Inspect
                     | SelectRow
                     | CopyRange
+                    | CopyHeaders
+                    | CopyCsv
+                    | CopyJson
+                    | CopyMarkdown
+                    | ExportSelection
+                    | ExportMatching
                     | Lossless
                     | EditRow
                     | Fill
@@ -191,15 +236,33 @@ impl Workbench {
         let selected = self.selected_cell().is_some();
         let writable = self.grid_writable() && !self.has_row_draft();
         let connected = self.database.is_some();
-        let table = self.page == Page::Table;
+        let table = self.page == Page::Table && self.table.is_some();
         match command {
+            ReopenTab => self.can_reopen_tab(),
+            Pin => {
+                idle && !self.review_visible()
+                    && self.current_result().is_some()
+                    && !self.results_read_only()
+            }
+            Reveal | SaveAs | SaveFile | SaveFileAs => {
+                idle && self.page == Page::Query && !self.has_row_draft()
+            }
             Connections => !self.has_row_draft(),
             RunForEditing => self.run_for_editing_enabled(),
-            RunCurrent | RunAll => self.database.is_some() && !self.busy && self.changes.is_empty(),
+            RunResultForEditing => {
+                self.run_for_editing_enabled() && self.matching_result_scope(cx).is_some()
+            }
+            RunCurrent | RunAll => {
+                clean
+                    && self.sql_session_ready()
+                    && self.page == Page::Query
+                    && !self.query_edit.review
+            }
             RunSelection => {
-                self.database.is_some()
-                    && !self.busy
-                    && self.changes.is_empty()
+                clean
+                    && self.sql_session_ready()
+                    && self.page == Page::Query
+                    && !self.query_edit.review
                     && !self.tabs[self.active_tab]
                         .editor
                         .read(cx)
@@ -222,7 +285,14 @@ impl Workbench {
                     )
                     .is_ok()
             }
-            Parameters | Favorite | OpenSql | Snippets | Split | CloseQuery => {
+            CloseQuery => {
+                idle && !self.has_row_draft()
+                    && (self.page == Page::Query
+                        || self.page == Page::Table
+                            && self.table_document().is_some()
+                            && self.changes.is_empty())
+            }
+            Parameters | Favorite | OpenSql | Snippets | Split => {
                 idle && self.page == Page::Query && !self.has_row_draft()
             }
             Complete | RefreshCompletions => {
@@ -236,14 +306,36 @@ impl Workbench {
             }
             CopyCell | CopyRow | Inspect => selected && !self.has_row_draft(),
             SelectRow => idle && selected && !self.has_row_draft(),
-            CopyRange => self.grid_range(cx).is_some() && !self.has_row_draft(),
+            CopyRange | CopyHeaders | CopyCsv | CopyJson | CopyMarkdown | ExportSelection => {
+                idle && self.grid_range(cx).is_some() && !self.has_row_draft()
+            }
             Lossless => !self.has_row_draft(),
             EditRow | Fill | Paste | Null => idle && writable && selected,
             DeleteRow => table && idle && writable && selected,
             Related => clean && table && selected,
-            Csv | Json => self.current_result().is_some_and(|r| !r.columns.is_empty()),
-            Sql => table && self.current_result().is_some_and(|r| !r.columns.is_empty()),
-            StreamCsv | StreamJson => clean && connected,
+            OnlyValue | ExcludeValue => {
+                clean
+                    && table
+                    && connected
+                    && !self.results_read_only()
+                    && self.table_page == TablePage::Content
+                    && selected
+            }
+            Csv | Json | Sql => {
+                idle && !self.has_row_draft()
+                    && (command != Sql || table)
+                    && self.current_result().is_some_and(|r| !r.columns.is_empty())
+            }
+            ExportMatching => {
+                clean
+                    && connected
+                    && table
+                    && self.current_target().is_some()
+                    && !self.table_result.columns.is_empty()
+            }
+            StreamCsv | StreamJson => {
+                clean && connected && (table || self.stream_result_source(cx).is_some())
+            }
             StreamSql => clean && connected && table,
             ImportCsv | ImportJson | ImportArray => {
                 table && clean && writable && !self.transaction && self.transaction_known
@@ -266,6 +358,11 @@ impl Workbench {
         }
         use Command::*;
         match command {
+            Pin => self.pin_current_result(cx),
+            Reveal => self.reveal_current_execution(w, cx),
+            SaveAs => self.save_library_query_as(w, cx),
+            SaveFile => self.save_library_file(false, cx),
+            SaveFileAs => self.save_library_file(true, cx),
             Connections => {
                 let _ = self
                     .shell_tx
@@ -274,6 +371,11 @@ impl Workbench {
                     });
             }
             RunForEditing => self.run_query_for_editing(cx),
+            RunResultForEditing => {
+                if let Some(scope) = self.matching_result_scope(cx) {
+                    self.run_query_scope(scope, true, cx);
+                }
+            }
             RunCurrent => {
                 self.run_query_scope(rowboat_core::execution::RunScope::Current, false, cx)
             }
@@ -310,7 +412,8 @@ impl Workbench {
             OpenSql => self.import_sql(w, cx),
             Snippets => self.show_snippets(w, cx),
             Split => self.toggle_editor_split(w, cx),
-            CloseQuery => self.close_query(w, cx),
+            CloseQuery => self.close_document(w, cx),
+            ReopenTab => self.reopen_tab(w, cx),
             CopyCell => self.copy_cell(cx),
             CopyRow => self.copy_row(cx),
             SelectRow => {
@@ -320,17 +423,22 @@ impl Workbench {
                 }
             }
             CopyRange => self.copy_grid(false, cx),
+            CopyHeaders | CopyCsv | CopyJson | CopyMarkdown => self.copy_formatted(command, cx),
             Lossless => self.grid.lossless = !self.grid.lossless,
             Inspect => self.inspect_cell(w, cx),
             EditRow => self.edit_row(false, w, cx),
             DeleteRow => self.stage_delete(cx),
             Fill => self.begin_cell_edit(w, cx),
-            Paste => self.paste_grid(cx),
+            Paste => self.paste_grid(w, cx),
             Null => self.clear_grid(cx),
             Related => self.show_relationships(w, cx),
-            Csv => self.export("csv", cx),
-            Json => self.export("json", cx),
-            Sql => self.export("sql", cx),
+            OnlyValue | ExcludeValue => self.filter_selected_value(command == ExcludeValue, cx),
+            Csv | ExportSelection => {
+                self.export_local(command == ExportSelection, TransferFormat::Csv, cx)
+            }
+            Json => self.export_local(false, TransferFormat::JsonArray, cx),
+            Sql => self.export_local(false, TransferFormat::Sql, cx),
+            ExportMatching => self.export_matching(cx),
             StreamCsv => self.show_data_transfer(false, TransferFormat::Csv, cx),
             StreamJson => self.show_data_transfer(false, TransferFormat::JsonLines, cx),
             StreamSql => self.show_data_transfer(false, TransferFormat::Sql, cx),
@@ -348,15 +456,18 @@ impl Workbench {
                 w.focus(&self.focus, cx);
             }
             Database => {
+                self.resume_table_grid(cx);
                 self.database_destination = true;
-                self.page = if self.table.is_some() {
+                self.page = if self.table_document().is_some() {
                     Page::Table
                 } else {
                     Page::Query
                 };
+                self.resume_saved_table(cx);
                 w.focus(&self.focus, cx);
             }
             SqlEditor => {
+                self.suspend_table_grid();
                 self.database_destination = false;
                 self.page = Page::Query;
                 self.selected = None;
@@ -372,6 +483,7 @@ impl Workbench {
             Dashboard => self.show_dashboards(cx),
             Drafts => {
                 if let Some(i) = self.tabs.iter().position(|t| t.connection_id.is_none()) {
+                    self.suspend_table_grid();
                     self.active_tab = i;
                     self.page = Page::Query;
                     self.selected = None;
@@ -392,8 +504,32 @@ impl Workbench {
         let items = entries
             .iter()
             .map(|(command, title)| {
-                let item = ui::MenuItem::new(*title).disabled(!self.menu_enabled(*command, cx));
-                if *command == Command::Lossless {
+                let title = match command {
+                    Command::StreamCsv if self.page == Page::Query => "Rerun SQL → CSV…",
+                    Command::StreamJson if self.page == Page::Query => "Rerun SQL → JSON Lines…",
+                    Command::Csv if !self.changes.is_empty() => "Original rows → CSV…",
+                    Command::Json if !self.changes.is_empty() => "Original rows → JSON…",
+                    Command::Sql if !self.changes.is_empty() => "Original rows → SQL…",
+                    _ => *title,
+                };
+                let item = ui::MenuItem::new(title).disabled(!self.menu_enabled(*command, cx));
+                if matches!(
+                    command,
+                    Command::Reconnect
+                        | Command::ImportProfiles
+                        | Command::Preferences
+                        | Command::SaveFile
+                        | Command::Reveal
+                        | Command::Parameters
+                        | Command::OpenSql
+                        | Command::CloseQuery
+                        | Command::Inspect
+                        | Command::Related
+                        | Command::StreamCsv
+                        | Command::ImportCsv
+                ) {
+                    item.separator_before()
+                } else if *command == Command::Lossless {
                     item.checked(self.grid.lossless)
                 } else {
                     item
@@ -403,19 +539,47 @@ impl Workbench {
         let owner = self.tx.route;
         let epoch = self.host_epoch;
         let entity = cx.weak_entity();
+        let t = cx.omarchy().clone();
+        use ui::IconName as I;
+        let trigger = ui::button((id, 0usize), "", ui::ButtonVariant::Secondary, cx)
+            .text_size(crate::theme_controller::interface_size(cx))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.secondary)
+            .rounded(px(6.))
+            .h(px(30.))
+            .gap_2()
+            .px_1()
+            .accessibility_label(title.trim_end_matches(" ▾").to_string())
+            .debug_selector(move || id.into());
+        let trigger = match menu {
+            Menu::Run => trigger
+                .bg(t.foreground)
+                .text_color(t.background)
+                .rounded_l_none()
+                .w(px(30.))
+                .child(icon(I::ChevronDown).size(px(13.))),
+            Menu::Connection | Menu::Save => {
+                trigger.w(px(22.)).child(icon(I::ChevronDown).size(px(13.)))
+            }
+            Menu::Transfer => trigger.child(icon(I::Download).size(px(15.))).when(
+                self.viewport.width >= px(1100.)
+                    && !self.assistant.open
+                    && !self.record_panel_open(),
+                |b| b.child("Export"),
+            ),
+            Menu::EditResult => trigger
+                .font_weight(FontWeight::NORMAL)
+                .child(icon(I::Lock).size(px(13.)))
+                .child("Grid: view only")
+                .text_size(px(12.))
+                .child(icon(I::ChevronDown).size(px(12.))),
+            Menu::Navigate | Menu::Selection | Menu::Query => {
+                trigger.size(px(28.)).child(icon(I::Ellipsis))
+            }
+        };
         ui::menu(
             id,
-            ui::button((id, 0usize), "", ui::ButtonVariant::Secondary, cx)
-                .text_size(px(13.))
-                .rounded(px(4.))
-                .min_h(px(28.))
-                .accessibility_label(title.trim_end_matches(" ▾").to_string())
-                .when(matches!(menu, Menu::Navigate), |b| {
-                    b.child(icon(ui::IconName::Wrench).size(px(14.)))
-                })
-                .child(title.trim_end_matches(" ▾").to_string())
-                .child(icon(ui::IconName::ChevronDown).size(px(12.)))
-                .debug_selector(move || id.into()),
+            ui::with_tooltip(trigger, title),
             items,
             move |index, w, cx| {
                 let Some((command, _)) = entries.get(index) else {
@@ -428,271 +592,6 @@ impl Workbench {
                 });
             },
         )
-        .into_any_element()
-    }
-    pub fn compact_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.omarchy();
-        let retired = self
-            .database
-            .as_ref()
-            .is_some_and(rowboat_core::Database::is_retired);
-        let connected = self.database.is_some() && !retired;
-        let target = self.connection_context_label();
-        let name = self
-            .profile
-            .as_ref()
-            .map(|p| {
-                format!(
-                    "{}{}  /  {}",
-                    if p.group.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{} · ", p.group)
-                    },
-                    p.name,
-                    p.engine.descriptor().name
-                )
-            })
-            .unwrap_or_else(|| "No connection".into());
-        row()
-            .h(px(48.))
-            .px_3()
-            .flex_shrink_0()
-            .bg(t.surface.opacity(1.))
-            .border_b_1()
-            .border_color(t.divider())
-            .child(icon(ui::IconName::Database).text_color(t.secondary))
-            .child(
-                crate::view::column()
-                    .id("connection-target")
-                    .flex_1()
-                    .min_w_0()
-                    .child(ui::with_tooltip(
-                        div()
-                            .id("active-connection-name")
-                            .truncate()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name.clone()),
-                        name,
-                    ))
-                    .child(ui::with_tooltip(
-                        div()
-                            .id("active-connection-context")
-                            .debug_selector(|| "active-connection-context".into())
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(t.secondary)
-                            .child(target.clone()),
-                        target,
-                    )),
-            )
-            .child(
-                row()
-                    .gap_1()
-                    .child(div().size(px(6.)).rounded_full().bg(if connected {
-                        t.success
-                    } else {
-                        t.secondary
-                    }))
-                    .child(label(
-                        if connected {
-                            "Connected"
-                        } else if retired {
-                            "Reconnect required"
-                        } else {
-                            "Disconnected"
-                        },
-                        cx,
-                    )),
-            )
-            .when(self.profile.as_ref().is_some_and(|p| p.read_only), |d| {
-                d.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .flex_shrink_0()
-                        .border_1()
-                        .border_color(t.success.opacity(0.5))
-                        .text_size(px(11.))
-                        .text_color(t.success)
-                        .child("READ ONLY")
-                        .debug_selector(|| "connection-read-only".into()),
-                )
-            })
-            .when(!self.transaction_known || self.transaction, |d| {
-                d.child(
-                    div()
-                        .text_color(cx.omarchy().warning)
-                        .child(if self.transaction_known {
-                            "Transaction open"
-                        } else {
-                            "Transaction unknown"
-                        }),
-                )
-            })
-            .when(self.owner.is_some(), |d| {
-                d.child(
-                    action(
-                        "reconnect-workspace",
-                        "Reconnect",
-                        false,
-                        self.reconnect_available(),
-                        cx,
-                        |s, w, cx| s.reconnect(w, cx),
-                    )
-                    .debug_selector(|| "reconnect-workspace".into()),
-                )
-            })
-            .child(action(
-                "quick-open",
-                "Commands",
-                false,
-                !self.has_row_draft(),
-                cx,
-                |s, w, cx| s.show_palette(w, cx),
-            ))
-            .child(self.action_menu(
-                "connection-menu",
-                "Current connection",
-                Menu::Connection,
-                cx,
-            ))
-            .into_any_element()
-    }
-    pub fn compact_grid_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let table = self.page == Page::Table;
-        let free = !self.busy && !self.has_row_draft();
-        let mut bar = row()
-            .px_3()
-            .py_1()
-            .min_h(px(36.))
-            .bg(cx.omarchy().surface.opacity(1.))
-            .flex_wrap()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(cx.omarchy().divider());
-        if table {
-            bar = bar
-                .child(action(
-                    "refresh-table",
-                    "Refresh",
-                    false,
-                    free && self.changes.is_empty(),
-                    cx,
-                    |s, _, cx| s.refresh_table(cx),
-                ))
-                .child(action(
-                    "insert-row",
-                    "Add row",
-                    false,
-                    free && self.grid_writable(),
-                    cx,
-                    |s, w, cx| s.edit_row(true, w, cx),
-                ))
-                .child(action(
-                    "nested-filters",
-                    if self.filter_expression().is_some() {
-                        "Filter active"
-                    } else {
-                        "Filter…"
-                    },
-                    false,
-                    free,
-                    cx,
-                    |s, w, cx| s.show_filters(w, cx),
-                ))
-                .child(action(
-                    "review-pending",
-                    format!("Review ({})", self.changes.len()),
-                    !self.changes.is_empty(),
-                    free && !self.changes.is_empty(),
-                    cx,
-                    |s, _, cx| s.review_pending(cx),
-                ));
-        } else {
-            let tab = &self.tabs[self.active_tab];
-            bar = bar
-                .child(
-                    icon(ui::IconName::Table)
-                        .size(px(14.))
-                        .text_color(cx.omarchy().secondary),
-                )
-                .child(
-                    label(
-                        if tab.results.is_empty() {
-                            "Results".into()
-                        } else {
-                            let result = &tab.results[tab.result_index];
-                            let identity = if result.columns.is_empty() {
-                                format!("{} affected", result.rows_affected)
-                            } else {
-                                result
-                                    .columns
-                                    .iter()
-                                    .take(2)
-                                    .map(|c| c.name.chars().take(20).collect::<String>())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            };
-                            format!(
-                                "Results {} / {} · {identity}",
-                                tab.result_index + 1,
-                                tab.results.len()
-                            )
-                        },
-                        cx,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(12.)),
-                )
-                .when(tab.results.len() > 1, |d| {
-                    d.child(icon_action(
-                        "previous-result",
-                        ui::IconName::ChevronLeft,
-                        "Previous result",
-                        true,
-                        cx,
-                        |s, _, cx| s.navigate_result(false, cx),
-                    ))
-                    .child(icon_action(
-                        "next-result",
-                        ui::IconName::ChevronRight,
-                        "Next result",
-                        true,
-                        cx,
-                        |s, _, cx| s.navigate_result(true, cx),
-                    ))
-                })
-                .child(div().w(px(160.)).child(ui::input(
-                    "result-filter",
-                    &self.result_filter,
-                    window,
-                    cx,
-                )));
-        }
-        bar.when(!table && !self.changes.is_empty(), |d| {
-            d.child(
-                action(
-                    "review-query-pending",
-                    format!("Review ({})", self.changes.len()),
-                    true,
-                    free,
-                    cx,
-                    |s, _, cx| s.review_pending(cx),
-                )
-                .debug_selector(|| "review-query-pending".into()),
-            )
-        })
-        .child(div().flex_1())
-        .when_some(self.grid_range(cx), |d, range| {
-            d.child(label(
-                format!("{} × {} selected", range.rows(), range.columns()),
-                cx,
-            ))
-        })
-        .child(self.action_menu("selection-menu", "Selection ▾", Menu::Selection, cx))
-        .child(self.action_menu("transfer-menu", "Transfer ▾", Menu::Transfer, cx))
         .into_any_element()
     }
 }

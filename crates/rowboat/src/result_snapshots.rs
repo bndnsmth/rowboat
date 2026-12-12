@@ -258,6 +258,9 @@ impl ResultsState {
             self.compared = None;
         }
         self.pins.retain(|p| p.snapshot.id != id);
+        if self.left == Some(id) || self.right == Some(id) {
+            self.mapping = Mapping::default();
+        }
         if self.left == Some(id) {
             self.left = None;
         }
@@ -327,6 +330,9 @@ impl ResultsState {
             .ok_or("Choose a right snapshot")?
             .snapshot
             .clone();
+        if left.id == right.id {
+            return Err("Choose two different snapshots".into());
+        }
         let bytes = comparison_bytes(left.result.rows.len(), right.result.rows.len())
             .saturating_add(
                 (self.mapping.keys.len() + self.mapping.columns.len())

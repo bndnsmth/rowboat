@@ -17,8 +17,17 @@ pub struct NamespaceCatalog {
     /// Actual PostgreSQL current_schema(); None for MySQL.
     pub current_schema: Option<String>,
     pub namespaces: Vec<String>,
-    /// Objects in the requested namespace, or actual default when omitted.
+    /// Namespace actually read, including when the table list is empty.
+    /// Context-only reads and PostgreSQL without a selected schema have none.
+    pub table_namespace: Option<String>,
     pub tables: Vec<TableInfo>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogRead {
+    Exact,
+    Refresh,
+    Background,
 }
 
 // A dropped future/unknown protocol outcome must not return an uncertain socket
@@ -49,16 +58,69 @@ impl Database {
         result.context("Loading database catalog")
     }
 
-    /// One bounded, physical-session-locked snapshot. `Some` scopes discovery
-    /// only: it never issues USE or changes PostgreSQL search_path.
-    pub async fn namespace_catalog(&self, namespace: Option<&str>) -> Result<NamespaceCatalog> {
+    /// Verify only the SQL destination. Empty lists in this snapshot do not
+    /// establish object absence and cannot seed the completion cache.
+    pub async fn namespace_context(&self) -> Result<NamespaceCatalog> {
         let mut lease = NamespaceLease {
             session: self.inner.session.lock().await,
             armed: true,
         };
-        let _running = self.running().await;
-        let mut result =
-            namespace_snapshot(&mut lease.session.conn, self.engine(), namespace).await;
+        let _running = self.metadata_running().await;
+        let result = adapters::catalog::namespace_context(&mut lease.session.conn).await;
+        lease.armed = result.as_ref().is_err_and(adapters::unknown_outcome);
+        result.context("Verifying SQL context")
+    }
+
+    /// One bounded, physical-session-locked snapshot. `Some` scopes discovery
+    /// only: it never issues USE or changes PostgreSQL search_path.
+    pub async fn namespace_catalog(&self, namespace: Option<&str>) -> Result<NamespaceCatalog> {
+        self.load_namespace(namespace, CatalogRead::Exact).await
+    }
+
+    /// Refresh an existing Explorer selection. If the selected schema or
+    /// attachment disappeared, read the session default on the same lease.
+    /// Explicit picker requests and restored table checks use namespace_catalog.
+    pub async fn refresh_namespace(&self, namespace: Option<&str>) -> Result<NamespaceCatalog> {
+        self.load_namespace(namespace, CatalogRead::Refresh).await
+    }
+
+    /// Opportunistic Explorer fill. Never enqueue behind user SQL or issue
+    /// catalog queries inside a transaction that got there first.
+    pub async fn discover_namespace(&self, namespace: Option<&str>) -> Result<NamespaceCatalog> {
+        self.load_namespace(namespace, CatalogRead::Background)
+            .await
+    }
+
+    async fn load_namespace(
+        &self,
+        namespace: Option<&str>,
+        read: CatalogRead,
+    ) -> Result<NamespaceCatalog> {
+        let background = read == CatalogRead::Background;
+        let mut lease = NamespaceLease {
+            session: if background {
+                self.inner.session.try_lock().context("Session busy")?
+            } else {
+                self.inner.session.lock().await
+            },
+            armed: true,
+        };
+        let _running = if background {
+            self.metadata_running().await
+        } else {
+            self.running().await
+        };
+        let mut result = async {
+            let conn = &mut lease.session.conn;
+            if background {
+                ensure!(
+                    !adapters::manual_commit(conn).await? && !server_in_transaction(conn).await?,
+                    "Explorer discovery requires an idle autocommit session"
+                );
+            }
+            namespace_snapshot(conn, self.engine(), namespace, read != CatalogRead::Exact).await
+        }
+        .await;
         if let Ok(snapshot) = &mut result {
             self.prove_completion_snapshot(snapshot, namespace);
         }
@@ -66,6 +128,27 @@ impl Database {
         // outcomes are retired instead of releasing an uncertain connection.
         lease.armed = result.as_ref().is_err_and(adapters::unknown_outcome);
         result.context("Loading namespace catalog")
+    }
+
+    /// Quick Open's optional cross-namespace index never queues behind a user
+    /// operation or runs discovery in a caller-owned transaction.
+    pub async fn search_relations(&self) -> Result<Vec<TableInfo>> {
+        let mut lease = NamespaceLease {
+            session: self.inner.session.try_lock().context("Session busy")?,
+            armed: true,
+        };
+        let _running = self.metadata_running().await;
+        let result = async {
+            let conn = &mut lease.session.conn;
+            ensure!(
+                !adapters::manual_commit(conn).await? && !server_in_transaction(conn).await?,
+                "Requires idle autocommit session"
+            );
+            adapters::catalog::search_relations(conn).await
+        }
+        .await;
+        lease.armed = result.as_ref().is_err_and(adapters::unknown_outcome);
+        result
     }
 
     /// MySQL-only session context change. Rejects busy sessions, manual commit

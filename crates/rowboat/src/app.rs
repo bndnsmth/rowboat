@@ -47,6 +47,7 @@ gpui_kit::actions!(
         Dismiss,
         CompleteSql,
         CloseQuery,
+        ReopenTab,
         CommandPalette,
         ShowPreferences,
         SendAssistant
@@ -72,6 +73,7 @@ pub enum TablePage {
 #[derive(Default)]
 pub struct Startup {
     pub connection: Option<String>,
+    pub create_file: bool,
     pub password: String,
     pub password_supplied: bool,
     pub sql: Option<String>,
@@ -94,6 +96,7 @@ pub struct QueryTab {
 }
 
 pub struct ConnectedData {
+    pub(crate) file_id: Option<(u64, u64)>,
     pub(crate) database: Database,
     pub(crate) catalog: rowboat_core::NamespaceCatalog,
     pub(crate) profile: ConnectionProfile,
@@ -105,7 +108,8 @@ impl ConnectedData {
     pub(crate) async fn open(
         profile: ConnectionProfile,
         password: String,
-    ) -> anyhow::Result<Box<Self>> {
+        full_catalog: bool,
+    ) -> Result<Box<Self>, rowboat_services::ConnectionIssue> {
         let (tunnel, endpoint) =
             if profile.engine.descriptor().connection_kind == ConnectionKind::File {
                 (None, profile.clone())
@@ -123,10 +127,27 @@ impl ConnectedData {
         let database = Database::connect(&endpoint, &password)
             .await
             .map_err(|e| rowboat_services::connection_issue(stage, &e))?;
-        let catalog = database.namespace_catalog(None).await.map_err(|e| {
+        // A server-database switch must verify the whole destination before
+        // dropping the old session. Initial connect can load Explorer later.
+        let catalog = if full_catalog {
+            database.namespace_catalog(None).await
+        } else {
+            database.namespace_context().await
+        }
+        .map_err(|e| {
             rowboat_services::connection_issue(rowboat_services::ConnectionStage::Catalog, &e)
         })?;
+        let file_id = if profile.engine == Engine::Sqlite {
+            use std::os::unix::fs::MetadataExt;
+            tokio::fs::metadata(&catalog.database)
+                .await
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+        } else {
+            None
+        };
         Ok(Box::new(Self {
+            file_id,
             database,
             catalog,
             profile,
@@ -165,12 +186,17 @@ pub enum Event {
         result: Result<Option<String>, String>,
     },
     QueryApplied(Box<crate::query_edit_ui::Applied>),
+    RelationIndex {
+        request: uuid::Uuid,
+        result: Result<Vec<TableInfo>, String>,
+    },
     Namespace(Box<crate::namespace_ui::Loaded>),
     DatabaseContext(Box<crate::namespace_ui::DatabaseEvent>),
     CustomMetric(Box<crate::custom_metrics_ui::Sampled>),
     Column(Box<crate::columns_ui::ColumnEvent>),
     Access(Box<crate::access_ui::AccessEvent>),
     Recovery(Box<crate::recovery_ui::Validated>),
+    Conflict(Box<crate::recovery_ui::Checked>),
     Dashboard(Box<crate::dashboards_ui::Sampled>),
     DataTransfer(Box<crate::data_transfer_ui::DataTransferEvent>),
     Explained(Box<crate::explain_ui::Explained>),
@@ -204,9 +230,11 @@ pub enum Event {
     TransactionState(Result<bool, String>),
     Objects(Result<Vec<rowboat_admin::objects::DatabaseObject>, String>),
     Metrics(Result<rowboat_admin::metrics::MetricsSample, String>),
-    Connected(Result<Box<ConnectedData>, String>),
+    Connected(Result<Box<ConnectedData>, rowboat_services::ConnectionIssue>),
+    TableChecked(Box<crate::session::TableCheck>),
     Query {
         tab: usize,
+        proof_rejected: bool,
         sql: String,
         connection: String,
         elapsed_ms: u64,
@@ -216,7 +244,7 @@ pub enum Event {
         table: TableRef,
         result: Result<(QueryResult, Structure), String>,
     },
-    Applied(Result<u64, String>),
+    Applied(rowboat_core::ApplyReport),
     Transaction {
         result: Result<(), String>,
     },
@@ -232,6 +260,7 @@ pub struct ProfileSave {
     pub(crate) exists: bool,
 }
 pub struct ConnectionWorkspace {
+    pub in_shell: bool,
     pub diagram: crate::diagram_ui::DiagramState,
     pub connection_flow: crate::connection_ui::State,
     pub query_edit: crate::query_edit_ui::State,
@@ -252,7 +281,6 @@ pub struct ConnectionWorkspace {
     pub explain: Option<crate::explain_ui::ExplainState>,
     pub(crate) assistant: crate::assistant_ui::Assistant,
     pub(crate) startup: Startup,
-    pub(crate) startup_connect: Option<ConnectionProfile>,
     pub(crate) session_ready: bool,
     pub runtime: tokio::runtime::Handle,
     pub tx: EventSender,
@@ -310,6 +338,7 @@ pub struct ConnectionWorkspace {
     pub change_target: Option<RowTarget>,
     pub review_offset: usize,
     pub review_details: std::collections::HashSet<usize>,
+    pub review_collapsed: std::collections::HashSet<usize>,
     pub grid_focus: FocusHandle,
     pub grid_scroll: UniformListScrollHandle,
     pub grid_x_scroll: ScrollHandle,
@@ -319,10 +348,10 @@ pub struct ConnectionWorkspace {
     pub explorer_page: usize,
     pub filters: crate::filters_ui::FilterState,
     pub relationships: Option<crate::relationships_ui::Navigation>,
-    pub relationship_origin: Option<crate::relationships_ui::Origin>,
-    pub relationship_return: Option<crate::relationships_ui::Origin>,
+    pub(crate) table_tabs: crate::relationships_ui::TableTabs,
+    pub(crate) view_memory: crate::session::ViewMemory,
     pub result_filter: Entity<InputState>,
-    pub query_sort: Option<(usize, bool)>,
+    pub find_origin: Option<crate::staging::GridOrigin>,
     pub quick_open: bool,
     pub palette: crate::palette::PaletteState,
     pub preferences_form: Option<crate::preferences_ui::PreferencesForm>,
@@ -341,6 +370,7 @@ pub struct ConnectionWorkspace {
     pub host_epoch: u64,
     pub explorer_cursor: usize,
     pub explorer_scroll: ScrollHandle,
+    pub explorer_reveal: bool,
     host_subscriptions: Vec<Subscription>,
     pub pending_focus: Option<FocusHandle>,
     pub _subscriptions: Vec<Subscription>,
@@ -350,29 +380,42 @@ pub struct ConnectionWorkspace {
 
 impl Workbench {
     pub fn navigate_result(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active_tab];
+        let n = tab.results.len();
+        if n > 0 {
+            self.select_result((tab.result_index + if forward { 1 } else { n - 1 }) % n, cx);
+        }
+    }
+    pub(crate) fn select_result(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.results_read_only()
             || self.close_requested
             || self.modal_open()
+            || self.shared.borrow().shell_modal_open
+            || self.has_row_draft()
+            || self.query_edit.review
             || self.page != Page::Query
         {
             return;
         }
         let tab = &mut self.tabs[self.active_tab];
-        let n = tab.results.len();
-        if n == 0 {
+        if index >= tab.results.len() || index == tab.result_index {
             return;
         }
-        tab.result_index = if forward {
-            (tab.result_index + 1) % n
-        } else {
-            (tab.result_index + n - 1) % n
-        };
+        tab.result_index = index;
         self.selected = None;
         self.widths.clear();
-        self.query_sort = None;
+        self.grid_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(Default::default());
+        self.grid_x_scroll.set_offset(Default::default());
         cx.notify();
     }
     pub fn modal_open(&self) -> bool {
+        self.quick_open || self.other_modal_open()
+    }
+    pub(crate) fn other_modal_open(&self) -> bool {
         self.has_extension_dialog()
             || self.form.is_some()
             || self.row_editor.is_some()
@@ -380,13 +423,13 @@ impl Workbench {
             || self.url_input.is_some()
             || self.management.is_some()
             || self.transfer.is_some()
-            || self.quick_open
             || self.advanced.designer.is_some()
             || self.close_tab_requested.is_some()
             || self.tabs[self.active_tab].show_parameters
     }
     pub fn has_extension_dialog(&self) -> bool {
-        self.namespace.picker.is_some()
+        self.grid.paste.is_some()
+            || self.namespace.picker.is_some()
             || self.diagram.open
             || self.diagram.is_loading()
             || self.library.form.is_some()
@@ -437,6 +480,9 @@ impl Workbench {
             cx.notify();
             return;
         }
+        self.review_offset = 0;
+        self.review_collapsed.clear();
+        self.review_details.clear();
         if self.review_query_changes(cx) {
             return;
         }
@@ -446,10 +492,14 @@ impl Workbench {
                 cx.notify();
                 return;
             }
+            if self.page != Page::Table {
+                self.widths.clear();
+                self.selected = None;
+            }
+            self.resume_table_grid(cx);
+            self.results.view = crate::result_snapshots::ResultsView::Live;
             self.page = Page::Table;
             self.table_page = TablePage::Changes;
-            self.selected = None;
-            self.widths.clear();
         }
         cx.notify();
     }
@@ -480,22 +530,16 @@ impl Workbench {
                 let _ = this.update_in(cx, |this, window, cx| this.poll(window, cx));
             }
         });
-        let explorer_filter = forms::input("", "Filter loaded objects…", window, cx);
-        let quick_filter = forms::input(
-            "",
-            "Search commands, tables, favorites, connections…",
-            window,
-            cx,
-        );
-        let result_filter = forms::input("", "Filter displayed results…", window, cx);
+        let explorer_filter = forms::input("", "Find object", window, cx);
+        let quick_filter = forms::input("", "", window, cx);
+        let result_filter = forms::input("", "Find in loaded rows", window, cx);
         let subscriptions = vec![
             cx.subscribe(&explorer_filter, |s, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     s.namespace.collapsed = [false, false];
                     s.expand_loaded_sidebar_groups();
+                    s.select_explorer_page(0);
                 }
-                s.explorer_page = 0;
-                s.explorer_cursor = 0;
                 cx.notify();
             }),
             cx.subscribe(&result_filter, |this, _, _: &InputEvent, cx| {
@@ -506,10 +550,7 @@ impl Workbench {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let initial_id = init.shared.borrow_mut().tab_id();
-        let initial_sql = startup
-            .sql
-            .clone()
-            .unwrap_or_else(|| "-- Write SQL, then press Ctrl+Enter to run.\n".into());
+        let initial_sql = startup.sql.clone().unwrap_or_default();
         if startup.sql.is_some() {
             startup.tab_id = Some(initial_id);
         }
@@ -522,6 +563,7 @@ impl Workbench {
         let loaded = init.shared.borrow().writable;
         let state_revision_cache = init.shared.borrow().revision;
         let mut this = Self {
+            view_memory: Default::default(),
             diagram: Default::default(),
             connection_flow: Default::default(),
             query_edit: Default::default(),
@@ -546,7 +588,6 @@ impl Workbench {
             explain: None,
             assistant: crate::assistant_ui::Assistant::new(window, cx),
             startup,
-            startup_connect: None,
             runtime,
             tx,
             rx,
@@ -615,6 +656,7 @@ impl Workbench {
             recovery: Default::default(),
             review_offset: 0,
             review_details: Default::default(),
+            review_collapsed: Default::default(),
             grid_focus: cx.focus_handle().tab_stop(true),
             grid_scroll: UniformListScrollHandle::new(),
             grid_x_scroll: ScrollHandle::new(),
@@ -624,10 +666,10 @@ impl Workbench {
             explorer_page: 0,
             filters: Default::default(),
             relationships: None,
-            relationship_origin: None,
-            relationship_return: None,
+            table_tabs: Default::default(),
             result_filter,
-            query_sort: None,
+            find_origin: None,
+            in_shell: false,
             quick_open: false,
             palette: Default::default(),
             preferences_form: None,
@@ -646,6 +688,7 @@ impl Workbench {
             host_epoch: 0,
             explorer_cursor: 0,
             explorer_scroll: ScrollHandle::new(),
+            explorer_reveal: false,
             host_subscriptions: Vec::new(),
             pending_focus: None,
             _subscriptions: subscriptions,
@@ -662,19 +705,22 @@ impl Workbench {
             &self.quick_filter,
             window,
             move |s, _, event: &InputEvent, w, cx| {
-                if s.host_epoch != epoch {
+                if s.host_epoch != epoch || !s.quick_open {
                     return;
                 }
-                if matches!(event, InputEvent::PressEnter { .. }) {
+                // GPUI emits PressEnter for Ctrl+Enter before raw key listeners.
+                // Only a plain Return may choose a palette item.
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) {
                     s.accept_quick_open(w, cx);
                 }
                 if matches!(event, InputEvent::Change) {
-                    s.palette.cursor.index = s
-                        .palette_items(cx)
-                        .iter()
-                        .position(|i| i.enabled)
-                        .unwrap_or(0);
-                    s.palette.scroll.scroll_to_item(s.palette.cursor.index);
+                    s.palette_filter_changed(w, cx);
                 }
                 cx.notify();
             },
@@ -759,7 +805,11 @@ impl Workbench {
             self.shared.borrow_mut().active_workspace = self.workspace_id;
         }
         self.poll_query_stream(cx);
+        if self.namespace.discovery == crate::namespace_ui::Discovery::Pending && !self.busy {
+            self.discover_explorer(cx);
+        }
         self.poll_data_transfer(cx);
+        self.drag_grid_selection(window, cx);
         self.poll_dashboard(cx);
         let shared = self.shared.borrow();
         if self.state_revision_cache != shared.revision || self.loaded != shared.writable {
@@ -801,6 +851,7 @@ impl Workbench {
                 Event::Column(event) => self.receive_column(*event, window, cx),
                 Event::Access(event) => self.receive_access(*event, cx),
                 Event::Recovery(event) => self.receive_recovery(*event, cx),
+                Event::Conflict(event) => self.receive_conflict(*event, cx),
                 Event::Dashboard(event) => self.receive_dashboard(*event, cx),
                 Event::DataTransfer(event) => self.receive_data_transfer(*event, cx),
                 Event::Explained(event) => self.receive_explained(*event, window, cx),
@@ -890,11 +941,14 @@ impl Workbench {
                         Err(e) => self.fail(e),
                     }
                 }
+                Event::TableChecked(check) => self.finish_table_check(*check, window, cx),
                 Event::Connected(result) => {
                     self.busy = false;
+                    let initiator = self.connection_flow.initiator.take();
                     match result {
                         Ok(connected) => {
                             let ConnectedData {
+                                file_id,
                                 database: db,
                                 catalog,
                                 profile,
@@ -917,11 +971,15 @@ impl Workbench {
                                     profile.name, profile.host, profile.port
                                 ),
                             };
-                            if self.connection_flow.replaced_unknown {
-                                self.status.push_str(
-                                    " · previous session outcome unconfirmed; no SQL replayed",
+                            let unconfirmed =
+                                std::mem::take(&mut self.connection_flow.replaced_unknown);
+                            if unconfirmed {
+                                // Put the outcome first: the compact footer folds routine
+                                // connection messages and can truncate long endpoints.
+                                self.status = format!(
+                                    "Previous session outcome unconfirmed; no SQL replayed · {}",
+                                    self.status
                                 );
-                                self.connection_flow.replaced_unknown = false;
                             }
                             if !self.connection_flow.reconnecting {
                                 self.edit_state(|state| {
@@ -936,18 +994,32 @@ impl Workbench {
                             self.endpoint = Some(endpoint);
                             self.session_password = password;
                             self.tunnel = tunnel;
+                            self.view_memory.file_id = file_id;
+                            // Namespace changes invalidate live edit evidence. Offline
+                            // documents have none; each is checked when first visited.
+                            let offline = std::mem::take(&mut self.table_tabs);
+                            let resume = self.page == Page::Table && offline.pending.is_some();
                             self.accept_namespace(catalog, None, cx);
-                            self.form = None;
+                            let from_form = self.form.take().is_some();
                             self.connection_flow.reconnecting = false;
+                            self.table_tabs = offline;
+                            if resume {
+                                self.page = Page::Table;
+                            }
                             self.table = None;
                             self.table_result = QueryResult::default();
                             self.structure = Structure::default();
                             self.selected = None;
-                            self.page = Page::Query;
                             let connection_id = self.profile.as_ref().unwrap().id.clone();
+                            if self.startup.tab_id != Some(self.tabs[self.active_tab].id) {
+                                self.startup.tab_id = None;
+                            }
                             let autorun = self.startup.autorun
+                                && self.page == Page::Query
                                 && self.tabs.iter().any(|t| {
                                     Some(t.id) == self.startup.tab_id
+                                        && self.startup.sql.as_deref()
+                                            == Some(t.editor.read(cx).value().as_ref())
                                         && t.connection_id.as_deref()
                                             == Some(connection_id.as_str())
                                 });
@@ -956,16 +1028,51 @@ impl Workbench {
                             self.startup.tab_id = None;
                             self.startup.autorun = false;
                             if autorun {
-                                self.run_query(cx);
+                                self.run_query_scope(
+                                    rowboat_core::execution::RunScope::All,
+                                    false,
+                                    cx,
+                                );
+                            } else if resume && !unconfirmed {
+                                self.resume_saved_table(cx);
+                            }
+                            // A dispatched query or table check can supply the
+                            // catalog itself. Even a rejected startup run (e.g.
+                            // missing parameters) still needs an Explorer.
+                            self.namespace.discovery = crate::namespace_ui::Discovery::Pending;
+                            if !self.busy {
+                                self.discover_explorer(cx);
+                            }
+                            if self.page == Page::Query
+                                && initiator
+                                    == Some((self.host_epoch, self.tabs[self.active_tab].id))
+                                && self.shared.borrow().active_workspace == self.workspace_id
+                                && !self.shared.borrow().shell_modal_open
+                                && !self.close_requested
+                                && !self.modal_open()
+                                && (from_form
+                                    || self.focus.is_focused(window)
+                                    || window.focused(cx).is_none())
+                            {
+                                self.tabs[self.active_tab]
+                                    .editor
+                                    .update(cx, |e, cx| e.focus(window, cx));
                             }
                         }
-                        Err(e) => self.fail(e),
+                        Err(issue) => {
+                            self.startup.autorun = false;
+                            self.fail_connection(issue);
+                        }
                     }
+                }
+                Event::RelationIndex { request, result } => {
+                    self.receive_relation_index(request, result, cx)
                 }
                 Event::Namespace(loaded) => self.receive_namespace(*loaded, cx),
                 Event::DatabaseContext(event) => self.receive_database_context(*event, cx),
                 Event::Query {
                     tab,
+                    proof_rejected,
                     sql,
                     connection,
                     elapsed_ms,
@@ -996,32 +1103,35 @@ impl Workbench {
                         row_count,
                         error: error.clone(),
                     };
-                    self.edit_state(|state| {
-                        state.history.push(entry);
-                        if state.history.len() > 1000 {
-                            state.history.remove(0);
-                        }
-                    });
+                    if !proof_rejected {
+                        self.edit_state(|state| {
+                            state.history.push(entry);
+                            if state.history.len() > 1000 {
+                                state.history.remove(0);
+                            }
+                        });
+                    }
                     match result {
                         Ok(results) => {
-                            self.status = format!(
-                                "Fetched · {row_count} rows · {elapsed_ms} ms so far · verifying context…"
-                            );
                             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
                                 t.results = results;
-                                t.result_index = 0;
+                                // A result picked while streaming stays selected.
+                                t.result_index =
+                                    t.result_index.min(t.results.len().saturating_sub(1));
                                 t.error = None;
                             }
-                            self.selected = None;
-                            self.widths.clear();
                         }
                         Err(e) => {
                             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
                                 t.error = Some(e.clone());
                             }
-                            self.fail(e);
+                            if self.transaction_known {
+                                self.fail(e);
+                                self.execution.inline_error = Some(tab);
+                            }
                         }
                     }
+                    self.status = "Verifying session…".into();
                     self.sync_terminal_namespace(tab, cx);
                 }
                 Event::Browse { table, result } => {
@@ -1029,8 +1139,10 @@ impl Workbench {
                     match result {
                         Ok((result, structure)) => {
                             if !self.table_result_fits(&result) {
+                                self.cancel_fresh_edit();
+                                self.tab_browse_failed();
                                 self.table_result.truncated = true;
-                                self.fail("Shared result memory budget exhausted; table result was not retained. Close results or pins before refreshing.".into());
+                                self.fail_refresh("Shared result memory budget exhausted; table result was not retained. Close results or pins before refreshing.".into());
                                 cx.notify();
                                 continue;
                             }
@@ -1041,41 +1153,76 @@ impl Workbench {
                                 result.rows.len(),
                                 result.elapsed_ms
                             );
+                            if self.page == Page::Table
+                                && self
+                                    .structure
+                                    .columns
+                                    .iter()
+                                    .map(|c| &c.name)
+                                    .ne(structure.columns.iter().map(|c| &c.name))
+                            {
+                                self.widths.clear();
+                                self.grid.columns = Default::default();
+                            }
                             self.table = Some(table);
                             self.table_result = result;
                             self.structure = structure;
-                            self.selected = None;
-                            self.restore_relationship_selection(cx);
-                            self.widths.clear();
+                            if self.page == Page::Table {
+                                self.selected = None;
+                            }
+                            self.restore_table_view(cx);
+                            // Include any changed-column or missing-row notice added by restoration.
+                            self.execution.document_status = Some(self.status.clone());
+                            self.finish_fresh_edit(window, cx);
+                            if self.page == Page::Table
+                                && self.table_page == TablePage::Content
+                                && self.focus.is_focused(window)
+                                && !self.modal_open()
+                            {
+                                self.pending_focus = Some(self.grid_focus.clone());
+                            }
                         }
-                        Err(e) => self.fail(e),
+                        Err(e) => {
+                            self.cancel_fresh_edit();
+                            self.tab_browse_failed();
+                            self.fail_refresh(e)
+                        }
                     }
                 }
                 Event::Applied(result) => {
                     self.busy = false;
-                    self.finish_apply_marker(
-                        result.is_ok() && self.transaction_known && !self.transaction,
-                    );
-                    match result {
+                    self.complete_apply(result.state);
+                    match result.result {
                         Ok(n) => {
-                            self.changes.clear();
-                            self.change_target = None;
                             self.status = format!(
                                 "Applied {n} row changes{}",
-                                if self.transaction {
+                                if result.state == rowboat_core::ApplyState::InTransaction {
                                     " inside transaction — commit to persist"
                                 } else {
                                     ""
                                 }
                             );
-                            self.table_page = TablePage::Content;
                             self.refresh_table(cx);
                         }
-                        Err(e) => self.fail(e),
+                        Err(e) => self.offer_conflict_review(result.state, result.conflict, e, cx),
                     }
                 }
                 Event::Transaction { result } => {
                     self.busy = false;
+                    if (!self.transaction_known || !self.transaction) && self.table.is_some() {
+                        // This page can contain rolled-back rows. Invalidate it
+                        // even if context verification or the next read fails.
+                        self.table_result = QueryResult::default();
+                        if self.page == Page::Table {
+                            self.selected = None;
+                        }
+                    }
+                    if !self.transaction_known {
+                        // TransactionState already reported the uncertain outcome.
+                        self.namespace.known = false;
+                        self.namespace.discovery = crate::namespace_ui::Discovery::Failed;
+                        continue;
+                    }
                     match result {
                         Ok(()) => {
                             self.status = if self.transaction {
@@ -1084,11 +1231,16 @@ impl Workbench {
                                 "Transaction closed"
                             }
                             .into();
-                            if self.table.is_some() {
+                            if self.transaction && self.table.is_some() {
                                 self.refresh_table(cx);
                             }
                         }
                         Err(e) => self.fail(e),
+                    }
+                    if !self.transaction {
+                        // A transaction end unwinds SET LOCAL and can roll back
+                        // DDL, even when COMMIT itself was rejected by the server.
+                        self.sync_transaction_namespace(cx);
                     }
                 }
                 Event::Notice(result) => match result {
@@ -1107,8 +1259,18 @@ impl Workbench {
         self.state_revision_cache = shared.revision;
     }
     pub fn fail(&mut self, error: String) {
+        self.execution.inline_error = None;
+        self.connection_flow.issue = None;
         self.status = "Operation failed".into();
         self.error = Some(error);
+    }
+    /// A failed follow-up read must not hide the original transaction error.
+    pub(crate) fn fail_refresh(&mut self, detail: String) {
+        let message = match self.error.take() {
+            Some(previous) => format!("{previous}\n{detail}"),
+            None => detail,
+        };
+        self.fail(message);
     }
     pub fn can_leave(&mut self) -> bool {
         if self.library.file_pending {
@@ -1190,13 +1352,27 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_connection_form(profile, true, window, cx);
+    }
+    pub(crate) fn open_connection_form(
+        &mut self,
+        profile: Option<ConnectionProfile>,
+        lookup: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !(self.connection_settings_enabled() && !self.transaction_known) && !self.can_leave() {
             cx.notify();
             return;
         }
         let existing = profile.is_some();
+        self.connection_flow.issue = None;
         self.connection_flow.reconnecting = false;
-        let profile = profile.unwrap_or_default();
+        let mut profile = profile.unwrap_or_default();
+        if let Some(file) = &mut profile.file {
+            // A saved create option isn't fresh permission to replace a missing database.
+            file.mode = rowboat_core::SqliteOpenMode::OpenExisting;
+        }
         let password = self.passwords.get(&profile.id).cloned().unwrap_or_default();
         self.form = Some(ConnectionForm::new(profile, password, window, cx));
         if let Some(form) = &self.form {
@@ -1241,7 +1417,7 @@ impl Workbench {
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        let subscriptions = fields
+        let mut subscriptions: Vec<_> = fields
             .iter()
             .map(|field| {
                 cx.subscribe(field, |this, _, event: &InputEvent, cx| {
@@ -1254,10 +1430,24 @@ impl Workbench {
                 })
             })
             .collect();
+        if !existing {
+            let path = self.form.as_ref().unwrap().fields["file_path"].clone();
+            subscriptions.push(cx.subscribe_in(
+                &path,
+                window,
+                |s, _, event: &InputEvent, w, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        s.suggest_file_name(w, cx);
+                    }
+                },
+            ));
+        }
         self.form.as_mut().unwrap().field_subscriptions = subscriptions;
         self.error = None;
         self.quick_open = false;
-        self.request_credential(cx);
+        if lookup {
+            self.request_credential(cx);
+        }
         cx.notify();
     }
 
@@ -1370,6 +1560,7 @@ impl Workbench {
             form.cancel_test();
             form.credential_request = None;
         }
+        self.detach_table_documents();
         self.session_generation = self.session_generation.wrapping_add(1);
         self.results.reset();
         self.execution = Default::default();
@@ -1383,8 +1574,6 @@ impl Workbench {
         self.advanced.reset_connection();
         self.explain = None;
         self.relationships = None;
-        self.relationship_origin = None;
-        self.relationship_return = None;
         self.review_details.clear();
         self.invalidate_completions(cx);
     }
@@ -1392,7 +1581,7 @@ impl Workbench {
     pub(crate) fn connect_profile(
         &mut self,
         profile: ConnectionProfile,
-        password: String,
+        password: impl Into<Option<String>>,
         cx: &mut Context<Self>,
     ) {
         if self.close_requested
@@ -1414,6 +1603,7 @@ impl Workbench {
         if let Some(form) = &mut self.form {
             form.cancel_test();
         }
+        self.detach_table_documents();
         self.session_generation = self.session_generation.wrapping_add(1);
         self.results.reset();
         self.execution = Default::default();
@@ -1423,8 +1613,6 @@ impl Workbench {
         self.objects = Default::default();
         self.advanced.reset_connection();
         self.relationships = None;
-        self.relationship_origin = None;
-        self.relationship_return = None;
         self.explain = None;
         self.review_details.clear();
         self.database = None;
@@ -1440,25 +1628,36 @@ impl Workbench {
         self.selected = None;
         for tab in &mut self.tabs {
             tab.results.clear();
+            tab.query_progress = None;
+            tab.error = None;
         }
+        self.connection_flow.issue = None;
+        self.connection_flow.initiator =
+            (self.page == Page::Query).then_some((self.host_epoch, self.tabs[self.active_tab].id));
         self.busy = true;
         self.error = None;
         self.status = format!("Connecting to {}…", profile.name);
-        let password =
-            if profile.engine.descriptor().connection_kind == rowboat_core::ConnectionKind::File {
-                String::new()
-            } else {
-                password
-            };
+        let password = password.into();
         let tx = self.tx.clone();
-        let runtime = self.runtime.clone();
-        self.runtime.spawn_blocking(move || {
-            runtime.block_on(async move {
-                let result = ConnectedData::open(profile, password)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(Event::Connected(result));
-            })
+        self.runtime.spawn(async move {
+            use rowboat_services::ConnectionIssue;
+            let result = async {
+                let password = match (profile.engine.descriptor().connection_kind, password) {
+                    (ConnectionKind::File, _) => String::new(),
+                    (_, Some(password)) => password,
+                    (_, None) => crate::services_ui::lookup_password(profile.id.clone())
+                        .await?
+                        .unwrap_or_default(),
+                };
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    ConnectedData::open(profile, password, false),
+                )
+                .await
+                .unwrap_or(Err(ConnectionIssue::Timeout))
+            }
+            .await;
+            let _ = tx.send(Event::Connected(result));
         });
         cx.notify();
     }
@@ -1473,6 +1672,7 @@ impl Workbench {
             cx.notify();
             return;
         }
+        self.detach_table_documents();
         self.database = None;
         // Keep the workspace's identity/profile while disconnected.
         self.session_generation = self.session_generation.wrapping_add(1);
@@ -1482,11 +1682,15 @@ impl Workbench {
         self.endpoint = None;
         self.session_password.clear();
         self.tunnel = None;
+        self.namespace = Default::default();
         self.catalog.clear();
         self.table = None;
         self.table_result = QueryResult::default();
+        self.error = None;
         for tab in &mut self.tabs {
             tab.results.clear();
+            tab.query_progress = None;
+            tab.error = None;
         }
         self.status = "Disconnected".into();
         cx.notify();
@@ -1541,7 +1745,9 @@ impl Workbench {
             cx.observe(&self.tabs[self.active_tab].editor, |_, _, cx| cx.notify()),
         );
         self.observe_editor_focus(id, window, cx);
+        self.suspend_table_grid();
         self.page = Page::Query;
+        self.query_edit.review = false;
         self.results.view = crate::result_snapshots::ResultsView::Live;
         self.selected = None;
         self.quick_open = false;
@@ -1558,11 +1764,18 @@ impl Workbench {
         self.run_query_with_intent(false, cx);
     }
     pub fn run_query_with_intent(&mut self, for_editing: bool, cx: &mut Context<Self>) {
-        self.run_query_scope(
-            rowboat_core::execution::RunScope::SelectionOrAll,
-            for_editing,
-            cx,
-        );
+        use rowboat_core::execution::RunScope;
+        let scope = if self.tabs[self.active_tab]
+            .editor
+            .read(cx)
+            .selected_range()
+            .is_empty()
+        {
+            RunScope::Current
+        } else {
+            RunScope::Selection
+        };
+        self.run_query_scope(scope, for_editing, cx);
     }
     pub fn run_query_scope(
         &mut self,
@@ -1572,7 +1785,14 @@ impl Workbench {
     ) {
         #[cfg(test)]
         {
+            // Count attempted dispatches, including those blocked during restore.
             self.query_run_invocations += 1;
+        }
+        if self.page != Page::Query
+            || self.query_edit.review
+            || self.shared.borrow().shell_modal_open
+        {
+            return;
         }
         self.dismiss_completions(cx);
         if self.has_extension_dialog() {
@@ -1610,6 +1830,11 @@ impl Workbench {
             cx.notify();
             return;
         };
+        if !self.sql_session_ready() {
+            self.fail("SQL was not submitted. Verify the transaction and refresh the database context or reconnect first.".into());
+            cx.notify();
+            return;
+        }
         if !self.changes.is_empty() {
             self.fail("Apply or revert staged changes before running SQL.".into());
             cx.notify();
@@ -1679,6 +1904,15 @@ impl Workbench {
         };
         self.capture_execution_source(range, &execution_sql, scope, cx);
         self.invalidate_completions(cx);
+        if matches!(self.find_origin, Some(crate::staging::GridOrigin::Query { tab, .. }) if tab == id)
+        {
+            self.find_origin = None;
+        }
+        let prior = if for_editing {
+            self.take_prior_result()
+        } else {
+            None
+        };
         self.tabs[self.active_tab].results.clear();
         let context = self
             .namespace
@@ -1698,8 +1932,10 @@ impl Workbench {
         self.namespace.result_context.insert(id, context);
         self.tabs[self.active_tab].metadata_incomplete.clear();
         self.tabs[self.active_tab].query_progress = Some(Default::default());
+        self.execution.inline_error = None;
         self.tabs[self.active_tab].error = None;
         self.selected = None;
+        self.widths.clear();
         self.busy = true;
         self.error = None;
         self.status = if for_editing {
@@ -1709,10 +1945,18 @@ impl Workbench {
         }
         .into();
         self.transaction_known = false;
+        if self.namespace.discovery == crate::namespace_ui::Discovery::Loading {
+            // SQL may win the session lease or change the namespace. Its
+            // terminal check supersedes the pre-run Explorer request either way.
+            self.namespace.discovery = crate::namespace_ui::Discovery::Pending;
+        }
         self.page = Page::Query;
         self.tabs[self.active_tab].result_index = 0;
         self.capture_query_result_origin(id, &execution_sql);
         self.begin_query_stream(db, id, sql, execution_sql, for_editing, options);
+        if let Some(prior) = prior {
+            self.reserve_prior_result(prior);
+        }
         cx.notify();
     }
 
@@ -1752,6 +1996,9 @@ impl Workbench {
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.query_wait_label().is_some() {
+            return;
+        }
         if self.cancel_data_transfer() {
             self.status = "Cancelling this file transfer; waiting for cleanup…".into();
             cx.notify();
@@ -1799,10 +2046,29 @@ impl Workbench {
             return;
         }
         self.invalidate_sidebar_objects();
-        self.load_namespace(self.namespace.selected.clone(), false, cx);
+        self.reload_namespace(cx);
     }
 
     pub fn open_table(&mut self, table: TableRef, cx: &mut Context<Self>) {
+        self.open_table_as(table, false, cx);
+    }
+    pub(crate) fn open_table_as(&mut self, table: TableRef, preview: bool, cx: &mut Context<Self>) {
+        if self
+            .table_tabs
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.table == table)
+        {
+            if self.can_leave() {
+                self.page = Page::Table;
+                self.quick_open = false;
+                if !preview {
+                    self.keep_table();
+                }
+                self.resume_saved_table(cx);
+            }
+            return;
+        }
         if self.table.as_ref() == Some(&table) && !self.has_row_draft() {
             if self.busy {
                 self.fail(
@@ -1811,13 +2077,23 @@ impl Workbench {
                 cx.notify();
                 return;
             }
-            self.selected = None;
-            self.widths.clear();
+            if self.page != Page::Table {
+                self.selected = None;
+                self.widths.clear();
+            }
+            if !preview {
+                self.keep_table();
+            }
+            self.resume_table_grid(cx);
             self.page = Page::Table;
+            self.results.view = crate::result_snapshots::ResultsView::Live;
+            self.query_edit.review = false;
             self.quick_open = false;
             if self.changes.is_empty() {
                 self.table_page = TablePage::Content;
-                self.refresh_table(cx);
+                if self.table_result.columns.is_empty() {
+                    self.refresh_table(cx);
+                }
             }
             cx.notify();
             return;
@@ -1826,6 +2102,22 @@ impl Workbench {
             cx.notify();
             return;
         }
+        if let Some(index) = self.table_documents().iter().position(|t| *t == table) {
+            self.switch_table_tab(index, cx);
+            if !preview && self.table_tabs.index == index {
+                self.keep_table();
+            }
+            return;
+        }
+        if !self.park_table(preview) {
+            cx.notify();
+            return;
+        }
+        self.grid = Default::default();
+        self.widths.clear();
+        self.query_tab_reveal = None;
+        self.database_destination = true;
+        self.results.view = crate::result_snapshots::ResultsView::Live;
         self.table = Some(table);
         self.filters = Default::default();
         self.table_result = QueryResult::default();
@@ -1842,6 +2134,10 @@ impl Workbench {
     }
 
     pub fn refresh_table(&mut self, cx: &mut Context<Self>) {
+        self.browse_table(None, cx);
+    }
+
+    pub(crate) fn browse_table(&mut self, checked: Option<Structure>, cx: &mut Context<Self>) {
         if self.busy || self.has_row_draft() {
             return;
         }
@@ -1863,10 +2159,18 @@ impl Workbench {
         self.capture_table_result_origin();
         self.runtime.spawn(async move {
             let result = async {
-                let structure = db.structure(&table).await?;
+                let structure = match checked {
+                    Some(structure) => structure,
+                    None => db.structure(&table).await?,
+                };
                 let result = db
                     .browse_filtered(&table, &request, expression.as_ref())
                     .await?;
+                anyhow::ensure!(
+                    rowboat_services::workspace_columns(&result.columns)
+                        == rowboat_services::workspace_columns(&structure.columns),
+                    "The table definition changed during loading. Refresh before using this page."
+                );
                 Ok::<_, anyhow::Error>((result, structure))
             }
             .await
@@ -1876,47 +2180,12 @@ impl Workbench {
         cx.notify();
     }
 
-    pub fn sort_column(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.results_read_only() {
-            return;
-        }
-        if self.busy || self.close_requested || self.has_row_draft() {
-            return;
-        }
-        if self.page == Page::Query {
-            // Compatibility for named callers; headers use unambiguous ordinals.
-            let column = self.current_result().and_then(|result| {
-                let mut matches = result
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, column)| column.name == name);
-                let (index, _) = matches.next()?;
-                matches.next().is_none().then_some(index)
-            });
-            if let Some(column) = column {
-                self.sort_grid_column(column, cx);
-            }
-            return;
-        }
-        if self.page != Page::Table || !self.can_leave() {
-            cx.notify();
-            return;
-        }
-        let ascending = self
-            .browse_request
-            .sort
-            .as_ref()
-            .filter(|(column, _)| column == &name)
-            .is_none_or(|(_, ascending)| !ascending);
-        self.browse_request.sort = Some((name, ascending));
-        self.browse_request.offset = 0;
-        self.refresh_table(cx);
-    }
-
     pub fn current_result(&self) -> Option<&QueryResult> {
         if self.page == Page::Table {
-            Some(&self.table_result)
+            self.table_tabs
+                .pending
+                .is_none()
+                .then_some(&self.table_result)
         } else {
             let tab = &self.tabs[self.active_tab];
             tab.results.get(tab.result_index)
@@ -2017,6 +2286,29 @@ impl Workbench {
                 }
             }
         }
+        // An insert starts with every column omitted. A value typed into the
+        // focused editor must not silently disappear from the staged row.
+        if insert {
+            editor.subscriptions = editor
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(index, f)| {
+                    cx.subscribe(&f.value, move |s, input, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change)
+                            && let Some(field) =
+                                s.row_editor.as_mut().and_then(|e| e.fields.get_mut(index))
+                            && field.value == input
+                            && (!field.include || field.null)
+                        {
+                            field.include = true;
+                            field.null = false;
+                            cx.notify();
+                        }
+                    })
+                })
+                .collect();
+        }
         self.row_editor = Some(editor);
         if let Some(editor) = &self.row_editor {
             let name = self
@@ -2113,6 +2405,7 @@ impl Workbench {
                 .zip(values)
                 .map(|(c, v)| (c.name.clone(), v.clone()))
                 .collect();
+            self.keep_table();
             crate::staging::stage(&mut self.changes, RowChange::Delete { original });
             self.change_target = Some(target);
             self.status = "Delete staged · review before applying".into();
@@ -2165,7 +2458,7 @@ impl Workbench {
             })
             .is_err()
         {
-            self.finish_apply_marker(false);
+            self.complete_apply(rowboat_core::ApplyState::NotSubmitted);
             self.fail("Apply did not start: recovery coordinator unavailable".into());
             cx.notify();
             return;
@@ -2178,11 +2471,10 @@ impl Workbench {
         self.runtime.spawn_blocking(move || {
             runtime.block_on(async move {
                 let result = crate::recovery_ui::after_durable_intent(persisted, async {
-                    db.apply_changes(&table, &changes)
-                        .await
-                        .map_err(|e| format!("{e:#}"))
+                    Ok(db.apply_changes_report(&table, &changes).await)
                 })
-                .await;
+                .await
+                .unwrap_or_else(rowboat_core::ApplyReport::not_submitted);
                 let _ = tx.send(Event::TransactionState(
                     db.in_transaction().await.map_err(|e| format!("{e:#}")),
                 ));
@@ -2194,6 +2486,11 @@ impl Workbench {
 
     pub fn transaction(&mut self, command: &'static str, cx: &mut Context<Self>) {
         if !self.can_leave() {
+            cx.notify();
+            return;
+        }
+        if command != "ROLLBACK" && !self.sql_session_ready() {
+            self.fail("Verify the session before starting or committing a transaction.".into());
             cx.notify();
             return;
         }
@@ -2224,63 +2521,6 @@ impl Workbench {
 
     pub fn favorite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_library_query(window, cx);
-    }
-
-    pub fn export(&mut self, format: &'static str, cx: &mut Context<Self>) {
-        if self.results_read_only() {
-            return;
-        }
-        let Some(mut result) = self.current_result().cloned() else {
-            return;
-        };
-        if self.page == Page::Query {
-            let filter = self.result_filter.read(cx).value().to_lowercase();
-            if !filter.is_empty() {
-                result.rows.retain(|row| {
-                    row.iter()
-                        .any(|cell| cell.display().to_lowercase().contains(&filter))
-                });
-            }
-        }
-        let engine = self.profile.as_ref().map(|p| p.engine).unwrap_or_default();
-        let table = if self.page == Page::Table {
-            self.table.clone()
-        } else {
-            None
-        };
-        if format == "sql" && table.is_none() {
-            self.fail("SQL INSERT export requires a table content view.".into());
-            cx.notify();
-            return;
-        }
-        let dialog = cx.prompt_for_new_path(
-            std::path::Path::new(std::env::var("HOME").as_deref().unwrap_or(".")),
-            Some(&format!("rowboat-export.{format}")),
-        );
-        let runtime = self.runtime.clone();
-        let tx = self.tx.clone();
-        cx.spawn(async move |_, _| {
-            if let Ok(Ok(Some(path))) = dialog.await {
-                runtime.spawn(async move {
-                    let result = async {
-                        let data = match format {
-                            "csv" => rowboat_services::export_csv(&result)?,
-                            "json" => rowboat_services::export_json(&result)?,
-                            _ => rowboat_services::export_sql(engine, &table.unwrap(), &result)?,
-                        };
-                        tokio::fs::write(&path, data).await?;
-                        Ok::<_, anyhow::Error>(format!(
-                            "Exported displayed result to {}",
-                            path.display()
-                        ))
-                    }
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(Event::Notice(result));
-                });
-            }
-        })
-        .detach();
     }
 
     pub fn import(&mut self, format: &'static str, cx: &mut Context<Self>) {

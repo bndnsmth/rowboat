@@ -6,11 +6,11 @@ use chrono::{DateTime, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
 };
@@ -111,7 +111,7 @@ pub enum HistoryStatus {
     Failure,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HistoryFilter {
     pub text: String,
     pub connection_id: Option<String>,
@@ -285,17 +285,7 @@ pub fn create_sql_document(path: &Path, sql: &str) -> Result<SqlDocument> {
     let path = parent
         .canonicalize()?
         .join(path.file_name().context("SQL path needs a filename")?);
-    let parent = path.parent().unwrap();
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    temporary.write_all(sql.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    let written = temporary
-        .persist_noclobber(&path)
-        .context("Destination already exists or cannot be created; choose a new path")?;
-    File::open(parent)?.sync_all()?;
+    let written = crate::publish_new_file(&path, sql.as_bytes())?;
     // Record our write, not a reread that might silently adopt another writer's
     // bytes as the baseline after publication.
     let baseline = stamp(&written, sql.as_bytes())?;

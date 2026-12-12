@@ -6,6 +6,7 @@ pub struct QueryTiming {
     pub started: Instant,
     pub launch_ms: u64,
     pub first_schema_ms: Option<u64>,
+    pub first_row_ms: Option<u64>,
     pub terminal_ms: Option<u64>,
     pub cleanup_capture_ms: u64,
     pub state_check_ms: u64,
@@ -21,6 +22,7 @@ impl QueryTiming {
             started: Instant::now(),
             launch_ms: 0,
             first_schema_ms: None,
+            first_row_ms: None,
             terminal_ms: None,
             cleanup_capture_ms: 0,
             state_check_ms: 0,
@@ -37,12 +39,15 @@ impl QueryTiming {
     pub fn detail(&self) -> String {
         let total = self.total_ms.map_or_else(
             || "context verification pending".into(),
-            |ms| format!("{ms} ms total to ready"),
+            |ms| format!("{ms} ms total through session check"),
         );
-        let first = self.first_schema_ms.map_or_else(
+        let mut first = self.first_schema_ms.map_or_else(
             || "no result schema received".into(),
             |ms| format!("{ms} ms to first result schema (queue + setup + initial SQL/read)"),
         );
+        if let Some(ms) = self.first_row_ms {
+            first.push_str(&format!("\n{ms} ms to first row batch"));
+        }
         if let Some(core) = self.core {
             return format!(
                 "{total}\n{first}\nCore: {} ms queue · {} ms source proof\n{} ms execution/streaming · {} ms cleanup\n{} ms core total · {} ms worker total\n{} ms transaction check · {}\n{} ms SQL/result fetch reported by ResultEnd. Execution includes network/read/backpressure, not server-only time. Total also includes GUI handoff. No SQL is replayed for timing.",

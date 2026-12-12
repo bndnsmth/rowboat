@@ -489,8 +489,13 @@ fn pass13_connection_replacement_rechecks_healthy_transaction_and_failed_checkpo
     runtime.handle().block_on(db.query("CREATE TABLE guard_items(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO guard_items VALUES(1,'original')", 0)).unwrap();
     let (w, s) = crate::workbench_tests::workspace(cx, 134, runtime.handle());
     attach(cx, w, &s, &p, db.clone());
+    let snapshot = runtime
+        .handle()
+        .block_on(db.namespace_catalog(None))
+        .unwrap();
     cx.update_window(w, |_, w, cx| {
         s.update(cx, |s, cx| {
+            s.accept_namespace(snapshot, None, cx);
             s.tabs[0].editor.update(cx, |e, cx| {
                 e.set_value("SELECT id,name FROM guard_items", w, cx)
             });

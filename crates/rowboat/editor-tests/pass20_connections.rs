@@ -159,7 +159,7 @@ fn pass20_browser_routes_search_cancel_and_narrow_focus_have_no_workspace_side_e
         assert_eq!(s.shared.borrow().revision, revision);
         assert_eq!(s.query_run_invocations, 0);
         assert!(s.database.is_none() && s.query_stream.is_none() && !s.busy);
-        assert!(s.form.is_none() && s.startup_connect.is_none());
+        assert!(s.form.is_none() && s.connection_flow.initiator.is_none());
         assert!(shell.read(cx).test_manager_editor().is_none());
     });
     // New Connection remains an add-form command, not the browser/draft action.
@@ -547,6 +547,7 @@ fn recovery(owner: Option<&str>, open: bool) -> crate::session::SessionState {
             sql: "SELECT 'retained draft 雪'".into(),
         }],
         workspaces: vec![crate::session::WorkspaceBuffer {
+            view: Default::default(),
             connection_id: owner.map(str::to_owned),
             active_tab: 7,
             split_tab: None,
@@ -556,6 +557,98 @@ fn recovery(owner: Option<&str>, open: bool) -> crate::session::SessionState {
             staged: Default::default(),
         }],
     }
+}
+
+#[gpui_kit::test]
+fn startup_sources_and_sqlite_suggestions_keep_names_and_creation_explicit(
+    cx: &mut TestAppContext,
+) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let (w, shell, _) = crate::pass14_tools::workspace_with_session(
+        cx,
+        runtime.handle(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    cx.simulate_window_resize(w, size(px(960.), px(640.)));
+    draw(cx, w);
+    for button in ["manager-server", "manager-url"] {
+        click(cx, w, button);
+        let editor = cx.read(|cx| shell.read(cx).test_manager_editor().unwrap());
+        if button == "manager-url" {
+            cx.simulate_input(w, "postgres://example@localhost/sample");
+        }
+        cx.read(|cx| {
+            let s = editor.read(cx);
+            let form = s.form.as_ref().unwrap();
+            assert_eq!(form.engine, Engine::Postgres);
+            assert_eq!(
+                !form.url.read(cx).value().is_empty(),
+                button == "manager-url"
+            );
+            assert!(s.database.is_none() && !s.busy);
+        });
+        cx.simulate_keystrokes(w, "escape");
+        assert!(tick(cx, w, &shell).is_empty());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("accounts.sqlite");
+    click(cx, w, "manager-file");
+    let editor = cx.read(|cx| shell.read(cx).test_manager_editor().unwrap());
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = editor.read(cx);
+        let form = s.form.as_ref().unwrap();
+        assert_eq!(form.file_mode, SqliteOpenMode::OpenExisting);
+        assert_eq!(form.fields["name"].read(cx).value().as_ref(), "accounts");
+    });
+    assert!(!path.exists());
+    cx.simulate_keystrokes(w, "escape");
+    assert!(tick(cx, w, &shell).is_empty());
+
+    let (w, shell, _) = crate::pass14_tools::workspace_with_session(
+        cx,
+        runtime.handle(),
+        rowboat_services::AppState {
+            connections: vec![
+                ConnectionProfile {
+                    name: "Accounts".into(),
+                    ..file_profile("one")
+                },
+                ConnectionProfile {
+                    name: "accounts (2)".into(),
+                    ..file_profile("two")
+                },
+            ],
+            ..Default::default()
+        },
+        Default::default(),
+        Default::default(),
+    );
+    draw(cx, w);
+    click(cx, w, "manager-new");
+    let editor = cx.read(|cx| shell.read(cx).test_manager_editor().unwrap());
+    click(cx, w, "engine-sqlite");
+    let (name, file) = cx.read(|cx| {
+        let f = editor.read(cx).form.as_ref().unwrap();
+        (f.fields["name"].clone(), f.fields["file_path"].clone())
+    });
+    cx.update_window(w, |_, w, cx| file.update(cx, |i, cx| i.focus(w, cx)))
+        .unwrap();
+    cx.simulate_input(w, &path.display().to_string());
+    cx.read(|cx| assert_eq!(name.read(cx).value().as_ref(), "accounts (3)"));
+    cx.update_window(w, |_, w, cx| {
+        name.update(cx, |i, cx| i.set_value("My ledger", w, cx));
+        file.update(cx, |i, cx| i.focus(w, cx));
+    })
+    .unwrap();
+    cx.simulate_keystrokes(w, "ctrl-a");
+    cx.simulate_input(w, &dir.path().join("other.db").display().to_string());
+    cx.read(|cx| assert_eq!(name.read(cx).value().as_ref(), "My ledger"));
+    assert!(!path.exists());
 }
 
 #[gpui_kit::test]
@@ -771,4 +864,59 @@ fn pass20_empty_main_browser_allows_returning_satellite_and_its_commands(cx: &mu
     assert!(!visible(cx, w, "connection-manager"));
     assert!(cx.update_window(host, |_, _, _| ()).is_err());
     cx.read(|cx| assert!(shell.read(cx).test_workspace_host(id).is_none()));
+}
+
+#[gpui_kit::test]
+fn palette_switch_workspace_activates_retained_main_and_satellite_without_replay(
+    cx: &mut TestAppContext,
+) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let (w, shell, workspaces) = crate::pass14_tools::workspace(
+        cx,
+        runtime.handle(),
+        vec![file_profile("alpha"), file_profile("bravo")],
+    );
+    cx.update(|cx| {
+        crate::preferences_ui::bind_shortcuts(&Default::default(), &Default::default(), cx)
+            .unwrap();
+    });
+    let [alpha, bravo] = workspaces.as_slice() else {
+        panic!("expected two workspaces")
+    };
+    let (a, b, editor) = cx
+        .update_window(w, |_, w, cx| {
+            w.focus(&alpha.read(cx).focus.clone(), cx);
+            let a = alpha.read(cx);
+            let b = bravo.read(cx);
+            (a.workspace_id, b.workspace_id, b.tabs[0].editor.clone())
+        })
+        .unwrap();
+    tick(cx, w, &shell);
+    let switch = |cx: &mut TestAppContext, host: AnyWindowHandle, name: &str| {
+        draw(cx, host);
+        cx.simulate_keystrokes(host, "ctrl-shift-p");
+        cx.simulate_input(host, "ws");
+        cx.simulate_keystrokes(host, "enter");
+        cx.simulate_input(host, name);
+        cx.simulate_keystrokes(host, "enter");
+        assert_eq!(tick(cx, w, &shell).len(), 2);
+    };
+    switch(cx, w, "bravo");
+    cx.read(|cx| assert_eq!(alpha.read(cx).shared.borrow().active_workspace, b));
+    cx.update(|cx| bravo.update(cx, |s, cx| s.request_move(cx)));
+    tick(cx, w, &shell);
+    let satellite = cx.read(|cx| shell.read(cx).test_workspace_host(b).unwrap());
+    switch(cx, satellite, "alpha");
+    cx.read(|cx| assert_eq!(alpha.read(cx).shared.borrow().active_workspace, a));
+    switch(cx, w, "bravo");
+    cx.read(|cx| {
+        assert_eq!(shell.read(cx).test_workspace_host(b), Some(satellite));
+        assert_eq!(alpha.read(cx).shared.borrow().active_workspace, b);
+        assert_eq!(bravo.read(cx).tabs[0].editor, editor);
+        for entity in &workspaces {
+            let s = entity.read(cx);
+            assert_eq!(s.query_run_invocations, 0);
+            assert!(s.form.is_none() && s.database.is_none() && !s.busy);
+        }
+    });
 }

@@ -158,7 +158,7 @@ pub struct ForeignKeyInfo {
     pub on_delete: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterOp {
     Eq,
     NotEq,
@@ -172,7 +172,7 @@ pub enum FilterOp {
     IsNotNull,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filter {
     pub column: String,
     pub op: FilterOp,
@@ -180,7 +180,7 @@ pub struct Filter {
 }
 
 /// Bounded, typed filter tree; values are always parameters, never SQL text.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterExpr {
     Leaf(Filter),
     And(Vec<FilterExpr>),
@@ -232,11 +232,13 @@ pub struct RelationshipTarget {
 pub struct BrowseRequest {
     pub filters: Vec<Filter>,
     pub sort: Option<(String, bool)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub then_by: Vec<(String, bool)>,
     pub limit: u32,
     pub offset: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowChange {
     Insert {
         values: Vec<(String, Cell)>,

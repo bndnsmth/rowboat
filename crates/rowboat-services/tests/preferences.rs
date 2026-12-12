@@ -43,6 +43,9 @@ fn preferences_and_owned_metadata_roundtrip_without_sample_persistence() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open_at(directory.path()).unwrap();
     let mut original = state();
+    original.preferences.interface_font = "System Sans".into();
+    original.preferences.mono_font = "Source Code Pro".into();
+    original.preferences.interface_font_size = 14.;
     original.preferences.editor_font_size = 18.;
     original.preferences.theme = "nord".into();
     original.preferences.grid_font_size = 16.;
@@ -53,6 +56,9 @@ fn preferences_and_owned_metadata_roundtrip_without_sample_persistence() {
         .unwrap();
     store.save(&original).unwrap();
     let loaded = store.load().unwrap();
+    assert_eq!(loaded.preferences.interface_font, "System Sans");
+    assert_eq!(loaded.preferences.mono_font, "Source Code Pro");
+    assert_eq!(loaded.preferences.interface_font_size, 14.);
     assert_eq!(loaded.preferences.editor_font_size, 18.);
     assert_eq!(loaded.preferences.theme, "nord");
     assert_eq!(loaded.preferences.grid_font_size, 16.);
@@ -70,12 +76,18 @@ fn preferences_and_owned_metadata_roundtrip_without_sample_persistence() {
     let legacy = store.load().unwrap();
     assert_eq!(legacy.preferences.page_size, 100);
     assert_eq!(legacy.preferences.theme, "system");
-    assert_eq!(legacy.preferences.grid_font_size, 12.);
+    assert!(
+        legacy.preferences.interface_font.is_empty() && legacy.preferences.mono_font.is_empty()
+    );
+    assert_eq!(legacy.preferences.interface_font_size, 13.);
+    assert_eq!(legacy.preferences.editor_font_size, 15.);
+    assert_eq!(legacy.preferences.grid_font_size, 13.);
+    assert_eq!(legacy.preferences.grid_row_height, 27.);
     assert_eq!(legacy.preferences.query_result_limit_mib, 256);
     assert!(legacy.dashboards.is_empty() && legacy.saved_filters.is_empty());
     std::fs::write(directory.path().join("state.json"), r#"{"preferences":{"editor_font_size":18,"grid_row_height":36,"page_size":250,"query_row_limit":5000,"shortcuts":{}}}"#).unwrap();
     let legacy = store.load().unwrap();
-    assert_eq!(legacy.preferences.grid_font_size, 12.);
+    assert_eq!(legacy.preferences.grid_font_size, 13.);
     assert_eq!(legacy.preferences.editor_font_size, 18.);
     assert_eq!(legacy.preferences.grid_row_height, 36.);
     assert_eq!(legacy.preferences.page_size, 250);
@@ -148,6 +160,10 @@ fn invalid_preferences_and_conflicts_are_atomic() {
     let before = std::fs::read(&path).unwrap();
     for mutate in [
         (|s: &mut AppState| s.preferences.editor_font_size = f32::NAN) as fn(&mut AppState),
+        |s| s.preferences.interface_font_size = 17.,
+        |s| s.preferences.interface_font_size = f32::NAN,
+        |s| s.preferences.interface_font = "Missing\nfont".into(),
+        |s| s.preferences.mono_font = "A".repeat(257),
         |s| s.preferences.editor_font_size = 40.,
         |s| s.preferences.grid_font_size = 9.99,
         |s| s.preferences.grid_font_size = 32.01,
@@ -205,6 +221,23 @@ fn invalid_preferences_and_conflicts_are_atomic() {
             "accepted {chord}"
         );
     }
+}
+
+#[test]
+fn legacy_reopen_chord_keeps_its_original_owner_until_reassigned() {
+    let mut prefs = Preferences::default();
+    prefs
+        .shortcuts
+        .insert("format_query".into(), "ctrl-shift-t".into());
+    let bindings = prefs.effective_shortcuts().unwrap();
+    assert_eq!(bindings["format_query"], "ctrl-shift-t");
+    assert!(!bindings.contains_key("reopen_tab"));
+    assert!(prefs.set_shortcut("reopen_tab", "ctrl-shift-t").is_err());
+    prefs.set_shortcut("reopen_tab", "alt-shift-t").unwrap();
+    assert_eq!(
+        prefs.effective_shortcuts().unwrap()["reopen_tab"],
+        "alt-shift-t"
+    );
 }
 
 #[test]

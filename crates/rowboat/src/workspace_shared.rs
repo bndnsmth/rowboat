@@ -22,6 +22,7 @@ pub struct SharedState {
     pub saved_revision: u64,
     pub next_tab: usize,
     pub active_workspace: u64,
+    pub palette: crate::palette::SharedPalette,
     pub shell_modal_open: bool,
     pub save: tokio::sync::mpsc::UnboundedSender<crate::workspace_storage::Write<AppState>>,
 }
@@ -58,6 +59,7 @@ mod tests {
             saved_revision: 0,
             next_tab: 30,
             active_workspace: 1,
+            palette: Default::default(),
             shell_modal_open: false,
             save,
         }));

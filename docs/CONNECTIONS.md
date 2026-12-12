@@ -21,8 +21,18 @@ connect, read passwords or execute SQL.
 
 When no workspace is open in the main window, this browser is the default screen:
 on a fresh start, after closing the last workspace, or after moving it to another
-window. Open workspaces and SQL drafts still restore normally. Closed workspaces
-stay archived until explicitly reopened; startup does not create an empty SQL draft.
+window. Open workspaces, SQL drafts and table tabs return offline. Choose
+**Connect workspace** to verify the destination and load the visible table;
+[other tabs wait until selected](DAILY-DRIVER.md#workspaces-and-general-controls).
+Closed workspaces stay archived until explicitly reopened; startup does not
+create an empty SQL draft.
+
+With no saved profiles, choose **Open SQLite file…**, **Connection URL…**,
+**PostgreSQL / MySQL…** or **SQL draft workspace**. The file picker and URL
+field open a draft for review. A new SQLite profile takes its suggested name
+from the filename, adding `(2)`, `(3)` and so on when necessary. Typing a
+custom name keeps it when you change the path.
+
 Escape from a form or removal confirmation returns to the browser. With no main
 workspace, Escape stays in the browser rather than revealing an empty screen; use
 the native window close action to quit. An idle profile form first returns to the
@@ -111,6 +121,25 @@ open existing files only, even when the draft selects **Create if missing**.
 **Save & Connect** explicitly saves the draft before opening its workspace. Failed
 handshakes expose connection recovery/settings. Clicking the selected engine leaves its fields intact;
 switching engines and back restores that engine's in-memory draft.
+
+**Connect workspace** uses the saved target directly. A network connection can
+wait up to 15 seconds for a keyring lookup, then up to 20 seconds to open the
+connection and verify the SQL destination. A late credential reply cannot replace
+a manually entered password. If opening fails, use the action beside the error:
+
+- **Locate file…** selects an existing SQLite file for review. Opening a saved
+  profile ignores prior creation permission. To make a new database, deliberately
+  select **Create if missing** and **Save & Connect**.
+- **Enter password…** focuses the password field after an authentication or
+  keyring failure. On reconnect the password is for this session only.
+- **Retry** tries the connection again. **Review settings…** opens the relevant
+  database, TLS or SSH fields. Use **Connection settings…** to save a correction.
+
+On success the initiating SQL editor keeps its caret unless you moved away.
+Explorer loads separately. **Retry Explorer** reads the catalog again when the
+session is idle. If the destination itself is uncertain, **Verify context** or
+**Reconnect…** is required before Run. None of these recovery actions submits
+the editor contents.
 
 Use **Reconnect** in the persistent workspace header, **Connection → Reconnect…**,
 the command palette or **Reconnect…** in an operation-error panel when an idle

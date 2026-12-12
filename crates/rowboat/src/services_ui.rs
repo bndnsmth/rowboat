@@ -1,14 +1,30 @@
 //! Service integration; native dialogs on GPUI, credential/process/file work off-thread.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::*,
     forms,
     view::{action, column, label, row},
 };
 use gpui_kit::{base::input::InputState, prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_core::ConnectionProfile;
 use rowboat_services::ClientRuntime;
 use std::{path::PathBuf, time::SystemTime};
+
+pub(crate) async fn lookup_password(
+    id: String,
+) -> Result<Option<String>, rowboat_services::ConnectionIssue> {
+    // Bound the wait even if an OS unlock prompt never returns. The blocking
+    // worker has no handle to the form or workspace and cannot apply a late value.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || rowboat_services::credential_get(&id)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(Result::ok)
+    .ok_or(rowboat_services::ConnectionIssue::Keyring)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferKind {
@@ -135,28 +151,31 @@ impl Workbench {
         self.query_edit = Default::default();
         self.change_target = None;
         self.relationships = None;
-        self.relationship_origin = None;
-        self.relationship_return = None;
+        self.table_tabs = Default::default();
+        self.execution = Default::default();
+        self.namespace.request = self.namespace.request.wrapping_add(1);
+        self.namespace.discovery = crate::namespace_ui::Discovery::Failed;
         self.namespace.known = false;
         self.namespace.result_context.clear();
         self.advanced.reset_connection();
         for tab in &mut self.tabs {
             if tab.connection_id.as_deref() == self.profile.as_ref().map(|p| p.id.as_str()) {
                 tab.results.clear();
+                tab.error = None;
                 tab.result_index = 0;
                 tab.metadata_incomplete.clear();
                 tab.query_progress = None;
             }
         }
     }
-    pub(crate) fn maybe_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn maybe_startup(&mut self, cx: &mut Context<Self>) {
         if !self.loaded || !self.session_ready {
             return;
         }
         let Some(name) = self.startup.connection.take() else {
             return;
         };
-        let Some(profile) = self
+        let Some(mut profile) = self
             .state
             .connections
             .iter()
@@ -176,14 +195,18 @@ impl Workbench {
         }
         if profile.engine.descriptor().connection_kind == rowboat_core::ConnectionKind::File {
             self.startup.password.clear();
+            if !self.startup.create_file
+                && let Some(file) = &mut profile.file
+            {
+                file.mode = rowboat_core::SqliteOpenMode::OpenExisting;
+            }
             self.connect_profile(profile, String::new(), cx);
         } else if self.startup.password_supplied {
             let password = std::mem::take(&mut self.startup.password);
             self.passwords.insert(profile.id.clone(), password.clone());
             self.connect_profile(profile, password, cx);
         } else {
-            self.edit_connection(Some(profile.clone()), window, cx);
-            self.startup_connect = Some(profile);
+            self.connect_profile(profile, None, cx);
         }
     }
     pub(crate) fn request_credential(&mut self, cx: &mut Context<Self>) {
@@ -201,8 +224,8 @@ impl Workbench {
         form.credential_request = Some(request);
         let id = form.id.clone();
         let tx = self.tx.clone();
-        self.runtime.spawn_blocking(move || {
-            let result = rowboat_services::credential_get(&id).map_err(|e| format!("{e:#}"));
+        self.runtime.spawn(async move {
+            let result = lookup_password(id.clone()).await.map_err(|e| e.to_string());
             let _ = tx.send(Event::CredentialLookup {
                 request,
                 connection_id: id,
@@ -218,52 +241,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .form
-            .as_ref()
-            .is_some_and(|f| f.id == id && f.is_file())
-        {
-            self.startup_connect = None;
-            return;
-        }
-        let startup = self.startup_connect.as_ref().is_some_and(|p| p.id == id);
-        if startup && self.form.as_ref().is_none_or(|f| f.id != id) {
-            self.startup_connect = None;
-            return;
-        }
-        if startup {
-            let profile = self.startup_connect.take().unwrap();
-            if let Some(form) = &mut self.form {
-                form.keyring_loading = false;
-            }
-            match result {
-                Ok(password) => {
-                    if let Some(form) = &mut self.form {
-                        form.credential_exists = password.is_some();
-                        if !form.remember_touched {
-                            form.remember = password.is_some();
-                        }
-                        if form.password_dirty || form.remember_touched {
-                            // The user took over the form during the lookup.
-                            cx.notify();
-                            return;
-                        }
-                        form.set_password(password.clone().unwrap_or_default(), window, cx);
-                    }
-                    let password = password.unwrap_or_default();
-                    self.passwords.insert(id, password.clone());
-                    self.connect_profile(profile, password, cx);
-                }
-                Err(e) => {
-                    if let Some(f) = &mut self.form {
-                        f.keyring_loading = false;
-                    }
-                    self.fail(format!("Keyring lookup failed: {e}. Enter a session password or supply ROWBOAT_PASSWORD."));
-                }
-            }
-            return;
-        }
-        let Some(form) = self.form.as_mut().filter(|f| f.id == id) else {
+        let Some(form) = self.form.as_mut().filter(|f| f.id == id && !f.is_file()) else {
             return;
         };
         form.keyring_loading = false;
@@ -279,9 +257,7 @@ impl Workbench {
                 }
             }
             Ok(None) => {}
-            Err(e) => self.fail(format!(
-                "Keyring lookup failed: {e}. Manual session passwords still work."
-            )),
+            Err(_) => self.fail_connection(rowboat_services::ConnectionIssue::Keyring),
         }
         cx.notify();
     }
@@ -426,10 +402,13 @@ impl Workbench {
             pending: None,
         });
         if let Some(dialog) = &self.transfer {
-            if dialog.file_provider {
+            if !dialog.file_provider {
+                dialog.image.update(cx, |s, cx| s.focus(window, cx));
+            } else if kind == TransferKind::Restore {
                 dialog.confirmation.update(cx, |s, cx| s.focus(window, cx));
             } else {
-                dialog.image.update(cx, |s, cx| s.focus(window, cx));
+                // File backup has no input until the user chooses a path.
+                window.focus(&self.modal_focus, cx);
             }
         }
         cx.notify();
@@ -698,37 +677,6 @@ impl Workbench {
             .gap_4()
             .text_size(px(13.))
             .child(
-                row()
-                    .flex_wrap()
-                    .child(ui::icon(ui::IconName::Database).text_color(t.accent))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if restore {
-                                "Restore database"
-                            } else {
-                                "Back up database"
-                            }),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        action(
-                            "close-transfer",
-                            "Close",
-                            false,
-                            !self.busy,
-                            cx,
-                            |s, w, cx| {
-                                s.transfer = None;
-                                w.focus(&s.focus, cx);
-                                cx.notify();
-                            },
-                        )
-                        .debug_selector(|| "close-transfer".into()),
-                    ),
-            )
-            .child(
                 label(format!("Target: {}", dialog.database), cx)
                     .debug_selector(|| "transfer-target".into()),
             )
@@ -746,7 +694,8 @@ impl Workbench {
             row()
                 .flex_wrap()
                 .p_3()
-                .bg(t.surface)
+                .rounded(px(7.))
+                .bg(t.background)
                 .child(
                     action(
                         "choose-transfer-file",
@@ -819,43 +768,34 @@ impl Workbench {
                 cx,
             ));
         }
-        body = body.child(
-            row()
-                .flex_wrap()
-                .pt_3()
-                .border_t_1()
-                .border_color(t.divider())
-                .child(div().flex_1())
-                .child(
-                    action(
-                        "run-transfer",
-                        if restore {
-                            "Restore database"
-                        } else {
-                            "Create backup"
-                        },
-                        true,
-                        !self.busy
-                            && dialog.pending.is_none()
-                            && dialog.file.is_some()
-                            && (!restore
-                                || (!dialog.database.is_empty()
-                                    && dialog.confirmation.read(cx).value().as_ref()
-                                        == dialog.database)),
-                        cx,
-                        |s, _, cx| s.start_transfer(cx),
-                    )
-                    .debug_selector(|| "run-transfer".into()),
-                ),
+        let footer = row().child(div().flex_1()).child(
+            action(
+                "run-transfer",
+                if restore {
+                    "Restore database"
+                } else {
+                    "Create backup"
+                },
+                true,
+                !self.busy
+                    && dialog.pending.is_none()
+                    && dialog.file.is_some()
+                    && (!restore
+                        || (!dialog.database.is_empty()
+                            && dialog.confirmation.read(cx).value().as_ref() == dialog.database)),
+                cx,
+                |s, _, cx| s.start_transfer(cx),
+            )
+            .debug_selector(|| "run-transfer".into()),
         );
         self.modal(
-            div()
-                .id("transfer-scroll")
-                .w(px(820.).min(window.viewport_size().width - px(48.)))
-                .max_h((window.viewport_size().height - px(64.)).min(px(780.)))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element(),
+            "backup-restore",
+            if restore {
+                "Restore database"
+            } else {
+                "Back up database"
+            },
+            ui::form_panel("transfer-scroll", body, footer, window, cx).w(px(820.)),
             cx,
         )
     }

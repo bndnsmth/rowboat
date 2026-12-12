@@ -47,6 +47,7 @@ pub(crate) fn workspace(
             next_tab: id as usize,
             active_workspace: id,
             shell_modal_open: false,
+            palette: Default::default(),
             save,
         }));
         let (shell_tx, _commands) = std::sync::mpsc::channel();
@@ -819,7 +820,7 @@ fn actual_profile_save_defers_owner_change_until_coordinator_and_checkpoint_stay
         assert_eq!(s.owner, owner);
         assert!(!s.busy);
         let mut snapshot = s.session_snapshot(cx);
-        assert_eq!(snapshot.version, 5); // Old binaries reject document bindings they cannot enforce.
+        assert_eq!(snapshot.version, crate::session::FORMAT_VERSION);
         let other = draft.read(cx).session_snapshot(cx);
         snapshot.tabs.extend(other.tabs);
         snapshot.workspaces.extend(other.workspaces);

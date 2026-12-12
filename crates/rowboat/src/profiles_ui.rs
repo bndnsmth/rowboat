@@ -1,10 +1,10 @@
 //! Portable profiles; file I/O off-thread, credentials remain session-only.
+use crate::ui;
 use crate::{
     app::*,
     view::{action, column, label, row},
 };
 use gpui_kit::{base::input::InputState, prelude::*, *};
-use gpui_omarchy as ui;
 use rowboat_core::ConnectionProfile;
 
 /// Presentation only: never use this shortened target as session identity.
@@ -41,10 +41,8 @@ impl Workbench {
             return "No active database target".into();
         };
         let mut target = if profile.engine == rowboat_core::Engine::Sqlite {
-            profile
-                .file
-                .as_ref()
-                .map(|f| f.path.display().to_string())
+            connection_target(profile)
+                .file_path
                 .unwrap_or_else(|| "No database file".into())
         } else {
             let host = if profile.host.contains(':') {
@@ -90,7 +88,6 @@ impl Workbench {
         match form.fill_from_url(window, cx) {
             Ok(()) => {
                 if had_url {
-                    self.startup_connect = None;
                     self.status =
                         "URL parsed · review the fields, then Test, Save or Connect".into();
                 }
@@ -123,6 +120,42 @@ impl Workbench {
             None => form.url_error = Some("The clipboard does not contain a connection URL".into()),
         }
         cx.notify();
+    }
+
+    pub(crate) fn suggest_file_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut().filter(|f| f.is_file()) else {
+            return;
+        };
+        let shared = self.shared.borrow();
+        let profiles = &shared.state.connections;
+        if profiles.iter().any(|p| p.id == form.id) || self.connection_flow.reconnecting {
+            return;
+        }
+        let current = form.fields["name"].read(cx).value();
+        if !current.trim().is_empty()
+            && current != "Local SQLite"
+            && form.suggested_name.as_deref() != Some(current.as_ref())
+        {
+            return;
+        }
+        let path = form.fields["file_path"].read(cx).value();
+        let Some(stem) = std::path::Path::new(path.trim())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let used = |name: &str| profiles.iter().any(|p| p.name.eq_ignore_ascii_case(name));
+        let mut name = stem.to_owned();
+        let mut n = 2;
+        while used(&name) {
+            name = format!("{stem} ({n})");
+            n += 1;
+        }
+        form.suggested_name = Some(name.clone());
+        form.fields["name"].update(cx, |input, cx| input.set_value(name, window, cx));
     }
 
     pub fn choose_database_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -175,8 +208,13 @@ impl Workbench {
                 form.file_request = None;
                 match result {
                     Ok(Some(path)) => match path.to_str() {
-                        Some(path) => form.fields["file_path"]
-                            .update(cx, |input, cx| input.set_value(path, w, cx)),
+                        Some(path) => {
+                            // Programmatic set_value doesn't emit an input change.
+                            form.fields["file_path"]
+                                .update(cx, |input, cx| input.set_value(path, w, cx));
+                            form.draft_changed();
+                            s.suggest_file_name(w, cx);
+                        }
                         None => s.fail("Database file path is not valid UTF-8".into()),
                     },
                     Ok(None) => {}
@@ -375,15 +413,45 @@ impl Workbench {
         cx.notify();
     }
     pub fn render_connection_url(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_omarchy::ActiveTheme;
-        let theme = cx.omarchy().clone();
-        self.modal(column().w(px(720.).min(window.viewport_size().width - px(48.))).p_4().gap_4().text_size(px(13.))
-            .child(row().child(ui::icon(ui::IconName::Database).text_color(theme.accent)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Paste connection URL")))
-            .child(label("PostgreSQL or MySQL URL. The input is masked because it may contain a password. Passwords stay in memory unless you explicitly enable Remember in the connection form.",cx))
-            .child(div().h(px(1.)).bg(theme.divider()))
-            .child(label("Connection URL", cx))
-            .child(ui::input("connection-url",self.url_input.as_ref().unwrap(),window,cx))
-            .child(row().flex_wrap().pt_3().border_t_1().border_color(theme.divider()).child(action("cancel-connection-url","Cancel",false,true,cx,|s,w,cx|{s.url_input=None;w.focus(&s.focus,cx);cx.notify();})).child(div().flex_1())
-                .child(action("parse-connection-url","Review connection",true,true,cx,|s,w,cx|s.parse_connection_url(w,cx)))).into_any_element(),cx)
+        let hint = "Paste a PostgreSQL or MySQL URL. Passwords stay in memory unless you choose Remember on the next screen.";
+        let body = column().p_5().gap_3().child(label(hint, cx)).child(
+            column()
+                .gap_1()
+                .child(label("Connection URL · masked", cx))
+                .child(ui::input(
+                    "connection-url",
+                    self.url_input.as_ref().unwrap(),
+                    window,
+                    cx,
+                )),
+        );
+        let actions = row()
+            .child(div().flex_1())
+            .child(action(
+                "cancel-connection-url",
+                "Cancel",
+                false,
+                true,
+                cx,
+                |s, w, cx| {
+                    s.url_input = None;
+                    w.focus(&s.focus, cx);
+                    cx.notify();
+                },
+            ))
+            .child(action(
+                "parse-connection-url",
+                "Review connection",
+                true,
+                true,
+                cx,
+                |s, w, cx| s.parse_connection_url(w, cx),
+            ));
+        self.modal(
+            "connection-url",
+            "Connect from URL",
+            ui::form_panel("url-scroll", body, actions, window, cx).w(px(640.)),
+            cx,
+        )
     }
 }

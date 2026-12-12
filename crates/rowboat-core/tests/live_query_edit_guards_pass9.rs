@@ -179,6 +179,17 @@ async fn unavailable_stable_identity_permission_never_blocks_the_original_query(
         ensure!(complete&&count==1);
         let source=capture.finish().await;
         ensure!(source.read_only_reason().is_some());
+        let (mut required, capture) = db.query_stream_for_editing("SELECT * FROM records", Default::default()).await?;
+        let mut rejected = false;
+        while let Some(event)=required.recv().await {
+            match event {
+                QueryEvent::Error{..}=>rejected=true,
+                QueryEvent::Rows{..}|QueryEvent::Complete{..}=>anyhow::bail!("Required proof dispatched without permission"),
+                _=>{}
+            }
+        }
+        ensure!(rejected && required.timings().is_some_and(|t|t.proof_rejected));
+        ensure!(capture.finish().await.read_only_reason().is_some());
         ensure!(!db.in_transaction().await?);
         ensure!(db.query("SELECT 42",1).await?[0].rows[0][0].display()=="42");
         Ok(())

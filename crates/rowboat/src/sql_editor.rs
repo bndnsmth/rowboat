@@ -10,8 +10,8 @@ use gpui_kit::base::input::{
     InputEditorStyle, InputHighlighter, Rope,
 };
 use gpui_kit::{
-    App, AppContext, Context, Entity, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement,
-    ParentElement, SharedString, Styled, Window, div, px,
+    App, AppContext, Context, Entity, FontStyle, HighlightStyle, Hsla, IntoElement, ParentElement,
+    SharedString, Styled, Window, div, px,
 };
 use gpui_omarchy::{ActiveTheme, Theme};
 
@@ -27,7 +27,7 @@ pub fn create(
         let mut state = EditorState::new(window, cx)
             .language("sql")
             .line_number(true)
-            .folding(false)
+            .folding(true)
             .soft_wrap(false)
             .default_value(sql);
         state.set_highlighter_factory(
@@ -80,6 +80,7 @@ pub fn render(
         .text_color(theme.foreground)
         .font_family(theme.mono_font)
         .text_size(px(font_size))
+        .line_height(px(font_size * 5. / 3.))
         .child(Editor::new(state))
 }
 
@@ -98,7 +99,11 @@ fn editor_style(theme: &Theme) -> InputEditorStyle {
             hint: theme.secondary,
         },
         highlight_styles: Arc::new(SqlStyles {
-            keyword: theme.accent,
+            keyword: if theme.name.starts_with("Rowboat ") {
+                theme.chart[1]
+            } else {
+                theme.accent
+            },
             string: theme.success,
             identifier: theme.chart[2],
             number: theme.warning,
@@ -108,7 +113,7 @@ fn editor_style(theme: &Theme) -> InputEditorStyle {
         }),
         editor_invisible: Some(theme.secondary.opacity(0.25)),
         editor_active_line: Some(theme.foreground.opacity(0.035)),
-        editor_gutter_background: Some(theme.surface),
+        editor_gutter_background: Some(theme.background),
         ..Default::default()
     }
 }
@@ -137,7 +142,6 @@ impl HighlightStyleResolver for SqlStyles {
         };
         Some(HighlightStyle {
             color: Some(color),
-            font_weight: (name == "keyword").then_some(FontWeight::SEMIBOLD),
             font_style: (name == "comment").then_some(FontStyle::Italic),
             ..Default::default()
         })
@@ -253,6 +257,7 @@ fn lex(sql: &str) -> Vec<Token> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut pos = 0;
+    let mut relation = false;
     while pos < bytes.len() {
         let start = pos;
         let rest = &sql[pos..];
@@ -318,10 +323,14 @@ fn lex(sql: &str) -> Vec<Token> {
                 }
                 pos += next.len_utf8();
             }
-            if !is_keyword(&sql[start..pos]) {
+            let word = &sql[start..pos];
+            if is_keyword(word) {
+                kind = Kind::Keyword;
+            } else if relation {
+                kind = Kind::Identifier;
+            } else {
                 continue;
             }
-            kind = Kind::Keyword;
         } else if "+-*/%=<>!~^|&:#?".contains(ch) {
             pos += ch.len_utf8();
             kind = if ch == '?' {
@@ -330,9 +339,20 @@ fn lex(sql: &str) -> Vec<Token> {
                 Kind::Operator
             };
         } else {
+            relation &= ch == '.';
             pos += ch.len_utf8();
             continue;
         }
+        // A color hint only. Qualified relation names keep the hint across
+        // dots; ordinary column names, aliases and expressions stay neutral.
+        relation = match kind {
+            Kind::Keyword => ["from", "join", "into", "update"]
+                .iter()
+                .any(|k| sql[start..pos].eq_ignore_ascii_case(k)),
+            Kind::Comment => relation,
+            Kind::Identifier => bytes.get(pos) == Some(&b'.') && relation,
+            _ => false,
+        };
         tokens.push(Token {
             range: start..pos,
             kind,
@@ -676,6 +696,7 @@ mod tests {
                 ("\"名\"", Kind::Identifier),
                 ("'🙂'", Kind::String),
                 ("FROM", Kind::Keyword),
+                ("表", Kind::Identifier),
                 ("WHERE", Kind::Keyword),
                 ("=", Kind::Operator),
                 ("$12", Kind::Parameter),

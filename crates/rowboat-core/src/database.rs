@@ -1,4 +1,50 @@
 //! A database handle represents one connection-affine workbench session.
+/// Evidence from the mutation boundary; a later transaction probe cannot
+/// distinguish a lost commit response from a rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyState {
+    NotSubmitted,
+    RolledBack,
+    Unknown,
+    InTransaction,
+    Committed,
+}
+
+#[derive(Debug)]
+pub struct ApplyReport {
+    pub state: ApplyState,
+    /// Zero-based change whose original row failed optimistic verification.
+    pub conflict: Option<usize>,
+    pub result: Result<u64, String>,
+}
+#[derive(Debug)]
+struct RowConflict(usize);
+impl std::fmt::Display for RowConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Conflict in row change {}", self.0 + 1)
+    }
+}
+impl ApplyReport {
+    pub fn not_submitted(message: String) -> Self {
+        Self {
+            state: ApplyState::NotSubmitted,
+            conflict: None,
+            result: Err(message),
+        }
+    }
+    fn new(state: ApplyState, result: Result<u64>) -> Self {
+        Self {
+            state,
+            conflict: result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<RowConflict>())
+                .map(|c| c.0),
+            result: result.map_err(|e| format!("{e:#}")),
+        }
+    }
+}
+
 #[path = "adapters/mod.rs"]
 mod adapters;
 use adapters::dialect::{self, parameter};
@@ -34,7 +80,9 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use namespace::{DatabaseCatalog, NamespaceCatalog};
 #[path = "query_edit.rs"]
 mod query_edit;
-pub use query_edit::{QueryEditCapture, QueryEditColumn, QueryEditPlan, QueryEditSource};
+pub use query_edit::{
+    QueryEditCapture, QueryEditColumn, QueryEditPlan, QueryEditSource, select_table_label,
+};
 use std::{
     collections::HashSet,
     sync::{
@@ -424,7 +472,48 @@ impl Database {
         sql: &str,
         options: QueryStreamOptions,
     ) -> Result<QueryStream> {
-        self.start_query_stream(sql, options, None).await
+        self.start_query_stream(sql, options, None, None).await
+    }
+
+    pub fn validate_export(&self, sql: &str) -> Result<String> {
+        readonly::sample_statement(self.engine(),sql,self.inner.lex_mode)
+            .map_err(|_| anyhow!("Streaming export requires one read-only SELECT (up to 64 KiB). Export loaded rows instead."))
+    }
+
+    /// Rerun one read only. Validate before dispatch, then enforce on the same
+    /// leased session (including when the connection normally permits writes).
+    pub async fn export_stream(
+        &self,
+        sql: &str,
+        options: QueryStreamOptions,
+    ) -> Result<QueryStream> {
+        let statement = self.validate_export(sql)?;
+        self.start_query_stream(&statement, options, None, Some(Vec::new()))
+            .await
+    }
+
+    /// One ordered read of the whole filtered set, independent of the current
+    /// page. Only the catalog can supply types for the dialect's casts.
+    pub async fn export_matching_stream(
+        &self,
+        table: &TableRef,
+        request: &BrowseRequest,
+        expression: Option<&FilterExpr>,
+        options: QueryStreamOptions,
+    ) -> Result<QueryStream> {
+        crate::filters::validate_filters(&request.filters, expression)?;
+        let structure = self.structure(table).await?;
+        ensure!(!structure.columns.is_empty(), "No accessible table columns");
+        let (sql, params) = matching_sql(
+            self.engine(),
+            table,
+            &structure.columns,
+            request,
+            expression,
+        )?;
+        let statement = self.validate_export(&sql)?;
+        self.start_query_stream(&statement, options, None, Some(params))
+            .await
     }
 
     async fn start_query_stream(
@@ -432,6 +521,7 @@ impl Database {
         sql: &str,
         options: QueryStreamOptions,
         edit_capture: Option<query_edit::EditCaptureRequest>,
+        export: Option<Vec<Cell>>,
     ) -> Result<QueryStream> {
         options.validate()?;
         let (tx, rx) = tokio::sync::mpsc::channel(options.channel_capacity);
@@ -443,15 +533,11 @@ impl Database {
         let db = self.clone();
         let sql = sql.to_owned();
         tokio::spawn(async move {
-            db.stream_worker(
-                sql,
-                EventSink::new(options, control, tx),
-                done,
-                edit_capture,
-                timings,
-                enqueued,
-            )
-            .await;
+            let mut sink = EventSink::new(options, control, tx);
+            sink.export_read_only = export.is_some();
+            sink.parameters = export.unwrap_or_default();
+            db.stream_worker(sql, sink, done, edit_capture, timings, enqueued)
+                .await;
         });
         Ok(stream)
     }
@@ -562,6 +648,7 @@ impl Database {
             })
             .flatten();
         let capture_rejected = capture_rejection.is_some();
+        timings.proof_rejected = capture_rejected;
         let mut edit_transaction = edit_sql.is_some();
         timings.source_capture_ms = capture_started.elapsed().as_millis() as u64;
         if edit_source
@@ -612,6 +699,7 @@ impl Database {
             None
         };
         timings.execution_ms = execution_started.elapsed().as_millis() as u64;
+        timings.server_timeout = outcome.as_ref().is_err_and(adapters::server_timeout);
         if let Some(source) = edit_source.as_mut() {
             source.bind_native(adapters::source::take_execution_evidence(&mut session.conn));
         }
@@ -771,7 +859,22 @@ impl Database {
         owned_readonly: &mut bool,
     ) -> Result<()> {
         sink.control.check()?;
-        if self.inner.read_only && !adapters::native_readonly_authorization(conn) {
+        if sink.export_read_only && !adapters::native_readonly_authorization(conn) {
+            ensure!(
+                !adapters::manual_commit(conn).await? && !server_in_transaction(conn).await?,
+                "Streaming export requires an idle autocommit session. Export loaded rows instead."
+            );
+            let (mode, _) = adapters::source::context(conn).await?;
+            ensure!(
+                mode.mysql_ansi_quotes == self.inner.lex_mode.mysql_ansi_quotes
+                    && mode.mysql_no_backslash_escapes
+                        == self.inner.lex_mode.mysql_no_backslash_escapes,
+                "Session SQL mode changed. Export loaded rows instead."
+            );
+        }
+        if (self.inner.read_only || sink.export_read_only)
+            && !adapters::native_readonly_authorization(conn)
+        {
             self.readonly_stream(conn, sql, sink, owned_readonly).await
         } else {
             raw_stream(conn, sql, sink, None)
@@ -846,13 +949,21 @@ impl Database {
                     let owned = !server_in_transaction(conn).await?;
                     if owned {
                         *owned_readonly = true;
-                        start_readonly(conn).await?;
+                        if sink.export_read_only {
+                            // A writable workbench must keep its session defaults.
+                            execute(conn, "START TRANSACTION READ ONLY").await?;
+                        } else {
+                            start_readonly(conn).await?;
+                        }
                     }
                     // A callable routine might change session parsing settings.
                     // Match the lexical policy's captured dialect before every
                     // separately executed statement, including within a batch.
                     let result: Result<()> = async {
-                        adapters::restore_lexical_mode(conn, &self.inner.mysql_sql_mode).await?;
+                        if !sink.export_read_only {
+                            adapters::restore_lexical_mode(conn, &self.inner.mysql_sql_mode)
+                                .await?;
+                        }
                         // The server must agree this is exactly one statement.
                         // Parse/prepare rejects hidden batches WITHOUT executing
                         // their leading SELECT, COMMIT, or any other command.
@@ -865,7 +976,7 @@ impl Database {
                     // On error/cancel, the worker cancels/drains before rollback.
                     // Keep the ownership flag live until that cleanup completes.
                     if result.is_ok() && owned && sink.control.reason().is_none() {
-                        execute(conn, "ROLLBACK")
+                        end_owned_transaction(conn, false)
                             .await
                             .context("Closing read-only operation transaction")?;
                         *owned_readonly = false;
@@ -898,14 +1009,17 @@ impl Database {
         Ok(())
     }
     pub async fn commit(&self) -> Result<()> {
-        self.finish_transaction("COMMIT").await
+        self.finish_transaction(true).await
     }
     pub async fn rollback(&self) -> Result<()> {
-        self.finish_transaction("ROLLBACK").await
+        self.finish_transaction(false).await
     }
-    async fn finish_transaction(&self, command: &str) -> Result<()> {
+    async fn finish_transaction(&self, commit: bool) -> Result<()> {
         let mut s = self.inner.session.lock().await;
         let _running = self.running().await;
+        // A toolbar action ends this transaction and keeps the session open,
+        // even under MySQL completion_type=CHAIN or RELEASE.
+        let command = adapters::transaction_end(&s.conn, commit);
         execute(&mut s.conn, command)
             .await
             .with_context(|| format!("{command} transaction"))?;
@@ -1004,6 +1118,66 @@ impl Database {
 
     pub async fn browse(&self, table: &TableRef, request: &BrowseRequest) -> Result<QueryResult> {
         self.browse_filtered(table, request, None).await
+    }
+
+    /// Inspect a single conflict without replacing the active page's native
+    /// SQLite edit proof. A later edit must start from a fresh normal browse.
+    pub async fn inspect_by_key(
+        &self,
+        table: &TableRef,
+        key: &[(String, Cell)],
+    ) -> Result<QueryResult> {
+        let mut session = self.inner.session.lock().await;
+        let _running = self.running().await;
+        let conn = &mut session.conn;
+        ensure!(
+            !server_in_transaction(conn).await?,
+            "Finish the transaction before checking current values"
+        );
+        let columns = structure(conn, self.engine(), table).await?.columns;
+        let keys = columns.iter().filter(|c| c.primary_key).collect::<Vec<_>>();
+        ensure!(
+            !keys.is_empty()
+                && key.len() == keys.len()
+                && keys.iter().all(|c| {
+                    key.iter()
+                        .filter(|(name, v)| *name == c.name && *v != Cell::Null)
+                        .count()
+                        == 1
+                }),
+            "The complete primary key is missing or changed"
+        );
+        let request = BrowseRequest {
+            filters: key
+                .iter()
+                .map(|(column, value)| crate::Filter {
+                    column: column.clone(),
+                    op: crate::FilterOp::Eq,
+                    value: value.clone(),
+                })
+                .collect(),
+            limit: 2,
+            ..Default::default()
+        };
+        crate::filters::validate_filters(&request.filters, None)?;
+        let (sql, parameters, limit) = browse_sql(self.engine(), table, &columns, &request)?;
+        let mut result = bound_results(conn, &sql, &parameters, limit).await?;
+        ensure!(
+            !result.truncated && result.rows.len() <= 1,
+            "The key lookup was truncated or ambiguous"
+        );
+        if let Some(row) = result.rows.first() {
+            ensure!(
+                row.len() == columns.len()
+                    && key.iter().all(|(k, v)| columns
+                        .iter()
+                        .zip(row)
+                        .any(|(c, cell)| c.name == *k && cell == v)),
+                "The database returned a different key; check collation and key types"
+            );
+        }
+        result.columns = columns;
+        Ok(result)
     }
 
     pub async fn browse_filtered(
@@ -1240,6 +1414,24 @@ impl Database {
     }
 
     pub async fn apply_changes(&self, table: &TableRef, changes: &[RowChange]) -> Result<u64> {
+        let mut state = ApplyState::NotSubmitted;
+        self.apply_changes_inner(table, changes, &mut state).await
+    }
+    pub async fn apply_changes_report(
+        &self,
+        table: &TableRef,
+        changes: &[RowChange],
+    ) -> ApplyReport {
+        let mut state = ApplyState::NotSubmitted;
+        let result = self.apply_changes_inner(table, changes, &mut state).await;
+        ApplyReport::new(state, result)
+    }
+    async fn apply_changes_inner(
+        &self,
+        table: &TableRef,
+        changes: &[RowChange],
+        state: &mut ApplyState,
+    ) -> Result<u64> {
         ensure!(!self.inner.read_only, "This connection is read-only");
         if changes.is_empty() {
             return Ok(0);
@@ -1257,6 +1449,7 @@ impl Database {
                 changes,
                 None,
                 adapters::EditCancellation {
+                    state,
                     requested: &self.inner.cancel_requested,
                     gate: &self.inner.cancel_gate,
                 },
@@ -1285,45 +1478,70 @@ impl Database {
         let operation: Result<u64> = async {
             let mut affected = 0;
             for (index, (sql, params)) in statements.iter().enumerate() {
+                *state=ApplyState::Unknown;
                 let r = bound_results(&mut s.conn, sql, params, 0).await.with_context(|| format!("Applying row change {}", index+1))?;
                 {
                     let _gate = self.inner.cancel_gate.lock().await;
                     ensure!(!self.inner.cancel_requested.load(Ordering::Acquire), "Edit batch cancelled");
                 }
-                ensure!(r.rows_affected == 1, "Conflict in row change {}: expected exactly one matching row, got {}. Reload the row before retrying.", index+1, r.rows_affected);
+                if r.rows_affected != 1 {
+                    return Err(anyhow!("Expected exactly one matching row, got {}. Reload the row before retrying.", r.rows_affected).context(RowConflict(index)));
+                }
                 affected += r.rows_affected;
             }
             Ok(affected)
         }.await;
+        let _gate = self.inner.cancel_gate.lock().await;
+        let operation = operation.and_then(|count| {
+            ensure!(
+                !self.inner.cancel_requested.load(Ordering::Acquire),
+                "Edit batch cancelled"
+            );
+            Ok(count)
+        });
         match operation {
             Ok(count) => {
                 let end = if outer {
-                    format!("RELEASE SAVEPOINT {savepoint}")
+                    execute(&mut s.conn, &format!("RELEASE SAVEPOINT {savepoint}")).await
                 } else {
-                    "COMMIT".into()
+                    end_owned_transaction(&mut s.conn, true).await
                 };
-                if let Err(error) = execute(&mut s.conn, &end).await {
-                    let rollback = if outer {
-                        format!("ROLLBACK TO SAVEPOINT {savepoint}")
+                if let Err(e) = end {
+                    // A second ROLLBACK succeeding would not prove COMMIT failed.
+                    if outer {
+                        if execute(&mut s.conn, &format!("ROLLBACK TO SAVEPOINT {savepoint}"))
+                            .await
+                            .is_ok()
+                        {
+                            *state = ApplyState::RolledBack;
+                        }
                     } else {
-                        "ROLLBACK".into()
-                    };
-                    let _ = execute(&mut s.conn, &rollback).await;
-                    return Err(error.context("Finalizing edit batch; commit outcome may be unknown if the connection was lost"));
+                        close_broken_connection(&mut s.conn).await;
+                    }
+                    return Err(e.context("Finalizing edit batch"));
                 }
+                *state = if outer {
+                    ApplyState::InTransaction
+                } else {
+                    ApplyState::Committed
+                };
                 Ok(count)
             }
             Err(error) => {
-                // Wait for KILL/cancel to finish before issuing the cleanup rollback.
-                let _gate = self.inner.cancel_gate.lock().await;
                 let rollback = if outer {
-                    format!("ROLLBACK TO SAVEPOINT {savepoint}")
+                    execute(&mut s.conn, &format!("ROLLBACK TO SAVEPOINT {savepoint}")).await
                 } else {
-                    "ROLLBACK".into()
+                    end_owned_transaction(&mut s.conn, false).await
                 };
-                execute(&mut s.conn, &rollback).await.context(
-                    "Edit failed and rollback also failed; session transaction state is uncertain",
-                )?;
+                if let Err(e) = rollback {
+                    if !outer {
+                        close_broken_connection(&mut s.conn).await;
+                    }
+                    return Err(
+                        e.context(format!("Edit failed ({error:#}); rollback not confirmed"))
+                    );
+                }
+                *state = ApplyState::RolledBack;
                 if outer {
                     execute(&mut s.conn, &format!("RELEASE SAVEPOINT {savepoint}")).await?;
                 }
@@ -1422,6 +1640,24 @@ fn browse_sql_filtered(
     request: &BrowseRequest,
     expression: Option<&FilterExpr>,
 ) -> Result<(String, Vec<Cell>, usize)> {
+    let (mut sql, params) = matching_sql(engine, table, columns, request, expression)?;
+    let limit = if request.limit == 0 {
+        100
+    } else {
+        (request.limit as usize).min(MAX_ROWS)
+    };
+    // These are integer fields, never strings. Fetch one extra row for a true truncation flag.
+    sql.push_str(&format!(" LIMIT {} OFFSET {}", limit + 1, request.offset));
+    Ok((sql, params, limit))
+}
+
+fn matching_sql(
+    engine: Engine,
+    table: &TableRef,
+    columns: &[Column],
+    request: &BrowseRequest,
+    expression: Option<&FilterExpr>,
+) -> Result<Statement> {
     let mut params = Vec::new();
     // Text projections give PostgreSQL's canonical display/input form even for
     // extension types, ranges, arrays, intervals, infinity dates and composites.
@@ -1445,31 +1681,30 @@ fn browse_sql_filtered(
     if !predicates.is_empty() {
         sql.push_str(&format!(" WHERE {}", predicates.join(" AND ")));
     }
-    if let Some((name, ascending)) = &request.sort {
+    let mut ordering = Vec::new();
+    let mut ordered = std::collections::HashSet::new();
+    for (name, ascending) in request.sort.iter().chain(&request.then_by) {
         column(columns, name)?;
-        sql.push_str(&format!(
-            " ORDER BY {source}.{} {}",
+        ensure!(
+            ordered.insert(name.as_str()),
+            "Duplicate order column: {name}"
+        );
+        ordering.push(format!(
+            "{source}.{} {}",
             quote_ident(engine, name),
             if *ascending { "ASC" } else { "DESC" }
         ));
-    } else {
-        let keys = columns
-            .iter()
-            .filter(|c| c.primary_key)
-            .map(|c| format!("{source}.{}", quote_ident(engine, &c.name)))
-            .collect::<Vec<_>>();
-        if !keys.is_empty() {
-            sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
-        }
     }
-    let limit = if request.limit == 0 {
-        100
-    } else {
-        (request.limit as usize).min(MAX_ROWS)
-    };
-    // These are integer fields, never strings. Fetch one extra row for a true truncation flag.
-    sql.push_str(&format!(" LIMIT {} OFFSET {}", limit + 1, request.offset));
-    Ok((sql, params, limit))
+    for key in columns
+        .iter()
+        .filter(|c| c.primary_key && !ordered.contains(c.name.as_str()))
+    {
+        ordering.push(format!("{source}.{}", quote_ident(engine, &key.name)));
+    }
+    if !ordering.is_empty() {
+        sql.push_str(&format!(" ORDER BY {}", ordering.join(", ")));
+    }
+    Ok((sql, params))
 }
 
 type Statement = (String, Vec<Cell>);

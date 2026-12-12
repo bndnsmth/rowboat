@@ -1,12 +1,12 @@
 //! Live-to-live schema review. The shell leases both retained workspace sessions.
 use super::WorkspaceShell;
+use crate::ui::{self, ActiveTheme};
 use crate::{forms, workspace_model::AsyncOwner};
 use gpui_kit::{
     base::input::{InputEvent, InputState, TextareaState},
     prelude::*,
     *,
 };
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_admin::live_diff::{self, CompareOptions, LiveComparison, NamespaceMapping};
 use rowboat_admin::{
     object_editor::{self as object_api, ObjectEdit, ObjectIdentity},
@@ -553,6 +553,7 @@ impl WorkspaceShell {
                         }
                         Err(_) => s.transaction_known = false,
                     }
+                    s.palette.relations = Default::default();
                     match &applied.catalog {
                         Ok(catalog) => s.catalog = s.scope_catalog(catalog.clone()),
                         Err(_) => s.catalog.clear(),
@@ -574,6 +575,7 @@ impl WorkspaceShell {
                         .as_ref()
                         .is_some_and(|table| !s.catalog.iter().any(|t| &t.table == table))
                     {
+                        s.table_tabs = Default::default();
                         s.table = None;
                     }
                     s.status = if applied.result.is_ok() {
@@ -645,7 +647,9 @@ impl WorkspaceShell {
         let destination_label = destination
             .map(|s| s.connection_label(s.owner.as_deref()))
             .unwrap_or_else(|| "Closed workspace".into());
+        let mut source_label = "Choose a source".to_string();
         let mut sources = div().flex().flex_wrap().gap_2();
+
         for workspace in &self.workspaces {
             let state = workspace.entity.read(cx);
             if workspace.id == dialog.destination
@@ -657,28 +661,24 @@ impl WorkspaceShell {
             let id = workspace.id;
             let selected = dialog.source == Some(id);
             let schema = state.namespace_scope().unwrap_or_default().to_owned();
+            let name = state.connection_label(state.owner.as_deref());
+            if selected {
+                source_label.clone_from(&name);
+            }
             sources = sources.child(
-                ui::button(
-                    ("diff-source", id),
-                    format!(
-                        "{}{}",
-                        if selected { "● " } else { "" },
-                        state.connection_label(state.owner.as_deref())
-                    ),
-                    ui::ButtonVariant::Secondary,
-                    cx,
-                )
-                .disabled(busy)
-                .on_click(cx.listener(move |s, _, w, cx| {
-                    if let Some(d) = &mut s.live_diff {
-                        d.source = Some(id);
-                        d.review = None;
-                        d.source_schema
-                            .update(cx, |v, cx| v.set_value(schema.clone(), w, cx));
-                        d.preview.update(cx, |v, cx| v.set_value("", w, cx));
-                    }
-                    cx.notify();
-                })),
+                ui::button(("diff-source", id), name, ui::ButtonVariant::Secondary, cx)
+                    .selected(selected)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if let Some(d) = &mut s.live_diff {
+                            d.source = Some(id);
+                            d.review = None;
+                            d.source_schema
+                                .update(cx, |v, cx| v.set_value(schema.clone(), w, cx));
+                            d.preview.update(cx, |v, cx| v.set_value("", w, cx));
+                        }
+                        cx.notify();
+                    })),
             );
         }
         let ready = dialog.review.as_ref().is_some_and(|r| {
@@ -688,35 +688,46 @@ impl WorkspaceShell {
         });
         let writable =
             destination.is_some_and(|s| s.profile.as_ref().is_some_and(|p| !p.read_only));
-        let mut body = div()
+        let header = div()
             .flex()
-            .flex_col()
-            .gap_3()
-            .p_6()
+            .items_center()
+            .pl_5()
+            .pr_3()
+            .gap_1()
+            .flex_shrink_0()
+            .h(px(48.))
+            .border_b_1()
+            .border_color(theme.border)
             .child(
                 div()
-                    .flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(22.))
-                            .child(format!("Compare → {destination_label}")),
-                    )
-                    .child(
-                        ui::button("close-diff", "Close", ui::ButtonVariant::Secondary, cx)
-                            .disabled(busy)
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                if s.live_diff.as_ref().is_some_and(|d| d.pending.is_none()) {
-                                    s.live_diff = None;
-                                    s.shared.borrow_mut().shell_modal_open = false;
-                                    s.activate(s.active, w, cx);
-                                    cx.notify();
-                                }
-                            })),
-                    ),
+                    .flex_1()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child("Compare schemas"),
             )
-            .child("SOURCE · choose another connected workspace of the same engine")
+            .child(self.dialogs.maximize_button("schema-comparison", cx))
+            .child(
+                ui::icon_button(
+                    "close-diff",
+                    ui::IconName::Close,
+                    "Close comparison",
+                    ui::ButtonVariant::Secondary,
+                    cx,
+                )
+                .size(px(28.))
+                .disabled(busy)
+                .on_click(cx.listener(|s, _, w, cx| {
+                    if s.live_diff.as_ref().is_some_and(|d| d.pending.is_none()) {
+                        s.live_diff = None;
+                        s.shared.borrow_mut().shell_modal_open = false;
+                        s.activate(s.active, w, cx);
+                        cx.notify();
+                    }
+                })),
+            );
+        let mut body = div().flex().flex_col().gap_3().p_5()
+            .child(crate::view::label("Source workspace · same engine as the destination",cx))
             .child(sources)
             .child(
                 div()
@@ -741,16 +752,9 @@ impl WorkspaceShell {
                     ),
             )
             .child(
-                ui::button(
-                    "diff-drop-extra",
-                    if dialog.drop_extra {
-                        "☑ Drop destination-only tables / columns / constraints / indexes"
-                    } else {
-                        "☐ Preserve destination-only objects"
-                    },
-                    ui::ButtonVariant::Secondary,
-                    cx,
-                )
+                ui::checkbox("diff-drop-extra",
+                    "Drop destination-only tables, columns, constraints and indexes",
+                    if dialog.drop_extra { base::CheckboxState::Checked } else { base::CheckboxState::Unchecked },cx)
                 .disabled(busy)
                 .on_click(cx.listener(|s, _, _, cx| {
                     if let Some(d) = &mut s.live_diff {
@@ -760,26 +764,11 @@ impl WorkspaceShell {
                     cx.notify();
                 })),
             )
-            .child(dialog.notice.clone())
-            .child("Advanced MySQL columns: enter an exact same-name existing table below. Blank selects the original whole-schema subset. Column mode retains all destination-only columns, keys, options and other objects.")
-            .child(ui::input("diff-column-table",&dialog.column_table,window,cx))
-            .child(
-                ui::button(
-                    "compare-live",
-                    if busy {
-                        "Working…"
-                    } else {
-                        "Compare live schemas / refresh review"
-                    },
-                    ui::ButtonVariant::Primary,
-                    cx,
-                )
-                .disabled(busy || current.is_none())
-                .on_click(cx.listener(|s, _, _, cx| s.start_diff(false, cx))),
-            );
-        if let Some(error) = &dialog.error {
-            body = body.child(div().text_color(theme.danger).child(error.clone()));
-        }
+            .when(engine.is_some_and(|e| matches!(e.descriptor().tools.schema,rowboat_core::ToolSupport::Supported(rowboat_core::ToolProvider::MySql))), |d| {
+                d.child(crate::view::label("Optional: enter an existing table name shared by both schemas to compare columns only. This preserves destination-only objects, keys and options.",cx))
+                    .child(ui::input("diff-column-table",&dialog.column_table,window,cx))
+            })
+            ;
         let mut attribute_modes = div().flex().gap_2().flex_wrap();
         for (i, kind) in [
             None,
@@ -795,7 +784,7 @@ impl WorkspaceShell {
                 ui::button(
                     ("diff-attribute-mode", i),
                     kind.map(|k| format!("{k:?} attributes"))
-                        .unwrap_or_else(|| "Schema / columns mode".into()),
+                        .unwrap_or_else(|| "Schema & columns".into()),
                     ui::ButtonVariant::Secondary,
                     cx,
                 )
@@ -852,12 +841,47 @@ impl WorkspaceShell {
                 })),
             );
         }
-        body = body.child(attribute_modes);
+        body = body
+            .child(crate::view::label("Comparison scope", cx))
+            .child(attribute_modes);
         if dialog.attribute_kind.is_some() {
             body=body.child(if dialog.definition.is_some(){"Reviewed existing-object definition sync: bounded view SELECT or scalar routine body. Exact same-name identities and routine signatures are required. Both endpoints and dependencies are rechecked under exclusive session leases. Unsupported definitions block. Destination attributes/ACLs are preserved."}else{"Attribute-only synchronization: routine comment/security; PG trigger enabled mode; PG sequence declarations. Bodies, owners and grants are retained, not compared. Exact signature/parent identities are required."})
             .child(ui::input("diff-attribute-name",&dialog.attribute_name,window,cx))
             .child(ui::input("diff-attribute-signature",&dialog.attribute_signature,window,cx))
             .child(ui::input("diff-attribute-parent",&dialog.attribute_parent,window,cx));
+        }
+        let run = ui::button(
+            "compare-live",
+            if busy {
+                "Working…"
+            } else if dialog.review.is_some() {
+                "Refresh comparison"
+            } else {
+                "Compare schemas"
+            },
+            ui::ButtonVariant::Primary,
+            cx,
+        )
+        .bg(theme.foreground)
+        .text_color(theme.background)
+        .border_color(theme.foreground)
+        .hover(|s| s.bg(theme.foreground.opacity(0.9)))
+        .disabled(busy || current.is_none())
+        .on_click(cx.listener(|s, _, _, cx| s.start_diff(false, cx)));
+        body = body.child(
+            crate::view::row()
+                .flex_wrap()
+                .pt_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(234.))
+                        .child(crate::view::label(dialog.notice.clone(), cx)),
+                )
+                .child(run),
+        );
+        if let Some(error) = &dialog.error {
+            body = body.child(div().text_color(theme.danger).child(error.clone()));
         }
         if let Some(review) = &dialog.review {
             let comparison = &review.comparison;
@@ -926,19 +950,21 @@ impl WorkspaceShell {
                 body = body.child(
                     div()
                         .text_color(theme.danger)
-                        .child(format!("BLOCKER · {blocker}")),
+                        .child(format!("Blocked · {blocker}")),
                 );
             }
+            let mut seen_warnings = std::collections::HashSet::new();
             for warning in comparison
                 .warnings
                 .iter()
                 .chain(&comparison.plan.warnings)
+                .filter(|warning| seen_warnings.insert(warning.as_str()))
                 .take(200)
             {
                 body = body.child(
                     div()
                         .text_color(theme.warning)
-                        .child(format!("WARNING · {warning}")),
+                        .child(format!("Warning · {warning}")),
                 );
             }
             for object in comparison.objects.iter().take(200) {
@@ -1023,16 +1049,69 @@ impl WorkspaceShell {
                     .child(ui::button("apply-live-diff",if dialog.definition.is_some(){"Recheck BOTH endpoints & apply reviewed plan"}else{"Recheck destination & apply reviewed plan"},ui::ButtonVariant::Danger,cx).disabled(busy||!ready||!writable).on_click(cx.listener(|s,_,_,cx|s.start_diff(true,cx))));
             }
         }
+        let endpoint =
+            |id: &'static str, role: &'static str, name: String, namespace: SharedString| {
+                let value = if namespace.is_empty() {
+                    name
+                } else {
+                    format!("{name} / {namespace}")
+                };
+                ui::with_tooltip(
+                    div()
+                        .id(id)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .min_w_0()
+                        .child(crate::view::label(role, cx))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .child(value.clone()),
+                        ),
+                    value,
+                )
+            };
         let surface = div()
             .id("live-schema-comparison")
             .key_context("RowboatModal")
-            .w(px(1020.).min(window.viewport_size().width - px(32.)))
-            .max_h(window.viewport_size().height - px(60.))
-            .overflow_y_scroll()
-            .bg(theme.background)
-            .border_1()
-            .border_color(theme.border)
-            .child(body);
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .w(px(1020.).min(window.viewport_size().width - px(34.)))
+            .max_h(window.viewport_size().height - px(34.))
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .px_5()
+                    .py_3()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(endpoint(
+                        "diff-source-target",
+                        "Source",
+                        source_label,
+                        dialog.source_schema.read(cx).value(),
+                    ))
+                    .child(
+                        ui::icon(ui::IconName::ArrowRight)
+                            .size(px(16.))
+                            .text_color(theme.secondary),
+                    )
+                    .child(endpoint(
+                        "diff-destination-target",
+                        "Destination",
+                        destination_label,
+                        dialog.destination_schema.read(cx).value(),
+                    )),
+            )
+            .child(ui::scroll_panel("diff-body", body, window, cx));
         self.dialogs.overlay(
             "schema-comparison",
             window.viewport_size(),

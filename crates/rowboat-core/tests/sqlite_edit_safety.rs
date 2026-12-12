@@ -165,23 +165,23 @@ async fn deferred_commit_failure_rolls_back_query_and_table_apply() -> Result<()
     let db = fixture.connect().await?;
     db.query("CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER PRIMARY KEY,parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED); INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1)",10).await?;
     let captured = plan(&db, "SELECT id,parent_id FROM child").await?;
-    assert!(
-        db.apply_query_changes(
+    let report = db
+        .apply_query_changes_report(
             &captured,
-            &[update(captured.result(), 0, "parent_id", "999")]
+            &[update(captured.result(), 0, "parent_id", "999")],
         )
-        .await
-        .is_err()
-    );
+        .await;
+    assert!(report.result.is_err());
+    assert_eq!(report.state, rowboat_core::ApplyState::RolledBack);
     assert!(!db.in_transaction().await?);
     assert_eq!(scalar(&db, "SELECT parent_id FROM child").await?, "1");
     let t = table("child");
     let rows = db.browse(&t, &Default::default()).await?;
-    assert!(
-        db.apply_changes(&t, &[update(&rows, 0, "parent_id", "999")])
-            .await
-            .is_err()
-    );
+    let report = db
+        .apply_changes_report(&t, &[update(&rows, 0, "parent_id", "999")])
+        .await;
+    assert!(report.result.is_err());
+    assert_eq!(report.state, rowboat_core::ApplyState::RolledBack);
     assert!(!db.in_transaction().await?);
     assert_eq!(scalar(&db, "SELECT parent_id FROM child").await?, "1");
     // A caller transaction is never committed or fully rolled back by table Apply.

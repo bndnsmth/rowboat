@@ -911,6 +911,32 @@ pub async fn export_query(
     request: &ExportRequest,
     control: &TransferControl,
 ) -> Result<TransferSummary> {
+    export_source(database, request, None, control).await
+}
+
+pub async fn export_matching(
+    database: &Database,
+    request: &ExportRequest,
+    browse: &rowboat_core::BrowseRequest,
+    expression: Option<&rowboat_core::FilterExpr>,
+    control: &TransferControl,
+) -> Result<TransferSummary> {
+    ensure!(
+        request.sql.is_empty(),
+        "Matching export takes a table and filters, not SQL"
+    );
+    export_source(database, request, Some((browse, expression)), control).await
+}
+
+async fn export_source(
+    database: &Database,
+    request: &ExportRequest,
+    matching: Option<(
+        &rowboat_core::BrowseRequest,
+        Option<&rowboat_core::FilterExpr>,
+    )>,
+    control: &TransferControl,
+) -> Result<TransferSummary> {
     request.options.validate()?;
     control.check()?;
     ensure!(
@@ -927,20 +953,26 @@ pub async fn export_query(
         "Export destination exists or cannot be inspected"
     );
     let mut guard = CancelOnDrop::new(control);
-    let mut stream = database
-        .query_stream(
-            &request.sql,
-            QueryStreamOptions {
-                row_limit: None,
-                byte_limit: None,
-                batch_rows: request.options.batch_rows,
-                batch_bytes: request.options.batch_bytes,
-                channel_capacity: 2,
-                max_cell_bytes: request.options.max_record_bytes,
-                ..Default::default()
-            },
-        )
-        .await?;
+    let options = QueryStreamOptions {
+        row_limit: None,
+        byte_limit: None,
+        batch_rows: request.options.batch_rows,
+        batch_bytes: request.options.batch_bytes,
+        channel_capacity: 2,
+        max_cell_bytes: request.options.max_record_bytes,
+        ..Default::default()
+    };
+    let mut stream = if let Some((browse, expression)) = matching {
+        let table = request
+            .table
+            .as_ref()
+            .context("Matching export requires a table")?;
+        database
+            .export_matching_stream(table, browse, expression, options)
+            .await?
+    } else {
+        database.export_stream(&request.sql, options).await?
+    };
     let (sender, receiver) = mpsc::channel(2);
     let worker_request = request.clone();
     let worker_control = control.clone();

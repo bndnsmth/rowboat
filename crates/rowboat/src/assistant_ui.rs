@@ -1,5 +1,6 @@
 //! Non-modal, workspace-local assistant. Local context follows the UI; each send
 //! freezes its evidence. No database operation is launched by opening the panel.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     ai_ui::{AdviceBlock, advice_blocks},
     app::{Event, Page, SendAssistant, Workbench},
@@ -11,7 +12,6 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use gpui_omarchy::{self as ui, ActiveTheme};
 use rowboat_services::{
     ai::{self, AgentControl, AgentUpdate},
     ai_context::{self, Message, Scope},

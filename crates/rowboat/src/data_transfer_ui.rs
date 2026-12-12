@@ -1,17 +1,23 @@
 //! Bounded file preview and atomic streaming transfer with operation-specific cancellation.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Event, Page, Workbench},
-    forms::{self, RowTarget},
+    forms::RowTarget,
     view::{action, column, label, row},
     workspace_model::Route,
 };
 use gpui_kit::{prelude::*, *};
-use gpui_omarchy::ActiveTheme;
+use rowboat_core::{BrowseRequest, FilterExpr, QueryResult};
 use rowboat_services::{
     ExportRequest, ImportPreview, TransferControl, TransferFormat, TransferOptions,
     TransferProgress, TransferSummary,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
+
+struct LocalExport {
+    selection: bool,
+    result: Arc<QueryResult>,
+}
 
 pub struct DataTransfer {
     id: uuid::Uuid,
@@ -20,6 +26,8 @@ pub struct DataTransfer {
     import: bool,
     format: TransferFormat,
     sql: String,
+    local: Option<LocalExport>,
+    matching: Option<(BrowseRequest, Option<FilterExpr>)>,
     path: Option<PathBuf>,
     picking: bool,
     running: bool,
@@ -42,8 +50,94 @@ pub enum DataTransferEvent {
         result: Result<TransferSummary, String>,
         transaction: Result<bool, String>,
     },
+    Published {
+        id: uuid::Uuid,
+        result: Result<TransferSummary, String>,
+    },
+}
+impl DataTransfer {
+    fn new(route: Route, target: Option<RowTarget>, format: TransferFormat) -> Self {
+        let control = TransferControl::default();
+        let progress = control.subscribe();
+        Self {
+            id: uuid::Uuid::new_v4(),
+            route,
+            target,
+            format,
+            control,
+            progress,
+            import: false,
+            sql: String::new(),
+            local: None,
+            matching: None,
+            path: None,
+            picking: false,
+            running: false,
+            preview: None,
+            message: None,
+        }
+    }
 }
 impl Workbench {
+    pub(crate) fn export_local(
+        &mut self,
+        selection: bool,
+        format: TransferFormat,
+        cx: &mut Context<Self>,
+    ) {
+        if self.results_read_only() || self.busy || self.has_row_draft() || self.modal_open() {
+            return;
+        }
+        let result = if selection {
+            let Some(range) = self.grid_range(cx) else {
+                return;
+            };
+            match self.copy_projection(range, false, Default::default(), cx) {
+                Ok(result) => result,
+                Err(e) => {
+                    self.fail(e.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            let Some(mut result) = self.current_result().cloned() else {
+                return;
+            };
+            let filter = self.loaded_find(cx);
+            if !filter.is_empty() {
+                result.rows.retain(|row| {
+                    row.iter()
+                        .any(|c| c.display().to_lowercase().contains(&filter))
+                });
+            }
+            result
+        };
+        let target = (self.page == Page::Table)
+            .then(|| self.current_target())
+            .flatten();
+        let mut d = DataTransfer::new(self.tx.route, target, format);
+        d.local = Some(LocalExport {
+            selection,
+            result: Arc::new(result),
+        });
+        self.data_transfer = Some(d);
+        cx.notify();
+    }
+    pub(crate) fn export_matching(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Table
+            || self.current_target().is_none()
+            || self.data_transfer.is_some()
+        {
+            return;
+        }
+        self.show_data_transfer(false, TransferFormat::Csv, cx);
+        let expression = self.filter_expression();
+        if let Some(d) = &mut self.data_transfer {
+            d.matching = Some((self.browse_request.clone(), expression));
+            d.sql.clear();
+        }
+    }
     pub fn show_data_transfer(
         &mut self,
         import: bool,
@@ -81,45 +175,33 @@ impl Workbench {
                 rowboat_core::sql::quote_ident(db.engine(), &target.table.name)
             )
         } else {
-            let tab = &self.tabs[self.active_tab];
-            if tab.connection_id.as_ref() != self.profile.as_ref().map(|p| &p.id) {
-                self.fail("Choose an editor owned by this connection".into());
+            let Some(source) = self.stream_result_source(cx) else {
+                self.fail("The result no longer matches the editor or session. Export loaded rows or run the intended query first.".into());
                 cx.notify();
                 return;
-            }
-            let selected = tab.editor.read(cx).selected_value();
-            let sql = if selected.is_empty() {
-                tab.editor.read(cx).value().to_string()
-            } else {
-                selected.to_string()
             };
-            match forms::parameters(&tab.parameters.read(cx).value())
-                .and_then(|p| rowboat_admin::query::expand_named(db.engine(), &sql, &p))
-            {
-                Ok(sql) => sql,
-                Err(e) => {
-                    self.fail(format!("Export query: {e:#}"));
-                    cx.notify();
-                    return;
-                }
-            }
+            source.submitted_sql.clone()
         };
-        let control = TransferControl::default();
-        let progress = control.subscribe();
+        if !import && let Err(e) = db.validate_export(&sql) {
+            self.fail(e.to_string());
+            cx.notify();
+            return;
+        }
+        if !import
+            && db.engine() != rowboat_core::Engine::Sqlite
+            && (self.transaction || !self.transaction_known)
+        {
+            self.fail(
+                "Streaming export requires an idle autocommit session. Export loaded rows instead."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         self.data_transfer = Some(DataTransfer {
-            id: uuid::Uuid::new_v4(),
-            route: self.tx.route,
-            target,
             import,
-            format,
             sql,
-            path: None,
-            picking: false,
-            running: false,
-            preview: None,
-            control,
-            progress,
-            message: None,
+            ..DataTransfer::new(self.tx.route, target, format)
         });
         cx.notify();
     }
@@ -156,6 +238,7 @@ impl Workbench {
             .detach();
         } else {
             let name = match d.format {
+                TransferFormat::JsonArray if d.local.is_some() => "rowboat-export.json",
                 TransferFormat::JsonArray => {
                     d.picking = false;
                     d.message = Some("JSON arrays are import-only".into());
@@ -185,7 +268,7 @@ impl Workbench {
         cx.notify();
     }
     fn start_data_transfer(&mut self, apply: bool, cx: &mut Context<Self>) {
-        if self.busy || self.close_requested || self.has_row_draft() || !self.changes.is_empty() {
+        if self.busy || self.close_requested || self.has_row_draft() {
             return;
         }
         let Some(d) = &self.data_transfer else {
@@ -201,6 +284,59 @@ impl Workbench {
         let Some(path) = d.path.clone() else {
             return;
         };
+        if let Some(local) = &d.local {
+            let result = local.result.clone();
+            let engine = self.profile.as_ref().map(|p| p.engine).unwrap_or_default();
+            let table = d.target.clone();
+            let format = d.format;
+            let id = d.id;
+            let tx = self.tx.clone();
+            self.busy = true;
+            self.transfer_running = true;
+            self.data_transfer.as_mut().unwrap().running = true;
+            self.runtime.spawn_blocking(move || {
+                let result = (|| {
+                    let data = match format {
+                        TransferFormat::Csv => rowboat_services::export_csv(&result)?,
+                        TransferFormat::JsonArray => rowboat_services::export_json(&result)?,
+                        TransferFormat::Sql => {
+                            let target = table
+                                .ok_or_else(|| anyhow::anyhow!("SQL INSERT requires a table"))?;
+                            rowboat_services::export_sql(engine, &target.table, &result)?
+                        }
+                        TransferFormat::JsonLines => anyhow::bail!("Choose JSON for loaded data"),
+                    };
+                    rowboat_services::publish_new_file(&path, data.as_bytes())?;
+                    Ok::<_, anyhow::Error>(TransferSummary {
+                        rows: result.rows.len() as u64,
+                        bytes: data.len() as u64,
+                        columns: result.columns.len(),
+                    })
+                })()
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Event::DataTransfer(Box::new(
+                    DataTransferEvent::Published { id, result },
+                )));
+            });
+            cx.notify();
+            return;
+        }
+        if !self.changes.is_empty() {
+            return;
+        }
+        if !d.import
+            && d.target.is_none()
+            && (self.page != Page::Query
+                || self
+                    .stream_result_source(cx)
+                    .is_none_or(|source| source.submitted_sql != d.sql))
+        {
+            self.fail(
+                "The query or session changed. Close Export and review the result again.".into(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(db) = self.database.clone() else {
             return;
         };
@@ -215,6 +351,7 @@ impl Workbench {
         let import = d.import;
         let format = d.format;
         let sql = d.sql.clone();
+        let matching = d.matching.clone();
         let target = d.target.clone();
         let preview = d.preview.clone();
         if apply && preview.is_none() {
@@ -257,18 +394,25 @@ impl Workbench {
                     )
                     .await
                 } else {
-                    rowboat_services::export_query(
-                        &db,
-                        &ExportRequest {
-                            sql,
-                            destination: path,
-                            format,
-                            table: target.map(|t| t.table),
-                            options: TransferOptions::default(),
-                        },
-                        &control,
-                    )
-                    .await
+                    let request = ExportRequest {
+                        sql,
+                        destination: path,
+                        format,
+                        table: target.map(|t| t.table),
+                        options: TransferOptions::default(),
+                    };
+                    if let Some((browse, expression)) = matching {
+                        rowboat_services::export_matching(
+                            &db,
+                            &request,
+                            &browse,
+                            expression.as_ref(),
+                            &control,
+                        )
+                        .await
+                    } else {
+                        rowboat_services::export_query(&db, &request, &control).await
+                    }
                 }
                 .map_err(|e| format!("{e:#}"));
                 let transaction = db.in_transaction().await.map_err(|e| format!("{e:#}"));
@@ -285,6 +429,7 @@ impl Workbench {
         let id = match &event {
             DataTransferEvent::Chosen { id, .. }
             | DataTransferEvent::Preview { id, .. }
+            | DataTransferEvent::Published { id, .. }
             | DataTransferEvent::Finished { id, .. } => *id,
         };
         let Some(d) = &mut self.data_transfer else {
@@ -294,6 +439,18 @@ impl Workbench {
             return;
         }
         match event {
+            DataTransferEvent::Published { result, .. } => {
+                d.running = false;
+                self.busy = false;
+                self.transfer_running = false;
+                d.message = Some(match result {
+                    Ok(summary) => format!(
+                        "Completed · {} rows · {} bytes",
+                        summary.rows, summary.bytes
+                    ),
+                    Err(e) => format!("Export failed: {e}"),
+                });
+            }
             DataTransferEvent::Chosen { result, .. } => {
                 d.picking = false;
                 if self.close_requested {
@@ -364,6 +521,7 @@ impl Workbench {
     pub fn cancel_data_transfer(&mut self) -> bool {
         if let Some(d) = &self.data_transfer
             && d.running
+            && d.local.is_none()
         {
             d.control.cancel();
             return true;
@@ -371,13 +529,47 @@ impl Workbench {
         false
     }
     pub fn render_data_transfer(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_omarchy as ui;
         let d = self.data_transfer.as_ref().unwrap();
         let theme = cx.omarchy().clone();
         let progress = d.progress.borrow();
-        let mut body=column().p_4().gap_3().text_size(px(13.)).child(row().flex_wrap().child(ui::icon(if d.import { ui::IconName::ArrowDownToLine } else { ui::IconName::ArrowUpFromLine }).text_color(theme.accent)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(if d.import{"Import table data"}else{"Export query data"})).child(div().flex_1()).child(action("close-stream-transfer","Close",false,!d.running,cx,|s,w,cx|{s.dismiss_data_transfer();w.focus(&s.focus,cx);cx.notify();})))
-            .child(label(format!("Format: {:?} · bounded batches and preview; file contents are not retained in full",d.format),cx))
-            .child(div().h(px(1.)).bg(theme.divider()));
+        let mut body = column().p_4().gap_3().text_size(px(13.));
+        if !d.import {
+            let mut formats = row().flex_wrap().gap_2();
+            let json = if d.local.is_some() {
+                (TransferFormat::JsonArray, "JSON")
+            } else {
+                (TransferFormat::JsonLines, "JSON Lines")
+            };
+            for (format, name) in [
+                (TransferFormat::Csv, "CSV"),
+                json,
+                (TransferFormat::Sql, "SQL inserts"),
+            ] {
+                if format == TransferFormat::Sql && d.target.is_none() {
+                    continue;
+                }
+                formats = formats.child(action(
+                    format!("export-{format:?}"),
+                    name,
+                    d.format == format,
+                    !d.running && !d.picking,
+                    cx,
+                    move |s, _, cx| {
+                        if let Some(d) = &mut s.data_transfer
+                            && !d.running
+                            && !d.picking
+                            && d.format != format
+                        {
+                            d.format = format;
+                            d.path = None;
+                            d.message = None;
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
+            body = body.child(formats);
+        }
         if let Some(target) = &d.target {
             body = body.child(label(
                 format!(
@@ -387,11 +579,56 @@ impl Workbench {
                 cx,
             ));
         }
-        if !d.import {
-            body=body.child(label("Runs the captured SQL once when you choose Export. Table export selects ALL rows (browse filters/page limits are not used). Destination must be a new file. Export preserves current transaction ownership.",cx))
-            .child(div().p_3().bg(theme.inset).font_family(theme.mono_font.clone()).child(d.sql.clone()));
+        if let Some(local) = &d.local {
+            body = body.child(div().font_weight(FontWeight::MEDIUM).child(format!("{} · {} rows × {} columns", if local.selection { "Selection" } else { "Loaded rows" }, local.result.rows.len(), local.result.columns.len())))
+                .child(label(if local.selection {
+                    "Displayed cells, including staged updates. Rows marked for deletion are still included. No SQL will run."
+                } else {
+                    "Original loaded values, including hidden columns. Respects local Find and sort. No staged edits or SQL execution."
+                }, cx));
+        } else if let Some((request, expression)) = &d.matching {
+            let predicates = request
+                .filters
+                .iter()
+                .map(|f| crate::filters_ui::describe_filter(&FilterExpr::Leaf(f.clone())))
+                .chain(expression.iter().map(crate::filters_ui::describe_filter))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let sort = request
+                .sort
+                .iter()
+                .chain(&request.then_by)
+                .map(|(k, asc)| format!("{k} {}", if *asc { "↑" } else { "↓" }))
+                .collect::<Vec<_>>()
+                .join(", ");
+            body = body
+                .child(div().font_weight(FontWeight::MEDIUM).child("All matching · every page, all columns"))
+                .child(div().p_3().rounded(px(7.)).bg(theme.inset).font_family(theme.mono_font.clone())
+                    .child(if predicates.is_empty() { "No filters".to_string() } else { predicates }))
+                .child(label(if sort.is_empty() { "Default table order".to_string() } else { format!("Sort: {sort}") },cx))
+                .child(label("Runs one read-only SELECT with the table filters and ordering. Streams database values, excluding staged edits.",cx));
+        } else if !d.import {
+            let scope = if d.target.is_some() {
+                "Entire table · ignores table filters, sorting and page limits."
+            } else {
+                "Reruns the SQL below · ignores local Find and sort. One read-only SELECT only; for other SQL, export loaded rows."
+            };
+            body = body
+                .child(div().font_weight(FontWeight::MEDIUM).child(scope))
+                .child(label(
+                    "Export executes once in this session. Choose a new destination file.",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .p_3()
+                        .rounded(px(7.))
+                        .bg(theme.inset)
+                        .font_family(theme.mono_font.clone())
+                        .child(d.sql.clone()),
+                );
         } else {
-            body=body.child(label("CSV uses Rowboat lossless NULL/binary encoding. JSON Lines is one object per line; JSON array is a top-level array of row objects. Preview streams and validates the entire file, including its tail; Apply verifies its fingerprint again and imports inside one owned transaction.",cx));
+            body=body.child(label("CSV uses Rowboat’s NULL and binary encoding. JSON Lines needs one object per line; JSON arrays need one object per row. Preview validates the entire file. Apply rechecks the file and imports it in one transaction.",cx));
             let mut formats = row().flex_wrap().p_2().bg(theme.surface);
             for (index, format) in [
                 TransferFormat::Csv,
@@ -447,6 +684,7 @@ impl Workbench {
                     cx,
                     |s, _, cx| s.choose_data_file(cx),
                 )
+                .self_start()
                 .debug_selector(|| "choose-stream-file".into()),
             )
             .child(label(
@@ -459,9 +697,14 @@ impl Workbench {
         if let Some(message) = &d.message {
             body = body.child(label(message.clone(), cx));
         }
-        if d.running {
-            body=body.child(label("Progress counts scanned / queued rows. Only a successful Completed summary proves import commit; cancellation after commit begins waits for the actual result.",cx));
-            body = body
+        let mut footer = row().child(div().flex_1());
+        if d.running && d.local.is_some() {
+            footer = footer.child(label("Writing file…", cx));
+        } else if d.running {
+            body = body.child(label(if d.import {
+                "Counts show rows scanned or queued. Wait for Completed to confirm the import committed."
+            } else { "Keep this window open until export finishes." },cx));
+            footer = row()
                 .child(label(
                     format!(
                         "{:?} · {} rows · {} bytes",
@@ -469,6 +712,7 @@ impl Workbench {
                     ),
                     cx,
                 ))
+                .child(div().flex_1())
                 .child(
                     action(
                         "cancel-stream-transfer",
@@ -484,58 +728,78 @@ impl Workbench {
                     .debug_selector(|| "cancel-stream-transfer".into()),
                 );
         } else {
-            if let Some(preview) = &d.preview {
-                body=body.child(label(format!("Reviewed file: {} rows · {} bytes · {} columns; showing {} bounded sample rows",preview.summary.rows,preview.summary.bytes,preview.columns.len(),preview.sample.len()),cx));
-                for sample in &preview.sample {
-                    body = body.child(
-                        div()
-                            .font_family(theme.mono_font.clone())
-                            .text_size(px(12.))
-                            .child(
-                                sample
-                                    .iter()
-                                    .map(|(name, cell)| format!("{name}: {}", cell.display()))
-                                    .collect::<Vec<_>>()
-                                    .join(" | "),
-                            ),
-                    );
-                }
-                body = body.child(
-                    action(
-                        "apply-stream-import",
-                        "Apply reviewed import (transaction)",
-                        true,
-                        !self.busy && self.transaction_known && !self.transaction,
-                        cx,
-                        |s, _, cx| s.start_data_transfer(true, cx),
-                    )
-                    .debug_selector(|| "apply-stream-import".into()),
-                );
-            }
-            body = body.child(
+            footer = footer.child(
                 action(
                     "start-stream-transfer",
-                    if d.import {
-                        "Scan file for preview"
+                    if d.preview.is_some() {
+                        "Scan again"
+                    } else if d.import {
+                        "Preview file"
                     } else {
-                        "Export captured SQL to new file"
+                        "Export to new file"
                     },
-                    true,
+                    d.preview.is_none(),
                     d.path.is_some() && !d.picking && !self.busy,
                     cx,
                     |s, _, cx| s.start_data_transfer(false, cx),
                 )
                 .debug_selector(|| "start-stream-transfer".into()),
             );
+            if let Some(preview) = &d.preview {
+                body = body
+                    .child(div().font_weight(FontWeight::MEDIUM).child(format!(
+                        "{} rows · {} bytes · {} columns",
+                        preview.summary.rows,
+                        preview.summary.bytes,
+                        preview.columns.len()
+                    )))
+                    .child(label(format!("Sample · {} rows", preview.sample.len()), cx));
+                let mut samples = column()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(7.))
+                    .bg(theme.inset)
+                    .font_family(theme.mono_font.clone())
+                    .text_size(px(12.));
+                for sample in &preview.sample {
+                    samples = samples.child(
+                        div().child(
+                            sample
+                                .iter()
+                                .map(|(name, cell)| format!("{name}: {}", cell.display()))
+                                .collect::<Vec<_>>()
+                                .join(" | "),
+                        ),
+                    );
+                }
+                body = body.child(samples);
+                footer = footer.child(
+                    action(
+                        "apply-stream-import",
+                        "Apply reviewed import",
+                        true,
+                        !self.busy && self.transaction_known && !self.transaction && !d.picking,
+                        cx,
+                        |s, _, cx| s.start_data_transfer(true, cx),
+                    )
+                    .debug_selector(|| "apply-stream-import".into()),
+                );
+            }
         }
         self.modal(
-            div()
-                .id("stream-transfer-scroll")
-                .w(px(900.).min(window.viewport_size().width - px(48.)))
-                .max_h(window.viewport_size().height - px(65.))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element(),
+            "data-transfer",
+            if d.import {
+                "Import table data"
+            } else if d.local.is_some() {
+                "Export grid data"
+            } else if d.matching.is_some() {
+                "Export all matching rows"
+            } else if d.target.is_some() {
+                "Export entire table"
+            } else {
+                "Export query data"
+            },
+            ui::form_panel("stream-transfer-scroll", body, footer, window, cx).w(px(900.)),
             cx,
         )
     }

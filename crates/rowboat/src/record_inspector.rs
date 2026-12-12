@@ -1,13 +1,17 @@
 //! Read-only, bounded record inspection. Retained cells are borrowed, never reformatted
 //! in place. JSON nodes retain source spans, including exact numeric/string spelling.
+use crate::ui::{self, ActiveTheme};
 use crate::{
     app::{Page, Workbench},
     forms::{self, RowTarget},
     grid_ui::effective_cell,
     view::{action as workbench_action, column, label, row},
 };
-use gpui_kit::{base::input::InputState, prelude::*, *};
-use gpui_omarchy::{self as ui, ActiveTheme};
+use gpui_kit::{
+    base::input::{InputEvent, InputState},
+    prelude::*,
+    *,
+};
 use rowboat_core::{Cell, Column, QueryResult, RowChange};
 use std::{collections::BTreeSet, ops::Range};
 
@@ -46,6 +50,9 @@ pub struct RecordInspector {
     pub dock: RecordDock,
     pub search: Entity<InputState>,
     pub field_page: usize,
+    bounds: ScrollHandle,
+    scroll: ScrollHandle,
+    reveal_column: Option<usize>,
     expanded: BTreeSet<String>,
 }
 
@@ -473,16 +480,47 @@ pub fn search_record(snapshot: &RecordSnapshot<'_>, search: &str) -> RecordSearc
 }
 
 impl Workbench {
+    pub(crate) fn restore_inspector(
+        &mut self,
+        view: crate::session::Inspector,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.grid.record.is_none() {
+            self.toggle_record_inspector(w, cx);
+        }
+        if let Some(state) = &mut self.grid.record {
+            state.dock = if view.bottom {
+                RecordDock::Bottom
+            } else {
+                RecordDock::Right
+            };
+            state.open = view.open;
+        }
+    }
+    pub(super) fn follow_inspected_column(&mut self, column: usize, cx: &App) {
+        if let Some(state) = self.grid.record.as_mut()
+            && state.open
+            && state.search.read(cx).value().is_empty()
+        {
+            state.field_page = column / FIELDS_PER_PAGE;
+            state.reveal_column = Some(column);
+        }
+    }
     pub fn toggle_record_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(state) = &mut self.grid.record {
             state.open = !state.open;
         } else {
             let search = forms::input("", "Search fields and values", window, cx);
-            cx.observe(&search, |s, _, cx| {
-                if let Some(state) = &mut s.grid.record {
+            cx.subscribe(&search, |s, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(state) = &mut s.grid.record
+                {
                     state.field_page = 0;
+                    state.reveal_column = None;
+                    state.scroll.set_offset(Default::default());
+                    cx.notify();
                 }
-                cx.notify();
             })
             .detach();
             self.grid.record = Some(RecordInspector {
@@ -490,11 +528,23 @@ impl Workbench {
                 dock: RecordDock::Right,
                 search,
                 field_page: 0,
+                bounds: ScrollHandle::new(),
+                scroll: ScrollHandle::new(),
+                reveal_column: None,
                 expanded: BTreeSet::new(),
             });
         }
+        self.reveal_inspected_cell(cx);
         // Opening and row updates do not focus any input or alter pending drafts.
         cx.notify();
+    }
+
+    pub(crate) fn reveal_inspected_cell(&mut self, cx: &App) {
+        if self.record_panel_open()
+            && let Some((_, column)) = self.selected_cell()
+        {
+            self.follow_inspected_column(column, cx);
+        }
     }
 
     pub fn record_panel_open(&self) -> bool {
@@ -564,17 +614,36 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        action(
-            "record-toggle",
-            if self.record_panel_open() {
-                "Hide record"
-            } else {
-                "Inspect record"
-            },
-            self.record_panel_open(),
-            true,
-            cx,
-            |s, w, cx| s.toggle_record_inspector(w, cx),
+        let active = self.record_panel_open() && !self.review_visible();
+        let title = if active {
+            "Hide record"
+        } else {
+            "Inspect record"
+        };
+        ui::with_tooltip(
+            action("record-toggle", "", false, true, cx, |s, w, cx| {
+                if s.review_visible() {
+                    s.end_review(w, cx);
+                    if s.record_panel_open() {
+                        s.reveal_inspected_cell(cx);
+                        return;
+                    }
+                }
+                s.toggle_record_inspector(w, cx)
+            })
+            .accessibility_label(title)
+            .px_2()
+            .selected(active)
+            .debug_selector(|| "record-toggle".into())
+            .child(ui::icon(ui::IconName::PanelRight).size(px(15.)))
+            .when(
+                self.page == crate::app::Page::Query
+                    && self.viewport.width >= px(1140.)
+                    && !active
+                    && !self.assistant.open,
+                |b| b.child("Inspect"),
+            ),
+            title,
         )
         .into_any_element()
     }
@@ -599,32 +668,89 @@ impl Workbench {
             return div().into_any_element();
         };
         let dock = self.record_panel_dock(window);
+        let t = cx.omarchy().clone();
         let panel = column()
             .id("record-panel")
+            .relative()
+            .track_scroll(&state.bounds)
             .debug_selector(|| "record-panel".into())
             .overflow_hidden()
             .gap_2()
-            .p_2()
-            .bg(cx.omarchy().surface)
-            .border_1()
-            .border_color(cx.omarchy().border)
+            .px_3()
+            .py_2()
+            .bg(t.background)
+            .when(dock == RecordDock::Right, |d| d.border_l_1())
+            .when(dock == RecordDock::Bottom, |d| d.border_t_1())
+            .border_color(t.border)
             .when(dock == RecordDock::Right, |d| {
-                d.w(px(390.)).h_full().flex_shrink_0()
+                d.w(px(f32::from(
+                    self.view_memory.panes.inspector_width.unwrap_or(390),
+                )
+                .clamp(300., 720.)))
+                    .max_w(relative(0.62))
+                    .h_full()
+                    .flex_shrink_0()
             })
             .when(dock == RecordDock::Bottom, |d| {
-                d.w_full().h(px(300.)).max_h_full().flex_shrink_1()
+                // Share the actual results region with the grid: a fixed 300px
+                // inspector leaves less than a single row at 960×640.
+                d.w_full()
+                    .map(|d| {
+                        if let Some(h) = self.view_memory.panes.inspector_height {
+                            d.h(px(f32::from(h).clamp(124., 600.))).max_h(relative(0.7))
+                        } else {
+                            d.h(relative(0.5)).max_h(px(300.))
+                        }
+                    })
+                    .min_h(px(124.))
+                    .flex_shrink_1()
             })
+            .child(
+                div()
+                    .id("record-resize")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .debug_selector(|| "record-resize".into())
+                    .when(dock == RecordDock::Right, |d| {
+                        d.w(px(6.)).h_full().cursor(CursorStyle::ResizeLeftRight)
+                    })
+                    .when(dock == RecordDock::Bottom, |d| {
+                        d.h(px(6.)).w_full().cursor(CursorStyle::ResizeUpDown)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                            if let Some(record) = &s.grid.record {
+                                let size = record.bounds.bounds().size;
+                                s.view_memory.resizing = Some(if dock == RecordDock::Right {
+                                    (dock, event.position.x, size.width)
+                                } else {
+                                    (dock, event.position.y, size.height)
+                                });
+                                cx.stop_propagation();
+                            }
+                        }),
+                    ),
+            )
             .child(
                 row()
                     .flex_shrink_0()
                     .flex_wrap()
-                    .child(label("Record · read-only", cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(crate::theme_controller::interface_size(cx) + px(1.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Inspect record"),
+                    )
                     .child(action(
                         "record-dock",
-                        if state.dock == RecordDock::Right {
-                            "Dock below"
-                        } else {
-                            "Dock right"
+                        match (state.dock, window.viewport_size().width < px(1000.)) {
+                            (RecordDock::Right, true) => "Keep below",
+                            (RecordDock::Bottom, true) => "Right when wider",
+                            (RecordDock::Right, false) => "Dock below",
+                            (RecordDock::Bottom, false) => "Dock right",
                         },
                         false,
                         true,
@@ -637,28 +763,26 @@ impl Workbench {
                                     RecordDock::Right
                                 };
                             }
+                            s.reveal_inspected_cell(cx);
                             cx.notify();
                         },
                     ))
-                    .child(action(
-                        "record-close",
-                        "Close",
-                        false,
-                        true,
-                        cx,
-                        |s, _, cx| {
+                    .child(
+                        action("record-close", "✕", false, true, cx, |s, _, cx| {
                             if let Some(state) = &mut s.grid.record {
                                 state.open = false;
                             }
                             cx.notify();
-                        },
-                    )),
+                        })
+                        .accessibility_label("Close inspector"),
+                    ),
             );
         // Only the compact Close/Dock row stays fixed. Search must scroll with
         // the fields: a fixed search row leaves less than a button's height in
         // a 124px query-result region, making copy actions unreachable.
         let viewport = div()
             .id("record-fields")
+            .track_scroll(&state.scroll)
             .debug_selector(|| "record-fields".into())
             .min_h_0()
             .min_w_0()
@@ -699,45 +823,49 @@ impl Workbench {
         if found.limited {
             content = content.child(label("Search limited to 4,096 fields / 1 MiB, 64 KiB per text value / 64 binary bytes and bounded JSON nodes; additional matches may exist.", cx));
         }
-        content = content.child(
-            row()
-                .flex_shrink_0()
-                .flex_wrap()
-                .child(label(
-                    format!(
-                        "{} fields · page {} / {pages}",
-                        found.columns.len(),
-                        page + 1
-                    ),
-                    cx,
-                ))
-                .child(action(
-                    "record-previous",
-                    "Previous",
-                    false,
-                    page > 0,
-                    cx,
-                    |s, _, cx| {
-                        if let Some(state) = &mut s.grid.record {
-                            state.field_page = state.field_page.saturating_sub(1);
-                        }
-                        cx.notify();
-                    },
-                ))
-                .child(action(
-                    "record-next",
-                    "Next",
-                    false,
-                    page + 1 < pages,
-                    cx,
-                    move |s, _, cx| {
-                        if let Some(state) = &mut s.grid.record {
-                            state.field_page = (page + 1).min(pages - 1);
-                        }
-                        cx.notify();
-                    },
-                )),
-        );
+        if pages > 1 {
+            content = content.child(
+                row()
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .child(label(
+                        format!(
+                            "{} fields · page {} / {pages}",
+                            found.columns.len(),
+                            page + 1
+                        ),
+                        cx,
+                    ))
+                    .child(action(
+                        "record-previous",
+                        "Previous",
+                        false,
+                        page > 0,
+                        cx,
+                        |s, _, cx| {
+                            if let Some(state) = &mut s.grid.record {
+                                state.field_page = state.field_page.saturating_sub(1);
+                                state.scroll.set_offset(Default::default());
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(action(
+                        "record-next",
+                        "Next",
+                        false,
+                        page + 1 < pages,
+                        cx,
+                        move |s, _, cx| {
+                            if let Some(state) = &mut s.grid.record {
+                                state.field_page = (page + 1).min(pages - 1);
+                                state.scroll.set_offset(Default::default());
+                            }
+                            cx.notify();
+                        },
+                    )),
+            );
+        }
         if self.pinned_result().is_none() && self.page == Page::Table {
             content = content.child(action(
                 "record-relationships",
@@ -750,6 +878,7 @@ impl Workbench {
         }
         let mut bytes = MAX_RENDER_BYTES;
         let mut nodes = MAX_VISIBLE_NODES;
+        let selected = self.selected_cell().map(|(_, column)| column);
         for &ordinal in found
             .columns
             .iter()
@@ -765,6 +894,7 @@ impl Workbench {
                 .overflow_hidden()
                 .gap_1()
                 .pb_2()
+                .when(selected == Some(ordinal), |d| d.bg(t.accent.opacity(0.055)))
                 .border_b_1()
                 .border_color(cx.omarchy().border)
                 .child(label(
@@ -791,7 +921,7 @@ impl Workbench {
                         .w_full()
                         .flex_shrink_0()
                         .flex_wrap()
-                        .child(label(tag, cx))
+                        .when(staged, |d| d.child(label(tag, cx)))
                         .child(self.record_copy_action(
                             format!("record-copy-{key}"),
                             "Copy value",
@@ -840,7 +970,10 @@ impl Workbench {
                             )
                         }),
                 );
-                let tree = if let Cell::Text(raw) = value {
+                let structured = matches!(value,Cell::Text(raw) if raw.trim_start().starts_with(['{','[']) || metadata.data_type.to_ascii_lowercase().starts_with("json"));
+                let tree = if let Cell::Text(raw) = value
+                    && structured
+                {
                     if raw.len().min(MAX_JSON_BYTES) <= bytes && nodes > 0 {
                         bytes -= raw.len().min(MAX_JSON_BYTES);
                         Some(JsonTree::parse(raw))
@@ -948,7 +1081,7 @@ impl Workbench {
                     other => {
                         if let Some(Err(reason)) = other {
                             field = field.child(label(reason.message(), cx));
-                        } else if matches!(value, Cell::Text(_)) {
+                        } else if structured {
                             field = field.child(label(
                                 "Record tree rendering budget reached · raw preview",
                                 cx,
@@ -960,11 +1093,50 @@ impl Workbench {
                                 .min_w_0()
                                 .flex_shrink_0()
                                 .overflow_hidden()
+                                .font_family(t.mono_font.clone())
                                 .text_size(px(12.))
                                 .child(preview(value)),
                         );
                     }
                 }
+            }
+            // Wait for both new viewports to be measured. Do this once per
+            // selection so manual scrolling in either pane remains independent.
+            if state.reveal_column == Some(ordinal) && selected == Some(ordinal) {
+                let owner = cx.weak_entity();
+                field = field.on_children_prepainted(move |bounds, _, cx| {
+                    let (Some(first), Some(last)) = (bounds.first(), bounds.last()) else {
+                        return;
+                    };
+                    let (top, bottom) = (first.top(), last.bottom());
+                    let owner = owner.clone();
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            let Some((_, column)) = s.selected_cell() else {
+                                return;
+                            };
+                            let Some(state) = s.grid.record.as_mut().filter(|r| {
+                                r.open && column == ordinal && r.reveal_column == Some(ordinal)
+                            }) else {
+                                return;
+                            };
+                            state.reveal_column = None;
+                            let viewport = state.scroll.bounds();
+                            let mut offset = state.scroll.offset();
+                            if column == 0 {
+                                // Keep search and the start of the record together
+                                // even in a short, bottom-docked panel.
+                                state.scroll.set_offset(Default::default());
+                            } else if top < viewport.top() || bottom > viewport.bottom() {
+                                offset.y += viewport.top() - top;
+                                offset.y = offset.y.clamp(-state.scroll.max_offset().y, px(0.));
+                                state.scroll.set_offset(offset);
+                            }
+                            s.reveal_selected_cell();
+                            cx.notify();
+                        });
+                    });
+                });
             }
             content = content.child(field);
         }
