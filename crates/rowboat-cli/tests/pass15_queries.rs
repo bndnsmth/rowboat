@@ -288,6 +288,8 @@ fn sqlite_timeout_retains_prior_write_and_releases_lock_for_next_query() {
     let fixture = Fixture::new();
     for id in 1..=3 {
         let sql = format!("INSERT INTO witness VALUES({id}); {LONG}");
+        // The deadline covers both statements. Allow for a slow autocommit
+        // on shared runners so the timeout interrupts the recursive SELECT.
         let mut process = Process::spawn(fixture.command().args([
             "query",
             "--sql",
@@ -295,23 +297,17 @@ fn sqlite_timeout_retains_prior_write_and_releases_lock_for_next_query() {
             "--format",
             "json-envelope",
             "--timeout",
-            "100ms",
+            "1s",
         ]));
         let output = process.wait();
         assert_eq!(output.status.code(), Some(124), "{output:?}");
         let value = envelope(&output);
         assert_eq!(value["status"], "timeout");
         assert_eq!(value["error"]["code"], "timeout");
+        assert_eq!(value["results"].as_array().unwrap().len(), 2, "{value}");
         assert_eq!(value["results"][0]["complete"], true);
         assert_eq!(value["results"][0]["rows_affected"], 1);
-        assert!(
-            value["results"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .skip(1)
-                .all(|result| result["complete"] == false)
-        );
+        assert_eq!(value["results"][1]["complete"], false);
         assert_eq!(fixture.count(), id.to_string());
     }
 }

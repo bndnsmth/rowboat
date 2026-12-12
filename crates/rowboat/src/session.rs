@@ -51,7 +51,14 @@ pub struct TabBuffer {
 }
 pub struct SessionStore {
     directory: PathBuf,
-    _lock: fs::File,
+    lock: fs::File,
+}
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        // The last writer is done. Closing our descriptor alone can leave
+        // the lock held by a forked helper until it reaches exec.
+        let _ = self.lock.unlock();
+    }
 }
 impl SessionStore {
     pub fn load(&self) -> Result<SessionState> {
@@ -101,7 +108,6 @@ impl SessionStore {
         Ok(())
     }
     pub(crate) fn at(path: &std::path::Path) -> Result<Self> {
-        use std::os::fd::AsRawFd;
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -115,15 +121,16 @@ impl SessionStore {
             "SQL recovery lock is not a regular file"
         );
         lock.set_permissions(fs::Permissions::from_mode(0o600))?;
-        // SAFETY: this is an owned live file descriptor; flock does not dereference pointers.
-        let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        ensure!(
-            locked == 0,
-            "Another Rowboat process owns SQL recovery in this data directory. Close it or use another ROWBOAT_DATA_DIR"
-        );
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "Another Rowboat process owns SQL recovery in this data directory. Close it or use another ROWBOAT_DATA_DIR"
+            ),
+            Err(fs::TryLockError::Error(error)) => return Err(error).context("Lock SQL recovery"),
+        }
         Ok(Self {
             directory: path.into(),
-            _lock: lock,
+            lock,
         })
     }
 }
@@ -604,8 +611,15 @@ mod tests {
     fn a_second_process_cannot_overwrite_an_active_recovery_file() {
         let dir = tempfile::tempdir().unwrap();
         let first = SessionStore::at(dir.path()).unwrap();
+        // Model a helper that inherited the open file description at fork
+        // and hasn't reached exec (and close-on-exec) yet.
+        let inherited = first.lock.try_clone().unwrap();
         assert!(SessionStore::at(dir.path()).is_err());
         drop(first);
+        let second = SessionStore::at(dir.path()).unwrap();
+        drop(inherited);
+        assert!(SessionStore::at(dir.path()).is_err());
+        drop(second);
         assert!(SessionStore::at(dir.path()).is_ok());
     }
     #[test]
