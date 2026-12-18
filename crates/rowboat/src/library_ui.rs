@@ -45,6 +45,12 @@ enum FileEvent {
         prior: Option<SqlDocument>,
         result: Result<Option<SqlDocument>, String>,
     },
+    CloseChecked {
+        tab: usize,
+        route: crate::workspace_model::Route,
+        prior: SqlDocument,
+        current: bool,
+    },
 }
 
 fn sql_preview(sql: &str) -> String {
@@ -84,6 +90,58 @@ impl LibraryState {
 }
 
 impl Workbench {
+    /// The last recoverable copy may be in the editor even when it matches
+    /// the original file. Reuse the bounded, no-symlink reader off the UI thread.
+    pub(crate) fn check_file_before_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let tab = self.tabs[self.active_tab].id;
+        let Some(document @ SqlDocument::File { path, .. }) = self.library.documents.get(&tab)
+        else {
+            return false;
+        };
+        let path = path.clone();
+        let prior = document.clone();
+        let route = self.tx.route;
+        let tx = self.library.tx.clone();
+        self.library.file_pending = true;
+        self.runtime.spawn_blocking(move || {
+            let current = library::open_sql_document(&path).is_ok_and(|(_, file)| file == prior);
+            let _ = tx.send(FileEvent::CloseChecked {
+                tab,
+                route,
+                prior,
+                current,
+            });
+        });
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn query_needs_close_confirmation(&self, cx: &App) -> bool {
+        let tab = &self.tabs[self.active_tab];
+        let sql = tab.editor.read(cx).value();
+        let Some(document) = self.library.documents.get(&tab.id) else {
+            return !sql.trim().is_empty();
+        };
+        // A second workspace may have replaced or removed our saved copy.
+        // Even a locally unchanged buffer can then be the last copy of its SQL.
+        document.dirty(&sql)
+            || matches!(document, SqlDocument::Saved { baseline }
+                if library::saved_query(&self.shared.borrow().state, &baseline.snippet.id)
+                    .as_ref() != Some(baseline))
+    }
+
+    pub(crate) fn enter_history(&mut self) {
+        self.cancel_history_delete();
+        if self.page != crate::app::Page::History || self.saved_queries_view {
+            self.library.connection = self
+                .owner
+                .clone()
+                .or_else(|| self.profile.as_ref().map(|profile| profile.id.clone()));
+        }
+        self.saved_queries_view = false;
+        self.page = crate::app::Page::History;
+    }
+
     /// Snapshot only live tabs; closed tabs must not keep orphaned recovery entries.
     pub fn library_document_snapshot(&self) -> BTreeMap<usize, SqlDocument> {
         self.library
@@ -400,6 +458,19 @@ impl Workbench {
         while let Ok(event) = self.library.rx.try_recv() {
             self.library.file_pending = false;
             match event {
+                FileEvent::CloseChecked {
+                    tab,
+                    route,
+                    prior,
+                    current,
+                } => {
+                    if route == self.tx.route
+                        && self.tabs[self.active_tab].id == tab
+                        && self.library.documents.get(&tab) == Some(&prior)
+                    {
+                        self.close_query_checked(Some(current), window, cx);
+                    }
+                }
                 FileEvent::Open { owner, result } => {
                     if owner.route != self.tx.route
                         || owner.connection != self.owner
@@ -528,6 +599,7 @@ impl Workbench {
                 cx,
             ));
             for query in queries {
+                let preview = sql_preview(&query.snippet.sql);
                 let open = query.snippet.id.clone();
                 let rename = open.clone();
                 let delete = query.clone();
@@ -568,6 +640,11 @@ impl Workbench {
                                         cx,
                                         move |s, w, cx| s.open_library_query(&open, w, cx),
                                     )
+                                    .accessibility_label(format!(
+                                        "Open saved query · {}",
+                                        query.snippet.name
+                                    ))
+                                    .aria_description(preview.clone())
                                     .debug_selector({
                                         let selector =
                                             format!("saved-query-open-{}", query.snippet.id);
@@ -583,6 +660,10 @@ impl Workbench {
                                         cx,
                                         move |s, w, cx| s.rename_library_query(&rename, w, cx),
                                     )
+                                    .accessibility_label(format!(
+                                        "Rename or organize · {}",
+                                        query.snippet.name
+                                    ))
                                     .debug_selector({
                                         let selector =
                                             format!("library-rename-{}", query.snippet.id);
@@ -609,7 +690,8 @@ impl Workbench {
                             cx,
                         ))
                         .child(
-                            label(sql_preview(&query.snippet.sql), cx)
+                            div()
+                                .child(crate::sql_editor::preview(preview, &theme))
                                 .w_full()
                                 .flex_shrink_0()
                                 .whitespace_normal()
@@ -623,6 +705,7 @@ impl Workbench {
                 .iter()
                 .map(|p| &p.id)
                 .chain(state.history.iter().map(|h| &h.connection_id))
+                .chain(self.library.connection.iter())
                 .collect::<Vec<_>>();
             ids.sort();
             ids.dedup();
@@ -689,6 +772,7 @@ impl Workbench {
                     });
                 },
             );
+            let date_width = px(220.).max(crate::theme_controller::interface_size(cx) * 16.);
             body = body.child(
                 row()
                     .flex_shrink_0()
@@ -696,9 +780,10 @@ impl Workbench {
                     .gap_2()
                     .child(connection)
                     .child(status)
-                    .child(ui::input("history-from", &self.library.from, window, cx).w(px(220.)))
+                    .child(ui::input("history-from", &self.library.from, window, cx).w(date_width))
                     .child(
-                        ui::input("history-through", &self.library.through, window, cx).w(px(220.)),
+                        ui::input("history-through", &self.library.through, window, cx)
+                            .w(date_width),
                     ),
             );
             match self.library_history_filter(cx) {
@@ -784,6 +869,12 @@ impl Workbench {
                     }
                     body = body.child(summary);
                     for entry in entries {
+                        let preview = sql_preview(&entry.sql);
+                        let status = if entry.error.is_some() {
+                            "Failed"
+                        } else {
+                            "Succeeded"
+                        };
                         let timestamp = chrono::DateTime::parse_from_rfc3339(&entry.executed_at)
                             .map(|time| {
                                 time.with_timezone(&chrono::Utc)
@@ -812,7 +903,7 @@ impl Workbench {
                                             label(timestamp, cx).id(format!("history-time-{}",entry.id)),
                                             entry.executed_at.clone(),
                                         ))
-                                        .child(label(if entry.error.is_some() { "Failed" } else { "Succeeded" }, cx)
+                                        .child(label(status, cx)
                                             .when(entry.error.is_some(), |d| d.text_color(theme.danger)))
                                         .child(label(format!("{} ms", entry.elapsed_ms),cx))
                                         .child(div().flex_1())
@@ -828,9 +919,12 @@ impl Workbench {
                                                     cx.notify();
                                                 }
                                             },
-                                        ).debug_selector({ let selector = format!("history-query-open-{}",entry.id); move || selector.clone() })),
+                                        ).accessibility_label(format!("Open history query · {} · {} · {status}", self.connection_label(Some(&entry.connection_id)), entry.executed_at))
+                                        .aria_description(preview.clone())
+                                        .debug_selector({ let selector = format!("history-query-open-{}",entry.id); move || selector.clone() })),
                                 )
-                                .child(label(sql_preview(&entry.sql), cx).w_full().flex_shrink_0().whitespace_normal().font_family(theme.mono_font.clone())
+                                .child(div().child(crate::sql_editor::preview(preview, &theme))
+                                    .w_full().flex_shrink_0().whitespace_normal().font_family(theme.mono_font.clone())
                                     .debug_selector({ let id=format!("history-library-preview-{}",entry.id);move ||id.clone() })),
                         );
                     }

@@ -6,7 +6,11 @@ use crate::{
     view::{action, column, label, row},
     workspace_model::Route,
 };
-use gpui_kit::{base::input::InputState, prelude::*, *};
+use gpui_kit::{
+    base::input::{InputEvent, InputState},
+    prelude::*,
+    *,
+};
 use rowboat_admin::{
     access::Privilege,
     access_matrix::{
@@ -28,6 +32,7 @@ pub struct AccessDialog {
     report: Option<(AccessRequest, AccessReport)>,
     review: Option<AccessReview>,
     error: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 #[derive(Clone)]
 pub struct AccessReview {
@@ -90,6 +95,16 @@ fn state_label(state: AccessState) -> &'static str {
         AccessState::Granted => "Granted",
         AccessState::Denied => "Denied",
         AccessState::Unknown => "Unknown (not proven)",
+    }
+}
+fn evidence_known(row: &api::AccessRow, grant_option: bool) -> bool {
+    row.effective != AccessState::Unknown
+        && (!grant_option || row.grantable != AccessState::Unknown)
+}
+impl AccessDialog {
+    fn matches_request(&self, request: &AccessRequest, engine: Engine, cx: &App) -> bool {
+        self.request(engine, cx)
+            .is_ok_and(|current| fingerprint(&current) == fingerprint(request))
     }
 }
 fn principal_label(principal: &Principal) -> String {
@@ -168,11 +183,12 @@ async fn apply_access(db: &Database, review: &AccessReview) -> anyhow::Result<Ac
             "Grant plan/settings changed; review again"
         );
         anyhow::ensure!(!plan.is_empty(), "Empty permission plan");
-        db.query(&plan.sql(), 0).await?;
+        use anyhow::Context as _;
+        db.query(&plan.sql(), 0).await.context("Permission statement stopped; inspect access before retrying")?;
         if transactional {
-            db.commit().await?;
+            db.commit().await.context("Commit unconfirmed; inspect access before retrying")?;
         }
-        api::inspect_access(db, &review.request).await
+        api::inspect_access(db, &review.request).await.context("Permission change applied, but refreshing evidence failed. Inspect again before any further changes")
     }
     .await;
     if transactional && result.is_err() && db.in_transaction().await.unwrap_or(false) {
@@ -214,6 +230,10 @@ impl Workbench {
             fields.insert(key, forms::input(value, key, window, cx));
         }
         self.access_matrix = Some(AccessDialog {
+            _subscriptions: fields
+                .values()
+                .map(|f| cx.subscribe(f, |_, _, _: &InputEvent, cx| cx.notify()))
+                .collect(),
             id: uuid::Uuid::new_v4(),
             route: self.tx.route,
             fields,
@@ -295,16 +315,21 @@ impl Workbench {
         let Some((request, report)) = &dialog.report else {
             return;
         };
-        if !dialog
-            .request(db.engine(), cx)
-            .is_ok_and(|current| fingerprint(request) == fingerprint(&current))
-        {
+        if dialog.route != self.tx.route || !dialog.matches_request(request, db.engine(), cx) {
             self.fail("Selection changed; inspect again before reviewing".into());
             return;
         }
         let Some(row) = report.rows.get(index) else {
             return;
         };
+        if !evidence_known(row, dialog.grant_option) {
+            self.fail(
+                "Access is unknown. Inspect with sufficient catalog visibility before changing it."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(privilege) = privilege(&row.privilege) else {
             return;
         };
@@ -352,9 +377,7 @@ impl Workbench {
             return;
         };
         if dialog.route != self.tx.route
-            || !dialog
-                .request(db.engine(), cx)
-                .is_ok_and(|current| fingerprint(&review.request) == fingerprint(&current))
+            || !dialog.matches_request(&review.request, db.engine(), cx)
             || review.change.grant_option != dialog.grant_option
         {
             self.fail("Permission draft changed; inspect and review again".into());
@@ -413,7 +436,18 @@ impl Workbench {
                 }
             },
             AccessEvent::Reviewed { result, .. } => match result {
-                Ok(review) => dialog.review = Some(review),
+                Ok(review)
+                    if self
+                        .profile
+                        .as_ref()
+                        .is_some_and(|p| dialog.matches_request(&review.request, p.engine, cx))
+                        && review.change.grant_option == dialog.grant_option =>
+                {
+                    dialog.review = Some(review)
+                }
+                Ok(_) => {
+                    dialog.error = Some("Selection changed while reviewing. Inspect again.".into())
+                }
                 Err(e) => dialog.error = Some(e),
             },
             AccessEvent::Applied {
@@ -429,7 +463,10 @@ impl Workbench {
                         self.status =
                             "Permission change applied; effective matrix refreshed".into();
                     }
-                    Err(e) => dialog.error = Some(e),
+                    Err(e) => {
+                        dialog.report = None;
+                        dialog.error = Some(e);
+                    }
                 }
                 match transaction {
                     Ok(active) => {
@@ -438,7 +475,11 @@ impl Workbench {
                     }
                     Err(e) => {
                         self.transaction_known = false;
-                        dialog.error = Some(e);
+                        let outcome = dialog.error.take().unwrap_or_else(|| {
+                            "Permission change applied; effective matrix refreshed".into()
+                        });
+                        dialog.error =
+                            Some(format!("{outcome}. Transaction state unconfirmed: {e}"));
                     }
                 }
             }
@@ -469,8 +510,30 @@ impl Workbench {
                         .bg(theme.inset)
                         .rounded(px(7.))
                         .font_family(theme.mono_font.clone())
-                        .child(review.plan.sql()),
+                        .child(crate::sql_editor::preview(review.plan.sql(), &theme)),
                 );
+            if let Some((_, report)) = &dialog.report {
+                for entry in report.rows.iter().filter(|entry| {
+                    entry.object == review.change.object
+                        && privilege(&entry.privilege)
+                            .is_some_and(|p| review.change.privileges.contains(&p))
+                }) {
+                    body = body.child(label(
+                        format!(
+                            "{} · {} · effective: {} · grantable: {} · {} evidence sources",
+                            context_label(report.context),
+                            entry.privilege,
+                            state_label(entry.effective),
+                            state_label(entry.grantable),
+                            entry.provenance.len()
+                        ),
+                        cx,
+                    ));
+                }
+                for warning in &report.warnings {
+                    body = body.child(label(warning.clone(), cx).text_color(theme.warning));
+                }
+            }
             if let Some(profile) = &self.profile {
                 body = body.child(label(
                     crate::provider_ui::plan_note(
@@ -552,7 +615,7 @@ impl Workbench {
                     .min_w(px(155.))
                     .gap_1()
                     .child(label(title, cx))
-                    .child(ui::input(format!("access-{key}"), input, window, cx)),
+                    .child(ui::input(format!("access-{key}"), input, window, cx).aria_label(title)),
             );
         }
         body = body.child(fields);
@@ -673,6 +736,22 @@ impl Workbench {
                 |s, _, cx| s.inspect_access(cx),
             ));
         if let Some((request, report)) = &dialog.report {
+            let current = dialog.route == self.tx.route
+                && self
+                    .profile
+                    .as_ref()
+                    .is_some_and(|p| dialog.matches_request(request, p.engine, cx));
+            if !current {
+                body = body.child(label("Selection changed · showing previous evidence. Inspect again to review changes.",cx).text_color(theme.warning));
+            }
+            let unknown = report
+                .rows
+                .iter()
+                .filter(|r| !evidence_known(r, dialog.grant_option))
+                .count();
+            if unknown > 0 {
+                body = body.child(label(format!("{unknown} unverified privileges · unknown does not mean denied. Review requires visible evidence."),cx).text_color(theme.warning));
+            }
             body = body.child(label(
                 format!(
                     "Inspected: {} · {} · {}",
@@ -691,6 +770,10 @@ impl Workbench {
                 body = body.child(label(warning.clone(), cx));
             }
             for (i, entry) in report.rows.iter().enumerate() {
+                let reviewable = writable
+                    && current
+                    && evidence_known(entry, dialog.grant_option)
+                    && privilege(&entry.privilege).is_some();
                 body = body.child(
                     row()
                         .flex_wrap()
@@ -712,22 +795,36 @@ impl Workbench {
                             .min_w(px(200.))
                             .text_color(theme.foreground),
                         )
-                        .child(action(
-                            ("matrix-grant", i),
-                            "Review grant",
-                            false,
-                            writable && privilege(&entry.privilege).is_some(),
-                            cx,
-                            move |s, _, cx| s.review_access(i, false, cx),
-                        ))
-                        .child(action(
-                            ("matrix-revoke", i),
-                            "Review revoke",
-                            false,
-                            writable && privilege(&entry.privilege).is_some(),
-                            cx,
-                            move |s, _, cx| s.review_access(i, true, cx),
-                        )),
+                        .child(
+                            action(
+                                ("matrix-grant", i),
+                                "Review grant",
+                                false,
+                                reviewable,
+                                cx,
+                                move |s, _, cx| s.review_access(i, false, cx),
+                            )
+                            .accessibility_label(format!(
+                                "Review grant {} on {}",
+                                entry.privilege,
+                                object_label(&entry.object)
+                            )),
+                        )
+                        .child(
+                            action(
+                                ("matrix-revoke", i),
+                                "Review revoke",
+                                false,
+                                reviewable,
+                                cx,
+                                move |s, _, cx| s.review_access(i, true, cx),
+                            )
+                            .accessibility_label(format!(
+                                "Review revoke {} on {}",
+                                entry.privilege,
+                                object_label(&entry.object)
+                            )),
+                        ),
                 );
                 for evidence in &entry.provenance {
                     body = body.child(label(
@@ -925,12 +1022,23 @@ mod tests {
     async fn gui_pass5_access_mysql_review_staleness_and_apply() -> anyhow::Result<()> {
         live_access(rowboat_core::Engine::MySql).await
     }
-    use super::{fingerprint, state_label};
+    use super::{api, evidence_known, fingerprint, state_label};
     use rowboat_admin::access_matrix::{
         AccessContext, AccessObject, AccessRequest, AccessState, Principal,
     };
     #[test]
     fn unknown_is_not_denied_and_review_identity_includes_principal_object_and_role_context() {
+        let mut row = api::AccessRow {
+            object: AccessObject::Namespace("public".into()),
+            privilege: "USAGE".into(),
+            effective: AccessState::Unknown,
+            grantable: AccessState::Unknown,
+            provenance: vec![],
+        };
+        assert!(!evidence_known(&row, false));
+        row.effective = AccessState::Denied;
+        assert!(evidence_known(&row, false));
+        assert!(!evidence_known(&row, true));
         assert_ne!(
             state_label(AccessState::Unknown),
             state_label(AccessState::Denied)

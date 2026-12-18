@@ -166,6 +166,7 @@ impl Workbench {
             .child(
                 div().flex_1().min_w_0().child(
                     ui::input("quick-filter", &self.quick_filter, window, cx)
+                        .aria_label(mode.name())
                         .bg(transparent_black())
                         .border_0(),
                 ),

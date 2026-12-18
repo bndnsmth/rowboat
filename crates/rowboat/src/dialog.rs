@@ -136,6 +136,7 @@ impl DialogLayout {
     pub fn overlay<T: 'static, S: IntoElement + Styled>(
         &self,
         kind: &'static str,
+        title: impl Into<SharedString>,
         viewport: Size<Pixels>,
         focus: &FocusHandle,
         surface: S,
@@ -220,6 +221,8 @@ impl DialogLayout {
         );
         let frame = div()
             .id(SharedString::from(selector.clone()))
+            .role(Role::Dialog)
+            .aria_label(title.into())
             .debug_selector(move || selector.clone())
             .track_focus(focus)
             // Include the resize grip in the modal's keyboard scope,

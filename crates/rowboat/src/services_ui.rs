@@ -5,10 +5,18 @@ use crate::{
     forms,
     view::{action, column, label, row},
 };
-use gpui_kit::{base::input::InputState, prelude::*, *};
+use gpui_kit::{
+    base::input::{InputEvent, InputState},
+    prelude::*,
+    *,
+};
 use rowboat_core::ConnectionProfile;
-use rowboat_services::ClientRuntime;
-use std::{path::PathBuf, time::SystemTime};
+use rowboat_services::{ClientRuntime, RestoreInput};
+use std::path::PathBuf;
+
+#[path = "jobs_ui.rs"]
+mod jobs_ui;
+pub(crate) use jobs_ui::Jobs;
 
 pub(crate) async fn lookup_password(
     id: String,
@@ -63,8 +71,7 @@ impl TransferRequest {
 pub struct ChosenFile {
     pub path: PathBuf,
     pub preview: String,
-    pub size: u64,
-    pub modified: Option<SystemTime>,
+    reviewed: Option<RestoreInput>,
 }
 pub struct TransferDialog {
     id: uuid::Uuid,
@@ -75,6 +82,7 @@ pub struct TransferDialog {
     pub file_provider: bool,
     pub image: Entity<InputState>,
     pub confirmation: Entity<InputState>,
+    _confirmation_subscription: Subscription,
     pub file: Option<ChosenFile>,
     pending: Option<TransferRequest>,
 }
@@ -103,9 +111,20 @@ pub(crate) async fn review_transfer_file(
     file_provider: bool,
 ) -> anyhow::Result<ChosenFile> {
     use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(&path).await?;
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .await?;
     let metadata = file.metadata().await?;
     anyhow::ensure!(metadata.is_file(), "Choose a regular backup file");
+    let reviewed = if file_provider {
+        let path = path.clone();
+        let metadata = metadata.clone();
+        tokio::task::spawn_blocking(move || RestoreInput::sqlite(&path, &metadata)).await??
+    } else {
+        RestoreInput::from(&metadata)
+    };
     let mut bytes = Vec::new();
     file.take(if file_provider { 100 } else { 65536 })
         .read_to_end(&mut bytes)
@@ -128,14 +147,20 @@ pub(crate) async fn review_transfer_file(
             metadata.len()
         )
     } else {
-        String::from_utf8(bytes)
-            .map_err(|_| anyhow::anyhow!("This file is not a UTF-8 plain SQL backup"))?
+        // A valid multi-byte character can straddle the 64 KiB preview limit.
+        if let Err(error) = std::str::from_utf8(&bytes) {
+            anyhow::ensure!(
+                error.error_len().is_none() && metadata.len() > bytes.len() as u64,
+                "This file is not a UTF-8 plain SQL backup"
+            );
+            bytes.truncate(error.valid_up_to());
+        }
+        String::from_utf8(bytes)?
     };
     Ok(ChosenFile {
         path,
         preview,
-        size: metadata.len(),
-        modified: metadata.modified().ok(),
+        reviewed: Some(reviewed),
     })
 }
 
@@ -148,6 +173,15 @@ impl Workbench {
         self.structure = Default::default();
         self.selected = None;
         self.catalog.clear();
+        self.palette.relations = Default::default();
+        self.objects = Default::default();
+        self.explain = None;
+        // Pins are explicitly retained, read-only snapshots. Drop the live
+        // provenance so it can never be reused for post-restore results.
+        self.results.view = crate::result_snapshots::ResultsView::Live;
+        self.results.query_origins.clear();
+        self.results.table_origin = None;
+        self.results.stream_remaining = None;
         self.query_edit = Default::default();
         self.change_target = None;
         self.relationships = None;
@@ -380,6 +414,17 @@ impl Workbench {
                 }
             }
         };
+        let confirmation = forms::input(
+            "",
+            if file_provider {
+                "Type the full target file path to confirm"
+            } else {
+                "Type the database name to confirm"
+            },
+            window,
+            cx,
+        );
+        self.error = None;
         self.transfer = Some(TransferDialog {
             id: uuid::Uuid::new_v4(),
             kind,
@@ -388,16 +433,9 @@ impl Workbench {
             database,
             file_provider,
             image: forms::input(image, "Cached Podman client image", window, cx),
-            confirmation: forms::input(
-                "",
-                if file_provider {
-                    "Type the full target file path to confirm"
-                } else {
-                    "Type the database name to confirm"
-                },
-                window,
-                cx,
-            ),
+            _confirmation_subscription: cx
+                .subscribe(&confirmation, |_, _, _: &InputEvent, cx| cx.notify()),
+            confirmation,
             file: None,
             pending: None,
         });
@@ -428,6 +466,7 @@ impl Workbench {
         };
         dialog.pending = Some(request);
         dialog.file = None;
+        self.error = None;
         let kind = dialog.kind;
         let file_provider = dialog.file_provider;
         let tx = self.tx.clone();
@@ -446,8 +485,7 @@ impl Workbench {
                     Ok(Ok(Some(path))) => Ok(ChosenFile {
                         path,
                         preview: String::new(),
-                        size: 0,
-                        modified: None,
+                        reviewed: None,
                     }),
                     Ok(Ok(None)) => Err("File selection cancelled".into()),
                     Ok(Err(e)) => Err(format!("{e:#}")),
@@ -507,6 +545,7 @@ impl Workbench {
         &mut self,
         request: TransferRequest,
         result: Result<ChosenFile, String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(dialog) = self
@@ -518,6 +557,11 @@ impl Workbench {
             if self.close_requested {
                 cx.notify();
                 return;
+            }
+            if dialog.kind == TransferKind::Restore {
+                dialog
+                    .confirmation
+                    .update(cx, |e, cx| e.set_value("", window, cx));
             }
             match result {
                 Ok(file) => dialog.file = Some(file),
@@ -586,10 +630,22 @@ impl Workbench {
             return;
         };
         let path = file.path.clone();
-        let size = file.size;
-        let modified = file.modified;
+        let reviewed = file.reviewed;
+        if restore && reviewed.is_none() {
+            self.fail("Choose a backup file to review before restoring.".into());
+            cx.notify();
+            return;
+        }
         let image = dialog.image.read(cx).value().trim().to_owned();
         let file_provider = dialog.file_provider;
+        if file_provider && self.view_memory.file_id.is_none() {
+            self.fail(
+                "SQLite file identity is unavailable. Reconnect and review the target again."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         if !file_provider && image.is_empty() {
             self.fail(
                 "Enter an existing Podman image containing the database client tools.".into(),
@@ -611,6 +667,7 @@ impl Workbench {
         let runtime = self.runtime.clone();
         self.busy = true;
         self.transfer_running = true;
+        let control = self.begin_backup(restore, reviewed);
         self.error = None;
         self.status = if file_provider && restore {
             "Restoring SQLite snapshot…"
@@ -629,13 +686,12 @@ impl Workbench {
                     route: self.tx.route,
                     endpoint: Box::new(endpoint),
                     path,
-                    size,
-                    modified,
                 })
                 .is_err()
             {
                 self.busy = false;
                 self.transfer_running = false;
+                self.finish_backup(false);
                 self.fail("Restore coordinator unavailable; no restore started".into());
             }
             cx.notify();
@@ -649,15 +705,10 @@ impl Workbench {
                         "The database reports an active transaction; finish it before backup/restore"
                     );
                     if restore {
-                        let metadata = tokio::fs::metadata(&path).await?;
-                        anyhow::ensure!(
-                            metadata.len() == size && metadata.modified().ok() == modified,
-                            "The backup file changed after review; choose it again"
-                        );
-                        rowboat_services::restore(&endpoint, &password, &path, &clients).await?;
+                        rowboat_services::restore_controlled(&endpoint, &password, &path, &clients, &control).await?;
                         Ok::<_, anyhow::Error>("Database restore completed".into())
                     } else {
-                        rowboat_services::backup(&endpoint, &password, &path, &clients).await?;
+                        rowboat_services::backup_controlled(&endpoint, &password, &path, &clients, &control).await?;
                         Ok(format!("Backup saved to {}", path.display()))
                     }
                 }
@@ -672,12 +723,43 @@ impl Workbench {
         let dialog = self.transfer.as_ref().unwrap();
         let restore = dialog.kind == TransferKind::Restore;
         let t = cx.omarchy().clone();
+        if self.backup_control().is_some() {
+            return self.modal(
+                "backup-restore",
+                if restore {
+                    "Restoring database"
+                } else {
+                    "Creating backup"
+                },
+                self.backup_progress(window, cx),
+                cx,
+            );
+        }
+        let connection = self.connection_label(Some(&dialog.connection_id));
+        let file_label = dialog
+            .file
+            .as_ref()
+            .map(|f| f.path.display().to_string())
+            .unwrap_or_else(|| "No file selected".into());
         let mut body = column()
             .p_4()
             .gap_4()
-            .text_size(px(13.))
+            .text_size(crate::theme_controller::interface_size(cx))
+            .child(label(
+                format!(
+                    "{connection} · session {} · separate {} connection",
+                    dialog.generation,
+                    if dialog.file_provider {
+                        "SQLite"
+                    } else {
+                        "Podman client"
+                    }
+                ),
+                cx,
+            ))
             .child(
                 label(format!("Target: {}", dialog.database), cx)
+                    .whitespace_normal()
                     .debug_selector(|| "transfer-target".into()),
             )
             .child(div().h(px(1.)).bg(t.divider()));
@@ -687,7 +769,7 @@ impl Workbench {
                 cx,
             ));
         } else {
-            body = body.child(label(format!("{} · uses the connected session's credentials and SSH endpoint",self.connection_label(Some(&dialog.connection_id))),cx))
+            body = body.child(label("Uses the connected session’s credentials and SSH endpoint",cx))
                 .child(column().gap_2().child(label("Cached Podman client image",cx)).child(ui::input("transfer-image",&dialog.image,window,cx).debug_selector(|| "transfer-image".into())).child(label("Already-present images only (--pull=never). Rowboat does not install tools or pull images.",cx)));
         }
         body = body.child(
@@ -711,26 +793,33 @@ impl Workbench {
                         cx,
                         |s, _, cx| s.choose_transfer_file(cx),
                     )
+                    .aria_description(format!(
+                        "{connection} · Target: {} · {file_label}",
+                        dialog.database
+                    ))
                     .debug_selector(|| "choose-transfer-file".into()),
                 )
                 .child(
-                    div().flex_1().truncate().child(
-                        dialog
-                            .file
-                            .as_ref()
-                            .map(|f| f.path.display().to_string())
-                            .unwrap_or_else(|| "No file selected".into()),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .whitespace_normal()
+                        .child(file_label),
                 ),
         );
         if restore {
-            body=body.child(div().text_color(t.warning).child(if dialog.file_provider { "Restore replaces the target database contents with the selected SQLite snapshot. Review the full target path before continuing. Prior results are invalidated; editor SQL is not rerun." } else { "Restore executes the selected SQL against this database. PostgreSQL uses a single transaction; MySQL DDL can commit partially. Review the file and target before continuing." }));
+            let warning = if dialog.file_provider {
+                "Restore replaces the target database contents with the selected SQLite snapshot. Review the full target path before continuing. Live results are invalidated; editor SQL is not rerun."
+            } else {
+                "Restore executes the selected SQL against this database. PostgreSQL uses a single transaction; MySQL DDL can commit partially. Review the file and target before continuing."
+            };
+            body = body.child(div().text_color(t.warning).child(warning));
             if let Some(file) = &dialog.file {
                 body = body
                     .child(label(
                         format!(
                             "{} bytes · {}",
-                            file.size,
+                            file.reviewed.map_or(0, |stamp| stamp.size()),
                             if dialog.file_provider {
                                 "binary snapshot metadata"
                             } else {
@@ -751,43 +840,57 @@ impl Workbench {
                             .child(file.preview.clone()),
                     );
             }
+            let prompt = format!("Type {} to confirm the restore target", dialog.database);
             body = body
-                .child(label(
-                    format!("Type {} to confirm the restore target", dialog.database),
-                    cx,
-                ))
-                .child(ui::input(
-                    "restore-confirmation",
-                    &dialog.confirmation,
-                    window,
-                    cx,
-                ));
+                .child(label(prompt.clone(), cx).whitespace_normal())
+                .child(
+                    ui::input("restore-confirmation", &dialog.confirmation, window, cx)
+                        .aria_label(prompt)
+                        .aria_description(format!("{connection} · {warning}")),
+                );
         } else {
             body = body.child(label(
                 if dialog.file_provider { "Creates a private binary SQLite snapshot, including committed WAL contents. Existing destinations are never overwritten." } else { "Creates a private plain-SQL backup. Existing destinations are never overwritten." },
                 cx,
             ));
         }
-        let footer = row().child(div().flex_1()).child(
-            action(
-                "run-transfer",
-                if restore {
-                    "Restore database"
-                } else {
-                    "Create backup"
-                },
-                true,
-                !self.busy
-                    && dialog.pending.is_none()
-                    && dialog.file.is_some()
-                    && (!restore
-                        || (!dialog.database.is_empty()
-                            && dialog.confirmation.read(cx).value().as_ref() == dialog.database)),
-                cx,
-                |s, _, cx| s.start_transfer(cx),
-            )
-            .debug_selector(|| "run-transfer".into()),
-        );
+        let footer = column()
+            .gap_2()
+            .when_some(self.error.as_ref(), |d, error| {
+                d.child(
+                    div()
+                        .id("transfer-error")
+                        .role(Role::Alert)
+                        .aria_label(error.clone())
+                        .text_color(t.danger)
+                        .max_h(px(90.))
+                        .overflow_y_scroll()
+                        .child(error.clone()),
+                )
+            })
+            .child(
+                row().child(div().flex_1()).child(
+                    action(
+                        "run-transfer",
+                        if restore {
+                            "Restore database"
+                        } else {
+                            "Create backup"
+                        },
+                        true,
+                        !self.busy
+                            && dialog.pending.is_none()
+                            && dialog.file.is_some()
+                            && (!restore
+                                || (!dialog.database.is_empty()
+                                    && dialog.confirmation.read(cx).value().as_ref()
+                                        == dialog.database)),
+                        cx,
+                        |s, _, cx| s.start_transfer(cx),
+                    )
+                    .debug_selector(|| "run-transfer".into()),
+                ),
+            );
         self.modal(
             "backup-restore",
             if restore {
@@ -804,6 +907,21 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::{TransferKind, TransferRequest};
+    #[tokio::test]
+    async fn sql_backup_preview_truncates_only_at_a_utf8_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.sql");
+        let prefix = "-".repeat(65535);
+        std::fs::write(&path, format!("{prefix}🛶")).unwrap();
+        let file = super::review_transfer_file(path.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(file.preview, prefix);
+        assert_eq!(file.reviewed.unwrap().size(), 65539);
+        std::fs::write(&path, [b'-', b'-', 0xf0]).unwrap();
+        assert!(super::review_transfer_file(path, false).await.is_err());
+    }
+
     #[test]
     fn late_restore_preview_cannot_enter_reopened_or_repurposed_dialog() {
         let restore = TransferRequest {

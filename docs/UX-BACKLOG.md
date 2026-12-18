@@ -2,7 +2,7 @@
 
 [Audit and competitive research](UX-AUDIT.md) · [Reproduction log and test databases](ux/README.md) · [Supported features](FEATURES.md)
 
-**12 December 2026.** This is the implementation queue for the workbench.
+**18 December 2026.** This is the implementation queue for the workbench.
 See the [user guide](DAILY-DRIVER.md) for current commands and the
 [distribution guide](DISTRIBUTION.md#github-release-process-and-remaining-launch-gates)
 for packaging and launch requirements.
@@ -85,7 +85,7 @@ write or lost draft as a failure.
 | UX-20 · built · after 05, 15 | Selection and All matching export. Preserve typed filters and ordering beyond page boundaries. Show original vs staged, destination and whether SQL will run. | E06; [four file scopes](../crates/rowboat/editor-tests/pass13_results.rs), [three engines](../crates/rowboat-services/tests/matching_export.rs). No eager count query. |
 | UX-21 · built · after 02 | Pick any streamed result or affected count beside the chevrons. Show SQL errors with the tab, separate retention from incomplete execution, and distinguish cancellation, timeout, cleanup and session verification. Hover for scope and first-row timing. | E12/E14; [mixed results, keyboard picker, empty output, deadlines and document status](../crates/rowboat/editor-tests/startup_execution.rs). [A completed write survives later cancellation](../crates/rowboat/editor-tests/pass13_results.rs). |
 | UX-22 · built · after 13 | Pin beside results. Choose named Before/After snapshots and auto-map unambiguous keys. Show provenance and partial coverage in comparisons. | Compare two pages vs two complete results, ambiguous aliases, NULL/duplicate keys and close during worker cancellation. Never infer global deletion from a page. |
-| UX-23 · partial · after 07, 13 | Save and Reopen follow document identity. Saved-query removal requires confirmation. History has direct scope menus, UTC times and SQL previews. Still to do: close clean tabs without a prompt and default history to the current connection. | Modified disk file, stale saved copy in a second window, closed draft, SQL with sensitive literals. Save never commits a staged row. |
+| UX-23 · built · after 07, 13 | Clean bound documents close quietly; modified, stale saved and nonempty unbound drafts prompt. History defaults to the workspace connection, honors explicit All while open and shares editor highlighting with Saved. | [Document identity and close](../crates/rowboat/editor-tests/pass22_library.rs), [cross-connection History](../crates/rowboat/editor-tests/pass19_navigation.rs). Open and Reopen never submit SQL. |
 | UX-24 · built · after 11, 13 | Restore table tabs, active Data/Structure view, SQL carets, order, column and pane layouts offline. Check the target and object after explicit connection. Restore saved filters by ID. Ctrl+Shift+T reopens a closed tab in this workspace. | [Restart and reconnect](../crates/rowboat/editor-tests/workspace_restore.rs): fresh rows on three engines, missing filter, renamed profile and column, dropped table, different database, no draft replay or temporary filter values. [Legacy sessions](../crates/rowboat/src/session.rs). |
 | UX-25 · built · after 11 | Verify the SQL destination before Run; load Explorer separately on the same session. Retry catalog discovery independently. | [5 vs 5,000 tables, 10,001-table overflow and stale replies](ux/README.md#connection-and-execution-checks). Check workspace, session, request and actual context. |
 
@@ -93,13 +93,13 @@ write or lost draft as a failure.
 
 | ID · after | Acceptance test |
 | --- | --- |
-| UX-30 · 02, 04 | Named parameter fields with explicit NULL and raw mode; selection format, comment and definition jump. Test IME, snippets, aliases, large paste and invalid inputs. No new parameter persistence. |
-| UX-31 · 12, 13 | Jump from editor/plan to Structure and back without fetching table rows. Search columns, keys and indexes; label incomplete metadata. Explicitly separate estimates and executing ANALYZE. |
+| UX-30 · built · 02, 04 | [Named fields, explicit NULL and raw mode](../crates/rowboat/editor-tests/pass22_execution.rs) preserve run scope and editing intent. Selection formatting, line comments and definition jump respect native editing. Keep parameter values out of recovery and History, including errors. |
+| UX-31 · built · 12, 13 | Editor/plan → Structure → Back reads visible metadata only. Search columns, keys and indexes. Incomplete definitions and executing ANALYZE are labeled. [Alias, CTE and ambiguity cases](../crates/rowboat-services/tests/definition_references.rs). |
 | UX-32 · 19 | Duplicate row and FK lookup with explicit defaults, generated-column exclusion and reviewed multi-row insert/delete. Verify generated/composite keys and unsupported defaults. |
 | UX-33 · 20 | Map import headers, preview typed values and point to exact failing row/field. Preserve full-tail validation, fingerprints, owned transaction and rollback tests. |
-| UX-34 · partial · 06, 12 | Schema comparison pins both targets; grant/revoke preview identifies the principal and object. PostgreSQL blocked-plan and permission review exercised. Test unknown evidence, MySQL implicit commits, stale plans and partial execution. |
-| UX-35 · 10, 21 | Connection-specific jobs, backup/restore and diagnostics disclose owner and progress. AI stays optional and previews shared data. Verify cancellation, redaction, and separate CLI/agent sessions. |
-| UX-36 · partial · 10 | Separate [Quick Open and Commands](DAILY-DRIVER.md#quick-open-and-the-command-palette), active shortcut hints, recent commands, disabled reasons and nested pickers are in place. [Keyboard regressions](../crates/rowboat/editor-tests/pass13_keyboard.rs) and [workspace switching](../crates/rowboat/editor-tests/pass20_connections.rs) cover main and satellite windows. Audit remaining tool actions, text scaling, reduced motion, non-color focus and screen-reader labels on supported desktops. |
+| UX-34 · built · 06, 12 | [Schema comparison](../crates/rowboat/src/live_diff_ui.rs) rechecks both endpoints and reports stopped steps, rollback, implicit commits and refresh failures. [Permissions](../crates/rowboat/src/access_ui.rs) require current, known evidence for the selected change. Exercised stale reviews, rollback and partial changes against disposable PostgreSQL and MySQL. |
+| UX-35 · built · 10, 21 | Workspace Jobs and redacted diagnostics, page/byte progress, cancellation with cleanup, independent CLI/agent session disclosure and optional AI context review. [Podman clients](../crates/rowboat-services/tests/podman_roundtrip.rs) and [SQLite worker](../crates/rowboat-services/tests/pass14_sqlite_backup.rs). |
+| UX-36 · partial · 10 | [Commands and shortcuts](DAILY-DRIVER.md#quick-open-and-the-command-palette) include backup, restore and editor tools. Workspace count and activity are labeled. Menus scale and focus has a visible outline. [Linux checks](TESTING.md#headless-gui-regressions) covered 16 px text, two offline workspaces, AT-SPI labels and menu state, and reduced motion. Remaining: end-to-end screen-reader walkthroughs on Linux and macOS, plus macOS text scaling and motion checks. |
 
 ## Competitive benchmark
 

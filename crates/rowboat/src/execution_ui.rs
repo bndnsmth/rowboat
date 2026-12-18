@@ -109,7 +109,7 @@ impl Workbench {
     pub fn execution_source(&self, tab: usize) -> Option<&RunSource> {
         self.execution.launches.get(&tab)
     }
-    fn execution_engine(&self) -> Engine {
+    pub(crate) fn execution_engine(&self) -> Engine {
         self.profile
             .as_ref()
             .or_else(|| {

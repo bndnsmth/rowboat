@@ -7,11 +7,12 @@ use std::{ops::Range, rc::Rc, sync::Arc};
 
 use gpui_kit::base::input::{
     DiagnosticColors, Editor, EditorState, FoldRange, HighlightStyleResolver, InputEdit,
-    InputEditorStyle, InputHighlighter, Rope,
+    InputEditorStyle, InputHighlighter, Rope, RopeExt,
 };
 use gpui_kit::{
-    App, AppContext, Context, Entity, FontStyle, HighlightStyle, Hsla, IntoElement, ParentElement,
-    SharedString, Styled, Window, div, px,
+    App, AppContext, Context, Entity, EntityInputHandler, Focusable, FontStyle, HighlightStyle,
+    Hsla, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_omarchy::{ActiveTheme, Theme};
 
@@ -60,6 +61,26 @@ pub fn replace_range(
     editor.replace(text, window, cx);
 }
 
+/// A transform can touch more text than the user selected (e.g. a whole
+/// line containing several statements). Pass the edit range separately so
+/// Undo restores the original Run scope rather than selecting the edit.
+pub(crate) fn transform_range(
+    editor: &mut EditorState,
+    range: Range<usize>,
+    replacement: &str,
+    selection: Range<usize>,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    if !editor.is_editable() {
+        return;
+    }
+    let text = editor.text();
+    let utf16 = text.offset_to_offset_utf16(range.start)..text.offset_to_offset_utf16(range.end);
+    editor.replace_text_in_range(Some(utf16), replacement, window, cx);
+    editor.set_selected_range(selection, cx);
+}
+
 /// Render inside a parent with a definite height. Colors follow live theme changes.
 /// The child is the actual Base editor, including its native selection, undo,
 /// clipboard, search, scrolling, and multi-caret handling.
@@ -70,7 +91,11 @@ pub fn render(
 ) -> impl IntoElement + use<> {
     let theme = cx.omarchy().clone();
     state.update(cx, |state, _| state.set_editor_style(editor_style(&theme)));
-    div()
+    let frame = div()
+        .id("sql-editor-frame")
+        .role(Role::MultilineTextInput)
+        .aria_label("SQL editor");
+    crate::ui::track_editor_focus(frame, state.read(cx).focus_handle(cx))
         .size_full()
         .min_w_0()
         .min_h_0()
@@ -82,6 +107,16 @@ pub fn render(
         .text_size(px(font_size))
         .line_height(px(font_size * 5. / 3.))
         .child(Editor::new(state))
+}
+
+/// Style only the displayed excerpt. No editor, completion request or retained
+/// copy of the full history entry is needed to paint a preview.
+pub(crate) fn preview(text: String, theme: &Theme) -> gpui_kit::StyledText {
+    let styles = SqlStyles::new(theme);
+    let highlights = lex(&text)
+        .into_iter()
+        .filter_map(|token| Some((token.range, styles.style(token.kind.name())?)));
+    gpui_kit::StyledText::new(text).with_highlights(highlights)
 }
 
 fn editor_style(theme: &Theme) -> InputEditorStyle {
@@ -98,7 +133,16 @@ fn editor_style(theme: &Theme) -> InputEditorStyle {
             info: theme.accent,
             hint: theme.secondary,
         },
-        highlight_styles: Arc::new(SqlStyles {
+        highlight_styles: Arc::new(SqlStyles::new(theme)),
+        editor_invisible: Some(theme.secondary.opacity(0.25)),
+        editor_active_line: Some(theme.foreground.opacity(0.035)),
+        editor_gutter_background: Some(theme.background),
+        ..Default::default()
+    }
+}
+impl SqlStyles {
+    fn new(theme: &Theme) -> Self {
+        Self {
             keyword: if theme.name.starts_with("Rowboat ") {
                 theme.chart[1]
             } else {
@@ -110,11 +154,7 @@ fn editor_style(theme: &Theme) -> InputEditorStyle {
             comment: theme.secondary.opacity(0.75),
             parameter: theme.chart[1],
             operator: theme.foreground,
-        }),
-        editor_invisible: Some(theme.secondary.opacity(0.25)),
-        editor_active_line: Some(theme.foreground.opacity(0.035)),
-        editor_gutter_background: Some(theme.background),
-        ..Default::default()
+        }
     }
 }
 
@@ -306,6 +346,17 @@ fn lex(sql: &str) -> Vec<Token> {
         } else if ch == '$' && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
             pos += 2;
             while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            kind = Kind::Parameter;
+        } else if ch == ':'
+            && (pos == 0 || bytes[pos - 1] != b':')
+            && bytes
+                .get(pos + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            pos += 2;
+            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
                 pos += 1;
             }
             kind = Kind::Parameter;
@@ -701,6 +752,18 @@ mod tests {
                 ("=", Kind::Operator),
                 ("$12", Kind::Parameter),
             ]
+        );
+    }
+
+    #[test]
+    fn editor_and_library_highlight_named_parameters_but_not_casts_or_quoted_names() {
+        let sql = "SELECT :name, :_id2::text, ':quoted' /* :comment */";
+        assert_eq!(
+            tokens(sql)
+                .into_iter()
+                .filter_map(|(t, k)| (k == Kind::Parameter).then_some(t))
+                .collect::<Vec<_>>(),
+            [":name", ":_id2"]
         );
     }
 

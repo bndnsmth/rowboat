@@ -23,7 +23,7 @@ pub(crate) fn ident_byte(byte: u8) -> bool {
 /// After a PostgreSQL closing single quote, newline-separated literal segments
 /// continue the original string's escape mode (including E strings). Only space
 /// and -- comments belong to scan.l's quotecontinue; block comments end the token.
-pub(crate) fn pg_quote_continuation(bytes: &[u8], mut i: usize) -> Option<usize> {
+pub fn pg_quote_continuation(bytes: &[u8], mut i: usize) -> Option<usize> {
     let mut newline = false;
     while let Some(&b) = bytes.get(i) {
         if sql_space(b) {

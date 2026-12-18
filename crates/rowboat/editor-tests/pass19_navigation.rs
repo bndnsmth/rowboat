@@ -294,6 +294,28 @@ fn pass19_navigation_open_saved_and_history_never_runs_or_replaces_existing_resu
     });
 
     click(cx, window, "history-page");
+    cx.read(|cx| {
+        let s = entity.read(cx);
+        assert_eq!(s.library.connection.as_deref(), Some("profile-191"));
+    });
+    assert!(
+        VisualTestContext::from_window(window, cx)
+            .debug_bounds("history-query-open-pass19-history")
+            .is_none()
+    );
+    click(cx, window, "history-connection");
+    cx.simulate_keystrokes(window, "home enter");
+    cx.update_window(window, |_, w, cx| {
+        entity.update(cx, |s, cx| {
+            assert!(s.library.connection.is_none());
+            s.choose_menu(Command::History, w, cx);
+            assert!(
+                s.library.connection.is_none(),
+                "Keep explicit All while still in History"
+            );
+        })
+    })
+    .unwrap();
     click(cx, window, "history-query-open-pass19-history");
     // The real list handler delegates ownership-preserving OpenQuery to the shell.
     // This fixture observes that boundary; it does not substitute a fake shell.

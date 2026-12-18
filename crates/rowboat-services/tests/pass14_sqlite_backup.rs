@@ -724,6 +724,123 @@ async fn active_writer_restore_times_out_and_leaves_target_unchanged() {
 }
 
 #[tokio::test]
+async fn reviewed_sqlite_restore_detects_commits_only_in_the_source_wal() {
+    use rowboat_services::{BackupControl, RestoreInput, restore_controlled};
+    let dir = directory();
+    let source = dir.path().join("live.sqlite");
+    let source_db = connect(&profile(&source)).await;
+    sql(
+        &source_db,
+        "PRAGMA journal_mode=WAL; CREATE TABLE data(value); INSERT INTO data VALUES('reviewed')",
+    )
+    .await;
+    let target = profile(&dir.path().join("destination.sqlite"));
+    let db = connect(&target).await;
+    sql(
+        &db,
+        "CREATE TABLE data(value); INSERT INTO data VALUES('keep')",
+    )
+    .await;
+    let before = fs::metadata(&source).unwrap();
+    let control =
+        BackupControl::reviewed(None, Some(RestoreInput::sqlite(&source, &before).unwrap()));
+    sql(&source_db, "UPDATE data SET value='later'").await;
+    assert!(RestoreInput::from(&before) == RestoreInput::from(&fs::metadata(&source).unwrap()));
+    let err = restore_controlled(&target, "", &source, &ClientRuntime::Native, &control)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("changed after review"));
+    assert_eq!(
+        rows(&db, "SELECT * FROM data").await[0][0].display(),
+        "keep"
+    );
+}
+
+#[tokio::test]
+async fn restore_rejects_replaced_input_with_the_same_size_and_mtime() {
+    use rowboat_services::{BackupControl, RestoreInput, restore_controlled};
+    let dir = directory();
+    let source = dir.path().join("source.sqlite");
+    let target = profile(&dir.path().join("target.sqlite"));
+    let db = connect(&target).await;
+    sql(
+        &db,
+        "CREATE TABLE data(value); INSERT INTO data VALUES('old')",
+    )
+    .await;
+    backup(&target, "", &source, &ClientRuntime::Native)
+        .await
+        .unwrap();
+    let metadata = fs::metadata(&source).unwrap();
+    let control = BackupControl::reviewed(None, Some(RestoreInput::from(&metadata)));
+    let replacement = dir.path().join("replacement.sqlite");
+    fs::copy(&source, &replacement).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+    fs::rename(&replacement, &source).unwrap();
+    sql(&db, "UPDATE data SET value='keep'").await;
+    let err = restore_controlled(&target, "", &source, &ClientRuntime::Native, &control)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("changed after review"));
+    assert_eq!(
+        rows(&db, "SELECT * FROM data").await[0][0].display(),
+        "keep"
+    );
+}
+
+#[tokio::test]
+async fn controlled_restore_holds_worker_until_cancelled_and_can_then_retry() {
+    use rowboat_services::{BackupControl, BackupProgress, restore_controlled};
+    let directory = directory();
+    let source = profile(&directory.path().join("new.sqlite"));
+    let source_db = connect(&source).await;
+    sql(
+        &source_db,
+        "CREATE TABLE data(value); INSERT INTO data VALUES('new')",
+    )
+    .await;
+    let target = profile(&directory.path().join("target.sqlite"));
+    let db = connect(&target).await;
+    sql(
+        &db,
+        "CREATE TABLE data(value); INSERT INTO data VALUES('old'); BEGIN IMMEDIATE",
+    )
+    .await;
+    let path = &source.file.as_ref().unwrap().path;
+    let control = BackupControl::default();
+    let (result, ()) = tokio::join!(
+        restore_controlled(&target, "", path, &ClientRuntime::Native, &control),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while control.progress() == BackupProgress::Checking {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            control.cancel();
+        }
+    );
+    assert!(result.is_err());
+    sql(&db, "ROLLBACK").await;
+    assert_eq!(rows(&db, "SELECT * FROM data").await[0][0].display(), "old");
+    let retry = BackupControl::default();
+    restore_controlled(&target, "", path, &ClientRuntime::Native, &retry)
+        .await
+        .unwrap();
+    assert!(!retry.cancellation_requested());
+    assert!(
+        matches!(retry.progress(),BackupProgress::CopyingPages{copied,total} if copied==total && total>0)
+    );
+    assert_eq!(rows(&db, "SELECT * FROM data").await[0][0].display(), "new");
+}
+
+#[tokio::test]
 async fn cancelling_a_waiting_restore_finishes_worker_without_a_later_mutation() {
     let directory = directory();
     let input_path = directory.path().join("input.sqlite");

@@ -29,6 +29,8 @@ pub enum Command {
     Preferences,
     Recovery,
     Format,
+    ToggleComment,
+    Definition,
     RunForEditing,
     RunResultForEditing,
     RunCurrent,
@@ -123,10 +125,12 @@ impl Menu {
                     "Run for editing · selection or current SELECT",
                 ),
                 (Format, "Format SQL"),
-                (Complete, "Complete SQL · Ctrl+Space"),
+                (Complete, "Complete SQL"),
                 (RefreshCompletions, "Refresh SQL suggestions"),
                 (Parameters, "Query parameters…"),
                 (Explain, "Explain query…"),
+                (Definition, "Go to table definition…"),
+                (ToggleComment, "Toggle line comments"),
                 (OpenSql, "Open SQL file…"),
                 (Snippets, "Snippet templates…"),
                 (Split, "Toggle split editors"),
@@ -277,13 +281,22 @@ impl Workbench {
             Move => true,
             Preferences | Recovery => idle && !self.has_row_draft(),
             Format => {
-                idle && self.page == Page::Query
+                idle && self.session_ready
+                    && self.page == Page::Query
+                    && !self.query_edit.review
                     && !self.has_row_draft()
                     && rowboat_services::service_support(
-                        self.profile.as_ref().map(|p| p.engine).unwrap_or_default(),
+                        self.execution_engine(),
                         rowboat_services::ServiceOperation::FormatSql,
                     )
                     .is_ok()
+            }
+            ToggleComment | Definition => {
+                idle && self.session_ready
+                    && self.page == Page::Query
+                    && !self.query_edit.review
+                    && !self.has_row_draft()
+                    && (command == ToggleComment || self.can_inspect_definition())
             }
             CloseQuery => {
                 idle && !self.has_row_draft()
@@ -396,17 +409,11 @@ impl Workbench {
             Preferences => self.show_preferences(w, cx),
             Recovery => self.show_recovery(w, cx),
             Format => self.format_query(w, cx),
+            ToggleComment => self.toggle_sql_comment(w, cx),
+            Definition => self.editor_definition(w, cx),
             Complete => self.complete_sql(w, cx),
             RefreshCompletions => self.refresh_completions(w, cx),
-            Parameters => {
-                self.tabs[self.active_tab].show_parameters = true;
-                self.pending_focus = Some(
-                    self.tabs[self.active_tab]
-                        .parameters
-                        .read(cx)
-                        .focus_handle(cx),
-                );
-            }
+            Parameters => self.open_parameters(None, None, cx),
             Explain => self.explain_query(w, cx),
             Favorite => self.favorite(w, cx),
             OpenSql => self.import_sql(w, cx),
@@ -446,8 +453,7 @@ impl Workbench {
             ImportJson => self.import("json", cx),
             ImportArray => self.show_data_transfer(true, TransferFormat::JsonArray, cx),
             History => {
-                self.saved_queries_view = false;
-                self.page = Page::History;
+                self.enter_history();
                 w.focus(&self.focus, cx);
             }
             SavedQueries => {
@@ -501,16 +507,35 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entries = menu.entries();
+        let shortcuts = self
+            .state
+            .preferences
+            .effective_shortcuts()
+            .unwrap_or_default();
         let items = entries
             .iter()
             .map(|(command, title)| {
                 let title = match command {
+                    Command::Format
+                        if !self.tabs[self.active_tab]
+                            .editor
+                            .read(cx)
+                            .selected_range()
+                            .is_empty() =>
+                    {
+                        "Format selection"
+                    }
                     Command::StreamCsv if self.page == Page::Query => "Rerun SQL → CSV…",
                     Command::StreamJson if self.page == Page::Query => "Rerun SQL → JSON Lines…",
                     Command::Csv if !self.changes.is_empty() => "Original rows → CSV…",
                     Command::Json if !self.changes.is_empty() => "Original rows → JSON…",
                     Command::Sql if !self.changes.is_empty() => "Original rows → SQL…",
                     _ => *title,
+                };
+                let shortcut = crate::palette::Command::Menu(*command).shortcut();
+                let title = match shortcut.and_then(|id| shortcuts.get(id)) {
+                    Some(key) => format!("{title} · {}", crate::view::key_hint(key)),
+                    None => title.to_string(),
                 };
                 let item = ui::MenuItem::new(title).disabled(!self.menu_enabled(*command, cx));
                 if matches!(

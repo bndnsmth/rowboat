@@ -63,6 +63,50 @@ distinguishes typed insert fields from omitted defaults, `pass14_tools` checks
 Escape before a file backup, and `navigation_recovery` checks the scrolling
 Explorer against fixed controls.
 
+`pass22_library` checks quiet close against the current saved copy, changed
+and deleted files, edits during the disk check and unbound drafts.
+`pass19_navigation` checks History scope across workspace
+changes. `pass22_execution`
+uses disposable SQLite to exercise selection-only Run, named fields and raw
+JSON, empty text versus NULL, exact numbers, error redaction, IME, undo and
+editor/plan → Structure → Back. Undoing a line comment with the caret in the
+middle of three statements must leave only the middle statement in scope for
+Run. A separate sentinel table must stay empty after Run Selection on a
+commented insert and after toggling twice on an adjacent partial line.
+Inspecting Structure must preserve the original SQL, caret and plan
+without browsing rows or executing the SQL again.
+
+For a native check, start with a fresh `ROWBOAT_DATA_DIR` containing only a
+disposable SQLite profile. At 960×640 with 16 px interface text, tab through
+the parameter fields and switch to raw JSON and back. Try a bad number, then
+correct it and run. Compare History and Saved SQL colors with the editor,
+including comments, quoted Unicode, numbers and `:name` parameters. Check both
+UTC date hints, the keyboard focus indicator and Escape back to the editor.
+Verify the workspace count with a second, offline workspace. Check dialog names
+and menu state with a screen reader, and compare the activity rail during a
+slow query with reduced motion enabled and disabled.
+
+On Linux, a private Sway/Wayland session with a disposable SQLite profile and
+an isolated D-Bus session exposed the dialog, named parameters, validation
+alert, Explorer table, History filters and SQL excerpts through AT-SPI.
+Opening Back up and Restore from the Command Palette exposed the target on
+both file pickers and the replacement warning on the focused restore field.
+Arrowing from Text to Number reported Text as checked and Number as focused.
+Two recovered offline workspaces counted as two in the switcher. The same
+activity-rail crop matched across frames with the portal’s reduced-motion
+preference on and changed after switching it off. These checks exercise the
+accessibility tree and rendering; spoken output still needs a walkthrough.
+
+`pass14_tools::frozen_restore_owner_can_cancel_and_release_without_replay`
+holds a write lock with an external SQLite handle and clicks the rendered
+Cancel button after the restore worker starts. It checks cleanup, unchanged
+target contents, an unrelated open transaction and the diagnostic allowlist.
+The companion same-file tests cover aliases, stale callbacks, edit proofs,
+read-only pins and replacing the connected database at the confirmed path.
+`pass14_sqlite_backup` also replaces a reviewed snapshot while preserving its
+size and mtime and changes a source through WAL alone. Both restores must
+stop with the destination intact.
+
 `assistant` checks snapshot provenance, opt-in selected values, explicit trusted
 consent/revocation, editable pinned previews, bounded conversation follow-ups,
 new SQL tabs without execution, Ctrl+Enter input ownership and stale-response
@@ -194,6 +238,19 @@ a host database or use a saved Rowboat connection.
 Fixture-only password: `rowboat-test`. PostgreSQL uses `postgres`; the base MySQL
 account is `rowboat` (some administration tests require the disposable root user).
 These values are public test data, not production credentials.
+
+Focused workbench cases, **only after verifying both Base endpoints**:
+
+```sh
+cargo test --locked -p rowboat-services --test definition_references --test podman_roundtrip -- --include-ignored --test-threads=1
+cargo test --locked --manifest-path crates/rowboat/editor-tests/Cargo.toml --target-dir target -- live_diff_ui:: access_ui:: pass11_live_completion_verified --ignored --test-threads=1
+```
+
+These check session search-path shadowing and qualification, stale source and
+destination evidence, grant review, transactional rollback versus implicit
+commits, and cancellation/cleanup of operation-owned Podman clients.
+`podman_roundtrip` creates its own temporary servers, restores data on them
+and requires cached client images.
 
 ```sh
 cargo build --locked --release -p rowboat-cli

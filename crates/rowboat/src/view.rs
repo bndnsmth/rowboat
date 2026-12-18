@@ -81,7 +81,7 @@ pub(crate) fn action(
             .font_weight(FontWeight::SEMIBOLD)
             .hover(|s| s.bg(t.foreground.opacity(0.9)))
             .active(|s| s.bg(t.foreground.opacity(0.8)))
-            .focus_visible(|s| s.border_color(t.accent))
+            .focus_visible(|s| s.border_2().border_color(t.accent))
     })
     .disabled(!enabled)
     .on_click(cx.listener(move |this, _, window, cx| handler(this, window, cx)))
@@ -443,6 +443,12 @@ impl Workbench {
                 }
                 rows.push(
                     ui::button(("table", i), "", ButtonVariant::Secondary, cx)
+                        .accessibility_label(format!(
+                            "{} · {}.{}",
+                            if index == 0 { "Table" } else { "View" },
+                            table.schema,
+                            table.name
+                        ))
                         .debug_selector(move || format!("explorer-item-{i}"))
                         .w_full()
                         .flex_shrink_0()
@@ -595,6 +601,7 @@ impl Workbench {
                 }
                 rows.push(
                     ui::button(("explorer-object", i), "", ButtonVariant::Secondary, cx)
+                        .accessibility_label(title.clone())
                         .debug_selector(move || format!("explorer-item-{i}"))
                         .w_full()
                         .flex_shrink_0()
@@ -724,7 +731,7 @@ impl Workbench {
         let reviewing = self.table_page == TablePage::Changes;
         let tabs = self.table_bar(window, cx);
         let body = if self.table_page == TablePage::Structure {
-            self.render_structure(cx)
+            self.render_structure(window, cx)
         } else {
             self.render_results(window, cx)
         };
@@ -1523,8 +1530,16 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn render_structure(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_structure(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::advanced::definition_ui::matches;
         use crate::management::Operation;
+        let needle = self
+            .advanced
+            .structure_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
         let sqlite = self
             .profile
             .as_ref()
@@ -1612,7 +1627,16 @@ impl Workbench {
         if sqlite {
             content = content.child(label("SQLite native schema. Type/default/nullability and constraint alterations require an unsupported table rebuild; index rename is unavailable. Mutations support ordinary tables only, excluding views, virtual/shadow/internal objects.", cx));
         }
-        for col in &self.structure.columns {
+        for col in self.structure.columns.iter().filter(|col| {
+            matches(
+                &needle,
+                &[
+                    &col.name,
+                    &col.data_type,
+                    if col.primary_key { "primary key" } else { "" },
+                ],
+            )
+        }) {
             let name = col.name.clone();
             content = content.child(
                 row()
@@ -1695,7 +1719,17 @@ impl Workbench {
         if self.structure.indexes.is_empty() {
             content = content.child(label("No indexes reported", cx));
         }
-        for index in &self.structure.indexes {
+        for index in self.structure.indexes.iter().filter(|i| {
+            matches(
+                &needle,
+                &[
+                    &i.name,
+                    &i.columns,
+                    &i.definition,
+                    if i.unique { "unique index" } else { "index" },
+                ],
+            )
+        }) {
             let rename = index.name.clone();
             let drop_name = index.name.clone();
             content = content.child(
@@ -1757,7 +1791,18 @@ impl Workbench {
         if self.structure.foreign_keys.is_empty() {
             content = content.child(label("No foreign keys reported", cx));
         }
-        for key in &self.structure.foreign_keys {
+        for key in self.structure.foreign_keys.iter().filter(|k| {
+            matches(
+                &needle,
+                &[
+                    "foreign key",
+                    &k.name,
+                    &k.columns,
+                    &k.referenced_table,
+                    &k.referenced_columns,
+                ],
+            )
+        }) {
             let name = key.name.clone();
             content = content.child(
                 column()
@@ -1797,23 +1842,37 @@ impl Workbench {
                     )),
             );
         }
-        content = content.child(section("DEFINITION", cx)).child(
-            div()
-                .p_4()
-                .bg(t.inset.opacity(1.))
-                .font_family(t.mono_font.clone())
-                .text_size(px(12.))
-                .child(if self.structure.definition.is_empty() {
-                    "No definition reported".into()
-                } else {
-                    self.structure.definition.clone()
-                }),
-        );
-        div()
-            .id("structure-scroll")
+        if needle.is_empty() {
+            content = content.child(section(self.definition_heading(), cx)).child(
+                div()
+                    .p_4()
+                    .bg(t.inset.opacity(1.))
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(12.))
+                    .child(if self.structure.definition.is_empty() {
+                        "No definition reported · metadata may be incomplete".into()
+                    } else {
+                        self.structure.definition.clone()
+                    }),
+            );
+        }
+        column()
             .size_full()
-            .overflow_y_scroll()
-            .child(content)
+            .min_h_0()
+            .child(div().px_4().pt_2().flex_shrink_0().child(ui::input(
+                "structure-filter",
+                &self.advanced.structure_filter,
+                window,
+                cx,
+            )))
+            .child(
+                div()
+                    .id("structure-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(content),
+            )
             .into_any_element()
     }
 
@@ -1861,7 +1920,10 @@ impl Workbench {
                             transparent_black()
                         })
                         .child(
-                            ui::input(key, input, window, cx).debug_selector(move || key.into()),
+                            ui::input(key, input, window, cx)
+                                .aria_label(title)
+                                .when_some(error, |input, message| input.aria_description(message))
+                                .debug_selector(move || key.into()),
                         ),
                 )
                 .when_some(error, |d, message| {
@@ -2589,7 +2651,7 @@ impl Workbench {
                                 .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(16.))
-                                .child(title),
+                                .child(title.clone()),
                         )
                         .child(self.dialogs.maximize_button(kind, cx))
                         .child(ui::with_tooltip(
@@ -2630,8 +2692,17 @@ impl Workbench {
                             .max_h(height),
                     ),
             );
+        let label = if custom {
+            if kind == "performance" {
+                "Query plan".into()
+            } else {
+                kind.replace('-', " ").into()
+            }
+        } else {
+            title
+        };
         self.dialogs
-            .overlay(kind, viewport, &self.modal_focus, surface, cx)
+            .overlay(kind, label, viewport, &self.modal_focus, surface, cx)
     }
 }
 
@@ -2664,6 +2735,25 @@ impl Render for Workbench {
         }
         if self.close_requested {
             self.pending_focus = None;
+            if self.backup_control().is_some() {
+                return column()
+                    .size_full()
+                    .occlude()
+                    .track_focus(&self.focus)
+                    .key_context("RowboatModal")
+                    .on_action(cx.listener(|s, _: &ModalNext, w, cx| {
+                        crate::keyboard_ui::modal_focus(false, &s.focus, w, cx)
+                    }))
+                    .on_action(cx.listener(|s, _: &ModalPrevious, w, cx| {
+                        crate::keyboard_ui::modal_focus(true, &s.focus, w, cx)
+                    }))
+                    .bg(cx.omarchy().background)
+                    .text_color(cx.omarchy().foreground)
+                    .items_center()
+                    .justify_center()
+                    .child(self.backup_progress(window, cx))
+                    .into_any_element();
+            }
             return div()
                 .size_full()
                 .track_focus(&self.focus)
@@ -2922,7 +3012,11 @@ impl Render for Workbench {
                 if s.busy || s.close_requested {
                     return;
                 }
-                if s.dismiss_library(w, cx) {
+                if s.dismiss_definition(w, cx) || s.dismiss_library(w, cx) {
+                    return;
+                }
+                if s.tabs[s.active_tab].show_parameters {
+                    s.dismiss_parameters(w, cx);
                     return;
                 }
                 if s.namespace.picker.take().is_some() {
@@ -3053,7 +3147,6 @@ impl Render for Workbench {
                 s.quick_open = false;
                 s.dismiss_completions(cx);
                 s.close_tab_requested = None;
-                s.tabs[s.active_tab].show_parameters = false;
                 s.error = None;
                 w.focus(&s.focus, cx);
                 cx.notify();
@@ -3221,7 +3314,9 @@ impl Render for Workbench {
         if self.data_transfer.is_some() {
             root = root.child(self.render_data_transfer(window, cx));
         }
-        if self.explain.as_ref().is_some_and(|e| e.open) {
+        if self.advanced.definition.is_some() {
+            root = root.child(self.render_definition(window, cx));
+        } else if self.explain.as_ref().is_some_and(|e| e.open) {
             root = root.child(self.render_explain(window, cx));
         }
         if self.objects.dialog.is_some() {
@@ -3261,6 +3356,11 @@ impl Render for Workbench {
             .error
             .clone()
             .filter(|_| self.preferences_form.is_none() && self.form.is_none())
+            .filter(|_| {
+                self.transfer.is_none()
+                    && !self.tabs[self.active_tab].show_parameters
+                    && self.advanced.definition.is_none()
+            })
             .filter(|_| self.execution.inline_error.is_none())
         {
             root = root.child(

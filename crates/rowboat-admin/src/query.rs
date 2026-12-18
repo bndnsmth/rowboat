@@ -83,6 +83,16 @@ fn spans_with_options(engine: Engine, sql: &str, options: SqlLexOptions) -> Resu
     scan(engine, sql, options, false)
 }
 
+/// MySQL treats `--` followed by a non-space, non-control byte as operators.
+pub fn starts_dash_comment(engine: Engine, text: &str) -> bool {
+    text.starts_with("--")
+        && (!crate::providers::lexical::rules(engine).dash_comment_requires_space
+            || text
+                .as_bytes()
+                .get(2)
+                .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control()))
+}
+
 fn scan(
     engine: Engine,
     sql: &str,
@@ -97,11 +107,7 @@ fn scan(
     while i < b.len() {
         let start = i;
         let kind;
-        if (b[i] == b'-'
-            && b.get(i + 1) == Some(&b'-')
-            && (!dialect.dash_comment_requires_space
-                || b.get(i + 2)
-                    .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())))
+        if (b[i] == b'-' && starts_dash_comment(engine, &sql[i..]))
             || (dialect.mysql && b[i] == b'#')
         {
             kind = SpanKind::Comment;
@@ -159,6 +165,11 @@ fn scan(
                     i += 1;
                     if !bracket && b.get(i) == Some(&q) {
                         i += 1;
+                    } else if dialect.postgres
+                        && q == b'\''
+                        && let Some(next) = rowboat_core::sql::pg_quote_continuation(b, i)
+                    {
+                        i = next + 1;
                     } else {
                         closed = true;
                         break;
@@ -236,13 +247,46 @@ pub fn expand_named_with_options(
     options: SqlLexOptions,
 ) -> Result<String> {
     let mut result = String::with_capacity(sql.len());
+    let mut copied = 0;
+    visit_named(engine, sql, options, |start, name| {
+        let value = values
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("Missing named parameter :{name}"))?;
+        result.push_str(&sql[copied..start]);
+        result.push_str(&literal(engine, value));
+        copied = start + 1 + name.len();
+        Ok(())
+    })?;
+    result.push_str(&sql[copied..]);
+    Ok(result)
+}
+
+/// The field editor must see exactly the same placeholders as expansion.
+/// Preserve first-use order, including repeated parameters across statements.
+pub fn named_parameters(engine: Engine, sql: &str) -> Result<Vec<&str>> {
+    let mut seen = BTreeSet::new();
+    let mut names = Vec::new();
+    visit_named(engine, sql, SqlLexOptions::default(), |_, name| {
+        if seen.insert(name) {
+            names.push(name);
+        }
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+fn visit_named<'a>(
+    engine: Engine,
+    sql: &'a str,
+    options: SqlLexOptions,
+    mut visit: impl FnMut(usize, &'a str) -> Result<()>,
+) -> Result<()> {
     for span in spans_with_options(engine, sql, options)? {
         if span.kind != SpanKind::Code {
-            result.push_str(&sql[span.start..span.end]);
             continue;
         }
         let b = sql.as_bytes();
-        let (mut i, mut copied) = (span.start, span.start);
+        let mut i = span.start;
         while i < span.end {
             if b[i] == b':'
                 && (i == 0 || b[i - 1] != b':')
@@ -253,20 +297,13 @@ pub fn expand_named_with_options(
                 while i < span.end && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                     i += 1;
                 }
-                let name = &sql[start..i];
-                let value = values
-                    .get(name)
-                    .ok_or_else(|| anyhow::anyhow!("Missing named parameter :{name}"))?;
-                result.push_str(&sql[copied..start - 1]);
-                result.push_str(&literal(engine, value));
-                copied = i;
+                visit(start - 1, &sql[start..i])?;
             } else {
                 i += 1;
             }
         }
-        result.push_str(&sql[copied..span.end]);
     }
-    Ok(result)
+    Ok(())
 }
 
 pub(crate) fn validate_expression(engine: Engine, sql: &str) -> Result<()> {

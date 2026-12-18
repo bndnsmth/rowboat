@@ -31,9 +31,14 @@ pub struct ColumnComparison {
     pub objects: Vec<ObjectDifference>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    original_source: ColumnSetSnapshot,
     original_destination: ColumnSetSnapshot,
 }
 impl ColumnComparison {
+    pub fn original_source(&self) -> &ColumnSetSnapshot {
+        &self.original_source
+    }
     pub fn original_destination(&self) -> &ColumnSetSnapshot {
         &self.original_destination
     }
@@ -112,7 +117,7 @@ pub fn compare_column_snapshots(
             && source.table.name == destination.table.name,
         "Explicit same-name table namespace mapping required"
     );
-    let mut result=ColumnComparison{plan:DdlPlan::default(),objects:vec![],blockers:vec![],warnings:vec!["Column-only comparison: all destination-only columns, keys, constraints, table options and other objects are retained; this is not whole-schema equivalence. MySQL DDL implicitly commits; data/dependency validation may fail. Review/stale-check before apply.".into()],original_destination:destination.clone()};
+    let mut result=ColumnComparison{plan:DdlPlan::default(),objects:vec![],blockers:vec![],warnings:vec!["Column-only comparison: all destination-only columns, keys, constraints, table options and other objects are retained; this is not whole-schema equivalence. MySQL DDL implicitly commits; data/dependency validation may fail. Review/stale-check before apply.".into()],original_source:source.clone(),original_destination:destination.clone()};
     let a = source.columns.first().context("Empty source")?.origin();
     let b = destination
         .columns

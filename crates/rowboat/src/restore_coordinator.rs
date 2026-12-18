@@ -4,7 +4,6 @@ use crate::workspace_model::Route;
 use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 #[derive(Clone)]
@@ -83,14 +82,11 @@ impl WorkspaceShell {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_file_restore(
         &mut self,
         route: Route,
         endpoint: ConnectionProfile,
         path: PathBuf,
-        size: u64,
-        modified: Option<SystemTime>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -122,17 +118,21 @@ impl WorkspaceShell {
                     .path,
             )?;
             anyhow::ensure!(
-                state
-                    .endpoint
-                    .as_ref()
-                    .is_some_and(|p| p.id == endpoint.id && target.matches(p)),
-                "Restore target changed"
+                state.view_memory.file_id == Some((target.device, target.inode))
+                    && state
+                        .endpoint
+                        .as_ref()
+                        .is_some_and(|p| p.id == endpoint.id && target.matches(p)),
+                "Restore target changed. Reconnect and review the SQLite file again."
             );
             let mut matching = Vec::new();
             let mut handles = Vec::new();
             for workspace in &self.workspaces {
                 let state = workspace.entity.read(cx);
-                if !state.profile.as_ref().is_some_and(|p| target.matches(p))
+                let connected_alias = state.database.is_some()
+                    && state.view_memory.file_id == Some((target.device, target.inode));
+                if !connected_alias
+                    && !state.profile.as_ref().is_some_and(|p| target.matches(p))
                     && !state.endpoint.as_ref().is_some_and(|p| target.matches(p))
                 {
                     continue;
@@ -162,9 +162,12 @@ impl WorkspaceShell {
                     handles.push(db.clone());
                 }
             }
-            Ok((matching, handles))
+            let control = state
+                .backup_control()
+                .ok_or_else(|| anyhow::anyhow!("Restore operation expired"))?;
+            Ok((matching, handles, control))
         })();
-        let (matching, handles) = match prepared {
+        let (matching, handles, control) = match prepared {
             Ok(value) => value,
             Err(error) => {
                 self.reject_restore(route, format!("{error:#}"), cx);
@@ -202,15 +205,19 @@ impl WorkspaceShell {
             let mut completion = completion;
             completion.result = Some(async {
                 for db in handles {
+                    anyhow::ensure!(!control.cancellation_requested(), "Restore cancelled before copying");
                     let active = tokio::time::timeout(Duration::from_secs(5), db.in_transaction()).await
                         .map_err(|_| anyhow::anyhow!("Timed out checking same-file transaction state"))??;
                     anyhow::ensure!(!active, "A same-file database reports an active transaction; finish it before restoring");
                 }
-                let metadata = tokio::fs::metadata(&path).await?;
-                anyhow::ensure!(metadata.len() == size && metadata.modified().ok() == modified, "The backup file changed after review; choose it again");
+                let reviewed_path = path.clone();
+                let current = tokio::task::spawn_blocking(move || {
+                    rowboat_services::RestoreInput::sqlite(&reviewed_path, &std::fs::symlink_metadata(&reviewed_path)?)
+                }).await??;
+                control.check_restore_input(current)?;
                 // From here, failures are treated conservatively: revoke proofs.
                 completion.attempted = true;
-                rowboat_services::restore(&endpoint, "", &path, &rowboat_services::ClientRuntime::Native).await?;
+                rowboat_services::restore_controlled(&endpoint, "", &path, &rowboat_services::ClientRuntime::Native,&control).await?;
                 Ok::<_, anyhow::Error>("Database restore completed · prior same-file results invalidated".to_owned())
             }.await.map_err(|e| format!("{e:#}")));
             drop(completion);

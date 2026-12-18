@@ -23,6 +23,7 @@ pub struct ExplainState {
     tab: usize,
     title: String,
     pub(crate) sql: String,
+    references: Vec<rowboat_services::DefinitionReference>,
     execution: String,
     analyzing: bool,
     pub open: bool,
@@ -52,6 +53,7 @@ impl Workbench {
     }
     pub(crate) fn ai_entry_enabled(&self) -> bool {
         !self.close_requested
+            && self.advanced.definition.is_none()
             && (!self.modal_open()
                 || self.quick_open
                 || self
@@ -91,12 +93,21 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let selected = tab.editor.read(cx).selected_value();
-        let sql = if selected.is_empty() {
-            tab.editor.read(cx).value().to_string()
+        let editor = tab.editor.read(cx);
+        let selection = editor.selected_range();
+        let range = if selection.is_empty() {
+            match self.current_execution_range(cx) {
+                Ok(range) => range,
+                Err(error) => {
+                    self.fail(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
         } else {
-            selected.to_string()
+            selection
         };
+        let sql = editor.value()[range].to_owned();
         let execution = match forms::parameters(&tab.parameters.read(cx).value())
             .and_then(|values| rowboat_admin::query::expand_named(db.engine(), &sql, &values))
         {
@@ -114,6 +125,8 @@ impl Workbench {
             route: self.tx.route,
             tab: tab_id,
             title: tab.title.clone(),
+            references: rowboat_services::definition_references(db.engine(), &sql, None)
+                .unwrap_or_default(),
             sql,
             execution: execution.clone(),
             analyzing: false,
@@ -323,6 +336,14 @@ impl Workbench {
         let node_selector = format!("plan-node-{id}");
         let copy_selector = format!("plan-copy-{id}");
         let detail_path = path.clone();
+        let reference = node.relation.as_deref().and_then(|name| {
+            let mut matches = state
+                .references
+                .iter()
+                .filter(|r| r.matches_plan_relation(name));
+            let first = matches.next()?;
+            matches.next().is_none().then(|| first.clone())
+        });
         let raw = serde_json::to_string_pretty(&node.raw).unwrap_or_default();
         let title = format!(
             "{}{}",
@@ -399,6 +420,16 @@ impl Workbench {
                         },
                     )
                     .child(div().flex_1())
+                    .when_some(reference, |r, reference| {
+                        r.child(action(
+                            format!("plan-structure-{id}"),
+                            "Structure",
+                            false,
+                            self.can_inspect_definition(),
+                            cx,
+                            move |s, w, cx| s.inspect_definition(reference.clone(), true, w, cx),
+                        ))
+                    })
                     .child(
                         outlined_action(
                             SharedString::from(format!("plan-detail-{id}")),
@@ -682,7 +713,7 @@ impl Workbench {
                 toolbar = toolbar.child(
                     outlined_action(
                         "execute-analyze",
-                        "Run EXPLAIN ANALYZE",
+                        "EXPLAIN ANALYZE · executes SQL",
                         !self.busy
                             && !self.close_requested
                             && self.transaction_known
@@ -693,6 +724,39 @@ impl Workbench {
                     .text_color(theme.warning)
                     .debug_selector(|| "execute-analyze".into()),
                 );
+            }
+            if !state.references.is_empty() {
+                let owner = cx.weak_entity();
+                let request = state.request;
+                toolbar = toolbar.child(ui::menu(
+                    "plan-sources",
+                    ui::menu_button(
+                        "plan-sources-trigger",
+                        "Inspect SQL sources",
+                        "Structure",
+                        cx,
+                    )
+                    .debug_selector(|| "plan-sources-trigger".into())
+                    .disabled(!self.can_inspect_definition()),
+                    state
+                        .references
+                        .iter()
+                        .map(|r| ui::MenuItem::new(r.label()))
+                        .collect(),
+                    move |index, w, cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            if let Some(reference) = s
+                                .explain
+                                .as_ref()
+                                .filter(|p| p.request == request)
+                                .and_then(|p| p.references.get(index))
+                                .cloned()
+                            {
+                                s.inspect_definition(reference, true, w, cx);
+                            }
+                        });
+                    },
+                ));
             }
             body = body.child(toolbar);
             let mut plan = column().p_4().pt_0().gap_3()

@@ -722,7 +722,7 @@ impl Workbench {
         if !self.quick_open {
             return;
         }
-        let changed_source = matches!(target, Target::Command(c) if c.executes_sql())
+        let changed_source = matches!(target, Target::Command(c) if c.uses_editor_source())
             && self.palette.source != SqlSource::capture(self, cx);
         if self.palette.route != Some(self.tx.route)
             || self.palette.host_epoch != self.host_epoch

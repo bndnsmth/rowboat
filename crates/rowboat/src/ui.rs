@@ -33,7 +33,7 @@ pub fn button(
     gpui_omarchy::button(id, label, variant, cx)
         .rounded(px(CONTROL_RADIUS))
         .hover(|s| s.bg(t.hover_fill()))
-        .focus_visible(|s| s.border_color(t.accent).bg(t.hover_fill()))
+        .focus_visible(|s| s.border_2().border_color(t.accent).bg(t.hover_fill()))
 }
 
 pub fn icon_button(
@@ -43,7 +43,10 @@ pub fn icon_button(
     variant: ButtonVariant,
     cx: &App,
 ) -> Button {
-    gpui_omarchy::icon_button(id, name, label, variant, cx).rounded(px(CONTROL_RADIUS))
+    let t = cx.omarchy();
+    gpui_omarchy::icon_button(id, name, label, variant, cx)
+        .rounded(px(CONTROL_RADIUS))
+        .focus_visible(|s| s.border_2().border_color(t.accent))
 }
 
 fn field<T: Styled>(field: T, cx: &App) -> T {
@@ -55,13 +58,30 @@ fn field<T: Styled>(field: T, cx: &App) -> T {
         .text_size(interface_size(cx))
 }
 
+// The actual editor tracks focus on an inner element without an accessible
+// role. Give the named frame the same focus but no second keyboard stop.
+// GPUI's track_focus clones from the shared focus map, so restore the original
+// setting immediately after it takes the frame's copy.
+pub(crate) fn track_editor_focus<T: InteractiveElement>(frame: T, focus: FocusHandle) -> T {
+    let tab_stop = focus.tab_stop;
+    let focus = focus.tab_stop(false);
+    let frame = frame.track_focus(&focus);
+    focus.tab_stop(tab_stop);
+    frame
+}
+
 pub fn input(
     id: impl Into<ElementId>,
     state: &Entity<InputState>,
     window: &Window,
     cx: &mut App,
 ) -> gpui_omarchy::Input {
-    field(gpui_omarchy::input(id, state, window, cx), cx)
+    // The native input doesn't expose its placeholder to AccessKit. Keep the
+    // prompt available when populated; forms can override it with their title.
+    let prompt = state.read(cx).presentation().placeholder().clone();
+    let frame = field(gpui_omarchy::input(id, state, window, cx), cx)
+        .when(!prompt.is_empty(), |input| input.aria_label(prompt));
+    track_editor_focus(frame, state.read(cx).focus_handle(cx))
 }
 pub fn textarea(
     id: impl Into<ElementId>,
@@ -69,7 +89,9 @@ pub fn textarea(
     window: &Window,
     cx: &mut App,
 ) -> InputBase {
-    field(gpui_omarchy::textarea(id, state, window, cx), cx)
+    let frame =
+        field(gpui_omarchy::textarea(id, state, window, cx), cx).role(Role::MultilineTextInput);
+    track_editor_focus(frame, state.read(cx).focus_handle(cx))
 }
 
 pub fn checkbox(
@@ -94,7 +116,7 @@ pub fn checkbox(
         .rounded(px(CONTROL_RADIUS))
         .border_1()
         .border_color(transparent_black())
-        .focus_visible(|s| s.border_color(t.accent))
+        .focus_visible(|s| s.border_2().border_color(t.accent))
         .hover(|s| s.bg(t.hover_fill()))
         .styles(|s| s.disabled(|s| s.opacity(0.45)))
         .child(
@@ -160,6 +182,13 @@ fn option_row(
         .justify_start()
         .text_size(interface_size(cx))
         .rounded(px(5.))
+        .border_l_2()
+        .border_color(if current {
+            t.accent
+        } else {
+            transparent_black()
+        })
+        .when(current, |b| b.font_weight(FontWeight::SEMIBOLD))
         .bg(if current {
             t.hover_fill()
         } else {
@@ -191,7 +220,7 @@ fn navigate(rows: &[usize], current: Option<usize>, key: &str) -> Option<usize> 
 /// A compact, labelled trigger for known choices rather than a cycling button.
 pub fn menu_button(
     id: impl Into<ElementId>,
-    title: &'static str,
+    title: impl std::fmt::Display,
     value: impl Into<SharedString>,
     cx: &App,
 ) -> Button {
@@ -285,8 +314,9 @@ pub fn menu_with(
                 .map(|item| item.label.chars().count())
                 .max()
                 .unwrap_or(0);
-            let width = px((width as f32 * 7.1 + 44.).clamp(210., 360.))
-                .min(window.viewport_size().width - px(24.));
+            let width =
+                px((width as f32 * f32::from(interface_size(cx)) * 0.55 + 44.).clamp(210., 440.))
+                    .min(window.viewport_size().width - px(24.));
             let mut rows = div()
                 .id("menu-rows")
                 .flex()
@@ -306,6 +336,7 @@ pub fn menu_with(
                     cx,
                 )
                 .role(Role::MenuItem)
+                .when(current == Some(i), |b| b.aria_active_descendant())
                 .when_some(item.checked, |b, checked| {
                     b.role(Role::MenuItemRadio).aria_toggled(if checked {
                         accesskit::Toggled::True

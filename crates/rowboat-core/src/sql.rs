@@ -1,5 +1,6 @@
 //! Dialect-aware SQL rendering. Execution uses bound values; literals are for previews.
-use crate::lex::{dash_comment, ident_byte, line_comment_end, pg_quote_continuation, sql_space};
+pub use crate::lex::pg_quote_continuation;
+use crate::lex::{dash_comment, ident_byte, line_comment_end, sql_space};
 use crate::model::*;
 use anyhow::{Result, bail};
 

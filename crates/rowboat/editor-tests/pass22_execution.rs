@@ -93,6 +93,350 @@ fn click(cx: &mut TestAppContext, w: AnyWindowHandle, id: &'static str) {
 }
 
 #[gpui_kit::test]
+fn named_fields_keep_explicit_all_null_and_history_privacy(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("private.sqlite"));
+    let sql = "SELECT :message, ':skip', :message; SELECT :optional IS NULL;";
+    set_sql(cx, w, &s, sql, 0..0);
+    dispatch(cx, w, RunAll);
+    draw(cx, w);
+    cx.simulate_input(w, "secret λ '中文");
+    click(cx, w, "parameter-type-1");
+    draw(cx, w);
+    cx.simulate_keystrokes(w, "end enter");
+    click(cx, w, "run-parameters");
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        let tab = &s.tabs[0];
+        assert!(!tab.show_parameters, "{:?}", s.error);
+        assert_eq!(tab.results.len(), 2, "{:?}", s.error);
+        assert_eq!(tab.results[0].rows[0][0].display(), "secret λ '中文");
+        assert_eq!(tab.results[0].rows[0][2], tab.results[0].rows[0][0]);
+        assert_eq!(tab.results[1].rows[0][0].display(), "1");
+        assert_eq!(s.shared.borrow().state.history.last().unwrap().sql, sql);
+        assert!(
+            !serde_json::to_string(&s.shared.borrow().state)
+                .unwrap()
+                .contains("secret")
+        );
+        assert!(!s.diagnostics().contains("secret"));
+        assert!(!s.diagnostics().contains("pass22-disposable"));
+    });
+    set_sql(cx, w, &s, "SELECT no_such_function(:message)", 0..0);
+    dispatch(cx, w, RunQuery);
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(
+            s.shared
+                .borrow()
+                .state
+                .history
+                .last()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("omitted")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn named_fields_round_trip_json_preserves_other_scopes_and_explicit_empty(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("types.sqlite"));
+    let first = "SELECT :amount, :flag, :empty, :absent IS NULL";
+    let sql = format!("{first}; SELECT :other");
+    set_sql(cx, w, &s, &sql, 0..first.len());
+    dispatch(cx, w, RunSelection);
+    click(cx, w, "parameter-mode");
+    draw(cx, w);
+    cx.simulate_keystrokes(w, "ctrl-a");
+    cx.simulate_input(w, r#"{"amount":123456789012345678901.25,"flag":false,"empty":"","absent":null,"other":"kept"}"#);
+    click(cx, w, "parameter-mode");
+    draw(cx, w);
+    cx.simulate_keystrokes(w, "ctrl-a");
+    cx.simulate_input(w, "bad");
+    click(cx, w, "run-parameters");
+    draw(cx, w);
+    assert!(
+        VisualTestContext::from_window(w, cx)
+            .debug_bounds("parameter-error")
+            .is_some()
+    );
+    cx.read(|cx| assert!(s.read(cx).shared.borrow().state.history.is_empty()));
+    // The accessible field wrapper and editor must share a single tab stop.
+    let invalid = cx.update_window(w, |_, w, cx| w.focused(cx)).unwrap();
+    cx.simulate_keystrokes(w, "shift-tab");
+    cx.update_window(w, |_, w, cx| assert_ne!(w.focused(cx), invalid))
+        .unwrap();
+    cx.simulate_keystrokes(w, "tab");
+    cx.update_window(w, |_, w, cx| assert_eq!(w.focused(cx), invalid))
+        .unwrap();
+    cx.simulate_keystrokes(w, "ctrl-a");
+    cx.simulate_input(w, "123456789012345678901.25");
+    draw(cx, w);
+    assert!(
+        VisualTestContext::from_window(w, cx)
+            .debug_bounds("parameter-error")
+            .is_none()
+    );
+    click(cx, w, "run-parameters");
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        let tab = &s.tabs[0];
+        assert_eq!(s.shared.borrow().state.history.last().unwrap().sql, first);
+        assert_eq!(tab.results.len(), 1);
+        assert_eq!(
+            tab.results[0].rows[0]
+                .iter()
+                .map(Cell::display)
+                .collect::<Vec<_>>(),
+            ["123456789012345678901.25", "false", "", "1"]
+        );
+        let params: serde_json::Value =
+            serde_json::from_str(&tab.parameters.read(cx).value()).unwrap();
+        assert_eq!(params["other"], "kept");
+        assert!(params["amount"].is_number() && params["flag"].is_boolean());
+    });
+}
+
+#[gpui_kit::test]
+fn parameter_draft_rejects_nested_json_and_stale_selection(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("scope.sqlite"));
+    let sql = "SELECT :n; SELECT 2";
+    set_sql(cx, w, &s, sql, 0..9);
+    dispatch(cx, w, RunSelection);
+    click(cx, w, "parameter-mode");
+    draw(cx, w);
+    cx.simulate_keystrokes(w, "ctrl-a");
+    cx.simulate_input(w, r#"{"n":[1]}"#);
+    click(cx, w, "run-parameters");
+    cx.read(|cx| assert!(s.read(cx).tabs[0].show_parameters));
+    cx.simulate_keystrokes(w, "escape");
+    draw(cx, w);
+    cx.read(|cx| {
+        assert_eq!(
+            s.read(cx).tabs[0].parameters.read(cx).value().as_ref(),
+            "{}"
+        )
+    });
+    set_sql(cx, w, &s, sql, 0..9);
+    dispatch(cx, w, RunSelection);
+    draw(cx, w);
+    cx.simulate_input(w, "abc");
+    cx.update(|cx| {
+        s.read(cx).tabs[0]
+            .editor
+            .clone()
+            .update(cx, |e, cx| e.set_selected_range(11..sql.len(), cx))
+    });
+    click(cx, w, "run-parameters");
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.tabs[0].show_parameters);
+        assert!(s.shared.borrow().state.history.is_empty());
+        assert!(!s.busy);
+    });
+}
+
+#[gpui_kit::test]
+fn selection_format_comment_and_undo_preserve_adjacent_unicode(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("selection.sqlite"));
+    let sql = "-- こんにちは\n  select   'é' as value;\nSELECT 42";
+    let start = sql.find("  select").unwrap();
+    let end = sql.find("SELECT 42").unwrap();
+    set_sql(cx, w, &s, sql, start..end);
+    dispatch(cx, w, crate::app::ToggleSqlComment);
+    cx.read(|cx| {
+        assert_eq!(
+            s.read(cx).tabs[0].editor.read(cx).value().as_ref(),
+            "-- こんにちは\n  -- select   'é' as value;\nSELECT 42"
+        )
+    });
+    dispatch(cx, w, crate::app::ToggleSqlComment);
+    cx.read(|cx| assert_eq!(s.read(cx).tabs[0].editor.read(cx).value().as_ref(), sql));
+    dispatch(cx, w, crate::app::FormatQuery);
+    cx.read(|cx| {
+        let text = s.read(cx).tabs[0].editor.read(cx).value();
+        assert_ne!(text.as_ref(), sql);
+        assert!(text.starts_with("-- こんにちは\n  ") && text.ends_with("\nSELECT 42"));
+    });
+    cx.simulate_keystrokes(w, "ctrl-z");
+    cx.read(|cx| {
+        assert_eq!(s.read(cx).tabs[0].editor.read(cx).value().as_ref(), sql);
+        assert_eq!(
+            s.read(cx).tabs[0].editor.read(cx).selected_range(),
+            start..end
+        );
+        assert_eq!(s.read(cx).query_run_invocations, 0);
+    });
+}
+
+#[gpui_kit::test]
+fn commenting_selected_sql_keeps_the_first_marker_inside_run_selection(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("comments.sqlite"));
+    let db = cx.read(|cx| s.read(cx).database.clone().unwrap());
+    runtime
+        .handle()
+        .block_on(db.query("CREATE TABLE sentinel(id INTEGER)", 0))
+        .unwrap();
+    let sql = "SELECT 'λ';\nINSERT INTO sentinel VALUES (1);\nSELECT 42;";
+    let start = sql.find("INSERT").unwrap();
+    set_sql(cx, w, &s, sql, start..sql.len());
+    dispatch(cx, w, crate::app::ToggleSqlComment);
+    cx.read(|cx| {
+        let editor = s.read(cx).tabs[0].editor.read(cx);
+        assert_eq!(
+            editor.selected_value().as_ref(),
+            "-- INSERT INTO sentinel VALUES (1);\n-- SELECT 42;"
+        );
+    });
+    dispatch(cx, w, RunQuery);
+    settle(cx, w, &s);
+    let result = runtime
+        .handle()
+        .block_on(db.query("SELECT count(*) FROM sentinel", 1))
+        .unwrap();
+    assert_eq!(result[0].rows[0][0].display(), "0");
+
+    // A selection that starts partway through a line must also include its marker.
+    let sql = "INSERT INTO sentinel VALUES (2); SELECT 'λ'; SELECT 123;";
+    set_sql(cx, w, &s, sql, sql.rfind("SELECT").unwrap()..sql.len());
+    dispatch(cx, w, crate::app::ToggleSqlComment);
+    cx.read(|cx| {
+        assert!(
+            s.read(cx).tabs[0]
+                .editor
+                .read(cx)
+                .selected_value()
+                .starts_with("-- ")
+        )
+    });
+    dispatch(cx, w, crate::app::ToggleSqlComment);
+    cx.read(|cx| {
+        let editor = s.read(cx).tabs[0].editor.read(cx);
+        assert_eq!(editor.value().as_ref(), sql);
+        assert_eq!(editor.selected_value().as_ref(), "SELECT 123;");
+    });
+    dispatch(cx, w, RunQuery);
+    settle(cx, w, &s);
+    let result = runtime
+        .handle()
+        .block_on(db.query("SELECT count(*) FROM sentinel", 1))
+        .unwrap();
+    assert_eq!(result[0].rows[0][0].display(), "0");
+}
+
+#[gpui_kit::test]
+fn undo_line_comment_does_not_expand_run_to_adjacent_statements(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("undo-scope.sqlite"));
+    let sql = "-- 🛶\nSELECT 'ä'; SELECT 42; SELECT 734;";
+    let caret = sql.find("42").unwrap();
+    set_sql(cx, w, &s, sql, caret..caret);
+    dispatch(cx, w, crate::app::ToggleSqlComment);
+    cx.read(|cx| {
+        assert!(
+            s.read(cx).tabs[0]
+                .editor
+                .read(cx)
+                .value()
+                .contains("\n-- SELECT")
+        )
+    });
+    cx.simulate_keystrokes(w, "ctrl-z");
+    cx.read(|cx| {
+        let editor = s.read(cx).tabs[0].editor.read(cx);
+        assert_eq!(editor.value().as_ref(), sql);
+        assert_eq!(editor.selected_range(), caret..caret);
+    });
+    dispatch(cx, w, RunQuery);
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        let history = &s.shared.borrow().state.history;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].sql.trim().trim_end_matches(';'), "SELECT 42");
+        assert_eq!(s.tabs[0].results.len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn alias_and_plan_structure_round_trip_without_query_or_browse(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(cx, runtime.handle(), &temp.path().join("definition.sqlite"));
+    set_sql(
+        cx,
+        w,
+        &s,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); CREATE INDEX by_name ON items(name); SELECT 314;",
+        0..0,
+    );
+    dispatch(cx, w, RunAll);
+    settle(cx, w, &s);
+    let sql = "SELECT i.name FROM main.items AS i; DROP TABLE items;";
+    set_sql(cx, w, &s, sql, 8..8);
+    dispatch(cx, w, crate::app::GoToDefinition);
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.advanced.definition.is_some(), "{:?}", s.error);
+        assert!(s.status.contains("metadata only"), "{}", s.status);
+        assert!(s.table.is_none() && s.table_result.columns.is_empty());
+    });
+    cx.simulate_input(w, "by_name");
+    click(cx, w, "definition-back");
+    draw(cx, w);
+    cx.update_window(w, |_, w, cx| {
+        s.update(cx, |s, cx| {
+            assert!(s.advanced.definition.is_none());
+            assert_eq!(s.tabs[0].editor.read(cx).cursor(), 8);
+            s.explain_query(w, cx);
+        })
+    })
+    .unwrap();
+    settle(cx, w, &s);
+    cx.read(|cx| assert!(s.read(cx).explain.as_ref().unwrap().report.is_some()));
+    click(cx, w, "plan-sources-trigger");
+    draw(cx, w);
+    cx.simulate_keystrokes(w, "enter");
+    settle(cx, w, &s);
+    cx.read(|cx| assert!(s.read(cx).advanced.definition.is_some()));
+    cx.simulate_keystrokes(w, "escape");
+    draw(cx, w);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.advanced.definition.is_none());
+        assert!(
+            s.explain
+                .as_ref()
+                .is_some_and(|p| p.open && p.report.is_some())
+        );
+        assert_eq!(s.query_run_invocations, 1);
+        assert_eq!(s.tabs[0].editor.read(cx).value().as_ref(), sql);
+        assert_eq!(
+            s.tabs[0].results.last().unwrap().rows[0][0].display(),
+            "314"
+        );
+        assert!(s.table.is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn pass22_actual_current_selection_all_and_primary_scope(cx: &mut TestAppContext) {
     let runtime = crate::app_runtime::AppRuntime::new().unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -441,6 +785,88 @@ fn pass22_budget_admission_cancels_without_claiming_complete(cx: &mut TestAppCon
         );
         assert!(s.tabs[0].results.is_empty());
         assert!(s.query_stream.is_none() && !s.busy);
+    });
+}
+
+#[gpui_kit::test]
+fn palette_editor_commands_keep_the_caret_and_never_run_sql(cx: &mut TestAppContext) {
+    use crate::chrome_ui::Command as Menu;
+    use crate::palette::{Command, Target};
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (w, s) = setup(
+        cx,
+        runtime.handle(),
+        &temp.path().join("editor-palette.sqlite"),
+    );
+    cx.update(|cx| {
+        crate::preferences_ui::bind_shortcuts(&Default::default(), &Default::default(), cx)
+            .unwrap();
+    });
+    let db = cx.read(|cx| s.read(cx).database.clone().unwrap());
+    runtime
+        .handle()
+        .block_on(db.query("CREATE TABLE invoices(id INTEGER PRIMARY KEY)", 0))
+        .unwrap();
+    let editor = cx.read(|cx| s.read(cx).tabs[0].editor.clone());
+    let sql = "select   i.id from invoices as i;\nSELECT 734;";
+    let caret = sql.find("i.id").unwrap();
+    set_sql(cx, w, &s, sql, caret..caret);
+    cx.simulate_keystrokes(w, "ctrl-shift-p");
+    cx.read(|cx| {
+        let items = s.read(cx).palette_items(cx);
+        let group = [Menu::Format, Menu::ToggleComment, Menu::Definition]
+            .map(|m| Target::Command(Command::Menu(m)));
+        assert!(items.windows(group.len()).any(|rows| {
+            rows.iter().all(|i| i.enabled) && rows.iter().map(|i| &i.target).eq(&group)
+        }));
+        assert_eq!(
+            items.iter().filter(|i| group.contains(&i.target)).count(),
+            group.len()
+        );
+    });
+    cx.simulate_input(w, "show table structure");
+    draw(cx, w);
+    assert!(
+        VisualTestContext::from_window(w, cx)
+            .debug_bounds("palette-shortcut-Ctrl F12")
+            .is_some()
+    );
+    cx.simulate_keystrokes(w, "enter");
+    settle(cx, w, &s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(s.advanced.definition.is_some() && s.status.contains("metadata only"));
+    });
+    cx.simulate_keystrokes(w, "escape");
+    draw(cx, w);
+    cx.read(|cx| assert_eq!(editor.read(cx).cursor(), caret));
+    cx.simulate_keystrokes(w, "ctrl-p");
+    cx.simulate_input(w, ">comment");
+    cx.simulate_keystrokes(w, "enter");
+    cx.read(|cx| assert_eq!(editor.read(cx).value().as_ref(), format!("-- {sql}")));
+    let end = sql.find('\n').unwrap();
+    set_sql(cx, w, &s, sql, 0..end);
+    cx.simulate_keystrokes(w, "ctrl-shift-p");
+    cx.simulate_input(w, "fmt");
+    cx.read(|cx| assert_eq!(s.read(cx).palette_items(cx)[0].title, "Format selection"));
+    cx.simulate_keystrokes(w, "enter");
+    cx.read(|cx| {
+        let text = editor.read(cx).value();
+        assert_ne!(text.as_ref(), sql);
+        assert!(text.ends_with(&sql[end..]));
+    });
+
+    // A delayed Enter must not edit a different selection.
+    cx.simulate_keystrokes(w, "ctrl-shift-p");
+    cx.simulate_input(w, "toggle comment");
+    cx.update(|cx| editor.update(cx, |e, cx| e.set_selected_range(0..0, cx)));
+    cx.simulate_keystrokes(w, "enter");
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(!s.quick_open && s.status.contains("source changed"));
+        assert_eq!(s.query_run_invocations, 0);
+        assert!(s.shared.borrow().state.history.is_empty());
     });
 }
 

@@ -90,6 +90,8 @@ pub struct LiveComparison {
     pub objects: Vec<ObjectDifference>,
     pub warnings: Vec<String>,
     pub blockers: Vec<String>,
+    #[serde(skip)]
+    original_source: SchemaSnapshot,
     original_destination: SchemaSnapshot,
 }
 impl LiveComparison {
@@ -98,6 +100,9 @@ impl LiveComparison {
     }
     pub fn original_destination(&self) -> &SchemaSnapshot {
         &self.original_destination
+    }
+    pub fn original_source(&self) -> &SchemaSnapshot {
+        &self.original_source
     }
 }
 

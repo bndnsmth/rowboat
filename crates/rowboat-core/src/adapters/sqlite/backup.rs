@@ -29,6 +29,19 @@ pub fn copy_sqlite_snapshot(
     destination: &Path,
     cancelled: &AtomicBool,
 ) -> Result<()> {
+    copy_sqlite_snapshot_with_progress(source, destination, cancelled, |_, _| Ok(()), |_, _| {})
+}
+
+/// Verify the caller's reviewed files before opening SQLite and again after
+/// integrity checking. Progress receives copied and total pages. Only success confirms
+/// completion, including SQLite's final commit and handle cleanup.
+pub fn copy_sqlite_snapshot_with_progress(
+    source: &Path,
+    destination: &Path,
+    cancelled: &AtomicBool,
+    verify_files: impl Fn(&fs::Metadata, &fs::Metadata) -> Result<()>,
+    progress_pages: impl FnMut(u32, u32),
+) -> Result<()> {
     let progress = Progress {
         cancelled,
         started: Instant::now(),
@@ -36,6 +49,7 @@ pub fn copy_sqlite_snapshot(
     progress.check()?;
     let source_metadata = regular_file(source)?;
     let destination_metadata = regular_file(destination)?;
+    verify_files(&source_metadata, &destination_metadata)?;
     ensure!(
         (source_metadata.dev(), source_metadata.ino())
             != (destination_metadata.dev(), destination_metadata.ino()),
@@ -63,20 +77,35 @@ pub fn copy_sqlite_snapshot(
     input.integrity_check()?;
     progress.check()?;
     let output = Connection::open(destination, false, &progress)?;
+    // Integrity checking can take seconds. A pathname may now refer to a
+    // different database, even when its length and mtime were preserved.
+    let current_source = regular_file(source)?;
+    let current_destination = regular_file(destination)?;
+    for (original, current) in [
+        (&source_metadata, &current_source),
+        (&destination_metadata, &current_destination),
+    ] {
+        ensure!(
+            (original.dev(), original.ino()) == (current.dev(), current.ino())
+                && current.nlink() == 1,
+            "SQLite backup or restore file changed during validation"
+        );
+    }
+    verify_files(&current_source, &current_destination)?;
     output.exec("PRAGMA synchronous=FULL")?;
     ensure!(
         output.scalar("PRAGMA main.journal_mode")? != "wal"
             || input.scalar("PRAGMA main.page_size")? == output.scalar("PRAGMA main.page_size")?,
         "SQLite restore into a WAL-mode target requires matching source and target page sizes"
     );
-    copy_pages(&input, &output, &progress, || {})
+    copy_pages(&input, &output, &progress, progress_pages)
 }
 
 fn copy_pages(
     input: &Connection,
     output: &Connection,
     progress: &Progress<'_>,
-    mut after_step: impl FnMut(),
+    mut after_step: impl FnMut(u32, u32),
 ) -> Result<()> {
     // Both connections and the progress context outlive this backup guard.
     let pointer =
@@ -90,7 +119,12 @@ fn copy_pages(
     loop {
         progress.check()?;
         let rc = unsafe { ffi::sqlite3_backup_step(backup.0, 128) };
-        after_step();
+        if matches!(rc, ffi::SQLITE_OK | ffi::SQLITE_DONE) {
+            // The live backup handle belongs exclusively to this worker.
+            let total = unsafe { ffi::sqlite3_backup_pagecount(backup.0) }.max(0) as u32;
+            let remaining = unsafe { ffi::sqlite3_backup_remaining(backup.0) }.max(0) as u32;
+            after_step(total.saturating_sub(remaining), total);
+        }
         match rc {
             ffi::SQLITE_DONE => {
                 // DONE is the atomic commit boundary. Do not report cancellation
@@ -328,7 +362,8 @@ mod tests {
         let before = fs::read(&target).unwrap();
         input.exec("BEGIN").unwrap();
         input.integrity_check().unwrap();
-        let error = copy_pages(&input, &output, &progress, || {
+        let error = copy_pages(&input, &output, &progress, |copied, total| {
+            assert!(copied > 0 && copied < total);
             cancelled.store(true, Ordering::Release)
         })
         .unwrap_err();

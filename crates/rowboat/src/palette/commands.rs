@@ -16,6 +16,8 @@ pub enum Command {
     Explorer,
     FocusGrid,
     AccessMatrix,
+    Backup,
+    Restore,
     Ai,
     SwitchWorkspace,
     Export,
@@ -53,7 +55,13 @@ impl Command {
             Menu(M::RunAll) => "execute all|run script|entire buffer",
             RunForEditing => "editable query|edit results",
             Menu(M::Format) => {
-                "format|format query|pretty print|prettify|beautify|fmt|format active sql editor"
+                "format|format query|format selection|pretty print|prettify|beautify|fmt|format active sql editor"
+            }
+            Menu(M::ToggleComment) => {
+                "comment|uncomment|toggle comment|toggle sql comment|comment selection"
+            }
+            Menu(M::Definition) => {
+                "go to definition|goto definition|jump to definition|structure|show table structure|view structure|inspect table|describe table|jump to table|indexes"
             }
             Menu(M::Explain) => "plan|query plan|performance|explain query",
             Menu(M::History) => "show query history|recent queries|sql history",
@@ -71,7 +79,9 @@ impl Command {
             Menu(M::Dashboard) => "metrics|dashboard",
             Menu(M::Related) => "foreign key|relationships",
             Menu(M::Pin) => "pin result|snapshot",
-            Menu(M::Tools) => "show database tools|file tools|backup|restore",
+            Menu(M::Tools) => "show database tools|file tools|diagnostics|jobs|activity",
+            Backup => "backup|snapshot|dump database",
+            Restore => "restore backup|restore snapshot",
             Menu(M::Parameters) => "bindings|variables|params",
             Menu(M::Url) => "paste url|connection string",
             Theme => "theme|color scheme|appearance|dark mode|light mode|palette",
@@ -97,12 +107,14 @@ impl Command {
         }
     }
 
-    pub(super) fn shortcut(self) -> Option<&'static str> {
+    pub(crate) fn shortcut(self) -> Option<&'static str> {
         Some(match self {
             Self::Run => "run_query",
             Self::NewQuery => "new_query",
             Self::Menu(M::NewConnection) => "new_connection",
             Self::Menu(M::Format) => "format_query",
+            Self::Menu(M::ToggleComment) => "toggle_comment",
+            Self::Menu(M::Definition) => "go_to_definition",
             Self::Menu(M::CloseQuery) => "close_query",
             Self::Menu(M::ReopenTab) => "reopen_tab",
             Self::Menu(M::Complete) => "complete_sql",
@@ -123,7 +135,7 @@ impl Command {
             }
             Cancel | Menu(M::CloseQuery) => I::Close,
             Explorer => I::PanelLeft,
-            OpenTable => I::Table,
+            OpenTable | Menu(M::Definition) => I::Table,
             Find => I::Search,
             Diagram => I::Layers,
             FocusGrid | Menu(M::Database | M::Objects) => I::Table,
@@ -135,7 +147,7 @@ impl Command {
             Menu(M::SavedQueries) => I::Bookmark,
             Menu(M::Favorite | M::SaveAs | M::SaveFile | M::SaveFileAs) => I::Save,
             Menu(M::Inspect | M::Reveal) | ReviewRows => I::Eye,
-            Menu(M::Tools) => I::Wrench,
+            Backup | Restore | Menu(M::Tools) => I::Wrench,
             Menu(M::Explain | M::Dashboard) => I::ChartLine,
             Menu(M::Connections | M::Disconnect | M::Url) => I::Database,
             Menu(
@@ -180,6 +192,15 @@ impl Command {
                 )
         )
     }
+
+    pub(super) fn uses_editor_source(self) -> bool {
+        self.executes_sql()
+            || matches!(
+                self,
+                Self::Menu(M::Format | M::ToggleComment | M::Definition | M::Complete)
+                    | Self::ExpandTrigger
+            )
+    }
 }
 
 impl Workbench {
@@ -206,7 +227,16 @@ impl Workbench {
                 },
             ),
             (Menu(M::RunAll), "Run all"),
-            (Menu(M::Format), "Format SQL"),
+            (
+                Menu(M::Format),
+                if selection {
+                    "Format selection"
+                } else {
+                    "Format SQL"
+                },
+            ),
+            (Menu(M::ToggleComment), "Toggle line comments"),
+            (Menu(M::Definition), "Go to table definition…"),
             (Menu(M::Explain), "Explain query…"),
             (Menu(M::History), "Show query history"),
             (ReviewRows, "Review staged changes"),
@@ -233,6 +263,8 @@ impl Workbench {
             (Menu(M::OnlyValue), "Filter by this value"),
             (Menu(M::ExcludeValue), "Exclude this value"),
             (AccessMatrix, "Effective permissions…"),
+            (Backup, "Back up database…"),
+            (Restore, "Restore database…"),
             (ExpandTrigger, "Expand snippet trigger"),
         ];
         // The primary Run command follows the selection just like the toolbar.
@@ -278,6 +310,7 @@ impl Workbench {
                 let reason = self.unavailable(command, empty, cx);
                 let detail = match command {
                     Menu(M::RunAll) => "Entire SQL buffer",
+                    Menu(M::Definition) => "Structure at cursor",
                     Menu(M::StreamCsv | M::StreamJson) if self.page == Page::Query => {
                         "Reruns SELECT"
                     }
@@ -362,6 +395,19 @@ impl Workbench {
                     && clean
                     && self.admin_supported(rowboat_admin::providers::Operation::AccessManagement)
             }
+            Backup | Restore => {
+                connected
+                    && clean
+                    && self.transaction_known
+                    && !self.transaction
+                    && !self.has_row_draft()
+                    && (command == Backup || self.profile.as_ref().is_some_and(|p| !p.read_only))
+                    && self.service_supported(if command == Backup {
+                        rowboat_services::ServiceOperation::Backup
+                    } else {
+                        rowboat_services::ServiceOperation::Restore
+                    })
+            }
             Ai => self.ai_entry_enabled(),
             SwitchWorkspace => self
                 .shared
@@ -400,6 +446,8 @@ impl Workbench {
             Menu(M::CloseQuery) => "Open a SQL or table tab",
             Menu(
                 M::Format
+                | M::Definition
+                | M::ToggleComment
                 | M::Split
                 | M::Explain
                 | M::Complete
@@ -456,6 +504,12 @@ impl Workbench {
                 | M::ExcludeValue,
             ) if self.selected_cell().is_none() => "Select a grid cell",
             _ if !connected => "Connect a database",
+            Restore if self.profile.as_ref().is_some_and(|p| p.read_only) => {
+                "Restore requires a writable connection"
+            }
+            Backup | Restore | Menu(M::Definition) if !self.transaction_known => {
+                "Verify the session or reconnect"
+            }
             _ if !self.changes.is_empty() => "Review staged edits first",
             Columns => "Show a live grid",
             HistoryBack | HistoryForward => "No relationship in this direction",
@@ -481,9 +535,7 @@ impl Workbench {
     ) {
         use Command::*;
         // Hand the caret back before invoking actions that continue editing.
-        if command.executes_sql()
-            || matches!(command, Menu(M::Format | M::Complete) | ExpandTrigger)
-        {
+        if command.uses_editor_source() {
             self.tabs[self.active_tab]
                 .editor
                 .update(cx, |e, cx| e.focus(window, cx));
@@ -502,6 +554,8 @@ impl Workbench {
             Find => self.find_in_result(window, cx),
             Diagram => self.show_diagram(window, cx),
             AccessMatrix => self.show_access_matrix(window, cx),
+            Backup => self.show_transfer(crate::services_ui::TransferKind::Backup, window, cx),
+            Restore => self.show_transfer(crate::services_ui::TransferKind::Restore, window, cx),
             Ai => self.open_ai_assistant(window, cx),
             Filters => self.show_filters(window, cx),
             RefreshTable => self.refresh_table(cx),

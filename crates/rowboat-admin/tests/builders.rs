@@ -190,6 +190,7 @@ fn postgres_parameters_ignore_all_quoted_and_commented_text() {
     let values = BTreeMap::from([("v".into(), Cell::Text("O'Reilly\\x".into()))]);
     let sql = "SELECT :v::text, ':missing', E'\\\':missing', \"a:missing\", $$:missing$$, $tag$:missing$tag$ /* outer :missing /* :missing */ */ -- :missing\n, :v";
     let expanded = expand_named(Engine::Postgres, sql, &values).unwrap();
+    assert_eq!(named_parameters(Engine::Postgres, sql).unwrap(), ["v"]);
     assert_eq!(expanded.matches("E'O''Reilly\\\\x'").count(), 2);
     assert!(expanded.contains("::text"));
     assert!(expanded.contains("$tag$:missing$tag$"));
@@ -206,6 +207,7 @@ fn mysql_parameters_are_safe_literals_and_handle_mysql_comments() {
     let sql =
         "SELECT :v, ':ignored', `:ignored`, 'it\\\'s :ignored' # :ignored\n -- :ignored\n, :v";
     let result = expand_named(Engine::MySql, sql, &values).unwrap();
+    assert_eq!(named_parameters(Engine::MySql, sql).unwrap(), ["v"]);
     assert_eq!(result.matches("CONVERT(X'").count(), 2);
     assert_eq!(
         rowboat_core::sql::split_statements(Engine::MySql, &result)

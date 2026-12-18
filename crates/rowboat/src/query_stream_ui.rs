@@ -421,6 +421,7 @@ impl Workbench {
     }
 }
 pub struct RunningQuery {
+    parameterized: bool,
     prior: Option<PriorResult>,
     route: Route,
     tab: usize,
@@ -686,6 +687,7 @@ impl Workbench {
         let (tx, receiver) = mpsc::channel(2);
         let (cancel, cancel_rx) = watch::channel(false);
         self.query_stream = Some(RunningQuery {
+            parameterized: sql != execution,
             prior: None,
             route: self.tx.route,
             tab,
@@ -912,6 +914,7 @@ impl Workbench {
                     };
                     let _ = self.tx.send(Event::TransactionState(transaction));
                     let _ = self.tx.send(Event::Query {
+                        parameterized: query.parameterized,
                         proof_rejected,
                         tab: query.tab,
                         sql: query.sql,

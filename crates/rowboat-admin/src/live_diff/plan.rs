@@ -201,6 +201,7 @@ pub fn compare_snapshots(
             .cloned()
             .collect(),
         blockers: vec![],
+        original_source: source.clone(),
         original_destination: destination.clone(),
     };
     let parse_settings: &[&str] = if engine == Engine::Postgres {

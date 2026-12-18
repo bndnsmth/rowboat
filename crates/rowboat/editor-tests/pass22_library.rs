@@ -20,6 +20,114 @@ fn saved() -> SavedQuery {
 }
 
 #[gpui_kit::test]
+fn quiet_close_requires_an_unchanged_document_and_current_saved_copy(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let (window, entity) = crate::workbench_tests::workspace(cx, 230, runtime.handle());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owned.sql");
+    cx.update_window(window, |_, w, cx| {
+        entity.update(cx, |s, cx| {
+            assert!(s.query_needs_close_confirmation(cx));
+            s.edit_state(|state| library::save_query(state, saved(), None).unwrap());
+            s.open_library_query("stable", w, cx);
+            let id = s.tabs[s.active_tab].id;
+            s.close_query(w, cx);
+            assert!(s.close_tab_requested.is_none());
+            assert!(!s.tabs.iter().any(|t| t.id == id));
+            s.reopen_tab(w, cx);
+            let tab = &s.tabs[s.active_tab];
+            assert_eq!(tab.editor.read(cx).value().as_ref(), saved().snippet.sql);
+            assert!(!s.query_needs_close_confirmation(cx));
+            let mut other = saved();
+            other.snippet.sql = "SELECT 'elsewhere'".into();
+            s.shared
+                .borrow_mut()
+                .edit(|state| library::save_query(state, other, Some(&saved())).unwrap());
+            s.close_query(w, cx);
+            assert_eq!(s.close_tab_requested.take(), Some(s.tabs[s.active_tab].id));
+            let tab = &s.tabs[s.active_tab];
+            let file = library::create_sql_document(&path, &saved().snippet.sql).unwrap();
+            s.library.documents.insert(tab.id, file);
+            assert!(!s.query_needs_close_confirmation(cx));
+            tab.editor.update(cx, |e, cx| e.set_value("", w, cx));
+            s.close_query(w, cx);
+            assert_eq!(s.close_tab_requested, Some(s.tabs[s.active_tab].id));
+            assert_eq!(s.query_run_invocations, 0);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved().snippet.sql);
+        })
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quiet_file_close_rechecks_disk_and_edits_before_dropping_recovery(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let (window, entity) = crate::workbench_tests::workspace(cx, 231, runtime.handle());
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "SELECT 'original'";
+    for case in ["clean", "changed", "deleted", "edited"] {
+        let path = dir.path().join(format!("{case}.sql"));
+        let file = library::create_sql_document(&path, sql).unwrap();
+        let id = cx
+            .update_window(window, |_, w, cx| {
+                entity.update(cx, |s, cx| {
+                    s.new_query(Some(sql.into()), w, cx);
+                    let tab = &s.tabs[s.active_tab];
+                    let id = tab.id;
+                    let editor = tab.editor.clone();
+                    s.library.documents.insert(id, file);
+                    match case {
+                        "changed" => std::fs::write(&path, "SELECT 'external'").unwrap(),
+                        "deleted" => std::fs::remove_file(&path).unwrap(),
+                        _ => (),
+                    }
+                    s.close_query(w, cx);
+                    assert!(s.library.file_pending);
+                    if case == "edited" {
+                        editor.update(cx, |e, cx| e.set_value("SELECT 'new draft'", w, cx));
+                    }
+                    id
+                })
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while cx.read(|cx| entity.read(cx).library.file_pending) {
+            assert!(std::time::Instant::now() < deadline);
+            cx.update_window(window, |_, w, cx| {
+                entity.update(cx, |s, cx| s.poll_library(w, cx));
+            })
+            .unwrap();
+            std::thread::yield_now();
+        }
+        cx.update(|cx| {
+            entity.update(cx, |s, cx| {
+                assert_eq!(s.query_run_invocations, 0);
+                assert_eq!(
+                    s.library_document_snapshot().contains_key(&id),
+                    case != "clean"
+                );
+                assert_eq!(
+                    s.close_tab_requested.take(),
+                    (case != "clean").then_some(id)
+                );
+                if case != "clean" {
+                    let tab = &s.tabs[s.active_tab];
+                    assert_eq!(tab.id, id);
+                    assert_eq!(
+                        tab.editor.read(cx).value().as_ref(),
+                        if case == "edited" {
+                            "SELECT 'new draft'"
+                        } else {
+                            sql
+                        }
+                    );
+                }
+            })
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn item2_pending_file_save_blocks_direct_tab_close_and_closed_bindings_are_removed(
     cx: &mut TestAppContext,
 ) {

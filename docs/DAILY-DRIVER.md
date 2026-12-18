@@ -17,8 +17,11 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
   **Current scope only** means broader discovery is unavailable (for example,
   in a transaction or above the 10,000-name limit). Refresh the catalog to reindex.
 - **Ctrl+Shift+P** opens commands. You can also start with `>` in Quick Open.
-  Try `fmt` for **Format SQL**, `query plan` for **Explain query** or `split`
-  for **Toggle split editors**. Rows show current shortcuts and explain why
+  In SQL, place the cursor on a table or alias and search `structure` for
+  **Go to table definition…**. Search `comment` to toggle line comments or
+  `fmt` to format the selection or whole buffer. Try `query plan` for
+  **Explain query** or `split` for **Toggle split editors**.
+  Rows show current shortcuts and explain why
   unavailable actions are disabled. Recent commands rise to the top of an
   empty search during this app session.
 - **↑/↓** and **Home/End** move between available items. Press **Enter** to
@@ -57,8 +60,11 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
   optional connection associations and SQL/name/folder search. Associations are
   descriptive; opening a saved copy does not connect or execute it. To remove
   a copy, choose **Delete → Delete saved query**. Open SQL drafts stay open.
-- **History** searches all retained executions (up to 1,000), with connection,
-  success/failure and inclusive UTC-date filters. Hover a UTC timestamp for the
+- **History** starts on the current workspace’s connection, including when
+  offline. Choose **All connections** for a cross-connection search. That choice
+  lasts until you leave History. History and Saved queries show syntax-colored
+  SQL excerpts (three lines, up to 240 characters). Filter up to 1,000 retained
+  executions by connection, success/failure and inclusive UTC dates. Hover a UTC timestamp for the
   full recorded time. Open loads SQL for review in its
   original connection workspace. **Delete matches…** shows the number to delete
   before confirmation. With no filters this includes all connections. If the
@@ -66,8 +72,29 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
 - **Open SQL file**, **Save file**, and **Save file as…** retain a real file path
   and modified/saved state. Save checks the opened file's fingerprint before
   replacement; external changes preserve both the external file and editor draft.
-  Save As requires a new destination. Session recovery retains document
-  identity and baselines without rereading files or running SQL on restart.
+  Save As requires a new destination. Closing an unchanged file checks the
+  copy on disk. If the file changed, disappeared or cannot be read, Rowboat
+  asks before discarding your copy. Session recovery retains document identity
+  and baselines without rereading files or running SQL on restart.
+- **Query parameters…** shows a field for each distinct `:name` in the execution
+  scope. Pick Text, Number, Boolean, Empty text or SQL NULL. Number and Boolean
+  validate JSON input; as in raw mode, non-NULL values expand as escaped text
+  literals. Use **Raw JSON** for multiline values or more than 64 names.
+  **Done** keeps the values in memory for this tab. Escape discards the draft.
+  The Run button names the original scope and preserves editing intent. History
+  stores the SQL template and omits server error details after substitution.
+  Literals typed directly into SQL are part of that template.
+- **Ctrl+Shift+F** formats the selection, or the whole buffer without a
+  selection. **Ctrl+/** toggles comments on the current or selected lines.
+  The selection includes the new comment markers. Toggle again to restore
+  the original selection. Both commands support Undo. Change these shortcuts
+  in Preferences.
+- **Ctrl+F12** on a `FROM`/`JOIN` table or alias opens **Structure**. In
+  **Explain query…**, use **Structure** to choose a captured SQL source.
+  Search visible columns, keys and indexes, then use **Back** or Escape to
+  return without loading rows or rerunning SQL. The initial plan is an estimate
+  or SQLite strategy. **EXPLAIN ANALYZE · executes SQL** actually runs the
+  captured statement on supported servers.
 - **Pin result** retains an immutable database-result snapshot, including the
   captured run source and connection. Use **Name** to label a pin, then
   **Compare snapshots** to choose **Before** and **After**. Check the proposed
@@ -111,7 +138,7 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
   No SQL draft or staged edit runs on restore.
 - You can run SQL while **Loading Explorer…** is visible once the destination
   is verified. **Retry Explorer** reloads metadata without reconnecting or
-  rerunning SQL. A failed connection offers [recovery actions](CONNECTIONS.md#native-connection-checks)
+  rerunning SQL. A failed connection offers [recovery actions](CONNECTIONS.md#native-connection-checks-and-recovery)
   next to the error. Locating a moved SQLite file keeps the saved path intact.
 - Use **Save filter** followed by **Apply filter** to bring a filter back on
   restart. Rowboat remembers its ID, not a copy of the values. A temporary
@@ -119,8 +146,9 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
   filter** loads the current table; changed columns also reset the old layout
   and sort. If the target differs or the object is missing, reconnect to the
   original target or close the tab. Other tabs remain usable.
-- **Ctrl+W** closes the active tab. Closing a nonempty SQL tab asks for
-  confirmation because it removes the draft from disk recovery.
+- **Ctrl+W** closes the active tab. Unchanged files and current saved queries
+  close quietly. A modified document (even one emptied by editing), a nonempty
+  unbound draft or a stale saved copy asks before removing it from recovery.
   **Ctrl+Shift+T** or **Reopen closed tab** in the Command Palette restores the
   most recently closed tab in this workspace. Repeat to go further back.
   Undo keeps up to 24 tabs in memory, with an 8 MiB total limit. A tab larger
@@ -155,6 +183,8 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
   or press **Alt+Enter** on a Quick Open table. The eye marks the reusable
   preview. Click its pin to keep it. Opening normally, following a relationship
   or staging a change also keeps the preview.
+- The count inside the **…** workspace menu includes offline workspaces.
+  An exclamation mark indicates activity needing attention elsewhere.
 - A SQL tab returns to retained SQL and results. **Saved queries** and **History** are separate local lists.
   **Save named query** keeps a local copy. Opening either kind of entry loads SQL for
   review without executing it; history retains the original connection owner.
@@ -164,6 +194,19 @@ limits and test procedures are in [FEATURES.md](FEATURES.md) and [TESTING.md](TE
   On SQLite, **Tools** opens **File tools** with table creation, backup, restore
   and staged-edit recovery. Preferences keeps **Cancel** and **Save changes**
   visible as you scroll. The section rail shrinks to icons in narrow dialogs.
+- **Tools → Jobs** shows the current workspace’s session and its three most
+  recent SQL, backup or restore outcomes. **Copy diagnostics** copies version,
+  platform, engine, session state and up to 12 job summaries. It omits names,
+  paths, SQL, values and error text. CLI and agent sessions are independent.
+- Open **Back up…** or **Restore…** from Tools or the Command Palette. Check
+  the target before confirming a restore. Progress shows SQLite pages or
+  bytes transferred by the server client. **Cancel** requests a stop; wait
+  for cleanup and inspect the target before retrying a restore. Bytes read
+  don’t indicate committed changes, and cancellation can’t undo prior commits.
+  Choosing a new file or retrying after a failed restore requires fresh target
+  confirmation. Use a trusted, complete backup: the SQL preview shows only
+  the first 64 KiB. See [SQLite backup and restore](SQLITE-TOOLS.md#consistent-backup-and-restore)
+  for snapshot checks and same-file workspaces.
 - Expand **Procedures**, **Functions**, **Triggers** or PostgreSQL **Sequences**
   beneath Tables/Views in the **Explorer**. These groups load
   on demand. Click a routine to inspect/copy its definition; this never calls it.
@@ -443,7 +486,9 @@ See [schema tools](SCHEMA-TOOLS.md) for supported operations and fidelity limits
 From the destination workspace, use **… → Compare schemas…** and choose a
 connected source on the same engine. Check both workspace names and namespaces
 in the fixed header. **Compare schemas** reads the catalogs. Only the reviewed
-Apply action can change the destination.
+Apply action can change the destination. Apply rechecks the source and
+destination. If execution stops, review the acknowledged steps and refresh
+outcome before comparing again. MySQL can commit earlier steps.
 
 The ordinary `compare-live` remains a conservative full-table/schema comparison.
 Two explicit scopes extend it:

@@ -29,7 +29,10 @@ pub use data::{
     import_json, publish_new_file,
 };
 pub use identity::{environment_name, environment_os, environment_text, resolve_data_directory};
-pub use native::{ClientRuntime, backup, restore};
+pub use native::{
+    BackupControl, BackupProgress, ClientRuntime, RestoreInput, backup, backup_controlled, restore,
+    restore_controlled,
+};
 pub use preferences::{
     CustomMetricDefinition, Dashboard, DashboardCard, MetricBuffer, MetricPoint, Preferences,
     SavedFilter, builtin_metrics, canonical_key_chord, default_shortcuts, validate_app_state,
@@ -46,8 +49,8 @@ pub use providers::{
 };
 pub use snippets::{SnippetExpansion, SnippetTabstop, SnippetTemplate, expand_snippet};
 pub use sql_assist::{
-    CatalogTable, CompletionCatalog, CompletionContext, CompletionKind, SqlCompletion,
-    SqlCompletions, complete_sql,
+    CatalogTable, CompletionCatalog, CompletionContext, CompletionKind, DefinitionReference,
+    SqlCompletion, SqlCompletions, complete_sql, definition_references,
 };
 pub use store::{AppState, HISTORY_LIMIT, HistoryEntry, Snippet, Store};
 pub use transfer::{

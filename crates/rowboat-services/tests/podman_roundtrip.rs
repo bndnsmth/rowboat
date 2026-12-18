@@ -166,6 +166,32 @@ async fn roundtrip(engine: Engine) -> Result<()> {
     let runtime = ClientRuntime::Podman {
         image: image.into(),
     };
+    // Request cancellation while a real client owns this connection. The
+    // operation must wait for launcher and owned-container cleanup.
+    let long = directory.path().join("waiting.sql");
+    std::fs::write(
+        &long,
+        if engine == Engine::Postgres {
+            "SELECT pg_sleep(30);"
+        } else {
+            "SELECT SLEEP(30);"
+        },
+    )?;
+    let control = rowboat_services::BackupControl::default();
+    let (stopped, cancelled) = tokio::join!(
+        rowboat_services::restore_controlled(&profile, password, &long, &runtime, &control),
+        async {
+            let observed=tokio::time::timeout(Duration::from_secs(10),async {
+                while !matches!(control.progress(),rowboat_services::BackupProgress::ClientBytes(n) if n>0) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await;
+            control.cancel();
+            observed
+        }
+    );
+    cancelled?;
+    assert!(stopped.unwrap_err().to_string().contains("stopped"));
     backup(&profile, password, &path, &runtime).await?;
     ensure!(std::fs::metadata(&path)?.len() > 0, "Empty backup");
     assert!(backup(&profile, password, &path, &runtime).await.is_err());

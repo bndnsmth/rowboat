@@ -741,6 +741,11 @@ impl WorkspaceShell {
                     );
                 }
                 let open = self.ownership.find(&Some(profile.id.clone())).is_some();
+                let open_label = if open {
+                    "Switch to workspace"
+                } else {
+                    "Open workspace"
+                };
                 let reason = self.remove_reason(&profile.id, cx);
                 let open_profile = profile.clone();
                 let edit_profile = profile.clone();
@@ -800,14 +805,12 @@ impl WorkspaceShell {
                                 .child(
                                     button(
                                         format!("manager-open-{}", profile.id),
-                                        if open {
-                                            "Switch to workspace"
-                                        } else {
-                                            "Open workspace"
-                                        },
+                                        open_label,
                                         false,
                                         cx,
                                     )
+                                    .accessibility_label(format!("{open_label} · {}", profile.name))
+                                    .aria_description(target(&profile))
                                     .disabled(busy)
                                     .debug_selector(move || format!("manager-open-{open_id}"))
                                     .on_click(cx.listener(
@@ -823,6 +826,10 @@ impl WorkspaceShell {
                                         false,
                                         cx,
                                     )
+                                    .accessibility_label(format!(
+                                        "Edit connection · {}",
+                                        profile.name
+                                    ))
                                     .disabled(busy || !writable)
                                     .debug_selector(move || format!("manager-edit-{edit_id}"))
                                     .on_click(cx.listener(
@@ -838,6 +845,11 @@ impl WorkspaceShell {
                                         false,
                                         cx,
                                     )
+                                    .accessibility_label(format!(
+                                        "Remove connection · {}",
+                                        profile.name
+                                    ))
+                                    .when_some(reason, |b, reason| b.aria_description(reason))
                                     .text_color(t.danger)
                                     .disabled(busy || reason.is_some())
                                     .debug_selector(move || format!("manager-remove-{remove_id}"))
@@ -953,6 +965,7 @@ impl WorkspaceShell {
                  .child(footer);
         self.dialogs.overlay(
             "connections",
+            "Connections",
             w.viewport_size(),
             &self.modal_focus,
             surface,

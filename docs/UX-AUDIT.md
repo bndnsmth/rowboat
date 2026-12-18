@@ -147,9 +147,9 @@ exercised interactively. This inventory also includes source review.
 | Tools, dashboards and metrics | Show file-specific tasks for SQLite. Expose dashboard layout directly and keep editor actions below the form. Confirm removing a metric and its cards. |
 | Relationship diagram and workspace close | Share the frame while retaining diagram pan/zoom and keyboard controls. Let close details scroll separately from decisions to keep or discard work. |
 
-Remaining acceptance work is tracked in the [single backlog](UX-BACKLOG.md),
-especially keyboard and assistive-technology coverage (UX-36), typed parameter
-entry (UX-30), import mapping (UX-33) and server workflows (UX-34/35).
+The [workbench backlog](UX-BACKLOG.md) tracks current implementation and
+acceptance status for these findings, including the remaining screen-reader
+and macOS checks (UX-36).
 
 ## Daily workflow audit
 

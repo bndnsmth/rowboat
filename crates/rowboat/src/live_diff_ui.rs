@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use rowboat_admin::live_diff::{self, CompareOptions, LiveComparison, NamespaceMapping};
 use rowboat_admin::{
-    object_editor::{self as object_api, ObjectEdit, ObjectIdentity},
+    object_editor::{self as object_api, ObjectIdentity},
     objects::ObjectKind,
 };
 use rowboat_core::{
@@ -47,9 +47,9 @@ struct Comparison {
 #[derive(Clone, serde::Serialize)]
 enum ComparisonOriginal {
     Definition(Box<live_diff::definitions::DefinitionComparison>),
-    Schema(LiveComparison),
-    Columns(live_diff::columns::ColumnComparison),
-    Attributes(ObjectEdit),
+    Schema(Box<LiveComparison>),
+    Columns(Box<live_diff::columns::ColumnComparison>),
+    Attributes(Box<object_api::ObjectAttributeComparison>),
 }
 impl Comparison {
     fn definition(c: live_diff::definitions::DefinitionComparison) -> Self {
@@ -80,23 +80,46 @@ impl Comparison {
                 .iter()
                 .map(|d| format!("Attribute difference: {d}"))
                 .collect(),
-            original: ComparisonOriginal::Attributes(c.edit().clone()),
+            original: ComparisonOriginal::Attributes(Box::new(c)),
         }
     }
     fn is_blocked(&self) -> bool {
         !self.blockers.is_empty()
     }
-    async fn current(&self, db: &Database) -> anyhow::Result<bool> {
-        match &self.original {
-            ComparisonOriginal::Definition(_) => {
-                anyhow::bail!("Definition freshness requires both endpoints")
+    async fn recheck(&self, source: &Database, destination: &Database) -> anyhow::Result<()> {
+        let current = match &self.original {
+            ComparisonOriginal::Definition(_) => anyhow::bail!("Use the definition executor"),
+            ComparisonOriginal::Attributes(c) => {
+                let snapshot = c.original_source();
+                object_api::inspect_object(source, snapshot.identity()).await? == *snapshot
             }
-            ComparisonOriginal::Attributes(edit) => object_api::object_is_current(db, edit).await,
-            ComparisonOriginal::Schema(c) => live_diff::destination_is_current(db, c).await,
+            ComparisonOriginal::Schema(c) => {
+                let snapshot = c.original_source();
+                live_diff::snapshot_schema(source, &snapshot.schema).await? == *snapshot
+            }
             ComparisonOriginal::Columns(c) => {
-                live_diff::columns::columns_destination_is_current(db, c).await
+                let snapshot = c.original_source();
+                live_diff::columns::snapshot_columns(source, snapshot.table()).await? == *snapshot
             }
-        }
+        };
+        anyhow::ensure!(current, "Source changed after review; compare again");
+        let current = match &self.original {
+            ComparisonOriginal::Definition(_) => unreachable!(),
+            ComparisonOriginal::Attributes(c) => {
+                object_api::object_is_current(destination, c.edit()).await?
+            }
+            ComparisonOriginal::Schema(c) => {
+                live_diff::destination_is_current(destination, c).await?
+            }
+            ComparisonOriginal::Columns(c) => {
+                live_diff::columns::columns_destination_is_current(destination, c).await?
+            }
+        };
+        anyhow::ensure!(
+            current,
+            "Destination schema changed after review; compare again"
+        );
+        Ok(())
     }
 }
 impl From<LiveComparison> for Comparison {
@@ -106,7 +129,7 @@ impl From<LiveComparison> for Comparison {
             objects: c.objects.clone(),
             blockers: c.blockers.clone(),
             warnings: c.warnings.clone(),
-            original: ComparisonOriginal::Schema(c),
+            original: ComparisonOriginal::Schema(Box::new(c)),
         }
     }
 }
@@ -117,7 +140,7 @@ impl From<live_diff::columns::ColumnComparison> for Comparison {
             objects: c.objects.clone(),
             blockers: c.blockers.clone(),
             warnings: c.warnings.clone(),
-            original: ComparisonOriginal::Columns(c),
+            original: ComparisonOriginal::Columns(Box::new(c)),
         }
     }
 }
@@ -578,12 +601,7 @@ impl WorkspaceShell {
                         s.table_tabs = Default::default();
                         s.table = None;
                     }
-                    s.status = if applied.result.is_ok() {
-                        "Schema plan applied; destination refreshed"
-                    } else {
-                        "Schema apply failed; destination refreshed; compare again"
-                    }
-                    .into();
+                    s.status = applied.summary().into();
                     cx.notify();
                 });
             }
@@ -602,6 +620,11 @@ impl WorkspaceShell {
             ] {
                 input.update(cx, |s, cx| s.set_readonly(false, cx));
             }
+            // Confirmation belongs to one reviewed plan. Comparing again can
+            // yield different destructive steps for the same destination.
+            dialog
+                .confirmation
+                .update(cx, |p, cx| p.set_value("", window, cx));
             match event.outcome{
                 Outcome::Compared(Ok(comparison)) if current.as_ref()==Some(&event.binding)=>{
                     let text=if comparison.is_blocked(){"BLOCKED · no executable SQL".into()}else{comparison.plan.sql()};
@@ -613,8 +636,7 @@ impl WorkspaceShell {
                 Outcome::Compared(Err(e))=>dialog.error=Some(e),
                 Outcome::Applied(applied)=>{
                     dialog.review=None;dialog.preview.update(cx,|p,cx|p.set_value("",window,cx));
-                    dialog.confirmation.update(cx,|p,cx|p.set_value("",window,cx));
-                    dialog.notice="Destination refreshed after the attempt. Compare again to review the remaining differences.".into();
+                    dialog.notice=format!("{}. Compare again to review the remaining differences.",applied.summary());
                     if let Some(detail)=applied.detail {dialog.notice.push('\n');dialog.notice.push_str(&detail);}
                     let mut errors=vec![];
                     if let Err(e)=applied.result{errors.push(e);}
@@ -1044,9 +1066,10 @@ impl WorkspaceShell {
                     })
                     .unwrap_or_else(|| "Choose a destination provider".into());
                 body=body.child(format!("{} statements · {} destructive. {}",comparison.plan.statements.len(),destructive,execution_note))
-                    .child(if dialog.definition.is_some(){"Both source and destination snapshots/dependencies are rechecked under exclusive physical-session leases before apply. External-connection DDL races remain possible."}else{"Destination freshness is checked immediately before apply. This detects intervening catalog changes; it is not a lock against concurrent external DDL."})
+                    .child("Both source and destination are rechecked before apply. Concurrent external DDL is still possible.")
+                    .child(format!("Type the destination namespace exactly: {}", review.binding.mapping.destination))
                     .child(ui::input("diff-confirmation",&dialog.confirmation,window,cx))
-                    .child(ui::button("apply-live-diff",if dialog.definition.is_some(){"Recheck BOTH endpoints & apply reviewed plan"}else{"Recheck destination & apply reviewed plan"},ui::ButtonVariant::Danger,cx).disabled(busy||!ready||!writable).on_click(cx.listener(|s,_,_,cx|s.start_diff(true,cx))));
+                    .child(ui::button("apply-live-diff","Recheck both endpoints & apply reviewed plan",ui::ButtonVariant::Danger,cx).disabled(busy||!ready||!writable||dialog.confirmation.read(cx).value().as_ref()!=review.binding.mapping.destination).on_click(cx.listener(|s,_,_,cx|s.start_diff(true,cx))));
             }
         }
         let endpoint =
@@ -1114,11 +1137,27 @@ impl WorkspaceShell {
             .child(ui::scroll_panel("diff-body", body, window, cx));
         self.dialogs.overlay(
             "schema-comparison",
+            "Compare schemas",
             window.viewport_size(),
             &self.modal_focus,
             surface,
             cx,
         )
+    }
+}
+impl Applied {
+    fn summary(&self) -> &'static str {
+        match (
+            self.result.is_ok(),
+            self.catalog.is_ok()
+                && self.transaction.is_ok()
+                && self.table.as_ref().is_none_or(|t| t.result.is_ok()),
+        ) {
+            (true, true) => "Schema plan applied; destination refreshed",
+            (true, false) => "Schema plan applied; refresh incomplete",
+            (false, true) => "Schema plan stopped; destination refreshed",
+            (false, false) => "Schema plan stopped; refresh incomplete",
+        }
     }
 }
 fn validate_review(review: &Review, current: &Binding) -> Result<(), String> {
@@ -1171,10 +1210,7 @@ async fn apply_review(
             );
             return Ok(());
         }
-        anyhow::ensure!(
-            comparison.current(&destination).await?,
-            "Destination schema changed after review; compare again"
-        );
+        comparison.recheck(&source, &destination).await?;
         let semantics = comparison.plan.execution_semantics(
             destination.engine(),
             rowboat_admin::providers::Operation::SchemaComparison,
@@ -1183,20 +1219,39 @@ async fn apply_review(
             destination.begin().await?;
             began = true;
         }
-        destination.query(&comparison.plan.sql(), 0).await?;
+        let total = comparison.plan.statements.len();
+        for (index, step) in comparison.plan.statements.iter().enumerate() {
+            if let Err(error) = destination.query(&step.sql, 0).await {
+                detail = Some(format!("Stopped at step {} of {total} · {}. {index} prior steps acknowledged; {} later steps not attempted. {}",
+                    index + 1, step.reason, total-index-1,
+                    if began { "Checking rollback." } else { "Earlier changes may already be committed. Inspect the destination before retrying." }));
+                return Err(error);
+            }
+        }
         if began {
+            detail = Some("Commit not confirmed. Inspect the destination before retrying.".into());
             destination.commit().await?;
             began = false;
         }
+        detail = Some(format!("All {total} reviewed steps completed."));
         Ok::<_, anyhow::Error>(())
     }
     .await;
     let mut result = result.map_err(|e| format!("{e:#}"));
-    if began && let Err(e) = destination.rollback().await {
-        result = Err(format!(
-            "{}; rollback failed: {e:#}",
-            result.err().unwrap_or_default()
-        ));
+    if began {
+        match destination.rollback().await {
+            Err(e) => {
+                result = Err(format!(
+                    "{}; rollback not confirmed: {e:#}",
+                    result.err().unwrap_or_default()
+                ))
+            }
+            Ok(()) => {
+                if let Some(text) = &mut detail {
+                    *text = text.replace("Checking rollback.", "Transaction rolled back.");
+                }
+            }
+        }
     }
     let transaction = destination
         .in_transaction()
@@ -1597,6 +1652,12 @@ mod tests {
                 blocked.result.is_err(),
                 "Open source transaction was accepted"
             );
+            // External changes bypass the GUI workspace revision on either end.
+            source.query(&format!("CREATE TABLE {qs}.external_source(id INTEGER)"),0).await?;
+            let changed = apply_review(source.clone(),destination.clone(),&plan,None).await;
+            anyhow::ensure!(changed.result.unwrap_err().contains("Source changed"));
+            source.query(&format!("DROP TABLE {qs}.external_source"),0).await?;
+            let plan = live_diff::compare_live(&source,&destination,&mapping,CompareOptions::default()).await?;
             // A catalog change after review must prevent the CREATE from running.
             destination
                 .query(&format!("CREATE TABLE {qd}.external_change(id INTEGER)"), 0)
@@ -1623,6 +1684,8 @@ mod tests {
                 reason: "Exercise execution failure after the first DDL".into(),
             });
             let failed = apply_review(source.clone(), destination.clone(), &failing, None).await;
+            let detail=failed.detail.as_deref().unwrap_or_default();
+            anyhow::ensure!(detail.contains("Stopped at step") && detail.contains(if engine==Engine::MySql {"already be committed"} else {"rolled back"}), "{detail}");
             anyhow::ensure!(
                 failed.result.is_err(),
                 "Deliberately invalid second DDL succeeded"

@@ -7,6 +7,19 @@ fn parameters() -> BTreeMap<String, Cell> {
 }
 
 #[test]
+fn postgres_continued_escape_strings_keep_placeholder_text_literal() {
+    let sql = "SELECT E'one' -- continues\n 'two\\' :hidden', :after";
+    assert_eq!(
+        rowboat_admin::query::named_parameters(Engine::Postgres, sql).unwrap(),
+        ["after"]
+    );
+    assert_eq!(
+        expand_named(Engine::Postgres, sql, &parameters()).unwrap(),
+        sql.replace(":after", "NULL")
+    );
+}
+
+#[test]
 fn postgres_parameters_resume_after_cr_lf_and_crlf() {
     for ending in ["\r", "\n", "\r\n"] {
         let sql = format!("SELECT 1 -- :hidden{ending}, :after::text");

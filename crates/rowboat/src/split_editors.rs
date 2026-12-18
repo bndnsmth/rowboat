@@ -258,6 +258,20 @@ impl Workbench {
                             s.format_query(w, cx);
                         });
                     }))
+                    .on_action(cx.listener(move |_, _: &ToggleSqlComment, w, cx| {
+                        cx.stop_propagation();
+                        cx.defer_in(w, move |s, w, cx| {
+                            s.focus_query_tab(id, cx);
+                            s.choose_menu(crate::chrome_ui::Command::ToggleComment, w, cx);
+                        });
+                    }))
+                    .on_action(cx.listener(move |_, _: &GoToDefinition, w, cx| {
+                        cx.stop_propagation();
+                        cx.defer_in(w, move |s, w, cx| {
+                            s.focus_query_tab(id, cx);
+                            s.choose_menu(crate::chrome_ui::Command::Definition, w, cx);
+                        });
+                    }))
                     .on_action(cx.listener(move |_, _: &CompleteSql, w, cx| {
                         cx.stop_propagation();
                         cx.defer_in(w, move |s, w, cx| {

@@ -25,5 +25,5 @@ pub use database::{ApplyReport, ApplyState, Database};
 pub use filters::relationship_filter;
 pub use importer::{ImportBatch, ImportRow, RowImport, RowImportOptions};
 pub use model::*;
-pub use sqlite_backup::copy_sqlite_snapshot;
+pub use sqlite_backup::{copy_sqlite_snapshot, copy_sqlite_snapshot_with_progress};
 pub use stream::{QueryCancellation, QueryEvent, QueryStream, QueryStreamOptions, QueryTimings};

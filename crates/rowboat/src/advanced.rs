@@ -17,6 +17,11 @@ use rowboat_admin::{
 };
 use rowboat_core::{Engine, TableRef};
 
+#[path = "definition_ui.rs"]
+pub(crate) mod definition_ui;
+#[path = "parameters_ui.rs"]
+mod parameters_ui;
+
 pub struct DesignColumn {
     name: Entity<InputState>,
     data_type: Entity<InputState>,
@@ -30,7 +35,20 @@ pub struct TableDesigner {
     pub(crate) target: Option<crate::management::Target>,
     pub(crate) review: Option<crate::management::Review>,
 }
+// Commenting a partial line extends the selection back to its new marker.
+// If the user toggles straight back, restore the narrower execution scope.
+struct CommentSelection {
+    tab: usize,
+    engine: Engine,
+    text: gpui_kit::base::input::Rope,
+    marked: std::ops::Range<usize>,
+    original: std::ops::Range<usize>,
+}
 pub struct AdvancedState {
+    comment_selection: Option<CommentSelection>,
+    parameters: Option<parameters_ui::Draft>,
+    pub(crate) definition: Option<definition_ui::Inspection>,
+    pub(crate) structure_filter: Entity<InputState>,
     pub objects: Vec<DatabaseObject>,
     pub object_kind: ObjectKind,
     pub objects_loaded: bool,
@@ -48,9 +66,16 @@ pub struct AdvancedState {
 impl AdvancedState {
     pub fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         let object_filter = forms::input("", "Filter database objects…", window, cx);
-        let subscriptions =
-            vec![cx.subscribe(&object_filter, |_, _, _: &InputEvent, cx| cx.notify())];
+        let structure_filter = forms::input("", "Search columns, keys and indexes…", window, cx);
+        let subscriptions = [&object_filter, &structure_filter]
+            .into_iter()
+            .map(|input| cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()))
+            .collect();
         Self {
+            comment_selection: None,
+            parameters: None,
+            definition: None,
+            structure_filter,
             objects: vec![],
             object_kind: ObjectKind::Function,
             objects_loaded: false,
@@ -64,6 +89,9 @@ impl AdvancedState {
         }
     }
     pub fn reset_connection(&mut self) {
+        self.comment_selection = None;
+        self.parameters = None;
+        self.definition = None;
         self.objects.clear();
         self.objects_loaded = false;
         self.selected_object = None;
@@ -73,48 +101,100 @@ impl AdvancedState {
 }
 
 impl Workbench {
-    pub fn render_parameters(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.omarchy().clone();
-        let body = column().p_5().gap_3()
-            .child(div().font_weight(FontWeight::MEDIUM).child("Values for named parameters"))
-            .child(label("Bind :name in SQL with a JSON object, for example {\"name\": \"value\", \"limit\": 20}.",cx))
-            .child(ui::textarea("parameter-json",&self.tabs[self.active_tab].parameters,window,cx)
-                .font_family(theme.mono_font.clone()).h(px(196.)))
-            .child(label("Values are escaped for the connected dialect. Use null for SQL NULL. Values stay in memory; history stores the SQL template.",cx));
-        let footer = row()
-            .child(div().flex_1())
-            .child(action(
-                "apply-parameters",
-                "Done",
-                false,
-                true,
-                cx,
-                |s, w, cx| {
-                    s.tabs[s.active_tab].show_parameters = false;
-                    s.tabs[s.active_tab]
-                        .editor
-                        .update(cx, |e, cx| e.focus(w, cx));
-                    cx.notify();
-                },
-            ))
-            .child(action(
-                "run-parameters",
-                "Run query",
-                true,
-                !self.busy && self.database.is_some(),
-                cx,
-                |s, _, cx| {
-                    s.tabs[s.active_tab].show_parameters = false;
-                    s.run_query(cx);
-                },
-            ));
-        self.modal(
-            "query-parameters",
-            "Query parameters",
-            ui::form_panel("parameter-scroll", body, footer, window, cx).w(px(580.)),
-            cx,
-        )
+    pub(crate) fn sql_composition_active(&self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.tabs[self.active_tab]
+            .editor
+            .update(cx, |e, cx| e.marked_text_range(w, cx).is_some())
     }
+    pub(crate) fn toggle_sql_comment(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sql_composition_active(w, cx) {
+            return;
+        }
+        let editor = self.tabs[self.active_tab].editor.clone();
+        let input = editor.read(cx);
+        let sql = input.value();
+        let selection = input.selected_range();
+        let engine = self.execution_engine();
+        let newline = |c| c == '\n' || (engine == Engine::Postgres && c == '\r');
+        let start = sql[..selection.start].rfind(newline).map_or(0, |i| i + 1);
+        // A selection ending at column zero excludes that final line.
+        let end = if !selection.is_empty() && sql[..selection.end].ends_with(newline) {
+            selection.end - 1
+        } else {
+            selection.end
+                + sql[selection.end..]
+                    .find(newline)
+                    .unwrap_or(sql.len() - selection.end)
+        };
+        let lines = &sql[start..end];
+        let uncomment = lines
+            .split(newline)
+            .filter(|l| !l.trim().is_empty())
+            .all(|l| {
+                rowboat_admin::query::starts_dash_comment(engine, l.trim_start_matches([' ', '\t']))
+            });
+        let mut changed = String::new();
+        let mut mapped = selection.clone();
+        for line in lines.split_inclusive(newline) {
+            let body = line.trim_start_matches([' ', '\t']);
+            let indent = line.len() - body.len();
+            changed.push_str(&line[..indent]);
+            if body.trim().is_empty() {
+                changed.push_str(body);
+                continue;
+            }
+            let at = start + changed.len();
+            let (remove, insert) = if uncomment {
+                (if body.starts_with("-- ") { 3 } else { 2 }, "")
+            } else {
+                (0, "-- ")
+            };
+            for offset in [&mut mapped.start, &mut mapped.end] {
+                if *offset >= at {
+                    *offset = at + insert.len() + (*offset - at).saturating_sub(remove);
+                }
+            }
+            // Run selection submits exactly the highlighted bytes. Starting
+            // after the new marker would run the first line we just disabled.
+            if !uncomment && !selection.is_empty() {
+                mapped.start = mapped.start.min(at);
+            }
+            changed.push_str(insert);
+            changed.push_str(&body[remove..]);
+        }
+        if changed != lines {
+            let tab = self.tabs[self.active_tab].id;
+            let prior = self.advanced.comment_selection.take();
+            if uncomment
+                && let Some(prior) = prior
+                && prior.tab == tab
+                && prior.engine == engine
+                && prior.marked == selection
+                && &prior.text == input.text()
+            {
+                mapped = prior.original;
+            }
+            let remember = !uncomment && mapped.start < selection.start;
+            self.snippet_session = None;
+            self.dismiss_completions(cx);
+            editor.update(cx, |e, cx| {
+                crate::sql_editor::transform_range(e, start..end, &changed, mapped, w, cx);
+                e.focus(w, cx);
+            });
+            if remember {
+                let input = editor.read(cx);
+                self.advanced.comment_selection = Some(CommentSelection {
+                    tab,
+                    engine,
+                    text: input.text().clone(),
+                    marked: input.selected_range(),
+                    original: selection,
+                });
+            }
+            cx.notify();
+        }
+    }
+
     pub fn inspect_query(
         &mut self,
         title: &str,
@@ -187,41 +267,40 @@ impl Workbench {
         self.request_context_completion(window, cx);
     }
     pub fn close_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_extension_dialog() {
-            return;
-        }
-        if self.url_input.is_some() {
-            return;
-        }
-        if self.management.is_some() {
-            return;
-        }
+        self.close_query_checked(None, window, cx);
+    }
+    pub(crate) fn close_query_checked(
+        &mut self,
+        file_current: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.session_ready
             || self.busy
             || self.library.file_pending
             || self.page != Page::Query
-            || self.form.is_some()
             || self.has_row_draft()
-            || self.transfer.is_some()
             || self.close_requested
-            || self.close_tab_requested.is_some()
-            || self.advanced.designer.is_some()
-            || self.quick_open
+            || self.modal_open()
+            || self.shared.borrow().shell_modal_open
         {
             return;
         }
-        let tab = &self.tabs[self.active_tab];
-        if self.owns_staged_query(tab.id) {
+        let id = self.tabs[self.active_tab].id;
+        if self.owns_staged_query(id) {
             self.review_pending(cx);
             return;
         }
-        if !tab.editor.read(cx).value().trim().is_empty() {
-            self.close_tab_requested = Some(tab.id);
+        if file_current == Some(false) || self.query_needs_close_confirmation(cx) {
+            self.close_tab_requested = Some(id);
             window.focus(&self.focus, cx);
             cx.notify();
             return;
         }
-        self.finish_close_query(tab.id, window, cx);
+        if file_current.is_none() && self.check_file_before_close(cx) {
+            return;
+        }
+        self.finish_close_query(id, window, cx);
     }
     pub fn finish_close_query(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.library.file_pending || !self.tabs.iter().any(|tab| tab.id == id) {
@@ -242,6 +321,14 @@ impl Workbench {
             .find(|t| t.id == id)
             .and_then(|t| t.connection_id.clone());
         self.remember_closed_query(id, cx);
+        if self
+            .advanced
+            .comment_selection
+            .as_ref()
+            .is_some_and(|c| c.tab == id)
+        {
+            self.advanced.comment_selection = None;
+        }
         self.tabs.retain(|t| t.id != id);
         self.library.documents.remove(&id);
         self.results.forget_query(id);
@@ -562,6 +649,7 @@ impl Workbench {
                     .child(ui::icon(ui::IconName::Plus).size(px(14.))),
                 ),
         );
+        body = body.child(self.render_jobs(cx));
         let backup = action(
             "backup-database",
             "Back up…",
@@ -702,7 +790,11 @@ impl Workbench {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(metric.value.to_string()),
                         )
-                        .child(div().text_size(px(11.)).child(metric.name.clone()))
+                        .child(
+                            div()
+                                .text_size(crate::theme_controller::interface_size(cx))
+                                .child(metric.name.clone()),
+                        )
                         .child(label(format!("{} · {:?}", metric.unit, metric.kind), cx)),
                 );
             }

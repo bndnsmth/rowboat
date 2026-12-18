@@ -1,10 +1,10 @@
 //! Filesystem-only provider; no credentials, subprocesses, SSH or network tools.
-use crate::ClientRuntime;
+use crate::{BackupControl, BackupProgress, ClientRuntime};
 use anyhow::{Context, Result, ensure};
-use rowboat_core::{ConnectionProfile, copy_sqlite_snapshot};
+use rowboat_core::{ConnectionProfile, copy_sqlite_snapshot_with_progress};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -39,10 +39,11 @@ pub(crate) async fn backup(
     profile: &ConnectionProfile,
     destination: &Path,
     runtime: &ClientRuntime,
+    control: BackupControl,
 ) -> Result<()> {
     let source = profile_path(profile, runtime, crate::ServiceOperation::Backup)?;
     let destination = destination.to_path_buf();
-    run(move |cancelled| {
+    run(control.clone(), move |cancelled| {
         unused_destination(&destination)?;
         let parent = destination
             .parent()
@@ -58,7 +59,8 @@ pub(crate) async fn backup(
         output
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
-        copy_sqlite_snapshot(&source, output.path(), cancelled)?;
+        copy(&source, output.path(), cancelled, &control, false)?;
+        control.update(BackupProgress::Publishing);
         // A WAL-mode source copies that journal mode into the new destination.
         // Native close checkpoints the private destination before publication.
         output.as_file().sync_all()?;
@@ -105,6 +107,7 @@ pub(crate) async fn restore(
     profile: &ConnectionProfile,
     source: &Path,
     runtime: &ClientRuntime,
+    control: BackupControl,
 ) -> Result<()> {
     let destination = profile_path(profile, runtime, crate::ServiceOperation::Restore)?;
     ensure!(
@@ -112,22 +115,62 @@ pub(crate) async fn restore(
         "Restore is disabled for read-only connections"
     );
     let source = source.to_path_buf();
-    run(move |cancelled| copy_sqlite_snapshot(&source, &destination, cancelled)).await
+    run(control.clone(), move |cancelled| {
+        copy(&source, &destination, cancelled, &control, true)
+    })
+    .await
+}
+fn copy(
+    source: &Path,
+    destination: &Path,
+    cancelled: &AtomicBool,
+    control: &BackupControl,
+    restore: bool,
+) -> Result<()> {
+    control.update(BackupProgress::ValidatingSnapshot);
+    copy_sqlite_snapshot_with_progress(
+        source,
+        destination,
+        cancelled,
+        |input, output| {
+            let database = if restore {
+                control.check_restore_input(crate::RestoreInput::sqlite(source, input)?)?;
+                output
+            } else {
+                input
+            };
+            ensure!(
+                control
+                    .database_file
+                    .is_none_or(|id| id == (database.dev(), database.ino())),
+                "The connected SQLite file changed; reconnect and review the target again"
+            );
+            Ok(())
+        },
+        |copied, total| control.update(BackupProgress::CopyingPages { copied, total }),
+    )
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
+struct CancelOnDrop(Option<Arc<AtomicBool>>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        if let Some(cancel) = &self.0 {
+            cancel.store(true, Ordering::Release);
+        }
     }
 }
-async fn run(work: impl FnOnce(&AtomicBool) -> Result<()> + Send + 'static) -> Result<()> {
-    let guard = CancelOnDrop(Arc::new(AtomicBool::new(false)));
-    let cancelled = guard.0.clone();
+async fn run(
+    control: BackupControl,
+    work: impl FnOnce(&AtomicBool) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let cancelled = control.cancelled;
+    let mut guard = CancelOnDrop(Some(cancelled.clone()));
     // Aborting the async caller requests cancellation; the blocking worker runs
     // its native rollback/close and private-temp cleanup to completion. Dropping
     // a JoinHandle never kills a thread in the middle of a restore transaction.
-    tokio::task::spawn_blocking(move || work(&cancelled))
+    let result = tokio::task::spawn_blocking(move || work(&cancelled))
         .await
-        .context("SQLite backup/restore worker failed")?
+        .context("SQLite backup/restore worker failed")?;
+    guard.0 = None;
+    result
 }

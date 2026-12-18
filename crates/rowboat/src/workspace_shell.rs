@@ -52,8 +52,6 @@ pub enum Command {
         route: crate::workspace_model::Route,
         endpoint: Box<ConnectionProfile>,
         path: std::path::PathBuf,
-        size: u64,
-        modified: Option<std::time::SystemTime>,
     },
     RestoreCompleted {
         id: uuid::Uuid,
@@ -717,10 +715,8 @@ impl WorkspaceShell {
                     route,
                     endpoint,
                     path,
-                    size,
-                    modified,
                 } => {
-                    self.begin_file_restore(route, *endpoint, path, size, modified, window, cx);
+                    self.begin_file_restore(route, *endpoint, path, window, cx);
                 }
                 Command::RestoreCompleted {
                     id,
@@ -1554,6 +1550,15 @@ impl WorkspaceShell {
         self.shared.borrow_mut().palette.workspaces = open;
         let weak = cx.weak_entity();
         let active = self.active;
+        let count = self.workspaces.len();
+        let mut hint = match count {
+            0 => "Workspaces and windows".to_owned(),
+            1 => "1 open workspace · Workspaces and windows".to_owned(),
+            _ => format!("{count} open workspaces · Switch or manage windows"),
+        };
+        if attention {
+            hint.push_str(" · Check activity in another workspace");
+        }
         let menu = ui::menu(
             "workspace-menu",
             ui::with_tooltip(
@@ -1563,16 +1568,30 @@ impl WorkspaceShell {
                     ui::ButtonVariant::Secondary,
                     cx,
                 )
-                .size(px(30.))
-                .p_0()
-                .accessibility_label("Workspace actions")
+                .h(px(30.))
+                .min_w(px(30.))
+                .px_1()
+                .gap_1()
+                .accessibility_label(hint.clone())
                 .debug_selector(|| "workspace-menu-trigger".into())
+                .when(count > 1, |button| {
+                    button.child(
+                        div()
+                            .text_size(crate::theme_controller::interface_size(cx))
+                            .text_color(if attention { t.warning } else { t.secondary })
+                            .child(if attention {
+                                format!("{count} !")
+                            } else {
+                                count.to_string()
+                            }),
+                    )
+                })
                 .child(ui::icon(ui::IconName::Ellipsis).text_color(if attention {
                     t.warning
                 } else {
                     t.secondary
                 })),
-                "Workspaces and windows",
+                hint,
             ),
             items,
             move |index, w, cx| {
@@ -1617,7 +1636,6 @@ impl WorkspaceShell {
         );
         let online = target.is_some_and(|s| s.database.as_ref().is_some_and(|db| !db.is_retired()));
         let compact = target.is_some_and(|s| s.viewport.width < px(1050.));
-        let count = self.workspaces.len();
         crate::view::row()
             .gap_1()
             .h(px(44.))
@@ -1680,14 +1698,6 @@ impl WorkspaceShell {
             .when(documents.is_none(), |d| d.child(div().flex_1()))
             .children(documents)
             .child(self.global_ai_button(ai_available, cx))
-            .when(count > 1, |d| {
-                d.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(if attention { t.warning } else { t.secondary })
-                        .child(count.to_string()),
-                )
-            })
             .child(menu)
             .into_any_element()
     }
@@ -2070,6 +2080,11 @@ impl Render for WorkspaceShell {
                         })),
                     )
                 });
+            let title = if matches!(self.closing, Some(Closing::Window)) {
+                "Close Rowboat?"
+            } else {
+                "Close workspace?"
+            };
             let surface = div()
                 .id("workspace-close-guard")
                 .debug_selector(|| "workspace-close-guard".into())
@@ -2091,17 +2106,14 @@ impl Render for WorkspaceShell {
                         .border_color(theme.border)
                         .text_size(px(16.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(if matches!(self.closing, Some(Closing::Window)) {
-                            "Close Rowboat?"
-                        } else {
-                            "Close workspace?"
-                        })
+                        .child(title)
                         .child(self.dialogs.maximize_button("close-workspace", cx)),
                 )
                 .child(ui::scroll_panel("close-details", details.p_5(), window, cx))
                 .child(buttons);
             root = root.child(self.dialogs.overlay(
                 "close-workspace",
+                title,
                 window.viewport_size(),
                 &self.modal_focus,
                 surface,

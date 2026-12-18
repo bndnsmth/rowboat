@@ -182,12 +182,11 @@ impl PreferencesForm {
                     .min_w(px(108.))
                     .gap_1()
                     .child(label(title, cx))
-                    .child(div().debug_selector(move || id.into()).child(ui::input(
-                        id,
-                        &self.fields[id],
-                        window,
-                        cx,
-                    ))),
+                    .child(
+                        div()
+                            .debug_selector(move || id.into())
+                            .child(ui::input(id, &self.fields[id], window, cx).aria_label(title)),
+                    ),
             );
         }
         column()
@@ -299,6 +298,8 @@ fn action_for(id: &str) -> Option<Box<dyn Action>> {
         "run_query" => Box::new(RunQuery),
         "new_query" => Box::new(NewQuery),
         "format_query" => Box::new(FormatQuery),
+        "toggle_comment" => Box::new(ToggleSqlComment),
+        "go_to_definition" => Box::new(GoToDefinition),
         "quick_open" => Box::new(QuickOpen),
         "new_connection" => Box::new(NewConnection),
         "copy_cell" => Box::new(CopyCell),
@@ -839,12 +840,11 @@ impl Workbench {
                                 .w(px(132.))
                                 .max_w_full()
                                 .debug_selector(move || id.into())
-                                .child(ui::input(
-                                    SharedString::from(id),
-                                    &form.fields[id],
-                                    window,
-                                    cx,
-                                )),
+                                .child(
+                                    ui::input(SharedString::from(id), &form.fields[id], window, cx)
+                                        .aria_label(title)
+                                        .aria_description(hint),
+                                ),
                         ),
                 );
             }
@@ -873,6 +873,8 @@ impl Workbench {
                     "run_query" => "Run query",
                     "new_query" => "New query tab",
                     "format_query" => "Format SQL",
+                    "toggle_comment" => "Toggle SQL line comments",
+                    "go_to_definition" => "Go to table definition",
                     "quick_open" => "Quick open",
                     "new_connection" => "New connection",
                     "copy_cell" => "Copy selected cell",
@@ -905,6 +907,7 @@ impl Workbench {
                                     window,
                                     cx,
                                 )
+                                .aria_label(format!("Shortcut · {title}"))
                                 .debug_selector(move || format!("shortcut-{id}")),
                             ),
                         ),
@@ -975,7 +978,7 @@ impl Workbench {
                         .gap_1()
                         .child(title)
                         .child(label(hint, cx))
-                        .child(ui::input(id, &form.fields[id], window, cx)),
+                        .child(ui::input(id, &form.fields[id], window, cx).aria_label(title)),
                 );
             }
             body = body.child(

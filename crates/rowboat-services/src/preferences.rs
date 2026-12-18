@@ -46,6 +46,8 @@ pub fn default_shortcuts() -> BTreeMap<String, String> {
         ("run_query", "ctrl-enter"),
         ("new_query", "ctrl-t"),
         ("format_query", "ctrl-shift-f"),
+        ("toggle_comment", "ctrl-/"),
+        ("go_to_definition", "ctrl-f12"),
         ("quick_open", "ctrl-p"),
         ("new_connection", "ctrl-n"),
         ("copy_cell", "ctrl-shift-c"),
@@ -212,11 +214,13 @@ impl Preferences {
             );
             effective.insert(action.clone(), canonical);
         }
-        // An existing custom binding predating Reopen must still load.
-        if !self.shortcuts.contains_key("reopen_tab")
-            && self.shortcuts.values().any(|k| k == "ctrl-shift-t")
-        {
-            effective.remove("reopen_tab");
+        // Existing overrides predate these defaults and must still load.
+        for id in ["reopen_tab", "toggle_comment", "go_to_definition"] {
+            if !self.shortcuts.contains_key(id)
+                && self.shortcuts.values().any(|k| k == &effective[id])
+            {
+                effective.remove(id);
+            }
         }
         let mut used = HashSet::new();
         ensure!(

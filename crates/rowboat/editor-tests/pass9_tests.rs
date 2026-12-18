@@ -210,6 +210,9 @@ fn pass9_ime_utf8_click_and_empty_enter_preserve_native_editing(cx: &mut TestApp
         handler.replace_and_mark_text_in_range(None, "sel", Some(3..3), w, cx);
     })
     .unwrap();
+    cx.simulate_keystrokes(w, "ctrl-/ ctrl-shift-f");
+    settle(cx, w);
+    cx.read(|cx| assert_eq!(editor.read(cx).value().as_ref(), format!("{prefix}sel")));
     cx.simulate_keystrokes(w, "ctrl-space");
     settle(cx, w);
     cx.read(|cx| {

@@ -68,14 +68,17 @@ from a text field and silently preserved by a simplified design model.
    edits. Review object differences, blockers, warnings and SQL. Destination-only
    objects are preserved by default; drops require explicit opt-in.
 4. Scroll to the apply controls, enter the destination namespace, and choose
-   **Recheck destination & apply reviewed plan**. Review binding includes both
-   sessions, their revisions, namespace mapping and drop policy.
+   **Recheck both endpoints & apply reviewed plan**. Review binding includes both
+   sessions, their revisions, namespace mapping and drop policy. Each new
+   comparison clears the previous confirmation, even for the same destination.
 
-The destination snapshot is checked again immediately before execution. An
+Both snapshots are checked again immediately before execution. An
 intervening change rejects the plan; refresh the comparison to review it again.
 This is stale detection, not a schema lock against concurrent external DDL.
 PostgreSQL uses a dedicated transaction and rolls back on error. MySQL DDL can
-partially commit; the destination catalog refreshes after execution.
+partially commit. A stopped plan identifies the failing step, prior acknowledgements
+and the unattempted tail. A failed refresh is reported separately, including
+when the plan succeeded. Recompare before any further Apply.
 
 The default scope covers supported table DDL, not row data, ownership/grants or
 sequence values. Explicit scopes also compare advanced MySQL columns, supported
@@ -87,7 +90,7 @@ object summaries/warnings/blockers.
 
 For **View query / Function body / Procedure body**, supply an exact same-name
 identity and native routine signature. Review both original definitions, mapping,
-dependency evidence, SQL and recovery plan. **Recheck BOTH endpoints & apply reviewed
+dependency evidence, SQL and recovery plan. **Recheck both endpoints & apply reviewed
 plan** rejects changed source as well as destination evidence and preserves the
 destination's supported attributes/ACLs. PostgreSQL custom operators visible in
 the search path and custom casts anywhere in the database block conservatively.

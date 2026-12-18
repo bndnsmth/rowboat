@@ -532,7 +532,14 @@ impl Workbench {
         let d = self.data_transfer.as_ref().unwrap();
         let theme = cx.omarchy().clone();
         let progress = d.progress.borrow();
-        let mut body = column().p_4().gap_3().text_size(px(13.));
+        let mut body = column()
+            .p_4()
+            .gap_3()
+            .text_size(crate::theme_controller::interface_size(cx))
+            .child(label(
+                format!("{} · session {}", self.target_title(), d.route.generation),
+                cx,
+            ));
         if !d.import {
             let mut formats = row().flex_wrap().gap_2();
             let json = if d.local.is_some() {

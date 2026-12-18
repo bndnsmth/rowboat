@@ -29,8 +29,16 @@ contents. Old Rowboat query-edit proofs are invalidated even for an identical im
 
 In the native application, choose **Back up database** or **Restore database** from
 the tools menu. SQLite uses binary-file selection and an exact full-path restore
-confirmation. Finish transactions and staged edits first. Same-file workspaces are
-coordinated and old results are cleared; editor SQL is never replayed automatically.
+confirmation. Finish transactions and staged edits first. Rowboat checks that
+the connected database still occupies the confirmed path. It rechecks the
+selected snapshot's identity, size and change times, including a nonempty
+write-ahead log, before copying. Choose the file again if it has changed.
+These checks do not authenticate a backup; use a trusted snapshot.
+
+Same-file workspaces clear live results and edit proofs after a restore attempt.
+Pinned results remain read-only snapshots. Editor SQL is never replayed
+automatically. **Cancel restore** requests a stop; wait for the worker to
+finish. A cancellation request that arrives after commit cannot undo it.
 
 Scope and operational bounds:
 

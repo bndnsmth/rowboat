@@ -932,7 +932,7 @@ impl Workbench {
                 div()
                     .text_color(theme.warning)
                     .text_size(px(11.))
-                    .child("Trusted tools enabled · read-only instructions, not confinement"),
+                    .child("Trusted tools enabled · separate CLI sessions, outside this transaction. Read-only instructions are not confinement."),
             );
         }
         if self.assistant.plan.is_some() {
@@ -1142,7 +1142,7 @@ impl Workbench {
                 div().id("assistant-trust-confirmation").absolute().inset_0().occlude().flex().flex_col().justify_center().p_4().bg(theme.surface)
                     .child(column().gap_3()
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(18.)).text_color(theme.warning).child("Allow trusted investigation?"))
-                        .child("Trusted mode runs agent shell/read tools under your account. It is instructed to use rowboatctl read-only, but can ignore those instructions. It may access files, keyring-backed databases and network services. No sandbox guarantee. Enable only for a trusted agent and this connection.")
+                        .child("Trusted mode runs agent shell/read tools under your account. Each rowboatctl call opens a separate session, outside your transaction. Tools can inspect beyond the shared preview. The agent is instructed to use rowboatctl read-only, but can ignore those instructions. It may access files, keyring-backed databases and network services. No sandbox guarantee. Enable only for a trusted agent and this connection.")
                         .when(!allowed, |d| d.child("AI is currently off for this workspace. Confirming also enables AI assistance and removes this connection's AI block. Nothing is sent until you press Send."))
                         .when(!writable, |d| d.child(label("Preferences became read-only; investigation permission cannot be changed.", cx)))
                         .child(outlined_action("assistant-enable-trust", if allowed { "Enable for this connection" } else { "Enable AI + investigation" }, writable, cx, |s, w, cx| s.set_assistant_trust(true, w, cx)).text_color(theme.warning).debug_selector(|| "assistant-enable-trust".into()))

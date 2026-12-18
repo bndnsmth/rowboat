@@ -405,6 +405,9 @@ struct CteDeclaration {
 #[derive(Clone)]
 struct Source {
     qualifier: Vec<Ident>,
+    // Keep declared relation identity even when an alias hides its SQL name.
+    // CTEs, derived sources and functions have no catalog definition here.
+    relation: Option<(Vec<Ident>, Range<usize>)>,
     columns: Arc<[String]>,
     known: bool,
 }
@@ -474,7 +477,20 @@ fn reserved(token: &Token) -> bool {
     .iter()
     .any(|w| token.word(w))
 }
-impl Analyzer<'_> {
+impl<'catalog> Analyzer<'catalog> {
+    fn new(lex: &'catalog Lexed, catalog: &'catalog CompletionCatalog, caret: usize) -> Self {
+        Self {
+            lex,
+            catalog,
+            caret,
+            work: 0,
+            projected_columns: 0,
+            projected_bytes: 0,
+            reference_work: 0,
+            reference_bytes: 0,
+            projection_limited: false,
+        }
+    }
     // Count the entire extension before allocating/cloning. This is a cumulative
     // per-completion budget, including nested scopes and output-list renames.
     fn append_projection<'a>(
@@ -856,6 +872,8 @@ impl Analyzer<'_> {
                 break;
             }
             let (mut qualifier, mut columns, mut known);
+            let declaration = i;
+            let mut relation = None;
             if t[i].symbol('(') {
                 let close = self.lex.pairs[i].min(branch_end);
                 let child = self.query(i + 1, close, &ctes)?;
@@ -879,6 +897,13 @@ impl Analyzer<'_> {
                     i = self.lex.pairs[i].min(branch_end) + 1;
                     columns = Arc::from([]);
                     known = false;
+                } else if qualifier.len() == 2
+                    || qualifier.len() == 1
+                        && !ctes
+                            .iter()
+                            .any(|cte| qualifier[0].matches(&cte.name.resolved(engine), engine))
+                {
+                    relation = Some((qualifier.clone(), declaration..i));
                 }
             } else {
                 partial = true;
@@ -905,6 +930,7 @@ impl Analyzer<'_> {
             if !qualifier.is_empty() {
                 sources.push(Source {
                     qualifier,
+                    relation,
                     columns,
                     known,
                 });
@@ -1343,6 +1369,167 @@ struct CompletionRank {
     insert_text: String,
 }
 
+/// A syntactic reference, never executable SQL. Resolve it using actual session
+/// metadata, not the schema selected in the Explorer.
+#[derive(Clone, Debug)]
+pub struct DefinitionReference {
+    engine: Engine,
+    path: Vec<Ident>,
+    qualifier: Ident,
+}
+
+impl DefinitionReference {
+    pub fn label(&self) -> String {
+        self.path
+            .iter()
+            .map(|id| id.resolved(self.engine))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    pub fn matches_plan_relation(&self, relation: &str) -> bool {
+        self.qualifier.resolved(self.engine) == relation
+            || self
+                .path
+                .last()
+                .is_some_and(|id| id.resolved(self.engine) == relation)
+    }
+
+    pub async fn load(
+        &self,
+        db: &rowboat_core::Database,
+    ) -> Result<(TableRef, rowboat_core::Structure)> {
+        ensure!(self.engine == db.engine(), "The target engine changed");
+        // SQLite already enumerates every attached namespace. Its aliases
+        // match ASCII-insensitively, even when quoted.
+        let extra = if self.path.len() == 2 && self.engine != Engine::Sqlite {
+            vec![self.path[0].resolved(self.engine)]
+        } else {
+            vec![]
+        };
+        let catalog = db.completion_catalog(&extra).await?;
+        let table = self.resolve(&catalog)?;
+        let structure = db.structure(&table).await?;
+        ensure!(
+            !structure.columns.is_empty(),
+            "No visible columns. Check permissions or refresh the catalog."
+        );
+        Ok((table, structure))
+    }
+
+    fn resolve(&self, catalog: &rowboat_core::CompletionCatalog) -> Result<TableRef> {
+        let name = self.path.last().unwrap();
+        let mut matches = catalog
+            .tables
+            .iter()
+            .map(|t| &t.table)
+            .filter(|t| name.matches(&t.name, self.engine))
+            .filter_map(|t| {
+                let rank = if self.path.len() == 2 {
+                    self.path[0].matches(&t.schema, self.engine).then_some(0)
+                } else {
+                    catalog
+                        .search_path
+                        .iter()
+                        .position(|schema| schema == &t.schema)
+                }?;
+                Some((rank, t))
+            })
+            .collect::<Vec<_>>();
+        matches.sort_by_key(|m| m.0);
+        let Some((rank, table)) = matches.first() else {
+            anyhow::bail!("{} is not visible in this SQL session.", self.label());
+        };
+        ensure!(
+            matches.get(1).is_none_or(|m| m.0 != *rank),
+            "Ambiguous relation; use its exact qualified name."
+        );
+        Ok((*table).clone())
+    }
+}
+
+/// With a caret, return only the unambiguous source under it. Without a caret,
+/// offer the captured statement's top-level sources for the plan viewer.
+pub fn definition_references(
+    engine: Engine,
+    sql: &str,
+    caret: Option<usize>,
+) -> Result<Vec<DefinitionReference>> {
+    let offset = caret.unwrap_or(0);
+    ensure!(
+        sql.len() <= 256 * 1024 && sql.is_char_boundary(offset),
+        "Select a statement up to 256 KiB."
+    );
+    let lexed = lex(sql, offset, engine)?;
+    ensure!(
+        !lexed.suppressed && lexed.executable_comments.is_empty(),
+        "Choose a table identifier outside comments and literals."
+    );
+    let t = &lexed.tokens;
+    let start = t
+        .iter()
+        .rposition(|t| t.depth == 0 && t.symbol(';') && t.span.end <= offset)
+        .map_or(0, |i| i + 1);
+    let end = (start..t.len())
+        .find(|&i| t[i].depth == 0 && t[i].symbol(';'))
+        .unwrap_or(t.len());
+    ensure!(start < end, "Choose a statement with a table reference.");
+    let catalog = CompletionCatalog::new(engine, vec![])?;
+    let info = Analyzer::new(&lexed, &catalog, offset).query(start, end, &[])?;
+    let scope = info.focus.unwrap_or(info.scope);
+    let sources = if let Some(caret) = caret {
+        let index = (start..end)
+            .find(|&i| t[i].span.start <= caret && caret <= t[i].span.end && t[i].ident().is_some())
+            .ok_or_else(|| anyhow::anyhow!("Place the caret on a table name or alias."))?;
+        let mut first = index;
+        while first >= start + 2 && t[first - 1].symbol('.') && t[first - 2].ident().is_some() {
+            first -= 2;
+        }
+        let mut last = index;
+        while last + 2 < end && t[last + 1].symbol('.') && t[last + 2].ident().is_some() {
+            last += 2;
+        }
+        let path = (first..=last)
+            .step_by(2)
+            .filter_map(|i| t[i].ident())
+            .collect::<Vec<_>>();
+        let found = scope
+            .sources
+            .into_iter()
+            .filter(|s| {
+                s.relation
+                    .as_ref()
+                    .is_some_and(|(_, span)| span.contains(&index))
+                    || qualifier_matches(&path, &s.qualifier, engine)
+                    || path.len() > 1
+                        && qualifier_matches(&path[..path.len() - 1], &s.qualifier, engine)
+            })
+            .collect::<Vec<_>>();
+        ensure!(
+            found.len() == 1,
+            "Choose an unambiguous table name or alias."
+        );
+        found
+    } else {
+        scope.sources
+    };
+    let targets = sources
+        .into_iter()
+        .filter_map(|s| {
+            Some(DefinitionReference {
+                engine,
+                path: s.relation?.0,
+                qualifier: s.qualifier.last()?.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        !targets.is_empty(),
+        "No direct table reference. Choose a base table, not a CTE or derived result."
+    );
+    Ok(targets)
+}
+
 pub fn complete_sql(
     sql: &str,
     caret: usize,
@@ -1458,17 +1645,7 @@ pub fn complete_sql(
         result.reason = Some("INSERT column/value lists are not inferred".into());
         return Ok(result);
     }
-    let mut analyzer = Analyzer {
-        lex: &lexed,
-        catalog,
-        caret,
-        work: 0,
-        projected_columns: 0,
-        projected_bytes: 0,
-        reference_work: 0,
-        reference_bytes: 0,
-        projection_limited: false,
-    };
+    let mut analyzer = Analyzer::new(&lexed, catalog, caret);
     let info = analyzer.query(start, end, &[])?;
     let scope = info.focus.unwrap_or(info.scope);
     let relation = (scope.start..pos.min(scope.end))

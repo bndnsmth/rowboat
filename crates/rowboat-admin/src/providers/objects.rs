@@ -1042,9 +1042,14 @@ pub struct ObjectApplyOutcome {
 #[derive(Debug, Clone, Serialize)]
 pub struct ObjectAttributeComparison {
     pub differences: Vec<String>,
+    #[serde(skip)]
+    source: ObjectSnapshot,
     edit: ObjectEdit,
 }
 impl ObjectAttributeComparison {
+    pub fn original_source(&self) -> &ObjectSnapshot {
+        &self.source
+    }
     pub fn edit(&self) -> &ObjectEdit {
         &self.edit
     }
@@ -1177,6 +1182,7 @@ pub fn compare_object_attributes(
     plan.warnings.push("Attribute-only synchronization; bodies/queries, ownership, grants and dependencies are retained, not compared for equivalence. MySQL implicitly commits each ALTER. Apply only after reviewing the complete plan and checking the original destination.".into());
     Ok(ObjectAttributeComparison {
         differences,
+        source: source.clone(),
         edit: ObjectEdit {
             original: destination.clone(),
             plan,

@@ -4,12 +4,139 @@ use anyhow::{Context, Result, ensure};
 use rowboat_core::{ConnectionProfile, ConnectionTransport, ToolProvider, ToolSupport};
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    io::{Seek, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::process::Command;
+
+/// One operation, owned by its caller. Requests do not imply rollback; await
+/// the provider to learn the outcome and keep any restore lease until then.
+#[derive(Clone)]
+pub struct BackupControl {
+    pub(crate) cancelled: Arc<AtomicBool>,
+    progress: tokio::sync::watch::Sender<BackupProgress>,
+    pub(crate) database_file: Option<(u64, u64)>,
+    restore_input: Option<RestoreInput>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    identity: (u64, u64),
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+impl From<&fs::Metadata> for FileStamp {
+    fn from(m: &fs::Metadata) -> Self {
+        Self {
+            size: m.len(),
+            identity: (m.dev(), m.ino()),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
+/// The files behind the preview. SQLite can commit to its WAL without
+/// touching the main database file; an empty WAL carries no committed pages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RestoreInput {
+    file: FileStamp,
+    wal: Option<FileStamp>,
+}
+impl From<&fs::Metadata> for RestoreInput {
+    fn from(metadata: &fs::Metadata) -> Self {
+        Self {
+            file: metadata.into(),
+            wal: None,
+        }
+    }
+}
+impl RestoreInput {
+    pub fn size(&self) -> u64 {
+        self.file.size
+    }
+    pub fn sqlite(path: &Path, metadata: &fs::Metadata) -> Result<Self> {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let wal = match fs::symlink_metadata(wal) {
+            Ok(m) => {
+                ensure!(m.is_file(), "SQLite snapshot WAL must be a regular file");
+                (m.len() != 0).then(|| FileStamp::from(&m))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("Inspect SQLite snapshot WAL"),
+        };
+        Ok(Self {
+            file: metadata.into(),
+            wal,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupProgress {
+    Checking,
+    ValidatingSnapshot,
+    CopyingPages { copied: u32, total: u32 },
+    ClientBytes(u64),
+    Publishing,
+}
+impl Default for BackupControl {
+    fn default() -> Self {
+        Self {
+            cancelled: Arc::default(),
+            progress: tokio::sync::watch::channel(BackupProgress::Checking).0,
+            database_file: None,
+            restore_input: None,
+        }
+    }
+}
+impl BackupControl {
+    pub fn reviewed(
+        database_file: Option<(u64, u64)>,
+        restore_input: Option<RestoreInput>,
+    ) -> Self {
+        Self {
+            database_file,
+            restore_input,
+            ..Self::default()
+        }
+    }
+    pub fn check_restore_input(&self, current: RestoreInput) -> Result<()> {
+        ensure!(
+            self.restore_input
+                .is_none_or(|expected| expected == current),
+            "The backup file changed after review; choose it again"
+        );
+        Ok(())
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+    pub fn cancellation_requested(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+    pub fn progress(&self) -> BackupProgress {
+        *self.progress.borrow()
+    }
+    pub(crate) fn update(&self, phase: BackupProgress) {
+        self.progress.send_replace(phase);
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(
+            !self.cancellation_requested(),
+            "Backup/restore cancellation requested"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub enum ClientRuntime {
@@ -25,9 +152,26 @@ pub async fn backup(
     destination: &Path,
     runtime: &ClientRuntime,
 ) -> Result<()> {
+    backup_controlled(
+        profile,
+        password,
+        destination,
+        runtime,
+        &BackupControl::default(),
+    )
+    .await
+}
+pub async fn backup_controlled(
+    profile: &ConnectionProfile,
+    password: &str,
+    destination: &Path,
+    runtime: &ClientRuntime,
+    control: &BackupControl,
+) -> Result<()> {
+    control.check()?;
     crate::providers::service_support(profile.engine, ServiceOperation::Backup)?;
     if profile.engine.descriptor().tools.backup == ToolSupport::Supported(ToolProvider::Sqlite) {
-        return crate::sqlite_backup::backup(profile, destination, runtime).await;
+        return crate::sqlite_backup::backup(profile, destination, runtime, control.clone()).await;
     }
     let provider = NetworkProvider::for_engine(profile.engine, ServiceOperation::Backup)?;
     ensure!(
@@ -65,8 +209,10 @@ pub async fn backup(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::from(output.as_file().try_clone()?));
-    run(command, tool, password, &setup).await?;
+    run(command, tool, password, &setup, control, output.as_file()).await?;
+    control.update(BackupProgress::Publishing);
     output.as_file().sync_all()?;
+    control.check()?;
     output
         .persist_noclobber(destination)
         .context("Publish backup (destination must not exist)")?;
@@ -80,9 +226,26 @@ pub async fn restore(
     source: &Path,
     runtime: &ClientRuntime,
 ) -> Result<()> {
+    restore_controlled(
+        profile,
+        password,
+        source,
+        runtime,
+        &BackupControl::default(),
+    )
+    .await
+}
+pub async fn restore_controlled(
+    profile: &ConnectionProfile,
+    password: &str,
+    source: &Path,
+    runtime: &ClientRuntime,
+    control: &BackupControl,
+) -> Result<()> {
+    control.check()?;
     crate::providers::service_support(profile.engine, ServiceOperation::Restore)?;
     if profile.engine.descriptor().tools.backup == ToolSupport::Supported(ToolProvider::Sqlite) {
-        return crate::sqlite_backup::restore(profile, source, runtime).await;
+        return crate::sqlite_backup::restore(profile, source, runtime, control.clone()).await;
     }
     let provider = NetworkProvider::for_engine(profile.engine, ServiceOperation::Restore)?;
     ensure!(
@@ -91,13 +254,12 @@ pub async fn restore(
     );
     let input = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(source)
         .context("Open SQL backup")?;
-    ensure!(
-        input.metadata()?.is_file(),
-        "SQL backup must be a regular file"
-    );
+    let metadata = input.metadata()?;
+    ensure!(metadata.is_file(), "SQL backup must be a regular file");
+    control.check_restore_input(RestoreInput::from(&metadata))?;
     let setup = ClientSetup::new(profile, password, runtime).await?;
     let tool = match provider {
         NetworkProvider::Postgres => "psql",
@@ -121,8 +283,11 @@ pub async fn restore(
             ]);
         }
     }
-    command.stdin(Stdio::from(input)).stdout(Stdio::null());
-    run(command, tool, password, &setup).await
+    command
+        .stdin(Stdio::from(input.try_clone()?))
+        .stdout(Stdio::null());
+    control.check_restore_input(RestoreInput::from(&input.metadata()?))?;
+    run(command, tool, password, &setup, control, &input).await
 }
 
 struct ClientSetup {
@@ -388,7 +553,14 @@ fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn run(mut command: Command, tool: &str, password: &str, setup: &ClientSetup) -> Result<()> {
+async fn run(
+    mut command: Command,
+    tool: &str,
+    password: &str,
+    setup: &ClientSetup,
+    control: &BackupControl,
+    mut io: &fs::File,
+) -> Result<()> {
     // Keep diagnostics private and off unbounded pipes; query output is never
     // included in application errors. This file is deleted on return/cancel.
     let errors = fs::OpenOptions::new()
@@ -398,12 +570,30 @@ async fn run(mut command: Command, tool: &str, password: &str, setup: &ClientSet
         .mode(0o600)
         .open(setup.directory.path().join("errors"))?;
     command.stderr(Stdio::from(errors.try_clone()?));
+    control.check()?;
     let child = command.spawn().with_context(|| format!("Cannot run {tool}; select a preloaded Podman client image or make the native client available (Rowboat never installs tools)"))?;
     let mut process = RunningClient {
         child,
         container_name: setup.container_name.clone(),
     };
-    let status = process.child.wait().await?;
+    // The client inherits a dup of this file description. Its offset measures
+    // bytes passed to/from the launcher, not rows applied or committed.
+    let status = loop {
+        if let Ok(n) = io.stream_position() {
+            control.update(BackupProgress::ClientBytes(n));
+        }
+        tokio::select! {
+            biased;
+            status = process.child.wait() => break status?,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                if control.cancellation_requested() {
+                    process.child.kill().await.context("Stop database client")?;
+                    process.cleanup_container()?;
+                    anyhow::bail!("Database client stopped; cancellation does not prove rollback");
+                }
+            }
+        }
+    };
     process.cleanup_container()?;
     if !status.success() {
         use std::io::{Read, Seek, SeekFrom};

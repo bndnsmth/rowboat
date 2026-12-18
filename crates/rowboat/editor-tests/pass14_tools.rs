@@ -359,8 +359,10 @@ fn pass14_sqlite_backup_restore_binary_wal_live_handles_no_replay(cx: &mut TestA
         .block_on(db.query("UPDATE items SET name='changed'", 10))
         .unwrap();
     run_for_editing(cx, w, &s, "SELECT id,name FROM items");
+    cx.update(|cx| s.update(cx, |s, cx| s.pin_current_result(cx)));
     let invocations = cx.read(|cx| {
         assert!(s.read(cx).query_plan().is_some());
+        assert_eq!(s.read(cx).results.pins.len(), 1);
         s.read(cx).query_run_invocations
     });
     cx.update_window(w, |_, w, cx| {
@@ -385,6 +387,11 @@ fn pass14_sqlite_backup_restore_binary_wal_live_handles_no_replay(cx: &mut TestA
         assert!(s.error.is_none(), "{:?}", s.error);
         assert!(s.transfer.is_none());
         assert!(s.tabs[0].results.is_empty());
+        assert!(s.results.query_origins.is_empty());
+        assert_eq!(
+            s.results.pins[0].snapshot.result.rows[0][1].display(),
+            "changed"
+        );
         assert!(s.query_edit.results.is_empty());
         assert!(s.query_plan().is_none());
         assert_eq!(s.query_run_invocations, invocations);
@@ -405,6 +412,119 @@ fn pass14_sqlite_backup_restore_binary_wal_live_handles_no_replay(cx: &mut TestA
             .unwrap();
         assert_eq!(rows[0].rows[0][0].display(), "0");
     }
+    cx.update_window(w, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui_kit::test]
+fn frozen_restore_owner_can_cancel_and_release_without_replay(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("sensitive-name.sqlite");
+    let backup = dir.path().join("before.sqlite");
+    let p = profile(&target);
+    let independent = profile(&dir.path().join("independent.sqlite"));
+    let (w, shell, workspaces) =
+        workspace(cx, runtime.handle(), vec![p.clone(), independent.clone()]);
+    let owner = &workspaces[0];
+    let unrelated = &workspaces[1];
+    connect(cx, w, unrelated, independent);
+    run(cx, w, unrelated, "BEGIN; SELECT 17");
+    connect(cx, w, owner, p.clone());
+    run(
+        cx,
+        w,
+        owner,
+        "CREATE TABLE private_items(value); INSERT INTO private_items VALUES('before')",
+    );
+    runtime
+        .handle()
+        .block_on(rowboat_services::backup(
+            &p,
+            "",
+            &backup,
+            &rowboat_services::ClientRuntime::Native,
+        ))
+        .unwrap();
+    let other = runtime
+        .handle()
+        .block_on(Database::connect(&p, ""))
+        .unwrap();
+    runtime
+        .handle()
+        .block_on(other.query("UPDATE private_items SET value='after'; BEGIN IMMEDIATE", 0))
+        .unwrap();
+    show(cx, w, owner, TransferKind::Restore);
+    reviewed_file(cx, w, owner, &runtime.handle(), &backup);
+    click(cx, w, "run-transfer");
+    cx.update_window(w, |_, w, cx| shell.update(cx, |s, cx| s.test_tick(w, cx)))
+        .unwrap();
+    let control = cx.read(|cx| {
+        let s = owner.read(cx);
+        assert!(s.close_requested && s.transfer_running);
+        assert!(unrelated.read(cx).close_requested);
+        s.backup_control().unwrap()
+    });
+    // Wait for the provider to enter the locked operation, past the shell preflight.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while control.progress() == rowboat_services::BackupProgress::Checking {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Restore worker did not start"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    click(cx, w, "cancel-backup");
+    assert!(control.cancellation_requested());
+    settle(cx, w, owner);
+    cx.read(|cx| {
+        let s = owner.read(cx);
+        assert!(!s.close_requested && !s.transfer_running && s.backup_control().is_none());
+        assert!(
+            s.transfer
+                .as_ref()
+                .unwrap()
+                .confirmation
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert_eq!(s.query_run_invocations, 1);
+        let diagnostics = s.diagnostics();
+        assert!(diagnostics.contains("Restore · Stopped after cancel request"));
+        assert!(
+            !diagnostics.contains("sensitive-name")
+                && !diagnostics.contains("private_items")
+                && !diagnostics.contains("Pass14")
+        );
+        let other = unrelated.read(cx);
+        assert!(!other.close_requested && other.transaction && other.transaction_known);
+        assert_eq!(other.query_run_invocations, 1);
+        assert_eq!(
+            other.tabs[0].results.last().unwrap().rows[0][0].display(),
+            "17"
+        );
+        assert!(!other.diagnostics().contains("Restore"));
+    });
+    let unrelated_db = cx.read(|cx| unrelated.read(cx).database.clone().unwrap());
+    assert!(
+        runtime
+            .handle()
+            .block_on(unrelated_db.in_transaction())
+            .unwrap()
+    );
+    runtime.handle().block_on(unrelated_db.rollback()).unwrap();
+    runtime.handle().block_on(other.rollback()).unwrap();
+    cx.update(|cx| {
+        owner.update(cx, |s, cx| {
+            s.start_transfer(cx);
+            assert!(!s.busy && s.error.as_deref().unwrap().contains("confirmation"));
+        })
+    });
+    let rows = runtime
+        .handle()
+        .block_on(other.query("SELECT value FROM private_items", 1))
+        .unwrap();
+    assert_eq!(rows[0].rows[0][0].display(), "after");
     cx.update_window(w, |_, w, _| w.remove_window()).unwrap();
 }
 
@@ -433,11 +553,22 @@ fn pass14_sqlite_restore_exact_path_guards_and_cancel(cx: &mut TestAppContext) {
             s.error = None;
         })
     });
+    cx.update_window(w, |_, w, cx| {
+        let d = s.read(cx).transfer.as_ref().unwrap();
+        let target = d.database.clone();
+        d.confirmation
+            .clone()
+            .update(cx, |e, cx| e.set_value(target, w, cx));
+    })
+    .unwrap();
     click(cx, w, "choose-transfer-file");
     cx.simulate_path_prompt_response(|_| None);
     cx.run_until_parked();
     settle(cx, w, &s);
-    cx.read(|cx| assert!(s.read(cx).transfer.as_ref().unwrap().file.is_none()));
+    cx.read(|cx| {
+        let d = s.read(cx).transfer.as_ref().unwrap();
+        assert!(d.file.is_none() && d.confirmation.read(cx).value().is_empty());
+    });
     click(cx, w, "close-transfer");
     run(cx, w, &s, "BEGIN; SELECT * FROM items");
     cx.update_window(w, |_, w, cx| {
@@ -573,6 +704,61 @@ fn pass14_sqlite_formatter_availability_undo_and_no_execution(cx: &mut TestAppCo
             original
         )
     });
+    cx.update_window(w, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui_kit::test]
+fn restore_rejects_a_different_sqlite_database_at_the_confirmed_path(cx: &mut TestAppContext) {
+    let runtime = crate::app_runtime::AppRuntime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.sqlite");
+    let backup = dir.path().join("snapshot.sqlite");
+    let p = profile(&target);
+    let (w, _shell, workspaces) = workspace(cx, runtime.handle(), vec![p.clone()]);
+    let s = &workspaces[0];
+    connect(cx, w, s, p.clone());
+    run(cx, w, s, "CREATE TABLE original(id INTEGER)");
+    runtime
+        .handle()
+        .block_on(rowboat_services::backup(
+            &p,
+            "",
+            &backup,
+            &rowboat_services::ClientRuntime::Native,
+        ))
+        .unwrap();
+    show(cx, w, s, TransferKind::Restore);
+    reviewed_file(cx, w, s, &runtime.handle(), &backup);
+    std::fs::rename(&target, dir.path().join("original.sqlite")).unwrap();
+    let replacement = runtime
+        .handle()
+        .block_on(Database::connect(&p, ""))
+        .unwrap();
+    runtime
+        .handle()
+        .block_on(replacement.query(
+            "CREATE TABLE keep(value TEXT); INSERT INTO keep VALUES ('intact')",
+            0,
+        ))
+        .unwrap();
+    click(cx, w, "run-transfer");
+    settle(cx, w, s);
+    cx.read(|cx| {
+        let s = s.read(cx);
+        assert!(
+            s.error
+                .as_deref()
+                .unwrap()
+                .contains("Restore target changed")
+        );
+        assert!(!s.transfer_running && !s.close_requested);
+        assert_eq!(s.query_run_invocations, 1);
+    });
+    let result = runtime
+        .handle()
+        .block_on(replacement.query("SELECT value FROM keep", 1))
+        .unwrap();
+    assert_eq!(result[0].rows[0][0].display(), "intact");
     cx.update_window(w, |_, w, _| w.remove_window()).unwrap();
 }
 

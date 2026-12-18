@@ -41,6 +41,8 @@ gpui_kit::actions!(
         NamespaceChoose,
         NewQuery,
         FormatQuery,
+        ToggleSqlComment,
+        GoToDefinition,
         QuickOpen,
         NewConnection,
         CopyCell,
@@ -228,12 +230,17 @@ pub enum Event {
         result: Result<String, String>,
     },
     TransactionState(Result<bool, String>),
+    Definition {
+        request: uuid::Uuid,
+        result: Box<Result<(TableRef, Structure), String>>,
+    },
     Objects(Result<Vec<rowboat_admin::objects::DatabaseObject>, String>),
     Metrics(Result<rowboat_admin::metrics::MetricsSample, String>),
     Connected(Result<Box<ConnectedData>, rowboat_services::ConnectionIssue>),
     TableChecked(Box<crate::session::TableCheck>),
     Query {
         tab: usize,
+        parameterized: bool,
         proof_rejected: bool,
         sql: String,
         connection: String,
@@ -293,6 +300,7 @@ pub struct ConnectionWorkspace {
     pub endpoint: Option<ConnectionProfile>,
     pub transfer: Option<crate::services_ui::TransferDialog>,
     pub transfer_running: bool,
+    pub(crate) jobs: crate::services_ui::Jobs,
     pub(crate) password_subscription: Option<Subscription>,
     pub session_generation: u64,
     pub activity_revision: u64,
@@ -425,10 +433,14 @@ impl Workbench {
             || self.transfer.is_some()
             || self.advanced.designer.is_some()
             || self.close_tab_requested.is_some()
-            || self.tabs[self.active_tab].show_parameters
     }
     pub fn has_extension_dialog(&self) -> bool {
         self.grid.paste.is_some()
+            || self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|tab| tab.show_parameters)
+            || self.advanced.definition.is_some()
             || self.namespace.picker.is_some()
             || self.diagram.open
             || self.diagram.is_loading()
@@ -599,6 +611,7 @@ impl Workbench {
             endpoint: None,
             transfer: None,
             transfer_running: false,
+            jobs: Default::default(),
             password_subscription: None,
             session_generation: 0,
             activity_revision: 0,
@@ -809,6 +822,7 @@ impl Workbench {
             self.discover_explorer(cx);
         }
         self.poll_data_transfer(cx);
+        self.poll_backup(cx);
         self.drag_grid_selection(window, cx);
         self.poll_dashboard(cx);
         let shared = self.shared.borrow();
@@ -890,14 +904,22 @@ impl Workbench {
                     }
                 }
                 Event::TransferChosen { request, result } => {
-                    self.receive_transfer_file(request, result, cx)
+                    self.receive_transfer_file(request, result, window, cx)
                 }
                 Event::TransferFinished { restore, result } => {
+                    self.finish_backup(result.is_ok());
                     self.busy = false;
                     self.transfer_running = false;
                     if restore {
                         // MySQL restore may partially commit even when the client reports failure.
                         self.invalidate_restore_results();
+                        if result.is_err()
+                            && let Some(dialog) = &self.transfer
+                        {
+                            dialog
+                                .confirmation
+                                .update(cx, |e, cx| e.set_value("", window, cx));
+                        }
                     }
                     match result {
                         Ok(message) => {
@@ -920,6 +942,7 @@ impl Workbench {
                         self.fail(format!("Session state is unknown: {e}. Try Rollback if the session is available, or Connection → Settings / reconnect to explicitly replace it. The previous transaction outcome is not confirmed."));
                     }
                 },
+                Event::Definition { request, result } => self.receive_definition(request, *result),
                 Event::Objects(result) => {
                     self.busy = false;
                     match result {
@@ -1072,6 +1095,7 @@ impl Workbench {
                 Event::DatabaseContext(event) => self.receive_database_context(*event, cx),
                 Event::Query {
                     tab,
+                    parameterized,
                     proof_rejected,
                     sql,
                     connection,
@@ -1094,6 +1118,17 @@ impl Workbench {
                         ),
                         Err(e) => (0, Some(e.clone())),
                     };
+                    self.record_job(
+                        "SQL",
+                        if proof_rejected {
+                            "Not submitted"
+                        } else if error.is_some() {
+                            "Stopped"
+                        } else {
+                            "Completed"
+                        },
+                        elapsed_ms,
+                    );
                     let entry = HistoryEntry {
                         id: uuid::Uuid::new_v4().to_string(),
                         connection_id: connection,
@@ -1101,7 +1136,14 @@ impl Workbench {
                         executed_at: chrono::Utc::now().to_rfc3339(),
                         elapsed_ms,
                         row_count,
-                        error: error.clone(),
+                        // A server error can quote the expanded literal or whole query.
+                        error: if parameterized {
+                            error
+                                .as_ref()
+                                .map(|_| "Parameterized query failed · details omitted".into())
+                        } else {
+                            error.clone()
+                        },
                     };
                     if !proof_rejected {
                         self.edit_state(|state| {
@@ -1722,9 +1764,6 @@ impl Workbench {
             return;
         }
         let id = self.shared.borrow_mut().tab_id();
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.show_parameters = false;
-        }
         self.tabs.push(QueryTab {
             id,
             connection_id: self.owner.clone(),
@@ -1882,14 +1921,7 @@ impl Workbench {
         {
             Ok(sql) => sql,
             Err(error) => {
-                self.tabs[self.active_tab].show_parameters = true;
-                self.pending_focus = Some(
-                    self.tabs[self.active_tab]
-                        .parameters
-                        .read(cx)
-                        .focus_handle(cx),
-                );
-                self.fail(error.to_string());
+                self.open_parameters(Some((scope, for_editing)), Some(error.to_string()), cx);
                 cx.notify();
                 return;
             }
@@ -1961,28 +1993,24 @@ impl Workbench {
     }
 
     pub fn format_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_extension_dialog() || self.quick_open {
-            return;
-        }
-        if self.url_input.is_some() {
-            return;
-        }
-        if self.management.is_some() {
-            return;
-        }
-        if !self.session_ready
-            || self.transfer.is_some()
-            || self.form.is_some()
-            || self.has_row_draft()
-            || self.close_requested
-            || self.close_tab_requested.is_some()
-            || self.advanced.designer.is_some()
+        if !self.menu_enabled(crate::chrome_ui::Command::Format, cx)
+            || self.sql_composition_active(window, cx)
         {
             return;
         }
         let input = &self.tabs[self.active_tab].editor;
-        let engine = self.profile.as_ref().map(|p| p.engine).unwrap_or_default();
-        let sql = match rowboat_services::format_sql_for_engine(engine, &input.read(cx).value()) {
+        let engine = self.execution_engine();
+        let selection = input.read(cx).selected_range();
+        let value = input.read(cx).value();
+        let source = if selection.is_empty() {
+            &value[..]
+        } else {
+            &value[selection.clone()]
+        };
+        if source.trim().is_empty() {
+            return;
+        }
+        let sql = match rowboat_services::format_sql_for_engine(engine, source) {
             Ok(sql) => sql,
             Err(error) => {
                 self.fail(error.to_string());
@@ -1990,8 +2018,28 @@ impl Workbench {
                 return;
             }
         };
-        input.update(cx, |s, cx| s.replace_all(sql, window, cx));
-        self.status = "SQL formatted".into();
+        self.snippet_session = None;
+        if selection.is_empty() {
+            input.update(cx, |s, cx| s.replace_all(sql, window, cx));
+            self.status = "SQL formatted".into();
+        } else {
+            // Retain whitespace at the selection edges so adjacent tokens can't fuse.
+            let range = selection.start + source.len() - source.trim_start().len()
+                ..selection.start + source.trim_end().len();
+            let formatted = sql.trim();
+            let end = selection.end - range.len() + formatted.len();
+            input.update(cx, |s, cx| {
+                crate::sql_editor::transform_range(
+                    s,
+                    range,
+                    formatted,
+                    selection.start..end,
+                    window,
+                    cx,
+                );
+            });
+            self.status = "Selection formatted".into();
+        }
         cx.notify();
     }
 
@@ -2010,8 +2058,10 @@ impl Workbench {
             return;
         }
         if self.transfer_running {
-            self.status =
-                "Backup/restore is using a separate connection; wait for it to finish.".into();
+            if let Some(control) = self.backup_control() {
+                control.cancel();
+                self.status = "Cancellation requested · waiting for provider cleanup…".into();
+            }
             cx.notify();
             return;
         }

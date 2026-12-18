@@ -6,7 +6,7 @@ one CLI invocation per query. Available in **v0.3.0 and newer** (not v0.2.x).
 Install a published archive or use mise:
 
 ```sh
-mise use -g github:bndnsmth/rowboat@0.4.0
+mise use -g github:bndnsmth/rowboat@0.5.0
 rowboatctl mcp
 ```
 
