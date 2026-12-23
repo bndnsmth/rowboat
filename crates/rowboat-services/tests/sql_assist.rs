@@ -39,6 +39,27 @@ fn columns(result: &SqlCompletions) -> Vec<&str> {
 }
 
 #[test]
+fn postgres_prefetch_resolves_only_joined_schemas() -> Result<()> {
+    let tables = (0..50)
+        .map(|i| table(&format!("tenant{i}"), "events", &[]))
+        .collect();
+    let mut catalog = CompletionCatalog::new(Engine::Postgres, tables)?;
+    catalog.set_search_path(Some(vec!["tenant5".into()]))?;
+    let sql = "SELECT a. FROM events e JOIN tenant49.events a ON true";
+    let result = complete_sql(sql, 9, &catalog, 100)?;
+    assert_eq!(
+        result.sources,
+        [
+            ("tenant5".to_owned(), "events".to_owned()),
+            ("tenant49".to_owned(), "events".to_owned()),
+        ]
+        .into_iter()
+        .collect()
+    );
+    Ok(())
+}
+
+#[test]
 fn aliases_join_context_and_dialect_quoting() {
     for engine in [Engine::Postgres, Engine::MySql] {
         let result = complete(

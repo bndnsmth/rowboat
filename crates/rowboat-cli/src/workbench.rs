@@ -129,7 +129,7 @@ pub async fn complete(
         "SQL/caret exceeds completion bounds"
     );
     let metadata = db
-        .completion_catalog(&schema.into_iter().collect::<Vec<_>>())
+        .suggestion_catalog(&schema.into_iter().collect::<Vec<_>>())
         .await?;
     let search_path = metadata.search_path;
     let mut tables = metadata
@@ -148,18 +148,13 @@ pub async fn complete(
     let mut catalog = build_catalog(tables.clone())?;
     let preliminary = rowboat_services::complete_sql(sql, caret, &catalog, usize::from(limit))?;
     if preliminary.context == rowboat_services::CompletionContext::Expression {
-        // Conservative prefetch only: the shared analyzer still decides which
-        // relations resolve in scope. Avoid loading every table's columns on a
-        // large server, and never silently truncate the candidate set.
-        let lower_sql = sql.to_lowercase();
+        // Same-named tables in other schemas must not consume the column budget.
         let candidates = tables
             .iter_mut()
             .filter(|entry| {
-                lower_sql.contains(&entry.table.name.to_lowercase())
-                    || lower_sql.contains(
-                        &rowboat_core::sql::quote_ident(db.engine(), &entry.table.name)
-                            .to_lowercase(),
-                    )
+                preliminary
+                    .sources
+                    .contains(&(entry.table.schema.clone(), entry.table.name.clone()))
             })
             .collect::<Vec<_>>();
         ensure!(

@@ -33,6 +33,12 @@ impl Database {
         let _running = self.metadata_running().await;
         column_names(&mut session.conn, self.engine(), table).await
     }
+    /// Discover suggestion targets beyond the session path without changing name resolution.
+    pub async fn suggestion_catalog(&self, extra: &[String]) -> Result<CompletionCatalog> {
+        let mut session = self.inner.session.lock().await;
+        let _running = self.metadata_running().await;
+        adapters::completion::load_catalog(&mut session.conn, self.engine(), extra, true).await
+    }
     pub async fn completion_catalog_from_snapshot(
         &self,
         snapshot: &NamespaceCatalog,

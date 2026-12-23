@@ -20,6 +20,15 @@ pub(crate) async fn catalog(
     engine: Engine,
     extra: &[String],
 ) -> Result<CompletionCatalog> {
+    load_catalog(conn, engine, extra, false).await
+}
+
+pub(crate) async fn load_catalog(
+    conn: &mut Conn,
+    engine: Engine,
+    extra: &[String],
+    suggestions: bool,
+) -> Result<CompletionCatalog> {
     ensure!(
         extra.len() <= 128
             && extra
@@ -71,17 +80,33 @@ pub(crate) async fn catalog(
         })
         .collect::<Vec<_>>()
         .join(",");
+    let pg_sql = |expand| {
+        let additional = if expand {
+            "OR (n.nspname !~ '^pg_' AND n.nspname <> 'information_schema')"
+        } else {
+            ""
+        };
+        format!(
+            "SELECT n.nspname,c.relname,CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'TABLE' END
+             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+             WHERE (n.nspname IN ({placeholders}) {additional})
+               AND c.relkind IN ('r','p','v','m','f') AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+             ORDER BY n.nspname,c.relname LIMIT 10001"
+        )
+    };
     let sql = match engine {
-        Engine::Postgres => format!(
-            "SELECT n.nspname,c.relname,CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'TABLE' END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname IN ({placeholders}) AND c.relkind IN ('r','p','v','m','f') AND has_schema_privilege(n.oid,'USAGE') ORDER BY n.nspname,c.relname LIMIT 10001"
-        ),
+        Engine::Postgres => pg_sql(suggestions),
         Engine::MySql => format!(
             "SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA IN ({placeholders}) ORDER BY TABLE_SCHEMA,TABLE_NAME LIMIT 10001"
         ),
         Engine::Sqlite => unreachable!(),
     };
     let params: Vec<_> = names.into_iter().map(Cell::Text).collect();
-    let rows = bound_results(conn, &sql, &params, 10001).await?;
+    let mut rows = bound_results(conn, &sql, &params, 10001).await?;
+    // Preserve complete path resolution if database-wide discovery exceeds the budget.
+    if suggestions && engine == Engine::Postgres && (rows.truncated || rows.rows.len() > 10000) {
+        rows = bound_results(conn, &pg_sql(false), &params, 10001).await?;
+    }
     ensure!(
         !rows.truncated && rows.rows.len() <= 10000,
         "Completion relation count exceeds 10000"

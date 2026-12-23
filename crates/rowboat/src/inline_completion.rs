@@ -115,12 +115,11 @@ impl Metadata {
         }
         // Relation-name suggestions do not use columns. Avoid whole-table
         // metadata loads while the user is still typing FROM/JOIN targets.
-        if rowboat_services::complete_sql(sql, caret, self.catalog.as_ref().unwrap(), 1)?.context
-            == rowboat_services::CompletionContext::Relation
-        {
+        let preliminary =
+            rowboat_services::complete_sql(sql, caret, self.catalog.as_ref().unwrap(), 1)?;
+        if preliminary.context == rowboat_services::CompletionContext::Relation {
             return Ok(self.catalog.as_ref().unwrap().clone());
         }
-        let lower = sql.to_lowercase();
         let mut changed = self.catalog.is_none();
         for table in &mut self.tables {
             anyhow::ensure!(
@@ -131,7 +130,7 @@ impl Metadata {
                 break;
             }
             let key = (table.table.schema.clone(), table.table.name.clone());
-            if !lower.contains(&table.table.name.to_lowercase()) || !self.attempted.insert(key) {
+            if !preliminary.sources.contains(&key) || !self.attempted.insert(key) {
                 continue;
             }
             self.reads += 1;
@@ -149,6 +148,50 @@ impl Metadata {
         Ok(self.catalog.as_ref().expect("catalog built").clone())
     }
 }
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Requires disposable PostgreSQL on 15435"]
+async fn postgres_cross_schema_completion() -> anyhow::Result<()> {
+    use rowboat_core::sql::quote_ident;
+    let (db, _, schema) = crate::pass5_tests::fixture(Engine::Postgres).await?;
+    let result = async {
+        let local = quote_ident(Engine::Postgres, &schema);
+        let remote = quote_ident(Engine::Postgres, &format!("{schema} Archive"));
+        db.query(
+            &format!(
+                "BEGIN; CREATE SCHEMA {remote};
+             CREATE TABLE {local}.events (current_id int);
+             CREATE TABLE {remote}.events (archive_id int);
+             SET LOCAL search_path TO {local}"
+            ),
+            0,
+        )
+        .await?;
+        let mut metadata = Metadata::default();
+        let live = AtomicBool::new(true);
+        let join = format!("SELECT * FROM events e JOIN {remote}.");
+        let catalog = metadata
+            .complete(&db, vec![], &join, join.len(), &live, &live)
+            .await?;
+        let items = rowboat_services::complete_sql(&join, join.len(), &catalog, 100)?.items;
+        anyhow::ensure!(items.iter().any(|i| i.label == "events"));
+        for (alias, expected) in [("a", "archive_id"), ("e", "current_id")] {
+            let sql = format!("SELECT {alias}. FROM events e JOIN {remote}.events a ON true");
+            let caret = sql.find(". ").unwrap() + 1;
+            let catalog = metadata
+                .complete(&db, vec![], &sql, caret, &live, &live)
+                .await?;
+            let items = rowboat_services::complete_sql(&sql, caret, &catalog, 100)?.items;
+            anyhow::ensure!(items.len() == 1 && items[0].label == expected);
+        }
+        anyhow::ensure!(metadata.attempted.len() == 2);
+        anyhow::Ok(())
+    }
+    .await;
+    crate::pass5_tests::cleanup(&db, &schema).await?;
+    result
+}
+
 #[cfg(test)]
 impl State {
     #[allow(dead_code)]

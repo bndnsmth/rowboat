@@ -14,7 +14,7 @@ pub(crate) async fn catalog_relations(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let catalog = db.completion_catalog(&namespaces).await?;
+    let catalog = db.suggestion_catalog(&namespaces).await?;
     anyhow::ensure!(alive(), "Obsolete completion request");
     Ok(service_relations(catalog))
 }

@@ -171,6 +171,8 @@ pub struct SqlCompletion {
 }
 #[derive(Debug, Clone)]
 pub struct SqlCompletions {
+    /// Resolved (schema, relation) pairs for lazy column discovery.
+    pub sources: HashSet<(String, String)>,
     pub replacement: Range<usize>,
     pub items: Vec<SqlCompletion>,
     pub context: CompletionContext,
@@ -427,6 +429,7 @@ struct Info {
     focus: Option<Scope>,
 }
 struct Analyzer<'a> {
+    sources: HashSet<(String, String)>,
     lex: &'a Lexed,
     catalog: &'a CompletionCatalog,
     caret: usize,
@@ -480,6 +483,7 @@ fn reserved(token: &Token) -> bool {
 impl<'catalog> Analyzer<'catalog> {
     fn new(lex: &'catalog Lexed, catalog: &'catalog CompletionCatalog, caret: usize) -> Self {
         Self {
+            sources: HashSet::new(),
             lex,
             catalog,
             caret,
@@ -974,7 +978,7 @@ impl<'catalog> Analyzer<'catalog> {
             focus,
         })
     }
-    fn resolve(&self, path: &[Ident], ctes: &[NamedColumns]) -> (Arc<[String]>, bool) {
+    fn resolve(&mut self, path: &[Ident], ctes: &[NamedColumns]) -> (Arc<[String]>, bool) {
         let engine = self.catalog.engine;
         if path.len() == 1
             && let Some(cte) = ctes
@@ -1001,6 +1005,8 @@ impl<'catalog> Analyzer<'catalog> {
                     });
                 if let Some(table) = visible.next() {
                     return if visible.next().is_none() {
+                        self.sources
+                            .insert((table.table.schema.clone(), table.table.name.clone()));
                         (table.columns.clone(), !table.columns.is_empty())
                     } else {
                         (Arc::from([]), false)
@@ -1035,6 +1041,8 @@ impl<'catalog> Analyzer<'catalog> {
         if let Some(table) = matches.next()
             && matches.next().is_none()
         {
+            self.sources
+                .insert((table.table.schema.clone(), table.table.name.clone()));
             return (table.columns.clone(), !table.columns.is_empty());
         }
         (Arc::from([]), false)
@@ -1548,6 +1556,7 @@ pub fn complete_sql(
     let lexed = lex(sql, caret, catalog.engine)?;
     let t = &lexed.tokens;
     let mut result = SqlCompletions {
+        sources: HashSet::new(),
         replacement: caret..caret,
         items: vec![],
         context: CompletionContext::Expression,
@@ -1647,6 +1656,7 @@ pub fn complete_sql(
     }
     let mut analyzer = Analyzer::new(&lexed, catalog, caret);
     let info = analyzer.query(start, end, &[])?;
+    result.sources = analyzer.sources;
     let scope = info.focus.unwrap_or(info.scope);
     let relation = (scope.start..pos.min(scope.end))
         .rev()
