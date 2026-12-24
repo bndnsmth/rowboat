@@ -1,0 +1,96 @@
+namespace rowboat
+
+/// Review-only modes can return native evidence and blockers to the CLI.
+/// Only plan-capable modes are offered by the desktop Apply workflow.
+@derive(Copy,Eq,Show)
+enum ComparisonSupport { Unavailable, ReviewOnly, Plan }
+
+fn EngineDescriptor.comparison_support(d: EngineDescriptor,kind: Option<ObjectKind>,scope: Option<DefinitionScope>) -> ComparisonSupport {
+    if !d.supports(.Compare) { return .Unavailable }
+    let .Some(k) = kind else { return if scope.is_none() { .Plan } else { .Unavailable } }
+    if !d.has_object(k) { return .Unavailable }
+    let provider = d.tools.comparison ?? return .Unavailable
+    match provider {
+        .PgCatalog => match (k,scope) {
+            (.Function,.None) | (.Procedure,.None) | (.Trigger,.None) | (.Sequence,.None) |
+            (.View,.Some(.ViewQuery)) | (.Function,.Some(.RoutineBody)) => .Plan
+            (.Procedure,.Some(.RoutineBody)) => .ReviewOnly
+            _ => .Unavailable
+        }
+    }
+}
+
+fn Engine.comparison_provider(e: Engine) -> ComparisonProvider fails { Error } {
+    e.require(.Compare)?
+    e.descriptor().tools.comparison ?? fail .Unsupported("Schema comparison unavailable")
+}
+
+fn ComparisonProvider.validate_name(p: ComparisonProvider,name: str) fails { Error } {
+    match p { .PgCatalog => CatalogNames.PgName.validate(name)? }
+}
+
+priv fn attribute_changes(p: ComparisonProvider,source: ObjectSnapshot,destination: ObjectSnapshot)
+    -> Vec<AttributeChange> fails { Error } {
+    match p { .PgCatalog => pg_attribute_changes(source.identity.kind,source.catalog,destination.catalog)? }
+}
+
+fn ComparisonRequest.provider(spec: ComparisonRequest,e: Engine) -> ComparisonProvider fails { Error } {
+    let p = e.comparison_provider()?
+    spec.validate(p)?
+    if e.descriptor().comparison_support(spec.kind,spec.scope) is .Unavailable {
+        fail .Unsupported("This comparison scope is unavailable for ${e.label()}")
+    }
+    p
+}
+
+fn ComparisonRequest.admit_pair(spec: ComparisonRequest,source: Engine,destination: Engine) fails { Error } {
+    if !source.comparable(destination) { fail .Unsupported("Live comparison requires two compatible connections") }
+    let _ = spec.provider(source)?
+    let _ = spec.provider(destination)?
+}
+
+fn ComparisonProvider.read_scope(p: ComparisonProvider,spec: ComparisonRequest) -> CatalogScope {
+    match p { .PgCatalog => if spec.kind.is_none() { .Restricted } else { .Snapshot } }
+}
+
+fn survey(spec: ComparisonRequest,source: bool) -> Survey needs { Database } fails { Error } {
+    let p = spec.provider(Database.engine())?
+    with_catalog_scope(p.read_scope(spec)) {
+        match p { .PgCatalog => pg_survey(spec,source)? }
+    }?
+}
+
+fn snapshot_schema(ns: str) -> SchemaSnapshot needs { Database } fails { Error } {
+    let p = Database.engine().comparison_provider()?
+    p.validate_name(ns)?
+    match p { .PgCatalog => with_catalog_scope(.Restricted) { pg_read_schema(ns)? }? }
+}
+
+fn inspect_definition(id: ObjectIdentity,scope: DefinitionScope) -> DefinitionSnapshot needs { Database } fails { Error } {
+    let e = Database.engine()
+    let _ = id.provider(e)?
+    if e.descriptor().comparison_support(.Some(id.kind),.Some(scope)) is .Unavailable {
+        fail .Input("Definition scope requires a supported view or routine")
+    }
+    match e.comparison_provider()? {
+        .PgCatalog => with_catalog_scope(.Snapshot) { pg_read_definition(id,scope)? }?
+    }
+}
+
+priv fn comparison_locks(p: ComparisonProvider,data: Survey) -> Vec<Table> {
+    match p { .PgCatalog => pg_survey_locks(data) }
+}
+
+priv fn recheck_destination(p: ComparisonProvider,target: LiveDestination) -> Survey needs { Database } fails { Error } {
+    match p {
+        .PgCatalog => {
+            if p.read_scope(target.spec) is .Restricted { let _ = select_sql("SET LOCAL search_path = pg_catalog")? }
+            // Lock names were captured from the destination. Read again after
+            // any lock wait to observe the previous holder's committed changes.
+            for t in target.locks {
+                let _ = select_sql("LOCK TABLE ONLY ${t.ddl(target.engine)?} IN ACCESS EXCLUSIVE MODE")?
+            }
+            pg_survey(target.spec,false)?
+        }
+    }
+}

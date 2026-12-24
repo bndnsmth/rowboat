@@ -1,0 +1,320 @@
+namespace rowboat
+
+fn library_panel(mut v: ui.View<Msg>, f: Library, s: Workbench, d: Desk,frame: DialogFrame) {
+    if f.choices is .Some(c) {
+        connection_options(mut v,f,c,d,s.palette,frame)
+        return
+    }
+    let (title,hint) = match f.page {
+        .Queries => ("Saved queries","Open SQL in this workspace for review. The current connection stays the same.")
+        .History => if f.review.is_some() {
+            ("Review deletion","Changing a filter cancels this review. Open drafts stay open.")
+        } else { ("Query history","Newest first  ·  Open returns to the original workspace without running SQL.") }
+        .Templates => ("Snippet templates",if editor_default(s.keys,.Space) {
+            host_hint("Ctrl Shift Space expands an exact trigger. Use Tab and Shift Tab to step through placeholders.")
+        } else { "Choose Expand snippet trigger in the Command Palette. Tab and Shift Tab step through placeholders." })
+        .Template => ("Edit snippet",r"Insert literal SQL using ${1} or named placeholders. Escape a dollar sign with another dollar.")
+        .Name => ("Save query as…","Create a new named copy of this SQL draft.")
+        .Rename => ("Edit saved query","Change the name, folder or connection association.")
+        .Delete => ("Delete saved query?","Open SQL tabs and their drafts will be kept.")
+        .OpenFile => ("Open SQL file","Open a regular UTF-8 file, up to 8 MiB. SQL is never run on open.")
+        .SaveFile => ("Save SQL file as…","Choose a new file name. Existing files will be left untouched.")
+    }
+    let problem = panel_problem(d)
+    if f.rows is .Some(rows) && !rows.problem.is_empty() { problem = rows.problem.clone() }
+    if d.file.is_some() {
+        panel(mut v,frame,title,hint,s.palette,"") { mut v,footer =>
+            if !footer { draw_progress(mut v,d,s.palette,frame.content.w) }
+            else if !d.writing_sql() && !d.jobs.cancelling { chip(mut v,"stop","Cancel operation",.Desk(.Stop),s.palette) }
+            else { s.palette.label(mut v,"waiting","Waiting for completion…",s.palette.muted) }
+        }
+        return
+    }
+    panel(mut v,frame,title,hint,s.palette,problem) { mut v,footer =>
+        if footer { library_footer(mut v,f,s.palette,frame.size.w,d.tabs[d.active].mode is .SQL) }
+        else { library_contents(mut v,f,s.state,d,s.palette,frame.content) }
+    }
+}
+
+fn library_footer(mut v: ui.View<Msg>, f: Library, p: Palette,width: f32,sql: bool) {
+    let back = f.page is .Rename || f.page is .Template || f.page is .Delete || f.review.is_some()
+    chip(mut v,"close",if back { "Back" } else { "Close" },if back { .Library(.Back) } else { .Dismiss },p)
+    if f.page is .Queries { chip(mut v,"history","History",.Library(.Show(.History)),p) }
+    if f.page is .History && !back { chip(mut v,"queries","Saved queries",.Library(.Show(.Queries)),p) }
+    v.space()
+    match f.page {
+        .Queries => {
+            let small = width < p.base_size*42.0
+            chip(mut v,"open",if small { "Open file…" } else { "Open SQL file…" },.Library(.Show(.OpenFile)),p)
+            if sql { action(mut v,"save",if small { "Save as…" } else { "Save current query as…" },.Library(.Show(.Name)),p,true) }
+        }
+        .Templates => action(mut v,"new","New template",.Library(.Show(.Template)),p,true)
+        .History => {
+            if f.review is .Some(review) {
+                p.label(mut v,"warning","Cannot undo",p.amber,12.0)
+                action(mut v,"delete",if review.count == 1 { "Delete 1 entry" } else { "Delete ${review.count} entries" },.Library(.Confirm),p,true)
+            } else if f.rows is .Some(rows) && !rows.items.is_empty() { action(mut v,"review","Delete matches…",.Library(.Review),p) }
+        }
+        _ => {
+            let name = match f.page {
+                .Template => "Save template"
+                .Delete => "Delete saved query"
+                .OpenFile => "Open file"
+                .SaveFile => "Save to new file"
+                .Name => "Save named query"
+                _ => "Save changes"
+            }
+            action(mut v,"submit",name,.Library(.Confirm),p,true)
+        }
+    }
+}
+
+fn library_association(mut v: ui.View<Msg>, f: Library, state: State, p: Palette) {
+    let name = f.unassigned()
+    if f.association() is .Some(id) { name = library_caption(state,id) }
+    let style = v.style(ui.Style { border: .Some(rgb(p.line)),border_w: 1.0,bg: .Some(rgb(p.field)),hover_bg: .Some(rgb(p.hover)),
+        pad: ui.Insets.xy(10.0,5.0),radius: 6.0,font: p.font(13.0),text_align: .Some(.Left),color: .Some(rgb(p.body)) })
+    v.button_box("association","⌄    ${short_text(name,39)}",.Fill,.Fixed(34.0),style,.Library(.PickConnection))
+    v.describe(ui.EXPANDABLE,"${f.choice_name()} · $name")
+    v.on_key(.Down,ui.Mods {},.Library(.PickConnection))
+    v.on_key(.Enter,ui.Mods {},.Library(.PickConnection))
+}
+
+fn connection_options(mut v: ui.View<Msg>,f: Library,c: ConnectionChoices,d: Desk,p: Palette,frame: DialogFrame) {
+    let n = c.state.highlighted ?? 0u32
+    let count = c.entries.len()
+    let hint = if f.page is .History { "Filter history by connection" } else { "Save a connection reference with this query" }
+    let rows = std.num.max(1u64,positive((frame.content.h-244.0-if d.problem { 36.0 } else { 0.0 })/36.0))
+    v.key(.Escape,ui.Mods {},.Library(.PickConnection))
+    panel(mut v,frame,f.choice_name(),hint,p,panel_problem(d)) { mut v,footer =>
+        if footer {
+            chip(mut v,"back","‹  Back",.Library(.PickConnection),p)
+            v.space()
+            if count != 0 {
+                p.label(mut v,"position","${n.to_u64()+1} of $count",p.muted,12.0)
+                if count > rows {
+                    chip(mut v,"previous","↑",.Library(.MoveConnection(.Previous)),p)
+                    v.describe(0,"Previous connection")
+                    chip(mut v,"next","↓",.Library(.MoveConnection(.Next)),p)
+                    v.describe(0,"Next connection")
+                }
+                if c.selected() is .Some(id) {
+                    action(mut v,"choose","Choose",.Library(.ConfirmConnection(move id)),p,true)
+                }
+            }
+        } else { connection_rows(mut v,f,c,p,frame.content.w,rows) }
+    }
+}
+
+fn connection_rows(mut v: ui.View<Msg>,f: Library,c: ConnectionChoices,p: Palette,width: f32,rows: u64) {
+    let chosen = f.association()
+    let count = c.entries.len()
+    let n = (c.state.highlighted ?? 0u32).to_u64()
+    let first = std.num.min(std.u64.saturating_sub(count,rows),std.u64.saturating_sub(n,rows/2))
+    light_field(mut v,"connections","Search connections…",c.search,p,.Fill) { move q => .Library(.FilterConnections(move q)) }
+    v.on_key(.Down,ui.Mods {},.Library(.MoveConnection(.Next)))
+    v.on_key(.Up,ui.Mods {},.Library(.MoveConnection(.Previous)))
+    v.on_key(.Home,ui.Mods {},.Library(.MoveConnection(.First)))
+    v.on_key(.End,ui.Mods {},.Library(.MoveConnection(.Last)))
+    v.on_key(.Enter,ui.Mods {},.Library(.ChooseConnection))
+    v.on_key(.Escape,ui.Mods {},.Library(.PickConnection))
+    v.col("items",ui.Box { h: .Fill,gap: 2.0 }) { mut v =>
+        v.describe(ui.EXPANDED,f.choice_name())
+        if count == 0 { p.label(mut v,"empty","No matching connections",p.muted) }
+        for i in first..std.num.min(first+rows,count) {
+            let .Action { id,label,.. } = c.entries[i] else { continue }
+            let current = c.ids[i] == chosen
+            let selected = n == i
+            let style = v.style(ui.Style { bg: .Some(if selected { rgb(p.active) } else { ui.Color.clear() }),
+                hover_bg: .Some(rgb(p.hover)),radius: 6.0,pad: ui.Insets.xy(10.0,5.0),
+                text_align: .Some(.Left),color: .Some(rgb(if current || selected { p.accent } else { p.body })),font: p.font(13.0) })
+            let prefix = if current { "✓   " } else { "      " }
+            v.button_box("choice:$id","$prefix${short_text(label,positive((width-102.0)/8.5))}",.Fill,.Fixed(34.0),
+                style,.Library(.Associate(c.ids[i].clone())))
+            v.describe_switch(current)
+            v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },label)
+        }
+    }
+}
+
+fn library_contents(mut v: ui.View<Msg>, f: Library, state: State, d: Desk, p: Palette,size: ui.Size) {
+    match f.page {
+        .Queries | .History | .Templates => library_list(mut v,f,state,d,p,size.w-64.0)
+        .OpenFile | .SaveFile => {
+            panel_field(mut v,"path",FieldLabel { title: "SQL file path",hint: "/path/to/query.sql" },f.path,p) { move t => .Library(.Field(.Path,move t)) }
+            v.row("choose",ui.Box.row(12.0)) { mut v =>
+                chip(mut v,"browse","Choose file…",.Library(.ChooseFile),p)
+                if f.page is .SaveFile {
+                    let tab = d.tabs[d.active]
+                    p.label(mut v,"document","${short_text(tab.title,32)}   ·   ${quantity(tab.editor.text.len(),"byte")}",p.muted)
+                }
+            }
+            v.key(.Enter,ui.Mods {},.Library(.Confirm))
+        }
+        .Name | .Rename => {
+            panel_field(mut v,"name",FieldLabel { title: "Query name",hint: "Name" },f.name,p) { move t => .Library(.Field(.Name,move t)) }
+            panel_field(mut v,"folder",FieldLabel { title: "Folder",hint: "Optional" },f.folder,p) { move t => .Library(.Field(.Folder,move t)) }
+            p.label(mut v,"connection","Connection",p.body,13.0,ui.FACE_MEDIUM)
+            library_association(mut v,f,state,p)
+            v.key(.Enter,ui.Mods {},.Library(.Confirm))
+            if size.h >= 490.0 && !d.problem {
+                if f.original is .Some(q) { excerpt(mut v,"preview",q.snippet.sql,d.engine,p,74) }
+                else { excerpt(mut v,"preview",d.tabs[d.active].editor.text,d.engine,p,74) }
+            }
+        }
+        .Delete => if f.original is .Some(q) {
+            p.label(mut v,"name",short_text(q.snippet.name,48),p.text,18.0,ui.FACE_MEDIUM)
+            excerpt(mut v,"preview",q.snippet.sql,d.engine,p,74)
+        }
+        .Template => {
+            v.row("meta",ui.Box.row(14.0)) { mut v =>
+                panel_field(mut v,"name",FieldLabel { title: "Name",hint: "Customer lookup" },f.name,p) { move t => .Library(.Field(.Name,move t)) }
+                panel_field(mut v,"trigger",FieldLabel { title: "Trigger",hint: "lookup" },f.trigger,p) { move t => .Library(.Field(.Trigger,move t)) }
+            }
+            p.label(mut v,"label","SQL template",p.body,13.0,ui.FACE_MEDIUM)
+            panel_editor(mut v,"template",f.editor,p,std.num.max(64.0,size.h-328.0-if d.problem { 36.0 } else { 0.0 })) { move e,w,h => .Library(.Body(move e,w,h)) }
+            p.label(mut v,"example",r"Example: SELECT ${1:id} FROM ${table:orders} WHERE ${1} = ${0}",p.muted,12.0,ui.FACE_MONO)
+        }
+    }
+}
+
+fn library_list(mut v: ui.View<Msg>, f: Library, state: State, d: Desk, p: Palette,width: f32) {
+    let history = f.page is .History
+    let queries = f.page is .Queries
+    let prompt = if history { "Search SQL or error…" } else if queries { "Search name, folder or SQL…" } else { "Search trigger, name or SQL…" }
+    light_field(mut v,"search",prompt,f.search,p,.Fill) { move t => .Library(.Field(.Search,move t)) }
+    v.on_key(.PageDown,ui.Mods {},.Library(.Page(.Next)))
+    v.on_key(.PageUp,ui.Mods {},.Library(.Page(.Previous)))
+    v.on_key(.End,ui.Mods { cmd: true },.Library(.Page(.Last)))
+    v.on_key(.Home,ui.Mods { cmd: true },.Library(.Page(.First)))
+    if history {
+        v.row("filters",ui.Box.row(10.0)) { mut v =>
+            library_association(mut v,f,state,p)
+            for i in 0..3 {
+                let status = if i == 0 { HistoryStatus.All } else if i == 1 { HistoryStatus.Success } else { HistoryStatus.Failure }
+                chip(mut v,"status$i",if i == 0 { "All" } else if i == 1 { "Success" } else { "Failure" },.Library(.Status(status)),p,status == f.filter.status)
+                v.describe_switch(status == f.filter.status)
+            }
+        }
+        v.row("dates",ui.Box.row(10.0)) { mut v =>
+            p.label(mut v,"from","From",p.muted)
+            light_field(mut v,"start","YYYY-MM-DD",f.filter.start,p,.Fill) { move t => .Library(.Field(.Start,move t)) }
+            v.field_name("From · YYYY-MM-DD · UTC inclusive")
+            p.label(mut v,"to","through",p.muted)
+            light_field(mut v,"through","YYYY-MM-DD",f.filter.through,p,.Fill) { move t => .Library(.Field(.Through,move t)) }
+            v.field_name("Through · YYYY-MM-DD · UTC inclusive")
+            p.label(mut v,"utc","UTC · inclusive",p.muted,12.0)
+        }
+    }
+    let .Some(rows) = f.rows else { return }
+    if !rows.problem.is_empty() { return }
+    let list = rows.list
+    let n = list.len()
+    let height = ui.engine.points(list.rows.total())
+    let scroll = list.rows.total() > list.view
+    v.row("count",ui.Box { h: .Fixed(29.0),align: .Center,gap: 6.0 }) { mut v =>
+        let count = if n == 1 { "1 match" } else { "$n matches" }
+        let total = if history { "$n of ${rows.total}  ·  Limit $HISTORY_LIMIT" }
+            else if n == rows.total { count } else { "$count of ${rows.total}" }
+        p.label(mut v,"total",total,p.muted,12.0,ui.FACE_MEDIUM)
+        v.space()
+        if scroll {
+            let first = list.anchor.row+1
+            let last = list.rows.seek(list.offset()+list.view).row+1
+            if !history || width >= 680.0 { p.label(mut v,"range","$first–$last",p.body,12.0) }
+            chip(mut v,"first","First",.Library(.Page(.First)),p)
+            chip(mut v,"prev","↑",.Library(.Page(.Previous)),p)
+            v.describe(0,"Previous page")
+            chip(mut v,"next","↓",.Library(.Page(.Next)),p)
+            v.describe(0,"Next page")
+            chip(mut v,"last","Last",.Library(.Page(.Last)),p)
+        }
+    }
+    v.scroll(f.scroll_key(d),ui.Box { h: .Fill }) { mut v =>
+        if n == 0 {
+            p.label(mut v,"empty",if rows.total == 0 { "No entries yet" } else { "Try a different search or filter" },p.body,14.0)
+            return
+        }
+        // The outer Scroll already subtracts its own offset. Give the inner
+        // list an absolute anchor so it won't apply that translation twice.
+        let at = list.shown()
+        at.top = ui.engine.points(list.rows.top(at.anchor))
+        v.list("entries",ui.Box { h: .Fixed(height) },at) { mut v =>
+            for k in at.first..at.end {
+                let i = rows.items[k]
+                let row = ui.engine.points(list.rows.height(k))
+                v.col("row$i",ui.Box { h: .Fixed(row) }) { mut v =>
+                    let style = box_style(mut v,p.panel,p.line)
+                    v.col("card",ui.Box { h: .Fixed(row-11.0),style,pad: ui.Insets.all(12.0),gap: 9.0 }) { mut v =>
+                        library_entry(mut v,state,i,f.page,d.engine,p,width)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn library_entry(mut v: ui.View<Msg>, state: State, i: u64, page: LibraryPage, engine: Engine, p: Palette,width: f32) {
+    let header = ui.Box { h: .Fixed(32.0),align: .Center,gap: 10.0 }
+    let cols = positive((width-26.0)/(v.measure_text("0000000000",p.font(12.5,ui.FACE_MONO))/10.0))
+    if page is .History {
+        let h = state.history[i]
+        let date = history_label(h.executed_at)
+        let profile = library_caption(state,h.connection_id)
+        v.row("header",header) { mut v =>
+            p.single(mut v,"name",profile,p.text,.Fill,14.0,ui.FACE_SEMIBOLD)
+            if h.error.is_some() { p.label(mut v,"failure","Failed",p.error,12.0) }
+            else { p.label(mut v,"rows",row_label(h.row_count),p.green,12.0) }
+            p.label(mut v,"ms","${h.elapsed_ms} ms",p.muted,12.0)
+            action(mut v,"open","Open",.Library(.Open(h.id.clone())),p)
+            v.describe(0,"Open history query · $profile · $date · ${h.executed_at}")
+        }
+        v.row("time",ui.Box { h: .Fixed(21.0),align: .Center,gap: 12.0 }) { mut v =>
+            p.label(mut v,"at",date,p.muted,12.0,ui.FACE_MONO)
+            if date != h.executed_at {
+                p.label(mut v,"original",h.executed_at,p.body,12.0,ui.FACE_MONO)
+                v.describe(ui.READ_ONLY,"Original timestamp · ${h.executed_at}")
+            }
+        }
+        excerpt(mut v,"snippet",h.sql,engine,p,cols)
+        if h.error is .Some(problem) {
+            p.label(mut v,"error",diagnostic_line(problem,positive(width/(p.base_size*0.6))),p.error,12.0)
+            v.describe(0,problem)
+        }
+    } else if page is .Queries {
+        let q = state.snippets[i]
+        let meta = state.query_metadata.lookup(q.id) ?? QueryMetadata {}
+        v.row("header",header) { mut v =>
+            p.label(mut v,"name",short_text(q.name,positive((width-280.0)/(p.base_size*0.8))),p.text,14.0,ui.FACE_SEMIBOLD)
+            v.space()
+            chip(mut v,"edit","Rename",.Library(.Edit(q.id.clone())),p)
+            v.describe(0,"Rename or organize · ${q.name}")
+            chip(mut v,"delete","Delete",.Library(.Delete(q.id.clone())),p)
+            v.describe(0,"Delete saved query · ${q.name}")
+            action(mut v,"open","Open",.Library(.Open(q.id.clone())),p)
+            v.describe(0,"Open saved query · ${q.name}")
+        }
+        let folder = if meta.folder.is_empty() { "Unfiled" } else { meta.folder.clone() }
+        let owner = if meta.connection_id is .Some(id) { library_caption(state,id) } else { "No connection association" }
+        v.row("meta",ui.Box { h: .Fixed(21.0),align: .Center,gap: 9.0 }) { mut v =>
+            let limit = positive((width-40.0)/(p.base_size*1.4))
+            p.label(mut v,"folder",short_text(folder,limit),p.muted,12.0)
+            p.label(mut v,"owner","·   ${short_text(owner,limit)}",p.accent,12.0)
+            v.describe(0,"$folder · $owner")
+        }
+        excerpt(mut v,"snippet",q.sql,engine,p,cols)
+    } else {
+        let t = state.snippet_templates[i]
+        v.row("header",header) { mut v =>
+            let limit = positive((width-212.0)/(p.base_size*1.5))
+            p.label(mut v,"name",short_text(t.name,limit),p.text,14.0,ui.FACE_SEMIBOLD)
+            p.label(mut v,"trigger",short_text(t.trigger,limit),p.accent,13.0,ui.FACE_MONO)
+            v.space()
+            chip(mut v,"edit","Edit",.Library(.Edit(t.id.clone())),p)
+            v.describe(0,"Edit snippet · ${t.name}")
+            action(mut v,"open","Insert",.Library(.Open(t.id.clone())),p)
+            v.describe(0,"Insert snippet · ${t.name}")
+        }
+        excerpt(mut v,"snippet",t.body,engine,p,cols)
+    }
+}

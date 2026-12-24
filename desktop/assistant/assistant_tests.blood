@@ -1,0 +1,478 @@
+namespace rowboat
+
+test "idle workbench turns do not rebuild assistant scope or lose a queued permission change" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+        defer runner.close()
+        let store = Store { path: "" }
+        let d = Desk.new(1,Profile.offline("Book","connection-12345678901234567890"),Explorer {},false)
+        d.assistant.scope = .Some(d.assistant_scope())
+        d.assistant.confirm = true
+        d.assistant.policy = .Some(AiPreferences {})
+        let s = Workbench { spaces: [move d],last: 1,browser: false }
+        let before = std.perf.heap_allocs()
+        for _ in 0..50 { assert !s.turn(pool,store,writer,runner) }
+        assert std.perf.heap_allocs() == before && s.spaces[0].assistant.confirm
+        s.state.preferences.ai.enabled = true
+        s.inbox.push(s.message(0,1,.Desk(.New)))
+        assert s.turn(pool,store,writer,runner)
+        assert !s.spaces[0].assistant.confirm && s.spaces[0].assistant.policy.is_none()
+    }
+}
+
+test "sharing admits named server databases and withholds local files in scopes, results and hints" {
+    provide { std.sys.Host } {
+        let local = file_profile("/private/folder/books.db",.ReadOnly)?
+        let file = Desk.new(2,move local,Explorer { database: "/private/folder/books.db" },true)
+        assert file.engine.shared_database(file.explorer.database).is_none()
+        assert file.assistant_scope().database is .Some(name) && name.contains("path not shared") && !name.contains("/private/")
+        let server = parse_url("postgres://reader@example.org/books")?.profile
+        let remote = Desk.new(3,move server,Explorer {},true)
+        assert remote.engine.shared_database("").is_none() && remote.assistant_scope().database == .Some("books")
+        remote.explorer.database = "warehouse"
+        assert remote.assistant_scope().database == .Some("warehouse")
+        let notes: Vec<str> = []
+        let sheet = Sheet.new(Grid {})
+        let result = capture_result(sheet,Sharing {},"pinned",0,"",file.explorer.database,file.engine,"Loaded",mut notes)
+        assert result.database.is_none()
+        assert capture_result(sheet,Sharing {},"query",0,"","warehouse",remote.engine,"Loaded",mut notes).database == .Some("warehouse")
+    }
+}
+
+test "assistant context is local, opt-in and bounded across a projected selection" {
+    provide { std.sys.Host } {
+        let d = Desk.new(12,Profile { file: .Some(FileOptions { path: "/private/path.sql" }), ..Profile.offline("private-profile","db") },
+            Explorer { database: "/private/path.sql",schema: "main" },true)
+        d.session_secret = .Some("secret-password")
+        d.tabs[0].parameters = "{\"id\":\"parameter-only\"}"
+        d.tabs[0].editor = Editor.new("SELECT 42; SELECT :id;",.SQLite)
+        d.tabs[0].editor.select(0,10)
+        let g = Grid { complete: true,columns: [
+            Column { name: "id",default_value: .Some("hidden-default") },Column { name: "v" },Column { name: "large" }
+        ] }
+        for i in 0..25 { g.rows.push([.Text("$i"),.Text("Original-$i"),.Text("界".repeat(250))]) }
+        d.tabs[0].store(Report { results: [move g] })
+        let sh = d.tabs[0].results.pop()?
+        sh.sort = [OrderKey { col: 0,asc: false,numeric: true }]
+        sh.rebuild()
+        sh.columns = [1,2,0]
+        sh.select(Point {},false)
+        sh.select(Point { row: 24,col: 2 },true)
+        let _ = sh.assigned.put(73,.Text("staged-draft"))
+        d.tabs[0].results.push(move sh)
+        let basic = d.capture_assistant(Sharing {})?.preview()?
+        for secret in ["private-profile","secret-password","/private/path","parameter-only","hidden-default","Original-","staged-draft",":id"] {
+            assert !basic.contains(secret)
+        }
+        assert basic.contains("SELECT 42;")
+        let context = d.capture_assistant(Sharing { sql: false,cells: true })?
+        assert context.query is .Some(q) && q.sql.is_none() && q.error.is_none()
+        let .Some(result) = context.result else { assert false; return }
+        assert result.selected_cells.len() == 40 && result.omitted_selected_cells == 35
+        assert result.selected_cells[0].value == .Text("Original-24")
+        assert result.selected_cells[0].column == 1 && result.selected_cells[0].row == 24
+        assert result.selected_cells[39].value == .Text("5")
+        assert !context.preview()?.contains("staged-draft")
+        let ed = Editor.plain("界".repeat(11000),49152)
+        let tab = Tab { id: 7,title: "query",editor: move ed,problem: "界".repeat(2048) }
+        let projection = tab.query_evidence(true)
+        assert projection.truncated && projection.sql is .Some(sql) && sql.len() == 32766
+        assert projection.error is .Some(error) && error.len() == 4095
+    }
+}
+
+test "sharing defaults apply once; a replacement session keeps exclusions and retires values" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        let a = Assistant {}
+        let p = AiPreferences { enabled: true,include_schema: true,include_metrics: true }
+        a.begin(mut d,.Workspace,p,pool)?
+        assert a.active.expanded && a.active.sharing == Sharing { schema: true,metrics: true }
+        for key in [ShareKey.SQL,ShareKey.Schema,ShareKey.Metrics,ShareKey.Cells] { a.act(mut d,.Share(key),p,pool,0)? }
+        a.act(mut d,.Preset(.Write),p,pool,0)?
+        a.act(mut d,.Toggle,p,pool,0)?
+        a.act(mut d,.Close,p,pool,0)?
+        a.begin(mut d,.Workspace,p,pool)?
+        assert !a.active.expanded && a.active.sharing == Sharing { sql: false,cells: true }
+        a.review(mut d,p)?
+        d.panel = .None
+        a.switch_thread()
+        a.active.analysis = .Some(PlanEvidence { engine: .SQLite,sql: "",report: "",schema: .None,metrics: .None })
+        d.generation += 1
+        a.sync(d.assistant_scope(),p,pool,false)
+        assert a.active.prompt.text == QuestionPreset.Write.question()
+        assert a.active.expanded && a.active.sharing == Sharing { sql: false }
+        assert a.active.pinned.is_none() && a.other.pinned.is_none() && a.active.analysis.is_none()
+        a.act(mut d,.New,p,pool,0)?
+        assert a.active.sharing == Sharing { sql: false } && a.active.prompt.text.is_empty()
+        assert pool.agents.try_recv().is_err() && pool.inputs[1].try_recv().is_err()
+    }
+}
+
+test "the selected table owns schema even when an earlier tab has richer metadata" {
+    provide { std.sys.Host } {
+        let d = snapshot_fixture()
+        d.tabs[1].structure = .Some(Structure { columns: [Column { name: "unrelated" }] })
+        let chosen = Table { schema: "main",name: "chosen" }
+        d.tabs.push(Tab { id: 3,title: "chosen",table: .Some(chosen.clone()),mode: .Data })
+        d.active = 0
+        d.table_id = 3
+        let share = Sharing { schema: true }
+        let before = d.capture_assistant(share)?
+        assert before.selected_table == .Some(chosen.clone()) && before.schema_and_indexes is .Null
+        assert !before.preview()?.contains("unrelated")
+        d.tabs[2].structure = .Some(Structure { columns: [Column { name: "selected_column" }] })
+        let current = d.capture_assistant(share)?.preview()?
+        assert current.contains("selected_column") && !current.contains("unrelated")
+        assert !d.capture_assistant(Sharing {})?.preview()?.contains("selected_column")
+        d.active = 1
+        let other = d.capture_assistant(share)?.preview()?
+        assert other.contains("unrelated") && !other.contains("selected_column")
+    }
+}
+
+test "sidebar focus prevents queued Run and pending context is exact, read-only and cancellable" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench { browser: false,spaces: [snapshot_fixture()] }
+        let store = Store { path: "" }
+        s.spaces[0].active = 0
+        s.spaces[0].profile = parse_url("postgres://demo@localhost/one")?.profile
+        s.spaces[0].profile.id = "db"
+        s.state.connections = [s.spaces[0].profile.clone()]
+        s.spaces[0].tabs[0].editor = Editor.new("SELECT 199",.SQLite)
+        s.spaces[0].tabs[0].editor.left.focused = true
+        s.writable = false
+        s.assistant_action(.Open(.Workspace),pool,0,store)?
+        let root = desk_root().child("work").child("assistant")
+        assert s.focus_targets()[0].key == root.child("top").child("close")
+        assert (try s.assistant_action(.Enable,pool,0,store)).is_err()
+        assert (try s.assistant_action(.Trust,pool,0,store)).is_err()
+        assert !s.spaces[0].assistant.confirm && !s.state.preferences.ai.enabled
+        s.writable = true
+        assert s.focus_targets()[0].key == root.child("disabled").child("enable")
+        s.assistant_action(.Trust,pool,0,store)?
+        let run = DeskMsg.RunKey { tab: s.spaces[0].tabs[0].id,second: false,all: false }
+        s.spaces[0].act(run.clone(),pool,s.state,0)?
+        s.state.preferences.ai.enabled = true
+        s.assistant_action(.Confirm(true),pool,0,store)?
+        assert !s.spaces[0].assistant.confirm && !s.state.preferences.ai.investigation_allowed("db")
+        s.assistant_action(.Preset(.Explain),pool,0,store)?
+        s.spaces[0].act(move run,pool,s.state,0)?
+        s.assistant_action(.Preview,pool,0,store)?
+        s.assistant_action(.Page(.Payload),pool,0,store)?
+        s.assistant_action(.Send(s.spaces[0].assistant.stamp),pool,0,store)?
+        let job = pool.agents.try_recv()?
+        let id = job.key.serial
+        let .Request(text,_) = job.task else { assert false; return }
+        assert s.focus_targets()[0].key == root.child("compose").child("stop")
+        assert !s.spaces[0].assistant.active.expanded
+        s.spaces[0].assistant.receive(id,.Text("Partial response"),pool)
+        s.assistant_action(.Toggle,pool,0,store)?
+        s.assistant_action(.Share(.Cells),pool,0,store)?
+        assert !s.spaces[0].assistant.active.sharing.cells && s.spaces[0].assistant.active.expanded
+        s.spaces[0].tabs[0].editor.replace("SELECT 200",.SQLite)
+        s.assistant_action(.Page(.Sent),pool,0,store)?
+        s.assistant_action(.Input(input_at(.Text { text: "change" },0.0,0.0),8.0,22.0),pool,0,store)?
+        assert s.spaces[0].panel is .Share(f) && f.body.read_only && f.body.text == text && f.body.text.contains("SELECT 199")
+        s.spaces[0].panel = .None
+        s.assistant_action(.Stop,pool,0,store)?
+        s.spaces[0].assistant.receive(id,.Finished(.Ok("late reply")),pool)
+        let t = s.spaces[0].assistant.active.turns[0]
+        assert !t.complete && t.reply == "Partial response" && t.error.contains("cancelled")
+        assert s.spaces[0].running == 0 && pool.inputs[1].try_recv().is_err() && pool.agents.try_recv().is_err()
+    }
+}
+
+test "edited context, explicit consent, final advice and session ownership are independent" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        d.profile.id = "db"
+        let p = AiPreferences { enabled: true }
+        let a = Assistant {}
+        a.begin(mut d,.Workspace,p,pool)?
+        a.active.prompt.replace("Explain this",.SQLite)
+        a.review(mut d,p)?
+        assert (try a.send(mut d,p,pool,a.stamp)).is_err()
+        assert (try a.share(.Cells)).is_err()
+        a.active.pinned = .Some(Editor.plain("My redaction",CONTEXT_LIMIT))
+        a.page(mut d,.Payload,p)?
+        assert (try a.send(mut d,AiPreferences { enabled: true,model: "changed" },pool,a.stamp)).is_err()
+        assert (try a.send(mut d,p,pool,a.stamp+1)).is_err()
+        assert pool.agents.try_recv().is_err()
+        a.send(mut d,p,pool,a.stamp)?
+        let id = a.pending
+        let .Ok(job) = pool.agents.try_recv() else { assert false; return }
+        assert job.key.serial == id && job.key.workspace == d.id
+        assert job.task is .Request(text,.Workspace) && text.contains("My redaction") && !text.contains("Before")
+        let advice = "Look here\n```sql\nSELECT 1;\n```"
+        a.receive(id+1,.Finished(.Ok("wrong response")),pool)
+        a.receive(id,.Text(advice.clone()),pool)
+        assert (try a.suggestion(d,id,0)).is_err()
+        a.receive(id,.Finished(.Ok(advice)),pool)
+        assert a.pending == 0 && a.suggestion(d,id,0)?.contains("SELECT 1;")
+        assert d.running == 0 && d.tabs.len() == 2
+        a.active.prompt.replace("Unsent question",.SQLite)
+        a.share(.Cells)?
+        a.review(mut d,p)?
+        d.generation += 1
+        assert (try a.suggestion(d,id,0)).is_err()
+        d.assistant = move a
+        d.sync_assistant(p,pool)
+        assert d.panel is .None && d.assistant.active.turns.is_empty() && d.assistant.active.pinned.is_none()
+        assert !d.assistant.active.sharing.cells && d.assistant.active.prompt.text == "Unsent question"
+    }
+}
+
+test "only successful messages cross turns; exceeding a budget or changing permission stops sharing" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        let p = AiPreferences { enabled: true }
+        let a = Assistant {}
+        a.begin(mut d,.Workspace,p,pool)?
+        a.active.turns.push(AgentTurn { question: "Old",serial: 1,input: "raw",agent: "fixture",trusted: false,reply: "bad",error: "cancelled" })
+        a.active.turns.push(AgentTurn { question: "Next",serial: 2,input: "secret context",agent: "fixture",trusted: false,reply: "advice",complete: true })
+        a.active.prompt.replace("Why?",.SQLite)
+        a.review(mut d,p)?
+        let payload = a.active.input()?
+        assert !payload.contains("Old") && !payload.contains("secret context")
+        assert payload.contains("Next") && payload.contains("advice")
+        a.page(mut d,.Payload,p)?
+        a.send(mut d,p,pool,a.stamp)?
+        let serial = a.pending
+        a.sync(d.assistant_scope(),AiPreferences {},pool,false)
+        assert a.pending == 0 && !a.active.turns[2].error.is_empty()
+        a.receive(serial,.Finished(.Ok("late reply")),pool)
+        assert !a.active.turns[2].complete && a.active.turns[2].reply.is_empty()
+        for i in 3..8 { a.active.turns.push(AgentTurn { question: "u",serial: i,input: "",agent: "",trusted: false }) }
+        a.active.pinned = .Some(Editor.plain("reviewed",CONTEXT_LIMIT))
+        a.active.prompt.replace("another",.SQLite)
+        assert (try a.active.input()).is_err()
+        assert (try conversation("{}",[]," ")).is_err()
+        assert (try conversation("{}",[],"x".repeat(16385))).is_err()
+        assert (try conversation("x".repeat(CONTEXT_LIMIT),[],"q")).is_err()
+        assert (try plan_follow_up("x".repeat(100000),"y".repeat(100000),"q")).is_err()
+        assert (try pool.agent(d.id,p.clone(),.Request("data",.Investigation(d.profile.clone())))).is_err()
+        for _ in 0..7 { let _ = pool.agent(d.id,p.clone(),.Check)? }
+        assert (try pool.agent(d.id,p.clone(),.Check)).is_err()
+        assert pool.gate.with(|mut g: Interrupts| -> bool { g.waiting.len() == 8 })
+    }
+}
+
+test "workspace plan analysis and pinned evidence remain distinct from live queries and message history" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let p = AiPreferences { enabled: true }
+        let d = snapshot_fixture()
+        d.pin(Preferences {})?
+        let a = Assistant {}
+        a.begin(mut d,.Snapshot(1),p,pool)?
+        a.share(.Cells)?
+        let pinned = a.active.capture(d)?
+        assert pinned.contains("pinned") && pinned.contains("\"Text\": \"1\"")
+        assert !pinned.contains("Before")
+        d.active = 0
+        d.tabs[0].editor = Editor.new("SELECT 'changed'",.SQLite)
+        let capture = d.plan_capture("SELECT original","SELECT original")
+        d.tabs[0].plan_source = .Some(move capture)
+        d.tabs[0].plan = .Some(Plan { engine: "Sqlite",raw_report: "SCAN items" })
+        a.begin(mut d,.Plan,p,pool)?
+        assert a.active.pin.is_none() && a.active.capture(d)?.contains("SCAN items")
+        a.begin(mut d,.Performance,p,pool)?
+        let reviewed = a.active.input()?
+        assert reviewed.contains("SELECT original") && !reviewed.contains("changed")
+        assert a.mode(d,p)? is .Performance
+        a.send(mut d,p,pool,a.stamp)?
+        a.receive(a.pending,.Finished(.Ok("Look for a scan")),pool)
+        a.active.prompt.replace("Which table?",.SQLite)
+        let next = a.active.capture(d)?
+        assert next.contains(reviewed) && next.contains("Look for a scan") && next.contains("Which table?")
+        a.switch_thread()
+        assert a.active.analysis.is_none() && a.active.plan.is_some()
+    }
+}
+
+test "plan follow-ups use the reviewed request budget and retain only recent receipts" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let p = AiPreferences { enabled: true }
+        let d = snapshot_fixture()
+        d.active = 0
+        d.tabs[0].plan_source = .Some(d.plan_capture("SELECT 1","SELECT 1"))
+        d.tabs[0].plan = .Some(Plan { engine: "Sqlite",raw_report: "SCAN items" })
+        let a = Assistant {}
+        a.begin(mut d,.Performance,p,pool)?
+        let serials = Vec.new<u64>()
+        for i in 0..10 {
+            if i > 0 {
+                let q = if i == 1 { "x".repeat(16385) } else { "question $i" }
+                a.active.prompt.replace(q,.SQLite)
+                a.review(mut d,p)?
+                let next = a.active.input()?
+                assert next.ends_with(q) && !next.contains("abandoned advice")
+            }
+            a.send(mut d,p,pool,a.stamp)?
+            let job = pool.agents.try_recv()?
+            let key = job.key.serial
+            serials.push(key)
+            retire(key,pool.gate)
+            if i == 5 {
+                a.receive(key,.Text("abandoned advice"),pool)
+                a.receive(key,.Finished(.Err(.Deadline)),pool)
+            } else { a.receive(key,.Finished(.Ok("answer $i")),pool) }
+            assert !a.active.chat_full() && a.active.turns.len() <= 8 && a.active.prompt.plain_limit == CONTEXT_LIMIT
+        }
+        assert a.active.turns.len() == 8 && a.active.selected == 7 && a.active.turns[0].serial == serials[2]
+        let overhead = plan_follow_up("plan","answer","?")?.len()-1
+        let full = "x".repeat(CONTEXT_LIMIT-overhead)
+        assert plan_follow_up("plan","answer",full)?.len() == CONTEXT_LIMIT
+        assert (try plan_follow_up("plan","answer","$full?")).is_err()
+        assert (try conversation("{}",[],full)).is_err()
+    }
+}
+
+test "plan evidence switches reuse the original capture and preserve redactions until explicit replacement" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let p = AiPreferences { enabled: true }
+        let d = snapshot_fixture()
+        d.active = 0
+        d.tabs[1].structure = .Some(Structure { columns: [Column { name: "captured_column" }] })
+        d.monitor.accept(DashboardSample { origin: json_string("fixture"),sample: MetricsSample {
+            engine: d.profile.engine.wire(),sampled_at_unix_ms: 123,
+            metrics: [Metric { name: "xact_commit",value: 9007199254740993 }] } })
+        d.tabs[0].plan_source = .Some(d.plan_capture("SELECT id FROM items","SELECT id FROM items"))
+        d.tabs[0].show_plan(Plan { engine: "Sqlite",raw_report: "SCAN items" },7)
+        let a = Assistant {}
+        a.begin(mut d,.Performance,p,pool)?
+        let original = a.active.input()?
+        assert !original.contains("captured_column") && !original.contains("9007199254740993")
+        d.tabs[1].structure = .Some(Structure { columns: [Column { name: "late_column" }] })
+        d.monitor = Monitor {}
+        a.act(mut d,.Evidence(.Schema),p,pool,0)?
+        assert a.active.input()?.contains("captured_column") && !a.active.input()?.contains("late_column")
+        a.act(mut d,.Evidence(.Metrics),p,pool,0)?
+        assert a.active.input()?.contains("9007199254740993") && !a.active.input()?.contains("Before")
+        let old = a.stamp
+        a.active.pinned = .Some(Editor.plain("Redacted by user",CONTEXT_LIMIT))
+        a.act(mut d,.Evidence(.Schema),p,pool,0)?
+        assert a.active.preview is .Changed && a.active.pinned is .Some(ed) && ed.text == "Redacted by user"
+        assert (try a.send(mut d,p,pool,old)).is_err()
+        assert (try a.send(mut d,p,pool,a.stamp)).is_err()
+        assert (try a.act(mut d,.Rebuild(old),p,pool,0)).is_err()
+        assert pool.agents.try_recv().is_err() && pool.inputs[1].try_recv().is_err() && d.running == 0
+        d.panel = .None
+        a.review(mut d,p)?
+        assert a.active.pinned is .Some(ed) && ed.text == "Redacted by user"
+        assert (try a.send(mut d,p,pool,a.stamp)).is_err()
+        a.act(mut d,.Rebuild(a.stamp),p,pool,0)?
+        let updated = a.active.input()?
+        assert !updated.contains("captured_column") && !updated.contains("Redacted by user") && updated.contains("9007199254740993")
+        a.act(mut d,.Evidence(.Metrics),p,pool,0)?
+        assert a.active.input()? == original
+        a.send(mut d,p,pool,a.stamp)?
+        let job = pool.agents.try_recv()?
+        assert job.task is .Request(text,.Performance) && text == original
+        assert a.active.preview is .None && a.pending == job.key.serial
+        a.receive(job.key.serial,.Finished(.Ok("Review complete")),pool)
+        a.active.prompt.replace("Which index?",.SQLite)
+        a.review(mut d,p)?
+        assert (try a.act(mut d,.Evidence(.Metrics),p,pool,0)).is_err()
+        assert a.active.input()?.contains("Which index?") && !a.active.input()?.contains("9007199254740993")
+    }
+}
+
+test "sidebar presets are local and an explicit estimate is bound to the displayed editor and parameters" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        let p = Preferences { ai: AiPreferences { enabled: true } }
+        d.active = 0
+        d.tabs[0].editor = Editor.new("SELECT 1; SELECT :n;",.SQLite)
+        d.tabs[0].editor.select(10,20)
+        d.tabs[0].parameters = "{\"n\":42}"
+        let a = Assistant {}
+        a.begin(mut d,.Workspace,p.ai,pool)?
+        for preset in [QuestionPreset.Write,QuestionPreset.Explain,QuestionPreset.Results] {
+            a.act(mut d,.Preset(preset),p.ai,pool,0)?
+            assert a.active.prompt.text == preset.question() && a.focus && a.active.pinned.is_none()
+        }
+        d.assistant = move a
+        let source = d.sql_inputs()
+        d.tabs[0].parameters = "{\"n\":43}"
+        assert (try d.assistant_estimate(source,false,p,pool)).is_err()
+        d.tabs[0].parameters = "{\"n\":42}"
+        d.tabs[0].editor.select(0,0)
+        assert (try d.assistant_estimate(source,false,p,pool)).is_err()
+        d.tabs[0].editor.select(10,20)
+        assert pool.inputs[1].try_recv().is_err() && pool.agents.try_recv().is_err()
+        d.assistant_estimate(source,true,p,pool)?
+        let read = pool.inputs[1].try_recv()?
+        assert read.work is .Explain { text,intent: .Estimate } && text.contains("42") && !text.contains("SELECT 1")
+        assert !d.assistant.open && d.assistant.active.prompt.text == QuestionPreset.Results.question()
+        assert pool.inputs[1].try_recv().is_err() && pool.agents.try_recv().is_err()
+        retire(read.key.serial,pool.gate)
+    }
+}
+
+test "queued AI actions cannot enter a new review, stop a later turn or use another plan" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench { browser: false,spaces: [snapshot_fixture()] }
+        s.state.preferences.ai.enabled = true
+        let id = s.spaces[0].id
+        let store = Store { path: "" }
+        s.assistant_action(.Open(.Workspace),pool,0,store)?
+        s.assistant_action(.Preset(.Explain),pool,0,store)?
+        let preset = s.message(0,id,.Assistant(.Preset(.Results)))
+        s.assistant_action(.Preview,pool,0,store)?
+        assert !s.current_message(preset) && !s.spaces[0].document_input(.Desk(.New))
+        let stale = s.message(0,id,.Assistant(.Input(input_at(.Text { text: "stale" },0.0,0.0),8.0,22.0)))
+        s.assistant_action(.Page(.Payload),pool,0,store)?
+        assert !s.current_message(stale) && !s.spaces[0].document_input(.Assistant(.New))
+        let send = s.message(0,id,.Assistant(.Send(s.spaces[0].assistant.stamp)))
+        s.assistant_action(.Page(.Edit),pool,0,store)?
+        s.assistant_action(.Page(.Payload),pool,0,store)?
+        assert !s.current_message(send)
+        s.assistant_action(.Send(s.spaces[0].assistant.stamp),pool,0,store)?
+        let stop = s.message(0,id,.Assistant(.Stop))
+        let first = pool.agents.try_recv()?
+        s.spaces[0].assistant.receive(first.key.serial,.Finished(.Ok("```sql\nSELECT 7;\n```")),pool)
+        assert !s.current_message(stop)
+        assert s.spaces[0].assistant.suggestion(s.spaces[0],first.key.serial,0)? == "SELECT 7;"
+        let open = s.message(0,id,.Assistant(.Suggestion(first.key.serial,0)))
+        s.assistant_action(.New,pool,0,store)?
+        assert !s.current_message(open)
+        s.assistant_action(.Preset(.Write),pool,0,store)?
+        s.assistant_action(.Preview,pool,0,store)?
+        s.assistant_action(.Page(.Payload),pool,0,store)?
+        s.assistant_action(.Send(s.spaces[0].assistant.stamp),pool,0,store)?
+        let second = pool.agents.try_recv()?
+        assert s.spaces[0].assistant.pending == second.key.serial && !s.current_message(stop)
+        s.spaces[0].assistant.receive(second.key.serial,.Finished(.Ok("```sql\nSELECT 2;\n```")),pool)
+        let ask = s.message(0,id,.Assistant(.Open(.Performance)))
+        s.spaces[0].tabs[1].outline.serial += 1
+        assert !s.current_message(ask)
+        assert (try s.assistant_action(.Suggestion(first.key.serial,0),pool,0,store)).is_err()
+        s.assistant_action(.Suggestion(second.key.serial,0),pool,0,store)?
+        assert s.spaces[0].tabs.len() == 3 && s.spaces[0].tabs[2].editor.text.starts_with("-- AI-generated suggestion: unverified")
+        assert s.spaces[0].tabs[2].editor.text.ends_with("SELECT 2;")
+        assert s.state.history.is_empty() && pool.inputs[1].try_recv().is_err()
+    }
+}

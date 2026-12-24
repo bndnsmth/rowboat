@@ -1,0 +1,442 @@
+namespace rowboat
+
+fn ink(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, color: u32, radius: f32 = 0.0) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x,y,w,h),fill: rgb(color),radius })
+}
+
+fn print_at(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, h: f32, color: u32, font: ui.Font) {
+    let offset = std.num.max(0.0,(h-font.effective_pt()*1.18)/2.0)
+    let _ = v.paint_text(text,ui.PaintText { at: ui.Rect.new(x,y+offset,w,h-offset),color: rgb(color),font })
+}
+
+fn Palette.syntax(p: Palette,t: SqlTone) -> u32 {
+    match t {
+        .Plain => p.text
+        .Keyword => p.accent
+        .Identifier => p.purple
+        .Comment => p.muted
+        .Literal => p.green
+        .Number | .Parameter => p.amber
+        .Operator => p.body
+    }
+}
+
+/// Keep the natural shaping of ordinary text. A fallback CJK face can be
+/// several pixels narrower than two editor cells. Restart at the measured
+/// column after each wide grapheme so the drift never accumulates.
+@derive(Copy,Eq)
+struct MonoPiece { end: u64, columns: u64, space: bool = false, emoji: bool = false }
+
+priv fn emoji_cluster(text: str) -> bool {
+    for c: u32 in text.chars() {
+        return c >= 0x1f000 && c <= 0x1faff || c >= 0x2300 && c <= 0x2bff || text.contains("\u{fe0f}")
+    }
+    false
+}
+
+fn mono_piece(text: str,start: u64,limit: u64) -> MonoPiece {
+    let at = start
+    let columns = 0u64
+    while at < limit {
+        let cluster = std.text.cluster_bounded(text,at,limit)
+        if cluster.width != 1 {
+            if at > start { break }
+            if cluster.width == 0 {
+                return MonoPiece { end: cluster.end,columns: if text.byte(at) == '\t' { 4 } else { 0 },space: true }
+            }
+            return MonoPiece { end: cluster.end,columns: cluster.width,emoji: emoji_cluster(text[at..cluster.end]) }
+        }
+        at = cluster.end
+        columns += 1
+    }
+    MonoPiece { end: at,columns }
+}
+
+fn paint_mono(mut v: ui.View<Msg>,text: str,font: ui.Font,emoji: Option<u8>,color: u32,
+    x: f32,y: f32,advance: f32,line_h: f32,clip: f32 = 0.0,edge: f32 = 1000000.0) -> f32 {
+    if std.bytes.is_ascii(text) && !text.contains("\t") && !text.contains("\r") && x >= clip {
+        let width = advance*text.len().to_f32()
+        if !text.is_empty() && text != " " && x < edge {
+            print_at(mut v,text,x,y,std.num.min(width+3.0,edge-x),line_h,color,font)
+        }
+        return width
+    }
+    let at = 0u64
+    let columns = 0u64
+    while at < text.len() {
+        let piece = mono_piece(text,at,text.len())
+        let left = x+advance*columns.to_f32()
+        let width = advance*piece.columns.to_f32()
+        if !piece.space && left+width > clip && left < edge {
+            let offset = if left < clip { positive((clip-left)/advance+0.999) } else { 0u64 }
+            let begin = at
+            for _ in 0..offset {
+                begin = std.text.cluster_bounded(text,begin,piece.end).end
+                if begin == piece.end { break }
+            }
+            let dx = left+advance*offset.to_f32()
+            if begin < piece.end && edge > dx {
+                let face = if piece.emoji && emoji is .Some(slot) { ui.Font.sized(font.effective_pt(),slot) } else { font }
+                print_at(mut v,text[begin..piece.end],dx,y,std.num.min(width+3.0,edge-dx),line_h,color,face)
+            }
+        }
+        columns += piece.columns
+        at = piece.end
+    }
+    advance*columns.to_f32()
+}
+
+fn paint_sql(mut v: ui.View<Msg>,text: str,runs: Vec<SyntaxRun>,span: Span,p: Palette,font: ui.Font,
+    x: f32,y: f32,advance: f32,line_h: f32) {
+    let window = SyntaxWindow.new(runs,span)
+    let left = x
+    let at = span.start
+    while window.next(runs) is .Some(run) {
+        if run.stop <= at { continue }
+        // A color boundary must never strand a combining mark or joiner.
+        let end = if run.stop < span.end && text.byte(run.stop) >= 128 {
+            std.num.min(span.end,ui.doc.boundary(text,run.stop,.After))
+        } else { run.stop }
+        left += paint_mono(mut v,text[at..end],font,p.emoji,p.syntax(run.tone),left,y,advance,line_h)
+        at = end
+    }
+}
+
+/// Render the IME range in place without changing the Blood document. Host
+/// offsets in ImeCursor are UTF-16; the application only uses UTF-8 bytes.
+fn Editor.ime_cursor(ed: Editor,pane: Pane,advance: f32,line_h: f32) -> ui.ImeCursor {
+    let s = pane.session.selection
+    let x = ed.column(s.caret)
+    let row = ed.line(s.caret)
+    if ed.preedit is .Some(mark) && mark.owner == pane.session.owner {
+        let start = std.num.min(s.caret,s.anchor)
+        row = ed.line(start)
+        x = ed.column(start)+cells(mark.text[0..mark.caret])
+    }
+    let a = if std.os.macos() { ed.utf16_offset(s.anchor) } else { 0u32 }
+    let b = if std.os.macos() && s.caret != s.anchor { ed.utf16_offset(s.caret) } else { a }
+    ui.ImeCursor.at(ui.Rect.new(58.0+x.to_f32()*advance-pane.scroll_x,
+        14.0+row.to_f32()*line_h-pane.session.scroll_y,1.5,line_h-4.0),a,b)
+}
+
+fn composed_line(mut v: ui.View<Msg>,ed: Editor,pane: Pane,mark: Composition,p: Palette,
+    advance: f32,line_h: f32,w: f32,y: f32,font: ui.Font) {
+    let s = pane.session.selection
+    let start = std.num.min(s.anchor,s.caret)
+    let end = std.num.max(s.anchor,s.caret)
+    let visible = ed.visible_line(ed.line(start),positive(pane.scroll_x/advance),positive(w/advance)+2)
+    let ox = 58.0-pane.scroll_x
+    if visible.start < start {
+        let end_prefix = std.num.min(visible.end,start)
+        paint_sql(mut v,ed.text,ed.tokens,Span { start: visible.start,end: end_prefix },p,font,
+            ox+advance*ed.column(visible.start).to_f32(),y,advance,line_h)
+    }
+    let x = ox+advance*ed.column(start).to_f32()
+    let width = advance*cells(mark.text).to_f32()
+    let x0 = std.num.max(48.0,x)
+    let x1 = std.num.min(w,x+width)
+    if x1 > x0 {
+        ink(mut v,x0,y,x1-x0,line_h,p.active,2.0)
+        ink(mut v,x0,y+line_h-2.0,x1-x0,1.5,p.accent)
+        let _ = paint_mono(mut v,mark.text,font,p.emoji,p.text,x,y,advance,line_h,48.0,w)
+    }
+    let past = x+width
+    let last = ed.line_end(ed.line(end))
+    if end < last && past < w {
+        let limit = ed.offset(ed.line(end),ed.column(end)+positive((w-past)/advance)+2)
+        if limit > end { paint_sql(mut v,ed.text,ed.tokens,Span { start: end,end: limit },p,font,past,y,advance,line_h) }
+    }
+}
+
+fn code_lines(mut v: ui.View<Msg>, ed: Editor, source: Pane, p: Palette, pt: f32, advance: f32, line_h: f32, available: f32, h: f32,
+    document: u64 = 0) {
+    let pane = ed.display_pane(source,advance,line_h)
+    let w = if document == 0 { available } else { std.num.min(available,pane.width) }
+    let font = p.font(pt,ui.FACE_MONO)
+    let first = positive(pane.session.scroll_y/line_h)
+    let end = std.num.min(ed.lines.len(),first+positive(h/line_h)+2)
+    let s = pane.session.selection
+    let start_sel = std.num.min(s.anchor,s.caret)
+    let end_sel = std.num.max(s.anchor,s.caret)
+    let active = ed.line(s.caret)
+    let cursor = ed.ime_cursor(pane,advance,line_h)
+    if !ed.read_only { v.input_cursor(cursor,document) }
+    let scope = if ed.read_only || ed.plain_limit > 0 { Span {} } else { ed.run_span(ed.scope()) ?? Span {} }
+    if first >= end { return }
+    let left_col = positive(pane.scroll_x/advance)
+    let columns = positive(w/advance)+2
+    for i in first..end {
+        let y = 12.0+i.to_f32()*line_h-pane.session.scroll_y
+        let a = ed.lines[i]
+        let b = ed.line_end(i)
+        if i == active { ink(mut v,0.0,y,w,line_h,p.side) }
+        if scope.start < b && scope.end > a { ink(mut v,1.0,y,2.0,line_h,p.accent) }
+        print_at(mut v,"${i+1}",2.0,y,35.0,line_h,if i == active { p.body } else { p.muted },
+            ui.Font.aligned(pt-2.0,p.mono,.Right))
+        if ed.preedit is .Some(mark) && mark.owner == pane.session.owner && start_sel <= b && end_sel >= a {
+            if ed.line(start_sel) == i {
+                composed_line(mut v,ed,pane,mark,p,advance,line_h,w,y,font)
+                ink(mut v,cursor.x,cursor.y,cursor.w,cursor.h,p.accent)
+            }
+            continue
+        }
+        if ed.linked is .Some(group) {
+            for r in group.stops[group.index].ranges {
+                if r.start > b || r.end < a { continue }
+                let left = ed.column(std.num.max(r.start,a))
+                let right = ed.column(std.num.min(r.end,b))
+                let x = 58.0+left.to_f32()*advance-pane.scroll_x
+                let x0 = std.num.max(48.0,x)
+                let x1 = std.num.min(w,x+std.num.max(2.0,(right-left).to_f32()*advance))
+                if x1 > x0 { ink(mut v,x0,y+line_h-2.0,x1-x0,1.5,p.accent) }
+            }
+        }
+        if start_sel < end_sel && end_sel >= a && start_sel <= b {
+            let left = ed.column(std.num.max(start_sel,a))
+            let right = ed.column(std.num.min(end_sel,b))
+            let x = 58.0+left.to_f32()*advance-pane.scroll_x
+            let width = std.num.max(3.0,(right-left).to_f32()*advance)
+            let x0 = std.num.max(48.0,x)
+            let x1 = std.num.min(w,x+width)
+            if x1 > x0 { ink(mut v,x0,y,x1-x0,line_h,p.active,2.0) }
+        }
+        let span = ed.visible_line(i,left_col,columns)
+        if span.end > span.start {
+            let x = 58.0+advance*ed.column(span.start).to_f32()-pane.scroll_x
+            paint_sql(mut v,ed.text,ed.tokens,span,p,font,x,y,advance,line_h)
+        }
+        if i == active && pane.focused && cursor.x >= 48.0 { ink(mut v,cursor.x,cursor.y,cursor.w,cursor.h,p.accent) }
+    }
+    ink(mut v,46.0,0.0,1.0,h,p.line)
+    if ed.text.is_empty() && !pane.focused && !ed.read_only && ed.plain_limit == 0 {
+        print_at(mut v,"Write SQL here",58.0,12.0,w-64.0,line_h,p.muted,font)
+    }
+}
+
+fn editor_reply(move e: ui.InputEvent, id: u64, second: bool, advance: f32, line_h: f32) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key,.. } => {
+            if e.mods.cmd && (key is .Enter || key is .Space) { return .Take }
+            if result_page_key(key,e.mods) { return .Pass }
+            if e.mods.cmd && ui.edit_key(key,e.mods) is .Pass { return .Pass }
+            if key is .F { .. } { return .Pass }
+        }
+        .Down { .. } | .Move | .Up { .. } | .Focus | .Blur | .Text { .. } | .Composing { .. } | .Wheel { .. } | .Cancel => ()
+        _ => return .Pass
+    }
+    .Send(.Desk(.Edit(id,second,move e,advance,line_h)))
+}
+
+/// The native accessibility tree has a bounded text projection. Copy real
+/// UTF-8, including newlines, rather than the escaped one-line cell preview.
+fn Editor.describe(ed: Editor,mut v: ui.View<Msg>,name: str) {
+    let max: u64 = 16384
+    v.field_name(if ed.text.len() <= max { name.clone() } else { "$name · first 16 KiB" })
+    v.describe(if ed.read_only { ui.READ_ONLY } else { 0u8 },text_prefix(ed.text,max))
+}
+
+fn code_surface(mut v: ui.View<Msg>, id: u64, ed: Editor, second: bool, p: Palette, pt: f32, height: f32) {
+    let pane = if second { ed.right } else { ed.left }
+    let style = v.style(ui.Style { bg: .Some(rgb(p.bg)),clip_children: true })
+    let font = p.font(pt,ui.FACE_MONO)
+    let advance = std.num.max(1.0,v.measure_text("0000000000",font)/10.0)
+    let line_h = pt+8.0
+    let width = v.width()
+    v.col_at(editor_side(second),id,ui.Box { h: .Fill,style }) { mut v =>
+        ed.describe(mut v,if second { "SQL editor · second pane" } else { "SQL editor" })
+        code_lines(mut v,ed,pane,p,pt,advance,line_h,width,height,id)
+    }
+    v.on_input { move e => editor_reply(move e,id,second,advance,line_h) }
+}
+
+priv fn cell_color(cell: Cell, p: Palette) -> u32 {
+    match cell {
+        .Null | .Text("") => p.muted
+        .Binary(_) => p.purple
+        .Text(t) => {
+            if t.len() > 0 && t.len() < 33 && (digit(t.byte(0)) || t.byte(0) == '-') {
+                let number = for i in 0..t.len() {
+                    let b = t.byte(i)
+                    if !digit(b) && b != '-' && b != '.' { break false }
+                } else { true }
+                if number { return p.accent }
+            }
+            p.body
+        }
+    }
+}
+
+fn sheet_reply(move e: ui.InputEvent,target: ResultTarget) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key,.. } => {
+            if key is .F(10) && e.mods.shift { return .Send(.Desk(.Grid(target,move e))) }
+            if key is .Char { ch } && (ch == 'c' || ch == 'v') && (e.mods == ui.Mods { cmd: true }) {
+                return .Send(.Desk(.Grid(target,move e)))
+            }
+            if key is .Enter && e.mods.cmd { return .Take }
+            if !sheet_key(key,e.mods) && !(key is .Delete && e.mods == ui.Mods {}) { return .Pass }
+        }
+        .Down { .. } | .Move | .Up { .. } | .Wheel { .. } | .Cancel | .Focus | .Blur => ()
+        _ => return .Pass
+    }
+    .Send(.Desk(.Grid(target,move e)))
+}
+
+fn sort_indicator(sh: Sheet,tab: Tab,c: u64) -> str {
+    let data = tab.mode is .Data
+    let count = if data { tab.page.sort.len() } else { sh.sort.len() }
+    for i in 0..count {
+        let asc = true
+        if data {
+            if tab.page.sort[i].column != sh.source.columns[c].name { continue }
+            asc = tab.page.sort[i].ascending
+        } else {
+            if sh.sort[i].col != c { continue }
+            asc = sh.sort[i].asc
+        }
+        let arrow = if asc { "↑" } else { "↓" }
+        return if count > 1 { " $arrow${i+1}" } else { " $arrow" }
+    }
+    ""
+}
+
+/// Text and rectangle marks have separate GPU passes. Trim the obscured
+/// graphemes before emitting a run so it never paints over a fixed key.
+fn grid_text(mut v: ui.View<Msg>,value: str,x: f32,y: f32,end: f32,h: f32,left: f32,color: u32,font: ui.Font,advance: f32,
+    emoji: Option<u8> = .None) {
+    let start = 0u64
+    let dx = x
+    while dx < left && start < value.len() {
+        let cluster = std.text.cluster_at(value,start)
+        dx += advance*cluster.width.to_f32()
+        start = cluster.end
+    }
+    if start < value.len() && dx+advance <= end {
+        let text = value[start..value.len()]
+        if emoji.is_some() && !std.bytes.is_ascii(text) {
+            let _ = paint_mono(mut v,text,font,emoji,color,dx,y,advance,h,left,end)
+        } else { print_at(mut v,text,dx,y,end-dx,h,color,font) }
+    }
+}
+
+@derive(Copy,Eq)
+enum SheetOwner { Document { target: ResultTarget,links: bool }, Snapshot, Catalog }
+
+/// The grid is virtual. Expose its active cell and rectangle without adding
+/// thousands of hidden controls or materializing full binary/large values.
+fn Sheet.spoken_selection(sh: Sheet) -> str {
+    let area = sh.region() ?? return ""
+    let point = sh.focus
+    let r = sh.visible.at(point.row)
+    let c = sh.columns[point.col]
+    let name = short_text(sh.source.columns[c].name,96)
+    let value = if sh.assigned.get_view(sh.cell_index(r,c)) is .Some(draft) { "staged ${grid_preview(draft,160)}" }
+        else if sh.deleting.contains(r) { "marked for deletion · ${grid_preview(sh.source.rows[r][c],160)}" }
+        else { grid_preview(sh.source.rows[r][c],160) }
+    let count = (area.last.row-area.first.row+1)*(area.last.col-area.first.col+1)
+    let selection = if count > 1 { " · $count cells selected" } else { "" }
+    " · Row ${point.row+1}, column ${point.col+1} · $name: $value$selection"
+}
+
+fn sheet_surface(mut v: ui.View<Msg>, sh: Sheet, tab: Tab, p: Palette, pt: f32,owner: SheetOwner) {
+    let style = v.style(ui.Style { bg: .Some(rgb(p.bg)),clip_children: true })
+    let area = sh.area()
+    let h = area.bottom
+    let width = area.right
+    let font = p.font(pt,ui.FACE_MONO)
+    let advance = std.num.max(1.0,v.measure_text("0000000000",font)/10.0)
+    let small = p.font(11.0)
+    let first = positive(sh.scroll_y/sh.row_h)
+    let last = std.num.min(sh.visible.len(),first+positive(h/sh.row_h)+2)
+    let start = if tab.mode is .Data { tab.page.offset } else { 0u64 }
+    let bounds = sh.region() ?? Region { first: Point {},last: Point {} }
+    // Only row, column and stack can own custom paint in Blood 0.0.19.
+    // The single overlaid grid owns the matching bounds, semantics and input.
+    // Input hit-tests the last frame but invokes handlers on the live draft.
+    // A change in row or column order retires the old cell coordinates.
+    v.stack_at("sheet",sh.projection,ui.Box { h: .Fill,style }) { mut v =>
+        let empty = if !sh.visible.is_empty() { "" }
+            else if !sh.source.rows.is_empty() { "No matching rows" }
+            else if !sh.source.complete && tab.streaming() { "Waiting for rows…" }
+            else if !sh.source.complete { "Incomplete · no rows retained" }
+            else if sh.source.truncated { "No rows retained · partial display" }
+            else { "No rows returned" }
+        for i in first..last {
+            let y = sh.header_h+i.to_f32()*sh.row_h-sh.scroll_y
+            if y+sh.row_h*0.5 > h { break }
+            if i%2 == 1 { ink(mut v,0.0,y,width,sh.row_h,p.field) }
+            if sh.shows_row(y,h) {
+                let number = "${start+sh.visible.at(i)+1}"
+                print_at(mut v,number,sh.gutter-10.0-6.7*number.len().to_f32(),y,sh.gutter-6.0,sh.row_h,p.muted,p.font(11.0,ui.FACE_MONO))
+            }
+            ink(mut v,0.0,y+sh.row_h-1.0,width,1.0,p.panel)
+        }
+        ink(mut v,0.0,0.0,width,sh.header_h,p.panel)
+        print_at(mut v,"#",sh.gutter-18.0,0.0,sh.gutter,sh.header_h,p.muted,p.font(12.0))
+        let x = sh.gutter
+        for k in 0..sh.columns.len() {
+            if k == area.frozen { x -= sh.scroll_x }
+            let c = sh.columns[k]
+            let w = sh.display_width(c,area)
+            let left = if k < area.frozen { sh.gutter } else { area.left }
+            if x+w <= left { x += w; continue }
+            if x >= width { break }
+            let col = sh.source.columns[c]
+            let indicator = sort_indicator(sh,tab,c)
+            let end = std.num.min(width,x+w-6.0)
+            let edge_x = std.num.max(x,left)
+            let link = owner is .Document { links: true,.. } && sh.foreign(c)
+            let inset = if link { LINK_WIDTH } else { 0.0 }
+            let cap = positive((w-21.0-inset)/advance)
+            if end > edge_x+8.0 {
+                let room = std.u64.saturating_sub(positive((w-20.0)/7.3),indicator.str_width())
+                let middle = sh.header_h/2.0
+                grid_text(mut v,"${short_text(col.name,room)}$indicator",x+11.0,middle-20.0,end,21.0,left,
+                    if indicator.is_empty() { p.text } else { p.accent },p.font(13.0,ui.FACE_SEMIBOLD),7.3)
+                let datatype = if col.data_type.is_empty() { "expression" } else { col.data_type.clone() }
+                let suffix = if sh.key_column(c) { "  ·  PK" } else { "" }
+                let len = std.u64.saturating_sub(positive((w-21.0)/6.0),suffix.len())
+                grid_text(mut v,"${short_text(datatype,len)}$suffix",x+11.0,middle-1.0,end,18.0,left,if sh.key_column(c) { p.amber } else { p.muted },small,6.0)
+            }
+            for i in first..last {
+                let y = sh.header_h+i.to_f32()*sh.row_h-sh.scroll_y
+                if !sh.shows_row(y,h) { continue }
+                if sh.selected && i >= bounds.first.row && i <= bounds.last.row && k >= bounds.first.col && k <= bounds.last.col {
+                    let edge = if sh.focus.row == i && sh.focus.col == k { 1.5 } else { 0.0 }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(edge_x,y,std.num.min(width,x+w)-edge_x,sh.row_h),
+                        fill: rgb(p.active),border_color: rgb(p.accent),border_w: edge })
+                }
+                if end > edge_x+8.0 {
+                    let r = sh.visible.at(i)
+                    let value = sh.source.rows[r][c]
+                    if sh.assigned.get_view(sh.cell_index(r,c)) is .Some(draft) {
+                        ink(mut v,edge_x+1.0,y+3.0,2.0,sh.row_h-6.0,p.amber)
+                        grid_text(mut v,grid_preview(draft,cap),x+11.0,y,end,sh.row_h,left,p.amber,font,advance,p.emoji)
+                    } else if sh.deleting.contains(r) {
+                        grid_text(mut v,grid_preview(value,cap),x+11.0,y,end,sh.row_h,left,p.error,font,advance,p.emoji)
+                        ink(mut v,edge_x+3.0,y+sh.row_h/2.0,end-edge_x,1.0,p.error)
+                    } else {
+                        if link && x >= left && x+LINK_WIDTH <= width {
+                            print_at(mut v,"↗",x+7.0,y,LINK_WIDTH,sh.row_h,p.accent,p.font(14.0,ui.FACE_SEMIBOLD))
+                        }
+                        grid_text(mut v,grid_preview(value,cap),x+11.0+inset,y,end,sh.row_h,left,cell_color(value,p),font,advance,p.emoji)
+                    }
+                }
+            }
+            x += w
+            ink(mut v,x-1.0,0.0,1.0,h,p.line)
+            ink(mut v,x-2.0,13.0,2.0,20.0,if sh.drag is .Resize { column,.. } && column == c { p.accent } else { p.hover })
+        }
+        ink(mut v,sh.gutter-1.0,0.0,1.0,h,p.line)
+        if area.frozen > 0 { ink(mut v,area.left-2.0,0.0,2.0,h,p.muted) }
+        ink(mut v,0.0,sh.header_h-1.0,width,1.0,p.line)
+        if !empty.is_empty() { print_at(mut v,empty,sh.gutter+14.0,sh.header_h+12.0,390.0,28.0,p.muted,font) }
+        grid_tracks(mut v,sh,area,p)
+        v.grid("grid",ui.Box.fill(),[ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+            v.input_layout(sh.press_layout(area))
+            let suffix = if empty.is_empty() { sh.spoken_selection() } else { " · $empty" }
+            v.describe(ui.SELECTABLE,"${grid_size(sh.visible.len(),sh.columns.len(),", ")}$suffix")
+        }
+        v.on_input { move e => if owner is .Document { target,.. } { sheet_reply(move e,target) } else { readonly_reply(move e,owner) } }
+    }
+}

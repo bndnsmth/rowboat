@@ -1,0 +1,180 @@
+namespace rowboat
+
+fn redact(text: str, secret: str = "") -> str {
+    let safe = if secret.is_empty() { text.clone() } else { text.replace(secret, "[redacted]") }
+    let parts = std.text.split_whitespace(safe)
+    for i in 0..parts.len() { if parts[i].contains("://") { parts[i] = "[redacted URL]" } }
+    std.text.join(parts, " ")
+}
+
+fn Source.load(src: Source, t: Ticket) -> str needs { std.sys.Fs, Native } fails { Error } {
+    if src.sql is .Some(sql) { return sql.clone() }
+    let .Some(path) = src.file else { fail .Input("Supply --sql or --file") }
+    let msg = "Could not read SQL file as UTF-8"
+    let fd = std.sys.Fs.open_os(path, .ReadNonBlock) ?? fail .Input(msg)
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .Input(msg)
+    if stat.kind is .Dir { fail .Input(msg) }
+    let bytes = std.bytes.Bytes.new()
+    while true {
+        t.check()?
+        if !(stat.kind is .File) && Native.ready(fd.borrow().raw_fd(), 0, 10) == 0 { continue }
+        let n = try { std.sys.Fs.read_some_max(fd, mut bytes, 65536)? }
+            catch { err => if err.kind is .WouldBlock { continue } else { fail .Input(msg) } }
+        if n == 0 { break }
+        if bytes.len() > 128 * MIB { fail .Input("SQL exceeds 128 MiB") }
+    }
+    bytes.into_str() ?? fail .Input("Could not read SQL file as UTF-8")
+}
+
+fn query_error(e: Error, password: str) -> Error {
+    match e {
+        .Deadline | .Cancelled(_) | .Output(_) | .Limit(_) => e.clone()
+        _ => .Query(redact(e.message(), password))
+    }
+}
+
+fn setup_error(e: Error) -> Error {
+    match e {
+        .Deadline => .SetupTimeout
+        .Cancelled(_) | .Output(_) => e.clone()
+        _ => .Connect("Connection setup failed; check connection selection, credentials, transport and database availability")
+    }
+}
+
+/// The envelope and row renderers consume the same event boundaries as
+/// NDJSON. A server error can follow a delivered batch, or an unflushed one;
+/// only the former is evidence that a client has seen these rows.
+priv struct QueryBuffer {
+    results: Vec<Grid> = []
+    remaining: u64
+}
+
+priv layer Collected(buffer: std.sync.Mutex<QueryBuffer>): Events {
+    fn schema(index: u64, columns: Vec<Column>, metadata: Metadata) fails { Error } {
+        let size = if metadata is .Complete { schema_bytes(columns) } else { 0 }
+        let ok = buffer.with { mut b =>
+            if index != b.results.len() || size > b.remaining { false }
+            else {
+                b.remaining -= size
+                b.results.push(Grid { columns: if metadata is .Complete { columns.clone() } else { [] } })
+                true
+            }
+        }
+        if !ok { fail .Limit("Buffered result schema exceeds response budget") }
+    }
+    fn rows(index: u64, _columns: Vec<Column>, move values: Vec<Vec<Cell>>) fails { Error } {
+        let size = 0u64
+        for row in values {
+            size += 24 + 32*row.len()
+            for cell in row { size += cell.bytes() }
+        }
+        let ok = buffer.with { mut b =>
+            if index >= b.results.len() || size > b.remaining { false }
+            else {
+                b.remaining -= size
+                b.results[index].rows.append_move(std.mem.take(mut values))
+                true
+            }
+        }
+        if !ok { fail .Limit("Buffered query response exceeded the retention budget; use query-stream for larger results") }
+    }
+    fn end(index: u64, grid: Grid) {
+        buffer.with { mut b =>
+            b.results[index].seen = grid.seen
+            b.results[index].emitted = grid.emitted
+            b.results[index].affected = grid.affected
+            b.results[index].truncated = grid.truncated
+            b.results[index].elapsed_ms = grid.elapsed_ms
+            b.results[index].complete = true
+        }
+    }
+}
+
+priv fn capture_query(buffer: std.sync.Mutex<QueryBuffer>,session: Session,t: Ticket,text: str,options: Options)
+    -> Report needs { Drivers,std.sys.Clock } {
+    let input = options
+    input.delivery = .Stream
+    provide { Collected(buffer) } { session.run(t,text,[],input) }
+}
+
+/// Collect only batches delivered to the events layer. In particular, a
+/// failing statement does not publish its unflushed tail to CLI or MCP.
+fn bounded_query(session: Session,t: Ticket,text: str,options: Options) -> Report needs { Drivers,std.sys.Clock } {
+    let buffer = std.sync.Mutex.new(QueryBuffer { remaining: options.collector })
+    let summary = capture_query(buffer,session,t,text,options)
+    summary.results = buffer.into_inner().results
+    summary
+}
+
+priv fn collect_query(target: Target, text: str, options: Options, timing: Timing, t: Ticket, state: std.sync.Mutex<StreamState>)
+    -> (Engine,Report) needs { Credentials, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, Drivers }
+    fails { Error } {
+    let request = target.resolve()?
+    let secret = request.secret()?
+    let conn = Connection.open(request, secret, t)?
+    defer conn.close()
+    t.check()?
+    t.restart(timing.timeout.ms)
+    let report = if options.delivery is .Stream {
+        provide { NdJson(t, state), Connected(conn.session, t) } { execute(text, options) }
+    } else { bounded_query(conn.session,t,text,options) }
+    if report.error is .Some(e) { report.error = .Some(query_error(e, secret)) }
+    (conn.session.engine,move report)
+}
+
+priv fn status_lines(report: Report) needs { std.sys.Stdio } {
+    for g in report.results {
+        let count = if g.columns.is_empty() { "${g.affected} affected" } else { "${g.rows.len()} rows" }
+        let note = if g.truncated { " · truncated" } else { "" }
+        std.sys.Stdio.eprintln("$count · ${g.elapsed_ms} ms$note")
+    }
+}
+
+fn query_command(target: Target, src: Source, options: Options, format: Format, timing: Timing)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, Drivers }
+    fails { Error } {
+    let start = std.sys.Clock.now()
+    let t = Ticket.new(timing.connect_timeout.ms, true)?
+    defer t.close()
+    let state = std.sync.Mutex.new(StreamState {})
+    let report = Report {}
+    let partial = false
+    try {
+        if format is .Sql { fail Error.Input("INSERT SQL output requires a table: use export --format sql") }
+        let text = try { src.load(t)? } catch {
+            e => if e is .Deadline { fail Error.SetupTimeout } else { fail e }
+        }
+        let (engine,result) = provide { Keyring(t) } {
+            try { collect_query(target, text, options, timing, t, state)? }
+                catch { e => fail setup_error(e) }
+        }
+        report = move result
+        if report.error.is_none() {
+            report.elapsed_ms = elapsed(start)
+            let bytes = rendered(report, format, engine)?
+            write_interruptible(bytes, t, mut partial)?
+            if !(format is .JsonEnvelope) && !(format is .Jsonl) { status_lines(report) }
+        }
+    } catch { e => report.error = .Some(move e) }
+    let incomplete = state.into_inner().partial
+    if report.error is .Some(e) {
+        if !incomplete && !partial && (format is .JsonEnvelope || format is .Jsonl) {
+            report.elapsed_ms = elapsed(start)
+            let response = if format is .JsonEnvelope { envelope(report) } else { terminal(report) }
+            // Preserve the original failure and its signal/deadline exit code.
+            try { write_interruptible(response,t,mut partial,.Terminal)? } catch {
+                delivery => if !(e is .Output(_)) { std.sys.Stdio.eprintln(delivery.message()) }
+            }
+        }
+        fail e.clone()
+    }
+}
+
+fn stream_options(limit: Option<u64>, unlimited: bool, batch_rows: u64) -> Options {
+    Options {
+        delivery: .Stream, schema: .BeforeRead, batch_rows, max_cell: MIB, max_batch: MIB,
+        limit: if unlimited { std.u64.MAX } else { limit ?? 10000 },
+        bytes: if unlimited { std.u64.MAX } else { 64 * MIB }
+    }
+}

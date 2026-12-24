@@ -1,0 +1,341 @@
+namespace rowboat
+
+/// Keep the typed target behind a row. A different workspace may close while
+/// the menu is visible, and a command's availability can change on a reply.
+@derive(Copy,Eq)
+enum ActionGroup { Workspaces, Query, Table, Clipboard }
+
+@derive(Copy,Eq)
+enum MenuTarget {
+    Heading
+    Command(CommandAction)
+    Activate(u64)
+    Attach(u64)
+    Close
+    Data
+    Structure
+    Keep
+}
+
+@derive(Copy)
+enum MenuKey { First, Last, Next, Previous }
+
+@derive(Copy)
+enum ActionMsg {
+    Show(ActionGroup)
+    Step(u64,MenuKey)
+    Choose(u64,Option<u64>)
+    Dismiss(u64)
+}
+
+fn ActionMsg.owner(msg: ActionMsg) -> u64 {
+    match msg {
+        .Show(_) => 0
+        .Step(n,_) | .Choose(n,_) | .Dismiss(n) => n
+    }
+}
+
+struct ActionMenu {
+    group: ActionGroup
+    serial: u64
+    tab: u64
+    session: u64
+    input: Option<SqlInputs> = .None
+    grid: Option<GridOrigin> = .None
+    table: Option<(ResultTarget,DocumentMode,u64)> = .None
+    state: ui.kit.MenuState = ui.kit.MenuState { open: true }
+    entries: Vec<ui.kit.MenuEntry> = []
+    targets: Vec<MenuTarget> = []
+    reveal: bool = true
+}
+
+fn Desk.show_group(d: Desk) -> bool {
+    !d.profile.group.is_empty() && (d.online || !d.profile.id.is_empty() && !d.missing_owner())
+}
+
+fn Desk.caption(d: Desk) -> str {
+    let p = d.profile
+    let name = if d.show_group() && p.group != "Imported" { "${p.group} · ${p.name}" } else { p.name.clone() }
+    let target = if p.file is .Some(f) { std.path.file_name(f.path) ?? "" }
+        else if !d.explorer.database.is_empty() { d.explorer.database.clone() } else { p.database.clone() }
+    if target.is_empty() { name } else { "$name  /  $target" }
+}
+
+fn Desk.attention(d: Desk) -> bool {
+    d.running != 0 || !(d.transaction is .Idle) || d.staged.is_some() || d.problem || !d.unverified.is_empty()
+}
+
+fn Desk.workspace_status(d: Desk) -> str {
+    let parts: Vec<str> = []
+    if d.separate { parts.push("Separate window") }
+    if d.running != 0 { parts.push("Running") }
+    if !d.online { parts.push("Offline") }
+    match d.transaction {
+        .Idle => if !d.unverified.is_empty() { parts.push("Unverified") }
+        .Active => parts.push("TX open")
+        .Failed => parts.push("TX failed")
+        .Unknown => parts.push("TX unknown")
+    }
+    if d.staged is .Some(st) {
+        let n = st.batch.rows.len()
+        parts.push(if n == 1 { "1 edit" } else { "$n edits" })
+    }
+    if d.problem { parts.push("Error") }
+    if parts.is_empty() { "Connected" } else { std.text.join(parts," · ") }
+}
+
+fn Workbench.other_activity(s: Workbench,owner: u64) -> bool {
+    for d in s.spaces { if d.id != owner && d.attention() { return true } }
+    false
+}
+
+fn Workbench.workspace_hint(s: Workbench,owner: u64) -> str {
+    let count = s.spaces.len()
+    let text = if count == 1 { "1 open workspace · Workspaces and windows" }
+        else { "$count open workspaces · Switch or manage windows" }
+    if s.other_activity(owner) { "$text · Check activity in another workspace" } else { text }
+}
+
+fn ActionMenu.section(mut f: ActionMenu,title: str) {
+    f.entries.push(.SectionHeader { label: title.clone() })
+    f.targets.push(.Heading)
+}
+
+fn ActionMenu.item(mut f: ActionMenu,target: MenuTarget,title: str,reason: str = "") {
+    f.entries.push(.Action { id: "item${f.entries.len()}",label: title.clone(),disabled: !reason.is_empty(),
+        destructive: target is .Close,shortcut: reason.clone() })
+    f.targets.push(target)
+}
+
+fn ActionMenu.command(mut f: ActionMenu,d: Desk,a: CommandAction,title: str) {
+    if !a.offered(d.engine.descriptor()) { return }
+    f.item(.Command(a),title,a.reason(d))
+}
+
+fn menu_step(mut state: ui.kit.MenuState,items: [ui.kit.MenuEntry],key: MenuKey) -> bool {
+    match key {
+        .First => state.move_first(items)
+        .Last => state.move_last(items)
+        .Next => state.move_next(items)
+        .Previous => state.move_prev(items)
+    }
+}
+
+fn ActionMenu.step(mut f: ActionMenu,key: MenuKey) {
+    f.reveal = menu_step(mut f.state,f.entries.view_of(),key)
+}
+
+fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu fails { Error } {
+    let tab = d.tabs[d.active]
+    let f = ActionMenu { group,serial: d.focus_request+1,tab: tab.id,session: d.generation }
+    match group {
+        .Workspaces => {
+            f.section("Workspaces and windows")
+            f.command(d,.Connections,"New workspace…")
+            f.command(d,.CompareLive,"Compare schemas…")
+            f.command(d,.Move,if d.separate { "Move workspace to main window" } else { "Move workspace to new window" })
+            f.item(.Close,"Close workspace",if d.running != 0 { "Operation in progress" } else { "" })
+            f.section("Open workspaces · ${s.spaces.len()}")
+            for other in s.spaces {
+                let name = other.caption()
+                f.item(.Activate(other.id),name)
+                if !d.separate && other.separate { f.item(.Attach(other.id),"Move ${other.profile.name} here") }
+            }
+            f.section("Connection")
+            f.command(d,.Reconnect,if d.online { "Reconnect…" } else { "Connect workspace" })
+            if d.online { f.command(d,.Disconnect,"Disconnect") }
+            if !d.profile.id.is_empty() { f.item(.Command(.ConnectionSettings),"Connection settings…",s.command_reason(d,.ConnectionSettings)) }
+            f.section("Recovery")
+            f.command(d,.Key(.Reopen),"Reopen closed tab")
+            f.command(d,.RecoverRows,"Recover staged edits…")
+        }
+        .Query => {
+            if !(tab.mode is .SQL) { fail .Conflict("Open a SQL tab first.") }
+            f.input = .Some(d.sql_inputs())
+            f.section("Document")
+            f.command(d,.OpenFile,"Open SQL file…")
+            f.command(d,.FileAs,"Save file as…")
+            f.command(d,.SaveAs,"Save query as…")
+            f.command(d,.Templates,"Snippet templates…")
+            f.command(d,.Key(.Reopen),"Reopen closed tab")
+            f.section("Run")
+            f.command(d,.Parameters,"Parameters…")
+            f.command(d,.SelectStatement,"Select statement")
+            if d.online {
+                f.command(d,.RunCurrent,"Run current statement")
+                f.command(d,.RunSelection,"Run selection")
+                f.command(d,.RunAll,"Run all")
+                if !d.profile.read_only {
+                    f.command(d,.RunForEditing,"Run for editing")
+                    if tab.source.is_some() { f.command(d,.RerunForEditing,"Rerun this SELECT for editing") }
+                }
+                f.command(d,.Explain,"Explain")
+                f.command(d,.Analyze,"Explain Analyze…")
+            }
+            if !(tab.progress.phase is .Empty) {
+                f.section("Results")
+                if tab.results.len() > 1 { f.command(d,.Pick(.Results),"Switch result…") }
+                f.command(d,.QueryDetails,"Query details…")
+                if tab.error_position(d.generation).is_some() { f.command(d,.GoError,"Go to error") }
+            }
+            f.section("Editor")
+            f.command(d,.Key(.Comment),"Toggle comment")
+            f.command(d,.Key(.Format),"Format SQL")
+            f.command(d,.Key(.Complete),"Complete SQL")
+            f.command(d,.RefreshSuggestions,"Refresh SQL suggestions")
+            if d.online { f.command(d,.Key(.Definition),"Go to definition") }
+            f.command(d,.Split,"Split editors")
+            f.command(d,.Mirror,"Mirror pane")
+        }
+        .Table => {
+            if tab.table.is_none() || tab.restore.is_some() { fail .Conflict("Open a table first.") }
+            f.table = .Some((d.result_target(),tab.mode,d.activity))
+            if tab.has_grid() { f.grid = .Some(d.grid_origin()?) }
+            f.section("Table")
+            if d.preview_tab == .Some(tab.id) { f.item(.Keep,"Keep preview") }
+            if tab.mode is .Structure {
+                f.command(d,.RefreshPage,"Refresh structure")
+                f.item(.Data,"Data",d.view_reason(false))
+                if d.staged.is_some() { f.command(d,.ReviewRows,"Review changes…") }
+                f.command(d,.Find,"Find in structure")
+                f.command(d,.Constraints,"Constraints…")
+                if !d.profile.read_only { f.command(d,.Schema(.Menu),"Schema tools…") }
+            } else {
+                f.command(d,.RefreshPage,"Refresh rows")
+                f.item(.Structure,"Structure",d.view_reason(true))
+                f.command(d,.Filters,"Edit filters…")
+                f.command(d,.Related,"Related rows…")
+            }
+            f.command(d,.Diagram,"Relationship diagram…")
+            if !tab.trail.back.is_empty() { f.command(d,.Travel(false),"Back in table history") }
+            if !tab.trail.forward.is_empty() { f.command(d,.Travel(true),"Forward in table history") }
+            if !tab.has_grid() { f.step(.First); return f }
+            f.section("Grid")
+            f.command(d,.Find,"Find in loaded rows")
+            f.command(d,.Pick(.Columns),"Columns…")
+            f.command(d,.Inspect,"Inspect record")
+            f.command(d,.Pin,"Pin result")
+            if !d.pins.items.is_empty() { f.command(d,.Pins,"Pinned snapshots…") }
+            f.command(d,.Transfer(.Loaded),"Export…")
+            if !d.profile.read_only {
+                f.section("Edit")
+                f.command(d,.EditRow(.Insert),"Insert row…")
+                f.command(d,.EditRow(.Update),"Edit row…")
+                f.command(d,.EditRow(.Delete),"Delete row…")
+                if d.staged.is_some() { f.command(d,.ReviewRows,"Review changes…") }
+            }
+        }
+        .Clipboard => {
+            f.grid = .Some(d.grid_origin()?)
+            f.section("Copy selection")
+            f.command(d,.Key(.Copy),"TSV")
+            f.command(d,.Copy(.Headers),"TSV with headers")
+            f.command(d,.Copy(.CSV),"CSV")
+            f.command(d,.Copy(.JSON),"JSON")
+            f.command(d,.Copy(.Markdown),"Markdown")
+            f.command(d,.CopyRow,"Copy row")
+            f.command(d,.SelectRow,"Select whole row  ·  Shift Space")
+            f.section("Spreadsheet")
+            f.command(d,.Lossless,"Lossless TSV escapes")
+            if d.row_reason(.Update).is_empty() {
+                f.command(d,.Paste,"Paste cells…")
+                f.command(d,.Fill,"Fill selection…")
+                f.command(d,.Clear,"Stage NULL")
+            }
+        }
+    }
+    f.step(.First)
+    f
+}
+
+fn Desk.menu_open(d: Desk,group: ActionGroup) -> bool {
+    d.actions is .Some(f) && f.group == group
+}
+
+fn Workbench.menu_input(mut s: Workbench,i: u64,msg: ActionMsg) -> Option<Msg> fails { Error } {
+    let d = s.spaces[i]
+    if d.tab_close.is_some() || d.file.is_some() || !(d.panel is .None) || d.approval.is_some() || d.popup.is_some() { return .None }
+    if msg is .Show(group) {
+        if d.actions.is_some() { return .None }
+        let f = s.action_list(d,group)?
+        s.spaces[i].dismiss_suggestions()
+        s.spaces[i].focus_request = f.serial
+        s.spaces[i].actions = .Some(move f)
+        return .None
+    }
+    let .Some(open) = d.actions else { return .None }
+    if msg.owner() != open.serial { return .None }
+    let .Some(f) = std.mem.replace(mut s.spaces[i].actions,.None) else { return .None }
+    if msg is .Step(_,key) {
+        f.step(key)
+        s.spaces[i].actions = .Some(move f)
+        return .None
+    }
+    s.spaces[i].focus_request += 1
+    let .Choose(_,chosen) = msg else { return .None }
+    let n = chosen ?? (f.state.select_highlighted(f.entries.view_of()) ?? return .None).to_u64()
+    if n >= f.targets.len() || !f.entries[n].is_selectable() { return .None }
+    let desk = s.spaces[i]
+    let tab = desk.tabs[desk.active]
+    if desk.generation != f.session || tab.id != f.tab ||
+        f.group is .Query && !(f.input is .Some(input) && input.unchanged(desk)) ||
+        f.table is .Some(owner) && owner != (desk.result_target(),tab.mode,desk.activity) ||
+        f.grid is .Some(origin) && desk.grid_origin()? != origin {
+        fail .Conflict("The workspace changed. Reopen the menu.")
+    }
+    .Some(match f.targets[n] {
+        .Heading => return .None
+        .Activate(id) => {
+            if s.index(id).is_none() { fail .Conflict("Workspace was closed.") }
+            Msg.Activate(id)
+        }
+        .Attach(id) => {
+            let other = s.index(id) ?? fail .Conflict("Workspace was closed.")
+            if desk.separate || !s.spaces[other].separate { fail .Conflict("This workspace has already moved.") }
+            if s.syncing is .Some(lease) && lease.binding.contains(id) {
+                fail .Conflict("A schema comparison is still active.")
+            }
+            .Attach(id)
+        }
+        .Close => .CloseWorkspace
+        .Data => .Desk(.Data)
+        .Structure => .Desk(.Structure)
+        .Keep => .Desk(.KeepPreview)
+        .Command(a) => {
+            let reason = s.command_reason(desk,a)
+            if !reason.is_empty() { fail .Conflict(reason) }
+            a.action(desk)
+        }
+    })
+}
+
+fn MenuTarget.checked(t: MenuTarget,d: Desk) -> Option<bool> {
+    match t {
+        .Activate(id) => .Some(d.id == id)
+        .Command(.Lossless) => .Some(d.lossless)
+        .Command(.Mirror) => .Some(d.tabs[d.active].editor.split)
+        .Command(.Split) => .Some(d.other_sql.is_some())
+        _ => .None
+    }
+}
+
+fn action_scroll() -> ui.Id {
+    desk_layers().child("actions").child("anchor").child("card").child("list")
+}
+
+fn ActionMenu.focus(f: ActionMenu) -> ui.Id {
+    let n = f.state.highlighted ?? return ui.Id.none()
+    action_scroll().child("item$n")
+}
+
+fn reveal_action(mut scene: ui.Scene<WindowMessage>,f: ActionMenu) -> bool {
+    let id = action_scroll()
+    let rect = scene.rect_of(id) ?? return false
+    let row = scene.rect_of(f.focus()) ?? return false
+    let range = scene.scroll_range(rect.x+rect.w/2.0,rect.y+rect.h/2.0) ?? return false
+    let dy = if f.state.highlighted == .Some(1) { -scene.scroll_of(id) }
+        else if row.y < rect.y { row.y-rect.y } else { std.num.max(0.0,row.y+row.h-rect.y-rect.h) }
+    if dy == 0.0 { return false }
+    let time = scene.now_ns
+    scene.eph.scroll_by(id,dy,range.most,time)
+}

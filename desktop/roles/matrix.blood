@@ -1,0 +1,187 @@
+namespace rowboat
+
+fn grant_source_label(kind: GrantSource) -> str {
+    match kind {
+        .Direct => "Direct", .Inherited => "Inherited", .Public => "PUBLIC",
+        .Owner => "Owner", .Superuser => "Superuser"
+    }
+}
+
+fn access_label(target: AccessObject) -> str {
+    match target {
+        .Namespace(name) => "Schema  ·  ${quote(name)}"
+        .Relation(t) => "Table  ·  ${t.quoted()}"
+        .Column { table,column } => "Column  ·  ${table.quoted()}.${quote(column)}"
+    }
+}
+
+@derive(Copy)
+priv struct MatrixEdits { grant: bool, revoke: bool }
+
+fn matrix_view(mut v: ui.View<Msg>,d: Desk,f: RolePanel,p: Palette,area: f32) {
+    v.row("selection",ui.Box.row(12.0)) { mut v =>
+        role_field(mut v,.Name,"Role","Exact role name",f.name,p)
+        role_field(mut v,.Schema,"Schema","Schema",f.schema,p)
+        role_field(mut v,.Relation,"Table","Optional",f.relation,p)
+        role_field(mut v,.Column,"Column","Optional",f.column,p)
+    }
+    v.row("context",ui.Box.row(7.0)) { mut v =>
+        let contexts: Vec<(AccessContext,str)> = [(.Principal,"Principal"),(.DefaultRoles,"Default roles"),(.CurrentSession,"Current session")]
+        for (ctx,title) in contexts { chip(mut v,title,title,.Role(.Context(ctx)),p,ctx == f.context) }
+        v.space()
+        if !d.profile.read_only && d.engine.descriptor().has_role(.Grant) && f.matrix is .Some(data) && data.reviewable() {
+            check_box(mut v,"grant","With grant option",f.option,.Role(.Option),p)
+        }
+    }
+    rule(mut v,"rule",p)
+    let .Some(data) = f.matrix else {
+        p.label(mut v,"tip","Enter the role and its target, then choose Inspect.",p.text,16.0,ui.FACE_MEDIUM)
+        p.label(mut v,"schema","Leave Table blank to check schema privileges only.",p.muted)
+        p.label(mut v,"hint","Current session requires the role to match current_user.",p.muted)
+        return
+    }
+    let report = data.report
+    v.row("tabs",ui.Box.row(7.0)) { mut v =>
+        chip(mut v,"access","Privileges  ·  ${report.rows.len()}",.Role(.View(.Privileges)),p,f.page is .Privileges)
+        chip(mut v,"roles","Roles  ·  ${report.roles.len()}",.Role(.View(.Roles)),p,f.page is .Roles)
+        chip(mut v,"warnings","Notes  ·  ${report.warnings.len()}",.Role(.View(.Warnings)),p,f.page is .Warnings)
+        if f.page is .Evidence(_) { p.label(mut v,"evidence","Grant sources",p.accent) }
+        v.space()
+        if !data.reviewable() { p.label(mut v,"unknown","Incomplete evidence",p.amber) }
+        else if area > 834.0 { p.label(mut v,"info","Access can also depend on row security and login policy.",p.muted,12.0) }
+    }
+    match f.page {
+        .Privileges => {
+            let writable = !d.profile.read_only && data.reviewable()
+            let adapter = d.engine.descriptor()
+            let edits = MatrixEdits { grant: writable && adapter.has_role(.Grant),revoke: writable && adapter.has_role(.Revoke) }
+            matrix_rows(mut v,report,edits,p,area)
+        }
+        .Roles => matrix_roles(mut v,report,p)
+        .Warnings => {
+            v.scroll("warnings",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+                for i in 0..report.warnings.len() {
+                    matrix_note(mut v,"warning$i",report.warnings[i],p,area)
+                }
+            }
+        }
+        .Evidence(i) => if i < report.rows.len() { access_detail(mut v,report.rows[i],p,area) }
+    }
+}
+
+fn matrix_note(mut v: ui.View<Msg>,key: str,text: str,p: Palette,area: f32 = 700.0) {
+    let width = positive((area-92.0)/8.0)
+    let lines: Vec<str> = []
+    let line = ""
+    for word in std.text.split(text," ") {
+        if !line.is_empty() && line.str_width()+word.str_width()+1 > width { lines.push(move line); line = "" }
+        if !line.is_empty() { line.push(" ") }
+        line.push(word)
+    }
+    lines.push(move line)
+    let style = box_style(mut v,p.panel,p.line)
+    v.col(key,ui.Box { gap: 4.0,pad: ui.Insets.xy(12.0,10.0),style }) { mut v =>
+        for i in 0..lines.len() { p.label(mut v,"line$i",lines[i],p.body) }
+    }
+}
+
+fn access_cell(mut v: ui.View<Msg>,key: str,text: str,width: ui.Sizing,color: u32,p: Palette,mono: bool = false) {
+    let face = if mono { ui.FACE_MONO } else { ui.FACE_MEDIUM }
+    let style = v.style(ui.Style { color: .Some(rgb(color)),font: p.font(12.5,face),clip_children: true })
+    v.text_box(key,text,width,.Fixed(23.0),style)
+}
+
+fn access_state(mut v: ui.View<Msg>,key: str,state: AccessState,width: f32,p: Palette) {
+    let (label,color) = match state {
+        .Granted => ("Granted",p.green), .Denied => ("Denied",p.muted), .Unknown => ("Unknown",p.amber)
+    }
+    access_cell(mut v,key,label,.Fixed(width),color,p)
+}
+
+priv fn matrix_rows(mut v: ui.View<Msg>,report: AccessReport,edits: MatrixEdits,p: Palette,area: f32) {
+    let wide = area >= 824.0
+    let width = if wide { 123.0 } else { 84.0 }
+    let cap = positive((area-94.0)/8.8)
+    v.row("cols",ui.Box { h: .Fixed(20.0),gap: 8.0,align: .Center,pad: ui.Insets.xy(11.0,0.0) }) { mut v =>
+        access_cell(mut v,"name","Privilege",.Fixed(112.0),p.muted,p)
+        access_cell(mut v,"effective","Effective",.Fixed(width),p.muted,p)
+        access_cell(mut v,"grantable","Grantable",.Fixed(width),p.muted,p)
+        if wide { access_cell(mut v,"source","Source",.Fill,p.muted,p) }
+        else { v.space() }
+        if edits.grant || edits.revoke { access_cell(mut v,"actions","Review change",.Fixed(130.0),p.muted,p) }
+    }
+    v.scroll("permissions",ui.Box { h: .Fill,gap: 3.0 }) { mut v =>
+        for i in 0..report.rows.len() {
+            let row = report.rows[i]
+            if i == 0 || row.object != report.rows[i-1].object {
+                p.label(mut v,"obj$i",short_text(access_label(row.object),cap),p.accent,13.0,ui.FACE_MONO)
+            }
+            matrix_row(mut v,row,i,edits,wide,width,p,area)
+        }
+    }
+}
+
+priv fn matrix_row(mut v: ui.View<Msg>,row: AccessRow,i: u64,edits: MatrixEdits,wide: bool,width: f32,p: Palette,area: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(p.panel)),radius: 6.0 })
+    v.row("row$i",ui.Box { h: .Fixed(36.0),gap: 8.0,pad: ui.Insets.xy(11.0,0.0),align: .Center,style }) { mut v =>
+        access_cell(mut v,"name",row.privilege,.Fixed(112.0),p.text,p,true)
+        access_state(mut v,"effective",row.effective,width,p)
+        // Interactive controls and their value cells have separate identities.
+        access_state(mut v,"grantable",row.grantable,width,p)
+        if wide {
+            let source = "No matching grant"
+            if !row.provenance.is_empty() {
+                let e = row.provenance[0]
+                source = grant_source_label(e.kind)
+                if e.principal is .Some(user) { source.push("  ·  ${user.role}") }
+                if !e.active { source.push("  ·  Inactive") }
+                if row.provenance.len() > 1 { source.push("  +${row.provenance.len()-1}") }
+            }
+            let cap = positive((area-708.0)/7.6)
+            access_cell(mut v,"source",short_text(source,cap),.Fill,p.body,p)
+        } else { v.space() }
+        chip(mut v,"why","Sources",.Role(.View(.Evidence(i))),p)
+        if edits.grant {
+            chip(mut v,"grant","Grant",.Role(.Change(i,false)),p,true,.Fixed(58.0))
+        }
+        if edits.revoke {
+            chip(mut v,"revoke","Revoke",.Role(.Change(i,true)),p,false,.Fixed(68.0))
+        }
+    }
+}
+
+fn matrix_roles(mut v: ui.View<Msg>,report: AccessReport,p: Palette) {
+    v.row("labels",ui.Box.row(8.0)) { mut v =>
+        access_cell(mut v,"role","Role",.Fill,p.muted,p)
+        for title in ["Inherited","Can SET ROLE","Active"] { access_cell(mut v,title,title,.Fixed(118.0),p.muted,p) }
+    }
+    v.scroll("roles",ui.Box { h: .Fill,gap: 5.0 }) { mut v =>
+        if report.roles.is_empty() { p.label(mut v,"empty","No additional roles reported.",p.muted) }
+        for i in 0..report.roles.len() {
+            let item = report.roles[i]
+            v.row("role$i",ui.Box.row(8.0)) { mut v =>
+                access_cell(mut v,"name",quote(item.principal.role),.Fill,p.text,p,true)
+                access_state(mut v,"inherited",item.inherited,118.0,p)
+                access_state(mut v,"set",item.can_set_role,118.0,p)
+                access_state(mut v,"active",item.active,118.0,p)
+            }
+        }
+    }
+}
+
+fn access_detail(mut v: ui.View<Msg>,row: AccessRow,p: Palette,area: f32) {
+    p.label(mut v,"name","${row.privilege}   ·   ${short_text(access_label(row.object),65)}",p.accent,13.0,ui.FACE_MONO)
+    v.scroll("sources",ui.Box { h: .Fill,gap: 6.0 }) { mut v =>
+        if row.provenance.is_empty() { p.label(mut v,"empty","No matching grants reported.",p.muted) }
+        let n = std.num.min(128u64,row.provenance.len())
+        if n < row.provenance.len() { p.label(mut v,"limit","First $n sources shown. Copy JSON includes all loaded sources.",p.amber) }
+        for i in 0..n {
+            let item = row.provenance[i]
+            let who = grant_source_label(item.kind)
+            if item.principal is .Some(user) { who.push("  ·  ${quote(user.role)}") }
+            let grantable = if item.grantable { "Grantable" } else { "No grant option" }
+            let active = if item.active { "Active" } else { "Inactive" }
+            matrix_note(mut v,"src$i","$who  ·  ${item.scope}  ·  $active  ·  $grantable",p,area)
+        }
+    }
+}

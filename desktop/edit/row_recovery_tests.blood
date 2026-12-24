@@ -1,0 +1,213 @@
+namespace rowboat
+
+priv fn saved_update(mut d: Desk) -> Checkpoint needs { std.sys.Random } fails { Error } {
+    d.tabs[1].results[0].select(Point { row: 1,col: 1 },false)
+    d.paste_text("restored green")?
+    let .Some(st) = d.staged else { fail .Input("Missing staged change") }
+    let c = st.marker.clone()
+    d.clear_edits()
+    d.detached.push(c.clone())
+    d.recovery_form(.Some(c.id.clone()))?
+    c
+}
+
+test "recovery preserves a reordered page and its layout, stages only the verified key and leaves Apply explicit" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-recovery-page")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            let state = State {}
+            let c = saved_update(mut d)?
+            let page = Page { limit: 2,offset: 1,sort: [Ordering { column: "id",ascending: false }],
+                filter: .Some(.Leaf(Condition { column: "price",op: .GreaterEq,value: .Text("3") })) }
+            d.tabs[1].page = page.clone()
+            d.tabs[1].store(Report { results: [browse_editable(c.table,page)?] })
+            d.tabs[1].results[0].widths[1] = 239.0
+            d.tabs[1].results[0].inspect = true
+            d.tabs[1].results[0].select(Point { row: 1,col: 1 },false)
+            let prior = d.result_target()
+            d.focus_sql(0)
+            d.recovery_input(.Validate,pool,0)?
+            let actions = ui.key("window").child("recovery").child("panel").child("foot").child("actions")
+            assert d.initial_key() == actions.child("stop") && d.running != 0
+            complete_fixture(mut d,pool,mut state)?
+            assert d.panel is .Review(_) && d.active == 1 && d.detached.is_empty()
+            assert d.staged is .Some(st) && st.marker == c && st.batch.rows[0].index == .Some(0)
+            let sh = d.tabs[1].results[0]
+            assert d.result_target() == prior && d.tabs[1].page == page && !sh.checked_only && sh.inspect
+            assert sh.widths[1] == 239.0 && sh.source.rows.len() == 2 && sh.focus.row == 1
+            assert sh.display_cell(0,1) == .Text("restored green") && sh.display_cell(1,1) == .Text("red")
+            assert sh.source.value(0,1) == "green" && d.capture(state).layout.view.tables[0].filter is .Omitted
+            assert d.running == 0 && pool.inputs[1].len() == 0 && scalar("SELECT name FROM items WHERE id=2")? == "green"
+            d.prepare_batch()?
+            assert d.staged is .Some(st) && st.marker.phase is .ApplyStarted
+        }
+    }
+}
+
+test "out-of-page recovery discloses a checked subset and refreshes the existing filtered recipe" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-recovery-subset")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(9)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let original = row_fixture(p)?
+            let c = saved_update(mut original)?
+            let state = State {}
+            let page = Page { limit: 2,filter: .Some(.Leaf(Condition { column: "id",op: .Eq,value: .Text("1") })) }
+            for describe in [true,false] {
+                let d = original.clone()
+                d.tabs[1].page = page.clone()
+                d.tabs[1].structure = .Some(structure(c.table)?)
+                if describe {
+                    d.tabs[1].mode = .Structure
+                    d.tabs[1].results.clear()
+                } else { d.tabs[1].store(Report { results: [browse_editable(c.table,page)?] }) }
+                d.recovery_input(.Validate,pool,0)?
+                complete_fixture(mut d,pool,mut state)?
+                assert d.panel is .Review(_) && d.tabs[1].page == page && d.tabs[1].structure.is_some()
+                let sh = d.tabs[1].results[0]
+                assert sh.checked_only && sh.source.rows.len() == 1 && sh.source.value(0,0) == "2"
+                assert sh.display_cell(0,1) == .Text("restored green")
+                assert d.tabs[1].pin_source()?.contains("explicit primary keys") && !d.tabs[1].more_rows()
+                d.review_input(.Discard(false),0)?
+                d.review_input(.Discard(true),0)?
+                assert d.staged.is_none() && d.transfer_reason(.Matching).contains("Refresh")
+                assert d.capture(state).layout.view.tables[0].filter is .Omitted
+                d.act(.RefreshPage,pool,state,0)?
+                complete_fixture(mut d,pool,mut state)?
+                assert !d.tabs[1].results[0].checked_only && d.tabs[1].results[0].source.value(0,0) == "1"
+                assert d.tabs[1].page.filter == page.filter && scalar("SELECT name FROM items WHERE id=2")? == "green"
+            }
+        }
+    }
+}
+
+test "stale comparison and validation callbacks never replace a batch with a reused ID or renew another table" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-recovery-stale")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(9)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let original = row_fixture(p)?
+            let c = saved_update(mut original)?
+            let state = State {}
+            for i in 0..8 {
+                let d = original.clone()
+                if i < 2 { d.check_saved_row(.Compare,pool)? }
+                else { d.recovery_input(.Validate,pool,0)? }
+                let job = pool.inputs[1].try_recv()?
+                let reply = session_work(job.work,d.profile,d.explorer.target)?
+                if i == 0 || i == 2 { d.detached[0].changes = c.changes.replace("restored green","replaced") }
+                if i == 3 { d.tabs[1].execution += 1 }
+                if i == 4 { d.tabs[1].table = .Some(Table { schema: "main",name: "replacement" }) }
+                if i == 5 { d.detached[0].phase = .ApplyStarted }
+                if i == 6 { d.profile.read_only = true }
+                if i == 7 { d.tabs[1].fresh = false }
+                let tx = if i == 1 { Transaction.Unknown } else { Transaction.Idle }
+                let _ = d.finish(Finished { key: job.key,answer: move reply,transaction: tx },mut state)
+                assert d.running == 0 && d.staged.is_none() && d.detached.len() == 1 && d.problem
+                assert d.panel is .Recovery(f) && f.checked.is_none()
+                assert d.tabs[1].results[0].display_cell(1,1) == .Text("green")
+                if i >= 4 { assert (try d.recovery_input(.Validate,pool,0)).is_err() && pool.inputs[1].len() == 0 }
+            }
+            assert Database.transaction() is .Idle && scalar("SELECT name FROM items WHERE id=2")? == "green"
+        }
+    }
+}
+
+test "a close review, a hidden workspace or Stop withdraws a pending recovery read, including an already checked reply" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-recovery-close")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(9)?
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        provide { Connected(db,t) } {
+            let original = row_fixture(p)?
+            let c = saved_update(mut original)?
+            for compare in [true,false] {
+                for i in 0..5 {
+                    let s = Workbench { browser: false,spaces: [original.clone()] }
+                    if compare { s.spaces[0].check_saved_row(.Compare,pool)? }
+                    else { s.spaces[0].recovery_input(.Validate,pool,0)? }
+                    let job = pool.inputs[1].try_recv()?
+                    let result = session_work(job.work,s.spaces[0].profile,s.spaces[0].explorer.target)?
+                    if i <= 1 { s.request_close(i,pool,writer)?; assert s.closing is .Some(r) && r.review.busy }
+                    if i == 2 || i == 4 { s.browser = true }
+                    if i == 3 { s.spaces[0].jobs.cancelling = true }
+                    let tx = if i == 4 { Transaction.Unknown } else { Transaction.Idle }
+                    s.finish(Finished { key: job.key,answer: move result,transaction: tx },pool)?
+                    let d = s.spaces[0]
+                    assert d.running == 0 && d.transaction == tx && d.problem
+                    assert d.staged.is_none() && d.detached == [c.clone()] && pool.inputs[1].len() == 0
+                    assert d.panel is .Recovery(f) && f.checked.is_none()
+                    assert d.tabs[1].results[0].display_cell(1,1) == .Text("green")
+                }
+            }
+            assert scalar("SELECT name FROM items WHERE id=2")? == "green"
+        }
+    }
+}
+
+test "an empty recorded ID opens evidence only, keeps safe keyboard targets and requires explicit discard" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let p = Profile.offline("Store","a")
+        let d = Desk.new(1,p,Explorer {},false)
+        let pool = Workers.new()
+        defer pool.close()
+        let c = Checkpoint { id: "",owner: "a",profile: "{}",table: Table { schema: "main",name: "sales" },
+            columns: "[]",keys: ["id"],changes: r#"[{"Insert":{"values":[]}}]"# }
+        c.validate()?
+        d.detached.push(c.clone())
+        let actions = ui.key("window").child("recovery").child("panel").child("foot").child("actions")
+        d.recovery_form()?
+        assert d.initial_key() == actions.child("close")
+        d.recovery_input(.Select("",0),pool,0)?
+        assert d.panel is .Recovery(f) && f.selected == .Some(c.clone()) && f.changes.len() == 1
+        assert d.initial_key() == actions.child("back") && d.document_input(.Rows(.CopyChange))
+        assert (try d.recovery_input(.Validate,pool,0)).is_err() && (try d.check_saved_row(.Compare,pool)).is_err()
+        d.recovery_input(.Forget(true),pool,0)?
+        assert d.detached == [c.clone()] && d.running == 0
+        d.recovery_input(.Forget(false),pool,0)?
+        assert d.initial_key() == actions.child("back") && !d.document_input(.Rows(.CopyChange))
+        d.detached[0].phase = .Stale
+        assert (try d.recovery_input(.Forget(true),pool,0)).is_err() && d.detached.len() == 1
+        d.detached[0].phase = c.phase
+        d.recovery_input(.Forget(false),pool,0)?
+        assert d.panel is .Recovery(f) && !f.discard && d.detached.len() == 1
+        d.recovery_input(.Forget(false),pool,0)?
+        d.recovery_input(.Forget(true),pool,0)?
+        assert d.initial_key() == actions.child("close") && d.detached.is_empty() && pool.inputs[1].len() == 0
+    }
+}

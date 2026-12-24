@@ -1,0 +1,221 @@
+namespace rowboat
+
+const CONTEXT_LIMIT: u64 = 196608
+const ADVICE_LIMIT: u64 = 131072
+
+@derive(Copy,Eq,Show,cli.Value,std.Json)
+enum AgentProvider {
+    @std.Json(rename: "codex") Codex
+    @std.Json(rename: "claude") Claude
+    @std.Json(rename: "opencode") Opencode
+}
+
+fn AgentProvider.label(p: AgentProvider) -> str {
+    match p { .Codex => "Codex",.Claude => "Claude Code",.Opencode => "OpenCode V2" }
+}
+
+/// The two permission lists are sets of exact saved IDs. Keep their wire
+/// order stable even when two windows grant permissions in different orders.
+@derive(Eq)
+struct ConnectionIds { ids: Vec<str> = [] }
+
+fn ConnectionIds.from(move ids: Vec<str>) -> ConnectionIds {
+    ids.sort()
+    ids.dedup()
+    ConnectionIds { ids: move ids }
+}
+
+fn ConnectionIds.contains(items: ConnectionIds,id: str) -> bool {
+    (try items.ids.binary_search(id)).is_ok()
+}
+
+fn ConnectionIds.insert(mut items: ConnectionIds,id: str) {
+    if items.contains(id) { return }
+    items.ids.push(id.clone())
+    items.ids.sort()
+}
+
+fn ConnectionIds.remove(mut items: ConnectionIds,id: str) {
+    let at = items.ids.binary_search(id) ?? return
+    let _ = items.ids.try_remove(at)
+}
+
+impl std.Json for ConnectionIds {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) {
+        std.Json.to_json(x.ids,mut out,mut at)
+    }
+    fn from_json(bytes: [u8],mut at: u64) -> ConnectionIds fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> ConnectionIds fails { std.json.Bad } {
+        let ids: Vec<str> = std.Json.from_json_at(bytes,mut at,depth)?
+        ConnectionIds.from(move ids)
+    }
+    fn absent() -> ConnectionIds fails { std.json.Bad } { fail bad_field(0,"connection IDs") }
+}
+
+fn AiPreferences.program(p: AiPreferences) -> str {
+    if !p.executable.is_empty() { return p.executable.clone() }
+    match p.provider { .Codex => "codex",.Claude => "claude",.Opencode => "opencode" }
+}
+
+/// POSIX paths count a leading dot as a component but discard redundant
+/// separators and trailing `.` components. Preserve the original spelling;
+/// executable() still requires a regular executable file on an absolute path.
+priv fn one_component(name: str) -> bool {
+    let slash = name.find("/") ?? return true
+    let at = slash
+    while at < name.len() {
+        if name.byte(at) != '/' { return false }
+        at += 1
+        if at < name.len() && name.byte(at) == '.' { at += 1 }
+    }
+    true
+}
+
+fn AiPreferences.validate(p: AiPreferences) fails { Error } {
+    check_text(p.executable,"AI executable",false)?
+    if p.executable.len() > 4096 || (!p.executable.starts_with("/") &&
+        (has_space(p.executable) || p.executable.starts_with("-") || !one_component(p.executable))) {
+        fail .Input("AI executable must be an absolute path or a command name")
+    }
+    check_text(p.model,"AI model identifier",false)?
+    if p.model.len() > 200 || has_space(p.model) || p.model.starts_with("-") { fail .Input("Invalid AI model identifier") }
+    if p.timeout_secs < 15 || p.timeout_secs > 600 { fail .Input("AI deadline must be 15–600 seconds") }
+    for policy in [p.disabled_connections.ids.view_of(),p.investigation_connections.ids.view_of()] {
+        if policy.len > 4096 { fail .Input("Too many AI connection policies") }
+        for id in policy {
+            if id.is_empty() || id.len() > 256 { fail .Input("Invalid AI connection policy") }
+            check_text(id,"AI connection ID",false)?
+        }
+    }
+}
+
+fn AiPreferences.allowed(p: AiPreferences,id: str) -> bool {
+    p.enabled && !p.disabled_connections.contains(id)
+}
+
+fn AiPreferences.investigation_allowed(p: AiPreferences,id: str) -> bool {
+    p.allowed(id) && p.investigation_connections.contains(id)
+}
+
+fn validate_context(text: str) fails { Error } {
+    if text.len() > CONTEXT_LIMIT || blank_text(text) {
+        fail .Limit("AI context must be nonempty and at most 192 KiB; remove context before sending")
+    }
+}
+
+/// The same value is rendered for review and passed to the installed agent.
+/// There is deliberately no database, file or environment effect here.
+@derive(std.Json)
+priv struct PerformanceEvidence {
+    purpose: str = "SQL performance investigation; advice only"
+    engine: str
+    server_version: Option<str> = .None
+    sql: str
+    captured_plan: std.json.Value
+    schema_and_indexes: std.json.Value
+    existing_metric_sample: std.json.Value
+    limits: str = "No result rows, connection profile, password, or live database access supplied. SQL literals and plan predicates may still be sensitive. Server version and omitted metadata are unknown."
+}
+
+priv fn evidence(text: str) -> std.json.Value {
+    ordered_json(text) ?? json_string(text)
+}
+
+priv fn optional_evidence(text: Option<str>) -> std.json.Value {
+    if text is .Some(value) { evidence(value) } else { .Null }
+}
+
+fn performance_context(engine: Engine,sql: str,plan: str,schema: Option<str> = .None,metrics: Option<str> = .None) -> str fails { Error } {
+    let data = PerformanceEvidence {
+        engine: engine.wire(),sql: sql.clone(),
+        captured_plan: evidence(plan),schema_and_indexes: optional_evidence(schema),existing_metric_sample: optional_evidence(metrics)
+    }
+    let context = std.json.encode_pretty(data)
+    validate_context(context)?
+    context
+}
+
+/// Suggestions may only be opened as new SQL documents. Ignore incomplete
+/// fences and examples inside another language's code block.
+fn suggested_sql(markdown: str) -> Vec<str> {
+    let suggestions: Vec<str> = []
+    let block = ""
+    let sql = false
+    let other = false
+    for line in markdown.lines() {
+        let tag = trim_space(line)
+        if tag == "```" {
+            if sql {
+                let text = trim_space(block)
+                if !text.is_empty() { suggestions.push(move text) }
+                if suggestions.len() == 16 { break }
+                sql = false
+                block = ""
+            } else { other = !other }
+        } else if !sql && !other && tag.starts_with("```") {
+            sql = lower(tag) == "```sql"
+            other = !sql
+        } else if sql { block.push(line); block.push("\n") }
+    }
+    suggestions
+}
+
+priv fn evidence_file(path: Option<std.path.OsPath>) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let .Some(file) = path else { return .None }
+    .Some(read_document(file,CONTEXT_LIMIT)?)
+}
+
+priv fn agent_settings(args: AgentArgs,key: Option<str>) -> AiPreferences needs { std.sys.Fs,std.sys.Env } fails { Error } {
+    let state = saved_state()?
+    let settings = move state.preferences.ai
+    if key is .Some(name) {
+        let profile = select_profile(state.connections,name)?
+        if settings.disabled_connections.contains(profile.id) { fail .Input("AI is disabled for this saved connection") }
+    }
+    if args.agent is .Some(p) {
+        settings.provider = p
+        settings.executable = ""
+        settings.model = ""
+        settings.enabled = true
+    }
+    if args.executable is .Some(value) { settings.executable = value.clone() }
+    if args.model is .Some(value) { settings.model = value.clone() }
+    if args.deadline is .Some(value) { settings.timeout_secs = value }
+    settings.validate()?
+    settings
+}
+
+fn ai_command(command: Ai,target: Target)
+    needs { std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random,Native } fails { Error } {
+    if target.url.is_some() || target.database_file.is_some() || target.create || target.ssh_known_hosts.is_some() {
+        fail .Input("AI commands consume reviewed files. Use --connection only to enforce a saved connection's AI policy.")
+    }
+    match command {
+        .Context { engine,sql,plan,schema,metrics,output: destination } => {
+            let text = performance_context(engine,read_document(sql,CONTEXT_LIMIT)?,read_document(plan,CONTEXT_LIMIT)?,
+                evidence_file(schema)?,evidence_file(metrics)?)?
+            output("$text\n",destination)?
+        }
+        .Check { agent } => {
+            let settings = agent_settings(agent,target.connection)?
+            let t = Ticket.new(10000,true)?
+            defer t.close()
+            let result = provide { SilentAdvice } { check_agent(settings,t)? }
+            out_line(result)?
+        }
+        .Analyze { context,confirm_share,agent,output: destination } => {
+            if !confirm_share {
+                fail .Input("Review --context first, then supply --confirm-share. Your agent may send this content to a cloud provider and retain logs.")
+            }
+            if destination is .Some(path) && present_os(path)? { fail .Output("Advice destination already exists; no context was shared") }
+            let settings = agent_settings(agent,target.connection)?
+            let text = read_document(context,CONTEXT_LIMIT)?
+            let t = Ticket.new(10000,true)?
+            defer t.close()
+            let advice = provide { SilentAdvice } { request_advice(settings,text,.Performance,t)? }
+            output("$advice\n",destination)?
+        }
+    }
+}

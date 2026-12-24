@@ -1,0 +1,31 @@
+namespace ui
+
+/// A virtual surface can move its contents without moving its outer box.
+/// Attach its layout identity to the same presentation as its input rect.
+/// Wheel and captured motion keep the control's stable keyboard identity.
+pub fn View.input_layout<Msg>(mut v: ui.View<Msg>,layout: u64) {
+    if v.open.is_empty() || v.is_probe { return }
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    v.decl.input_layouts.push((v.open[v.open.len()-1],layout))
+}
+
+@budget(max_heap_allocs: 0)
+fn Scene.press_layout<Msg>(w: ui.Scene<Msg>,key: u64) -> u64 {
+    if w.routing.pointer_frozen { return ui.engine.layout_for(w.routing.pointer_frame.inputs,key) }
+    ui.engine.layout_for(w.routing.displayed.inputs,key)
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+fn layout_for(inputs: [DisplayedInput],key: u64) -> u64 {
+    for item in inputs { if item.key == key { return item.layout } }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+fn Decl.input_layout(d: Decl,node: u32) -> u64 {
+    for (i,layout) in d.input_layouts { if i == node { return layout } }
+    0
+}

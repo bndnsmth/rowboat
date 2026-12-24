@@ -1,0 +1,221 @@
+namespace rowboat
+
+priv fn sqlite_control(s: Session,t: Ticket,text: str) needs { Drivers,Events,std.sys.Clock } fails { Error } {
+    let c = Collector { options: Options { limit: 0 },start: std.sys.Clock.now() }
+    run_sqlite(s,t,text,[],mut c)?
+}
+
+priv fn open_file(p: Profile) -> Session needs { Native, std.sys.Fs } fails { Error } {
+    let .Some(file) = p.file else { fail .Connect("SQLite requires a database file") }
+    let path = file.path
+    if path.trim().is_empty() || path == ":memory:" || path.starts_with("file:") || path.contains("\0") {
+        fail .Connect("SQLite requires a local database file, without URI options")
+    }
+    let engine = p.kind()?
+    let access = file.mode.session_access(p.read_only)
+    if !(access is .CreateIfMissing) && !(std.sys.Fs.exists(path) ?? false) {
+        fail .Connect("SQLite file does not exist; creation must be explicitly requested")
+    }
+    open_local(engine,std.path.OsPath.from_str(path),.Database(access))?
+}
+
+@derive(Copy)
+priv enum SqliteOpen { Database(FileAccess), SnapshotSource, SnapshotDestination }
+
+priv fn open_local(engine: Engine,path: std.path.OsPath,usage: SqliteOpen) -> Session
+    needs { Native } fails { Error } {
+    if !(engine.descriptor().driver is .Sqlite3) { fail .Unsupported("Incompatible database file driver") }
+    let access = match usage {
+        .Database(mode) => mode
+        .SnapshotSource => FileAccess.ReadOnly
+        .SnapshotDestination => FileAccess.Existing
+    }
+    let read_only = access is .ReadOnly
+    let snapshot = !(usage is .Database)
+    let mode: i32 = match access { .ReadOnly => 1,.Existing => 2,.CreateIfMissing => 6 }
+    let raw: u64 = 0
+    let rc = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_bytes(path.view_of()) ?? fail Error.Connect("Invalid SQLite path")
+        // Snapshot inputs and outputs are existing private-cache files. The
+        // parent has been resolved, so NOFOLLOW checks the final name too.
+        let flags: i32 = if snapshot { 0x1040000 } else { 0 }
+        Native.open(name, mut raw, mode | 0x10000 | flags, 0)
+    }
+    if raw == 0 { fail .Connect("Opening SQLite failed") }
+    errdefer { let _ = Native.close(raw) }
+    if rc != 0 { fail .Connect("SQLite: ${c_text(Native.error(raw))}") }
+    let setup = if snapshot && read_only {
+        c"PRAGMA query_only=ON; PRAGMA trusted_schema=OFF"
+    } else if snapshot {
+        c"PRAGMA synchronous=FULL"
+    } else if read_only {
+        c"PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA main.schema_version"
+    } else {
+        c"PRAGMA foreign_keys=ON; PRAGMA main.schema_version"
+    }
+    if Native.exec(raw, setup, 0, 0, 0) != 0 { fail .Connect("SQLite: ${c_text(Native.error(raw))}") }
+    let guard = Native.guard(raw, flag(read_only))
+    if guard == 0 { fail .Connect("Could not install SQLite authorization") }
+    Session { engine, link: std.sync.Shared.new_atomic(raw),driver: .Sqlite3(guard),readonly: read_only }
+}
+
+priv fn verify_sqlite_file(db: FileHandle,schema: str,check: FileCheck) needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(schema) ?? fail Error.Input("Invalid SQLite namespace")
+        let access = Native.db_readonly(db.raw,name)
+        if access < 0 || !(check is .ReadIdentity) && access != 0 { fail Error.Conflict("SQLite namespace is read-only or no longer attached") }
+        if !(check is .WriteEphemeral) {
+            let moved = 0i32
+            // SQLITE_FCNTL_HAS_MOVED compares the live VFS handle to the path.
+            if Native.file_check(db.raw,name,20,mut moved) != 0 || moved != 0 {
+                fail Error.Conflict("SQLite file moved or the VFS cannot verify its identity. Reconnect and review again.")
+            }
+        }
+    }
+}
+
+priv fn bind_sqlite(st: u64, params: [sql.Val]) needs { Native } fails { Error } {
+    if Native.params(st).to_u64() != params.len { fail .Query("SQLite parameter count differs from bound values") }
+    for index in 0..params.len {
+        let i = (index + 1).to_i32()
+        let rc = match params[index] {
+            .Null => Native.bind_null(st, i)
+            .Bool(v) => Native.bind_int(st, i, flag(v).to_i64())
+            .Int(v) => Native.bind_int(st, i, v)
+            .Real(v) => Native.bind_real(st, i, v)
+            .Text(v) => Native.bind(st, i, 0, v)
+            .Bytes(v) => Native.bind(st, i, 1, v)
+            .Ext { bytes, binary, .. } => Native.bind(st, i, flag(binary), bytes)
+        }
+        if rc != 0 { fail .Query("SQLite value binding failed") }
+    }
+}
+
+/// Capture SQLite's storage class before asking for any representation.
+/// Editing evidence and the display cell use the same numeric read.
+priv fn sqlite_storage(st: u64, i: i32) -> StorageClass needs { Native } {
+    match Native.storage(st,i) {
+        1 => .Integer(Native.integer(st,i))
+        2 => .Real(Native.real(st,i).to_bits())
+        3 => .Text
+        4 => .Blob
+        _ => .Null
+    }
+}
+
+priv fn sqlite_cell(st: u64, i: i32, kind: StorageClass, max_cell: u64) -> Cell needs { Native } fails { Error } {
+    match kind {
+        .Null => .Null
+        .Integer(value) => .Text("$value")
+        .Real(bits) => .Text(plain_f64(std.f64.from_bits(bits)))
+        .Text | .Blob => {
+            let addr = if kind is .Blob { Native.blob(st, i) } else { Native.text(st, i) }
+            let n = Native.size(st, i).to_u64()
+            if n > max_cell { fail .Query("SQLite cell exceeds the response limit") }
+            if addr == 0 && n != 0 { fail .Query("Could not read SQLite cell") }
+            if kind is .Blob { return .Binary(copy_bytes(addr,n)) }
+            let text = native_utf8(addr,n) ?? return .Binary(copy_bytes(addr,n))
+            .Text(move text)
+        }
+    }
+}
+
+priv fn run_sqlite(s: Session, t: Ticket, text: str, params: [sql.Val], mut c: Collector) needs { Native, Events, std.sys.Clock } fails { Error } {
+    let FileHandle { raw,guard } = s.file_handle()?
+    if text.len() > 2147483647 { fail .Input("SQL exceeds SQLite's length limit") }
+    let source: [u8] = text
+    let describe = c.options.schema is .DescribeOnly
+    Native.watch(guard, t.token, flag(c.options.export || describe))
+    defer Native.watch(guard, 0, 0)
+    let cursor: u64 = 0
+    while cursor < source.len {
+        t.check()?
+        let st: u64 = 0
+        let used: u64 = 0
+        let rollback_to: u64 = 0
+        let rc = Native.prepare(raw, guard, source[cursor..source.len], mut st, mut used, mut rollback_to)
+        if rc != 0 {
+            t.check()?
+            let offset = Native.offset(raw)
+            if offset >= 0 { c.report.position = .Some(cursor + offset.to_u64()) }
+            fail .Query("SQLite: ${c_text(Native.error(raw))}")
+        }
+        defer { let _ = Native.finalize(st) }
+        if used == 0 { fail .Query("SQLite preparation made no progress") }
+        cursor += used
+        if st == 0 { continue }
+        let index = c.report.results.len()
+        if c.options.plan && (index != 0 || Native.explain(st) != 2) {
+            fail .Input("Expected a single native EXPLAIN QUERY PLAN statement")
+        }
+        if (c.options.export || describe) && (index != 0 || Native.readonly(st) == 0) {
+            fail .Query("Export requires one native read-only statement")
+        }
+        if s.readonly && Native.explain(st) == 0 && Native.readonly(st) == 0 {
+            fail .Query("Read-only SQLite permits native EXPLAIN planning, not execution of modifying statements")
+        }
+        if (params.len > 0 || c.options.single) && index != 0 { fail .Query("Expected one statement") }
+        if c.options.single && cursor < source.len {
+            // Reject a second command before the first can have side effects.
+            // sqlite3_prepare_v3 supplies the boundary, including trigger bodies.
+            for token in lex(text[cursor..text.len()].clone(),s.engine)? {
+                if !token.sym(";") { fail .Query("Expected one SQLite statement") }
+            }
+            cursor = source.len
+        }
+        bind_sqlite(st, params)?
+        let width = Native.width(st).to_u64()
+        let columns: Vec<Column> = []
+        let origins: Vec<Origin> = []
+        for j in 0..width {
+            let i = j.to_i32()
+            let declared = Native.declared(st, i)
+            let data_type = if declared == 0 { "DYNAMIC" } else { c_text(declared) }
+            columns.push(Column { name: c_text(Native.name(st, i)), data_type })
+            origins.push(Origin { schema: c_text(Native.database(st, i)), table: c_text(Native.table(st, i)), column: c_text(Native.origin(st, i)) })
+        }
+        Collector.begin(mut c, move columns, move origins)?
+        if describe { c.end(0)?; continue }
+        let before = Native.total(raw)
+        let active = Native.autocommit(raw) == 0
+        while true {
+            let step = Native.step(st)
+            if step == 101 { break }
+            t.check()?
+            if step != 100 { fail .Query("SQLite: ${c_text(Native.error(raw))}") }
+            let row = Vec.with_capacity<Cell>(width)
+            let capture = c.options.storage_classes && !(c.options.delivery is .Stream) &&
+                !c.report.results[index].truncated && c.report.results[index].edit_reason.is_empty() &&
+                c.report.results[index].emitted < c.options.limit
+            let storage = Vec.with_capacity<StorageClass>(if capture { width } else { 0 })
+            let size: u64 = 0
+            for j in 0..width {
+                let i = j.to_i32()
+                let kind = sqlite_storage(st,i)
+                if capture { storage.push(kind) }
+                let cell = sqlite_cell(st,i,kind,c.options.max_cell)?
+                size += cell.bytes() + 32
+                if size > c.options.max_batch { fail .Query("SQLite row exceeds the batch limit") }
+                row.push(move cell)
+            }
+            let previous = c.report.results[index].emitted
+            c.row(move row)?
+            if capture && c.report.results[index].emitted > previous && c.report.results[index].edit_reason.is_empty() {
+                if c.options.delivery is .Buffered {
+                    c.storage += 24+16*width
+                    if c.storage > c.options.collector { fail .Limit("SQLite storage evidence exceeds the response budget") }
+                }
+                c.report.results[index].storage.push(move storage)
+            }
+        }
+        // Only a completed command counts. RELEASE of the outermost
+        // savepoint ends the transaction; ROLLBACK TO leaves it open.
+        if active && (Native.autocommit(raw) != 0 || rollback_to != 0 && Native.explain(st) == 0) {
+            c.report.invalidate_page = true
+        }
+        let affected = if width > 0 {
+            c.report.results[index].seen
+        } else if Native.total(raw) > before { Native.changes(raw).to_u64() } else { 0 }
+        c.end(affected)?
+    }
+}

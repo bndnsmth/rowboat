@@ -1,0 +1,217 @@
+namespace rowboat
+
+@derive(Copy, Eq)
+enum Phase { Checking, Reading, Writing, Scanning, Applying, Committing }
+
+@derive(Copy, Eq)
+struct ProgressInfo { phase: Phase, done: u64, total: u64 = 0, rows: u64 = 0 }
+
+service Progress {
+    fn update(info: ProgressInfo)
+}
+layer SilentProgress: Progress {
+    fn update(_info: ProgressInfo) {}
+}
+
+@derive(Eq)
+struct ImageStamp { image: std.sys.Stat, wal: Option<std.sys.Stat> }
+
+fn snapshot_preview(stamp: ImageStamp,bytes: [u8]) -> str fails { Error } {
+    if bytes.len < 100 { fail .Input("This file is not a SQLite snapshot") }
+    let page = image_page_size(bytes)?
+    let version = std.bytes.load_u32_be(bytes,60)
+    let wal = if stamp.wal is .Some(w) { "\nWrite-ahead log: ${w.len} bytes" } else { "" }
+    "SQLite 3 binary snapshot\nPage size: $page bytes\nUser version: $version$wal"
+}
+
+priv fn file_stamp(path: std.path.OsPath, empty: bool = false) -> std.sys.Stat needs { Native, std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.stat_os(path) ?? fail .Input("Expected an existing SQLite database file")
+    if !(st.kind is .File) || (st.len == 0 && !empty) { fail .Input("Expected an initialized, regular SQLite database") }
+    let single = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_bytes(path.view_of()) ?? fail Error.Input("Invalid local database path")
+        Native.single_file(name)
+    }
+    if single == 0 { fail .Input("SQLite snapshots require files without symbolic or hard links") }
+    st
+}
+
+fn image_stamp(path: str) -> ImageStamp needs { Native, std.sys.Fs } fails { Error } {
+    image_stamp_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn sidecar(path: std.path.OsPath, suffix: str) -> std.path.OsPath {
+    let bytes = path.clone().into_bytes()
+    bytes.push_str(suffix)
+    std.path.OsPath.from_owned_bytes(move bytes)
+}
+
+priv fn image_stamp_os(path: std.path.OsPath) -> ImageStamp needs { Native, std.sys.Fs } fails { Error } {
+    let wal: Option<std.sys.Stat> = .None
+    let name = sidecar(path,"-wal")
+    if present_os(name)? {
+        let st = file_stamp(name, true)?
+        if st.len > 0 { wal = .Some(st) }
+    }
+    ImageStamp { image: file_stamp(path)?, wal }
+}
+
+priv fn new_destination(path: std.path.OsPath) needs { std.sys.Fs } fails { Error } {
+    for suffix in ["","-wal","-shm","-journal"] {
+        if present_os(sidecar(path,suffix))? { fail .Output("SQLite destination or recovery sidecar already exists") }
+    }
+}
+
+/// SQLite treats empty and some short files as new databases. A backup or
+/// restore always needs an initialized image, with a valid page size.
+priv fn image_page_size(header: [u8]) -> u64 fails { Error } {
+    if header.len < 18 || header[0..16] != b"SQLite format 3\0" { fail .Input("Expected an initialized SQLite database") }
+    let n = std.bytes.load_u16_be(header,16).to_u64()
+    if n == 1 { return 65536 }
+    if n < 512 || (n & (n-1)) != 0 { fail .Input("Invalid SQLite page size") }
+    n
+}
+
+priv fn source_page_size(path: std.path.OsPath,expected: std.sys.Stat) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open_os(path,.ReadNonBlockNoFollow) ?? fail .Input("Cannot open the SQLite source")
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .Input("Cannot inspect the SQLite source")
+    if st.file_id() != expected.file_id() || !(st.kind is .File) { fail .Conflict("SQLite source changed before validation") }
+    let header = std.sys.Fs.read_exact_at(fd,0,18) ?? fail .Input("Incomplete SQLite header")
+    image_page_size(header)?
+}
+
+priv fn image_path(path: std.path.OsPath) -> std.path.OsPath needs { Native, std.sys.Fs } fails { Error } {
+    let leaf = path.file_name() ?? fail .Input("Expected a SQLite filename")
+    if path.view_of().ends_with("/") { fail .Input("Expected a SQLite file, not a directory") }
+    resolve_existing(output_parent(path)?)?.join(leaf)
+}
+
+/// Stage the database and all journals together on the destination volume.
+/// No other file in the destination directory is ours to remove on failure.
+priv fn staging_directory(path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
+    let parent = output_parent(path)?
+    let (pid,seed) = std.sys.Fs.temp_seed("rowboat-backup")
+    for i in 0..64 {
+        let dir = parent.join_str(".rowboat-backup-$pid-$seed-$i")
+        try { std.sys.Fs.create_dir_mode_os(dir,448)?; return dir }
+        catch { e => if !(e.kind is .Exists) { fail .Output("Cannot create a private SQLite backup directory") } }
+    }
+    fail .Output("Cannot reserve a private SQLite backup directory")
+}
+
+priv fn copy_pages(source: Session, dest: Session, restore: bool, t: Ticket)
+    needs { Native, Progress, std.sys.Clock } fails { Error } {
+    let input = source.file_handle()?
+    let output = dest.file_handle()?
+    let src = input.raw
+    let dst = output.raw
+    Native.watch(input.guard,t.token,0)
+    defer Native.watch(input.guard,0,0)
+    Native.watch(output.guard,t.token,0)
+    defer Native.watch(output.guard,0,0)
+    let job = Native.backup_init(dst, c"main", src, c"main")
+    if job == 0 { fail .Query("Cannot start SQLite online backup: ${c_text(Native.error(dst))}") }
+    let finished = false
+    defer { if !finished { let _ = Native.backup_finish(job) } }
+    let since = std.sys.Clock.now()
+    // The first page can wait on another writer. Report that phase before
+    // entering SQLite, while the cancellation control is still useful.
+    let phase = if restore { Phase.Writing } else { Phase.Reading }
+    Progress.update(ProgressInfo { phase,done: 0 })
+    while true {
+        t.check()?
+        let rc = Native.backup_step(job, 128)
+        if rc == 5 || rc == 6 {
+            t.check()?
+            if elapsed(since) >= 5000 { fail .Conflict("SQLite database remained busy for five seconds") }
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        if rc != 0 && rc != 101 { fail .Query("SQLite snapshot failed (code $rc)") }
+        let pages = std.num.max(0i32, Native.pages(job)).to_u64()
+        let remaining = std.num.max(0i32, Native.remaining(job)).to_u64()
+        Progress.update(ProgressInfo { phase,done: std.u64.saturating_sub(pages, remaining),total: pages })
+        if rc == 101 { break }
+    }
+    finished = true
+    if Native.backup_finish(job) != 0 { fail .Query("SQLite could not finalize the snapshot") }
+}
+
+/// Pin one read transaction through integrity validation and the page copy.
+/// Closing a failed backup handle rolls the destination back without replacing
+/// its inode. A completed restore must never be labelled cancelled afterwards.
+priv fn transfer_image(engine: Engine,src: std.path.OsPath, dst: std.path.OsPath, restore: bool, expected: ImageStamp, t: Ticket, target: Option<std.sys.Stat> = .None)
+    needs { Drivers, std.sys.Fs, Progress, std.sys.Clock } fails { Error } {
+    let before = file_stamp(dst, true)?
+    if target is .Some(st) && st.file_id() != before.file_id() { fail .Conflict("The destination file changed after review") }
+    if before.file_id() == expected.image.file_id() { fail .Input("Source and destination are the same file") }
+    let page_size = source_page_size(src,expected.image)?
+    let source = open_local(engine,image_path(src)?,.SnapshotSource)?
+    defer source.close()
+    Progress.update(ProgressInfo { phase: .Checking, done: 0 })
+    provide { Buffered, Connected(source, t) } {
+        Database.begin(.Read)?
+        let check = select_sql("PRAGMA main.integrity_check", [], 2)?
+        if check.rows.len() != 1 || check.value(0,0) != "ok" { fail .Query("SQLite integrity check failed") }
+    }
+    t.check()?
+    let dest = open_local(engine,image_path(dst)?,.SnapshotDestination)?
+    defer dest.close()
+    let current = image_stamp_os(src)?
+    if current.image.file_id() != expected.image.file_id() || (restore && current != expected) ||
+        file_stamp(dst, true)?.file_id() != before.file_id() {
+        fail .Conflict("SQLite file changed during verification")
+    }
+    let moved: i32 = 0
+    for handle in [source.file_handle()?.raw,dest.file_handle()?.raw] {
+        if Native.file_check(handle,c"main",20,mut moved) != 0 || moved != 0 { fail .Conflict("Open SQLite file moved") }
+    }
+    if restore {
+        provide { Buffered, Connected(dest,t) } {
+            if scalar("PRAGMA main.journal_mode")? == "wal" && scalar("PRAGMA main.page_size")? != "$page_size" {
+                fail .Conflict("SQLite WAL restore requires matching source and target page sizes")
+            }
+        }
+    }
+    copy_pages(source, dest, restore, t)?
+}
+
+fn snapshot(profile: Profile, path: str, restore: bool, t: Ticket, confirmed: Option<ImageStamp> = .None,
+    target: Option<std.sys.Stat> = .None)
+    needs { Drivers, std.sys.Fs, Progress, std.sys.Clock } fails { Error } {
+    snapshot_os(profile,std.path.OsPath.from_str(path),restore,t,confirmed,target)?
+}
+
+fn snapshot_os(profile: Profile, path: std.path.OsPath, restore: bool, t: Ticket, confirmed: Option<ImageStamp> = .None,
+    target: Option<std.sys.Stat> = .None)
+    needs { Drivers, std.sys.Fs, Progress, std.sys.Clock } fails { Error } {
+    let engine = profile.kind()?
+    if !engine.descriptor().backup.requires_file() { fail .Unsupported("File snapshots unavailable") }
+    if restore && profile.read_only { fail .Input("A read-only connection cannot restore a database") }
+    let .Some(file) = profile.file else { fail .Input("Select a local SQLite database") }
+    let local = std.path.OsPath.from_str(file.path)
+    let current = file_stamp(local,restore)?
+    if target is .Some(st) && current.file_id() != st.file_id() { fail .Conflict("The database file changed. Reconnect first.") }
+    t.restart(60000)
+    defer t.restart(0)
+    if restore {
+        let stamp = image_stamp_os(path)?
+        if confirmed is .Some(evidence) && evidence != stamp { fail .Conflict("Selected snapshot changed; review it again") }
+        transfer_image(engine,path, local, true, stamp, t,.Some(current))?
+        return
+    }
+    new_destination(path)?
+    let stamp = image_stamp_os(local)?
+    if stamp.image.file_id() != current.file_id() { fail .Conflict("Backup source changed") }
+    let dir = staging_directory(path)?
+    defer { let _ = try std.sys.Fs.remove_os(dir) }
+    let temp = dir.join_str("image")
+    let fd = std.sys.Fs.open_mode_os(temp,.CreateNew,384) ?? fail .Output("Cannot create a private SQLite backup")
+    defer {
+        for suffix in ["","-wal","-shm","-journal"] { let _ = try std.sys.Fs.remove_os(sidecar(temp,suffix)) }
+    }
+    defer std.sys.close_quiet(move fd)
+    transfer_image(engine,local,temp,false,stamp,t)?
+    Progress.update(ProgressInfo { phase: .Committing,done: stamp.image.len })
+    publish_checked(temp,fd,path,t,.Backup) { try new_destination(path) }?
+}

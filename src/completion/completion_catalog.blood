@@ -1,0 +1,7 @@
+namespace rowboat
+
+/// Scope inference requests just names, in projection order, so it can
+/// use the bounded incremental editor cache.
+layer CatalogColumns: ColumnLookup needs { Database } {
+    fn names(t: Table) -> Vec<str> fails { Error } { catalog_column_names(t)? }
+}

@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="13 13 102 102" fill="currentColor">
-  <title>Rowboat</title>
-  <rect x="39" y="28" width="29" height="16" rx="4"/>
-  <rect x="76" y="28" width="16" height="16" rx="4"/>
-  <rect x="29" y="52" width="70" height="15" rx="4"/>
-  <path d="M19.5 78Q18.3 75 21.8 75H106.2Q109.7 75 108.5 78L100.4 92Q96.3 99 87 99H41Q31.7 99 27.6 92Z"/>
-</svg>

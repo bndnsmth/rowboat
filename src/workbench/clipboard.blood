@@ -1,0 +1,47 @@
+namespace rowboat
+
+/// The same strict field parser is used for disk imports and the clipboard.
+/// In a spreadsheet a blank line is a record with one empty field.
+fn read_tsv(text: str,lossless: bool) -> Vec<Vec<Cell>> fails { Error } {
+    if text.len() > 16*MIB { fail .Limit("Clipboard exceeds 16 MiB") }
+    if text.is_empty() { return [[.Text("")]] }
+    let options = csv.Options { delimiter: '\t',strict_quotes: true,max_fields_per_row: 1000 }
+    let rec = csv.OwnedRecord.new()
+    let rows = Vec.new<Vec<Cell>>()
+    let at = 0u64
+    let line = 1u64
+    while at < text.len() {
+        let parsed = csv.parse_record(text,at,options,line,mut rec) ?? fail .Input("Invalid TSV at line $line. Check quoting and the 1,000-column limit.")
+        let .Some(info) = parsed else { break }
+        if info.next <= at { fail .Input("Invalid TSV record") }
+        let count = std.num.max(rec.len(),1u64)
+        if rows.len() >= 10000 || (rows.len()+1)*count > 1000000 { fail .Limit("Paste exceeds 10,000 rows or 1 million cells") }
+        if !rows.is_empty() && rows[0].len() != count { fail .Input("Line $line has $count fields; expected ${rows[0].len()}") }
+        let values = Vec.new<Cell>()
+        if rec.len() == 0 { values.push(.Text("")) }
+        for j in 0..rec.len() {
+            let s = std.text.from_utf8_slice(rec.field(j)) ?? fail .Input("Invalid UTF-8 in clipboard")
+            if !lossless || !s.starts_with("\\") { values.push(.Text(move s)) }
+            else if s == "\\N" || s.starts_with("\\x") || s.starts_with("\\\\") {
+                values.push(csv_cell(s) ?? fail .Input("Invalid hex in Rowboat TSV at line $line"))
+            } else { fail .Input("Invalid Rowboat escape at line $line. Use plain TSV for literal backslashes.") }
+        }
+        rows.push(move values)
+        at = info.next
+        line = info.line
+    }
+    if rows.is_empty() { fail .Input("No clipboard rows") }
+    rows
+}
+
+test "spreadsheet and lossless TSV share strict quoting and preserve trailing empty cells" {
+    let rows = read_tsv("name\tqty\r\n\"a\tb\"\"c\r\nλ\"\t\r\nz\t4\r",false)?
+    assert rows.len() == 3 && rows[1][0] == Cell.Text("a\tb\"c\r\nλ") && rows[1][1] == Cell.Text("")
+    assert read_tsv("a\n\n\"\"\n",false)? == [[Cell.Text("a")],[Cell.Text("")],[Cell.Text("")]]
+    assert read_tsv("",true)? == [[Cell.Text("")]]
+    assert read_tsv("\\N\t\\x00ff\t\\\\test",true)? == [[Cell.Null,Cell.Binary([0,255]),Cell.Text("\\test")]]
+    assert read_tsv("\\N\t\\x00ff\t\\\\test",false)? == [[Cell.Text("\\N"),Cell.Text("\\x00ff"),Cell.Text("\\\\test")]]
+    for input in ["a\"b","\"ab\" ","\"ab","x\ty\nz","\\q","\\xA"] {
+        assert (try read_tsv(input,true)).is_err()
+    }
+}

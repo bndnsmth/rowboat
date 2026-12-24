@@ -1,0 +1,251 @@
+namespace rowboat
+
+/// Capturing a plan retains both texts. Only the user's unexpanded SQL goes
+/// into the assistant's SQL field. A subsequent ANALYZE uses the exact expanded
+/// statement displayed at confirmation, regardless of later editor changes.
+struct CapturedSql {
+    target: ManagementTarget
+    sql_schema: str
+    epoch: u64
+    sql: str
+    execution: str
+}
+
+fn Desk.plan_capture(d: Desk,move sql: str,move execution: str) -> CapturedSql {
+    CapturedSql { target: d.management_target(),sql_schema: d.explorer.schema.clone(),
+        epoch: d.explorer.epoch,sql,execution }
+}
+
+fn CapturedSql.current(c: CapturedSql,d: Desk) -> bool {
+    d.online && d.running == 0 && d.unverified.is_empty() && d.staged.is_none() &&
+        !(d.transaction is .Unknown || d.transaction is .Failed) && d.management_target() == c.target &&
+        d.explorer.schema == c.sql_schema && d.explorer.epoch == c.epoch
+}
+
+const PLAN_PAGE: u64 = 36
+
+struct PlanLine {
+    depth: u64
+    end: u64
+    label: str
+    relation: Option<str>
+    reference: Option<u64> = .None
+    estimates: str
+    actual: str
+}
+
+/// A preorder index allows folding a subtree by skipping a single range.
+/// Expensive JSON serialization is deferred until inspecting or copying a node.
+struct PlanOutline {
+    serial: u64 = 0
+    references: Vec<DefinitionReference> = []
+    entries: Vec<PlanLine> = []
+    folded: Set<u64> = Set.new<u64>()
+    visible: Vec<u64> = []
+    offset: u64 = 0
+}
+
+/// Index the limited set of SQL sources once per report. Duplicate
+/// mentions are ambiguous even if both point to the same base table.
+fn PlanOutline.unique_reference(out: PlanOutline,name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..out.references.len() {
+        if !out.references[i].matches_plan_relation(name) { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+fn PlanOutline.shown(out: PlanOutline,index: u64) -> bool {
+    for i in out.offset..std.num.min(out.visible.len(),out.offset+PLAN_PAGE) {
+        if out.visible[i] == index { return true }
+    }
+    false
+}
+
+fn plan_metrics(fields: Map<str,str>,times: bool = false) -> str {
+    let names = fields.keys()
+    names.sort()
+    let parts = Vec.new<str>()
+    for name in names {
+        let value = fields.get(name) ?? continue
+        let unit = if times && name.ends_with("Time") { " ms" } else { "" }
+        parts.push("$name: $value$unit")
+    }
+    std.text.join(parts,"   ·   ")
+}
+
+fn PlanOutline.append(mut out: PlanOutline,nodes: Vec<PlanNode>,depth: u64) {
+    for node in nodes {
+        let i = out.entries.len()
+        let label = node.operation.clone()
+        let reference: Option<u64> = .None
+        if node.relation is .Some(table) { label.push("  ·  $table"); reference = out.unique_reference(table) }
+        if node.access is .Some(access) && !node.operation.starts_with(access) { label.push("  ·  $access") }
+        out.entries.push(PlanLine { depth,end: 0,label: display_safe(label),relation: node.relation.clone(),reference,
+            estimates: plan_metrics(node.estimates),actual: plan_metrics(node.actual,true) })
+        out.append(node.children,depth+1)
+        out.entries[i].end = out.entries.len()
+    }
+}
+
+fn PlanOutline.project(mut out: PlanOutline) {
+    out.visible.clear()
+    let i = 0u64
+    while i < out.entries.len() {
+        out.visible.push(i)
+        i = if out.folded.contains(i) { out.entries[i].end } else { i+1 }
+    }
+    if out.offset >= out.visible.len() { out.offset = std.u64.saturating_sub(out.visible.len(),1)/PLAN_PAGE*PLAN_PAGE }
+}
+
+fn PlanOutline.toggle(mut out: PlanOutline,i: u64) {
+    if i >= out.entries.len() || out.entries[i].end == i+1 || !out.shown(i) { return }
+    if !out.folded.remove(i) { let _ = out.folded.insert(i) }
+    out.project()
+}
+
+fn PlanOutline.json(out: PlanOutline,nodes: Vec<PlanNode>,at: u64,first: u64 = 0) -> str fails { Error } {
+    let index = first
+    for node in nodes {
+        if index >= out.entries.len() { break }
+        if index == at { return std.json.encode_pretty(node.raw) }
+        let end = out.entries[index].end
+        if at < end { return out.json(node.children,at,index+1)? }
+        index = end
+    }
+    fail .Conflict("The selected plan node is no longer available")
+}
+
+fn Tab.clear_plan(mut tab: Tab) {
+    tab.plan = .None
+    tab.plan_source = .None
+    tab.display_plan = false
+    tab.outline = PlanOutline {}
+}
+
+fn Tab.show_plan(mut tab: Tab,move report: Plan,serial: u64) {
+    let out = PlanOutline { serial }
+    if tab.plan_source is .Some(source) {
+        out.references = definition_references(source.sql,source.target.engine,.None) ?? []
+    }
+    out.append(report.roots,0)
+    out.project()
+    tab.outline = move out
+    tab.plan = .Some(move report)
+    tab.display_plan = true
+    tab.position = .None
+    tab.problem = ""
+}
+
+@derive(Copy,Eq)
+enum PlanPage { SQL,Raw,Node(u64),Analyze }
+struct PlanPanel {
+    page: PlanPage
+    serial: u64
+    title: str
+    body: Editor
+    run: Option<CapturedSql> = .None
+}
+
+enum PlanMsg {
+    Toggle(u64)
+    Page(bool)
+    Show(PlanPage)
+    Copy(Option<u64>)
+    Sources
+    Inspect(u64)
+    Input(ui.InputEvent,f32,f32)
+    Execute
+}
+
+fn Desk.check_analysis(d: Desk,source: CapturedSql) fails { Error } {
+    if d.analysis_blocker() is .Some(e) { fail e }
+    if !source.current(d) { fail .Conflict("Finish outstanding work and verify the plan target first.") }
+    let _ = PlanIntent.Analyze.input(source.execution,d.engine)?
+}
+
+fn Desk.request_analysis(mut d: Desk,move source: CapturedSql) fails { Error } {
+    d.check_analysis(source)?
+    d.plan_review += 1
+    d.panel = .Plan(PlanPanel { page: .Analyze,serial: d.plan_review,title: "Run EXPLAIN ANALYZE?",
+        body: approval_text(source.execution.clone(),d.engine),run: .Some(move source) })
+    d.focus_request += 1
+    d.notice("")
+}
+
+fn Desk.start_plan(mut d: Desk,pool: Workers,move source: CapturedSql,intent: PlanIntent)
+    needs { std.sys.Clock } fails { Error } {
+    if intent is .Analyze { d.check_analysis(source)? }
+    else if !source.current(d) { fail .Conflict("Plan target changed. Capture a fresh plan first.") }
+    d.queue(pool,.Explain { text: source.execution.clone(),intent },if intent is .Analyze { "Executing captured ANALYZE" } else { "Estimating plan" })?
+    let i = d.active
+    d.tabs[i].clear_plan()
+    d.tabs[i].plan_source = .Some(move source)
+    d.tabs[i].problem = ""
+    d.tabs[i].position = .None
+    d.show_find = false
+}
+
+fn Desk.plan_action(mut d: Desk,serial: u64,move action: PlanMsg,pool: Workers,host: u64)
+    needs { std.sys.Clock,ui.WindowHost } fails { Error } {
+    if d.panel is .Plan(old) {
+        if old.serial != serial { return }
+        let .Plan(f) = std.mem.replace(mut d.panel,.None) else { return }
+        errdefer d.panel = .Plan(move f)
+        if action is .Execute && f.page is .Analyze && f.run is .Some(source) {
+            if source.execution != f.body.text || d.assistant.pending != 0 {
+                fail .Conflict("Check the captured statement and finish all pending requests.")
+            }
+            d.start_plan(pool,source.clone(),.Analyze)?
+            return
+        }
+        if action is .Input(e,w,h) { f.body.read_input(e,w,h,host)? }
+        if action is .Copy(_) { clip_write(host,f.body.text)? }
+        d.panel = .Plan(move f)
+        return
+    }
+    let i = d.active
+    let tab = d.tabs[i]
+    if !(d.panel is .None) || !tab.display_plan || tab.outline.serial != serial || d.tab_close.is_some() { return }
+    let .Some(plan) = tab.plan else { return }
+    let .Some(source) = tab.plan_source else { return }
+    match move action {
+        .Toggle(n) => d.tabs[i].outline.toggle(n)
+        .Page(next) => {
+            let pos = tab.outline.offset
+            if next && pos+PLAN_PAGE < tab.outline.visible.len() { d.tabs[i].outline.offset = pos+PLAN_PAGE }
+            if !next { d.tabs[i].outline.offset = std.u64.saturating_sub(pos,PLAN_PAGE) }
+        }
+        .Show(page) => {
+            if page is .Analyze { d.request_analysis(source.clone())?; return }
+            let (title,body) = match page {
+                .SQL => ("Captured SQL",approval_text(source.execution.clone(),d.engine))
+                .Node(n) => {
+                    if !tab.outline.shown(n) { return }
+                    (short_text(tab.outline.entries[n].label,60),readonly_text(tab.outline.json(plan.roots,n)?))
+                }
+                .Raw => ("Native execution plan",readonly_text(plan.raw_report.clone()))
+                .Analyze => return
+            }
+            // A later Raw/SQL/node dialog can be for the very same plan.
+            // Each opening still has its own copy, input and close actions.
+            d.plan_review += 1
+            d.panel = .Plan(PlanPanel { page,serial: d.plan_review,title,body })
+            d.focus_request += 1
+            d.notice("")
+        }
+        .Copy(at) => {
+            if at is .Some(n) {
+                if !tab.outline.shown(n) { return }
+                clip_write(host,tab.outline.json(plan.roots,n)?)?
+            }
+            else { clip_write(host,plan.raw_report)? }
+            d.notice("Copied native plan data")
+        }
+        .Sources => d.inspect_source(pool,.Plan)?
+        .Inspect(n) => d.inspect_source(pool,.Node(n))?
+        .Input(_,_,_) | .Execute => ()
+    }
+}

@@ -1,0 +1,282 @@
+namespace rowboat
+
+fn value_panel(mut v: ui.View<Msg>,d: Desk,view: ValueView,p: Palette,frame: DialogFrame) {
+    let h = frame.content.h-181.0
+    let status = if d.problem || d.status.starts_with("Copied") { d.status.clone() } else { "" }
+    if !status.is_empty() { h -= 36.0 }
+    panel(mut v,frame,view.title,view.description,p,status) { mut v,footer =>
+        if !footer {
+            panel_editor(mut v,"body",view.body,p,h) { move e,a,line => .Record(.Input(move e,a,line)) }
+        } else {
+            p.label(mut v,"mode","Read only",p.muted)
+            if view.json { chip(mut v,"format",if view.formatted { "Show raw" } else { "Format JSON" },.Record(.Format),p,true) }
+            v.space()
+            chip(mut v,"done",if view.target.origin is .Pinned { .. } { "Back to pin" } else { "Done" },.Dismiss,p)
+            action(mut v,"copy",if view.target.staged { "Copy staged value" } else { "Copy original" },.Record(.Copy),p,true)
+        }
+    }
+}
+
+@derive(Copy)
+enum RecordDock { Right, Below, Narrow, Short }
+
+const RECORD_MIN: f32 = 124.0
+const RECORD_GRIP: f32 = 4.0
+
+fn RecordDock.bottom(dock: RecordDock) -> bool { dock is .Below || dock is .Narrow }
+
+fn Sheet.grid_height(sh: Sheet,rows: f32) -> f32 { sh.header_h+rows*sh.row_h+TRACK_SIZE }
+
+/// The editor and the inspector must agree on the height available after
+/// fixed toolbars, banners, dividers and notices have taken their space.
+fn Desk.output_height(d: Desk,tab: Tab,window_h: f32) -> f32 {
+    let available = window_h-if tab.mode is .SQL { 208.0 } else { 169.0 }
+    if !tab.problem.is_empty() { available -= 54.0 }
+    if !d.result_note(tab).is_empty() { available -= 26.0 }
+    if d.staged.is_some() { available -= 41.0 } else if !d.detached.is_empty() { available -= 37.0 }
+    if d.tab_close.is_some() { available -= 45.0 }
+    available
+}
+
+fn Desk.record_dock(d: Desk,tab: Tab,window: ui.Size) -> RecordDock {
+    let sh = tab.results[tab.index]
+    let width = d.work_width(window.w)-3.0
+    let compact = window.w < 1000.0 || width < 676.0
+    if !compact && !sh.bottom { return .Right }
+    let editor = if tab.mode is .SQL { 80.0f32 } else { 0.0f32 }
+    if width >= 452.0 && d.output_height(tab,window.h)-editor < RECORD_MIN+RECORD_GRIP+sh.grid_height(1.0) { return .Short }
+    if compact { .Narrow } else { .Below }
+}
+
+@derive(Copy)
+struct RecordLayout {
+    width: f32
+    height: f32
+    bottom: bool
+    dock: RecordDock
+    links: bool = false
+}
+
+fn RecordLayout.new(panes: PaneSizes,sh: Sheet,area: ui.Size,dock: RecordDock) -> RecordLayout {
+    let bottom = dock.bottom()
+    let room = area.h-RECORD_GRIP
+    let desired = if panes.inspector_height is .Some(h) { h.to_f32() } else { clamp(room*0.5,188.0,300.0) }
+    let height = clamp(desired,RECORD_MIN,std.num.min(room*0.7,room-sh.grid_height(3.0)))
+    let width = if bottom { area.w } else { clamp((panes.inspector_width ?? 426).to_f32(),305.0,area.w-290.0) }
+    RecordLayout { width,height,bottom,dock }
+}
+
+fn record_grip(mut v: ui.View<Msg>,p: Palette,origin: RecordOrigin,bottom: bool,size: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(p.line)),hover_bg: .Some(rgb(p.accent)),pressed_bg: .Some(rgb(p.primary)) })
+    v.rect("resize",ui.Box { w: if bottom { .Fill } else { .Fixed(RECORD_GRIP) },h: if bottom { .Fixed(RECORD_GRIP) } else { .Fill },style })
+    v.on_drag { e =>
+        .Some(origin.control(.Resize(RecordResize { kind: e.kind,bottom,size,delta: if bottom { e.dy } else { e.dx } })))
+    }
+}
+
+fn RecordOrigin.fields_key(origin: RecordOrigin,scroll: u64) -> str {
+    let cell = origin.point() ?? Point {}
+    let owner = match origin {
+        .Live(grid) => grid.result.field()
+        .Pinned { workspace,id,generation,.. } => "pin$workspace:$id:$generation"
+    }
+    "fields:$owner:${cell.row}:${cell.col}:$scroll"
+}
+
+fn draw_grid(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette,prefs: Preferences,keys: Vec<Chord>) {
+    let sh = tab.results[tab.index]
+    let available = d.work_width(v.width())-3.0
+    let inspecting = sh.inspect && d.review_width(v.width()) == 0.0
+    let window = ui.Size { w: v.width(),h: v.height() }
+    let dock = if inspecting { d.record_dock(tab,window) } else { RecordDock.Right }
+    let bottom = dock.bottom()
+    let target = d.result_target()
+    let key = target.output_index()
+    let group = if bottom { v.open_col_at("output",key,ui.Box.fill()) } else { v.open_row_at("output",key,ui.Box.fill()) }
+    let links = tab.mode is .Data && tab.fresh && d.navigation_reason().is_empty()
+    sheet_surface(mut v,sh,tab,p,clamp(prefs.grid_font_size,10.0,32.0),.Document { target,links })
+    if d.popup.is_none() && d.actions.is_none() { bind_grid(mut v,keys) }
+    if inspecting && (try d.grid_origin()) is .Ok(origin) {
+        let room = d.output_height(tab,window.h)
+        if tab.mode is .SQL {
+            room -= d.editor_height(tab,window,clamp(prefs.editor_font_size,10.0,32.0))
+        }
+        let layout = RecordLayout.new(d.panes,sh,ui.Size { w: available,h: room },dock)
+        layout.links = tab.mode is .Data
+        record_pane(mut v,sh,p,.Live(origin),layout)
+    }
+    v.end(move group)
+}
+
+fn record_pane(mut v: ui.View<Msg>,sh: Sheet,p: Palette,origin: RecordOrigin,layout: RecordLayout) {
+    let bottom = layout.bottom
+    let width = layout.width
+    record_grip(mut v,p,origin,bottom,if bottom { layout.height } else { width })
+    let side = fill(mut v,p.side)
+    let b = ui.Box { w: if bottom { .Fill } else { .Fixed(width) },h: if bottom { .Fixed(layout.height) } else { .Fill },
+        pad: ui.Insets.xy(12.0,9.0),gap: 7.0,style: side }
+    v.col("inspector",b) { mut v =>
+        let point = origin.point()
+        let title = if point is .Some(pos) {
+            if origin is .Pinned { .. } { "Pinned row ${pos.row+1}" } else { "Record ${pos.row+1}" }
+        } else { "Inspect record" }
+        v.row("header",ui.Box.row(4.0)) { mut v =>
+            p.label(mut v,"title",title,p.text,14.5,ui.FACE_SEMIBOLD)
+            v.space()
+            if width >= 395.0 && layout.links { chip(mut v,"links","Related",.Links(.Show),p) }
+            let label = match layout.dock {
+                .Right => "Dock below"
+                .Below => "Dock right"
+                .Narrow => if sh.bottom { "Right when wider" } else { "Keep below" }
+                .Short => if sh.bottom { "Keep right" } else { "Below when taller" }
+            }
+            chip(mut v,"dock",label,origin.control(.Dock(!sh.bottom)),p)
+            chip(mut v,"close","×",origin.control(.Show(false)),p)
+            v.describe(0,"Close inspector")
+        }
+        // Only the header is fixed. Search, pagination and warnings belong to
+        // the scroll content so actions still fit a 124-point dock.
+        let key = origin.fields_key(sh.record.scroll)
+        v.scroll(key,ui.Box { h: .Fill,gap: 7.0 }) { mut v =>
+            record_fields(mut v,sh,p,origin,width)
+        }
+    }
+}
+
+priv fn record_fields(mut v: ui.View<Msg>,sh: Sheet,p: Palette,origin: RecordOrigin,width: f32) {
+    let state = sh.record
+    v.row("search",ui.Box.row(5.0)) { mut v =>
+        light_field(mut v,"term","Search fields and values…",state.search,p,.Fill) { move text => origin.control(.Search(move text)) }
+        v.field_name("Search fields and values")
+        v.on_key(.Escape,ui.Mods {},origin.control(.Show(false)))
+        v.on_key(.F(6),ui.Mods {},origin.control(.Show(true)))
+        if !state.search.is_empty() { chip(mut v,"clear","Clear",origin.control(.Search("")),p) }
+    }
+    let point = origin.point() ?? { p.label(mut v,"select","Select a cell to inspect its record.",p.muted); return }
+    let r = point.row
+    let found = sh.search_record(r,state.search)
+    let last = std.u64.saturating_sub(found.columns.len(),1)/RECORD_PAGE
+    let follow = state.search.is_empty() && state.page.is_none()
+    let page = std.num.min(last,state.page ?? if follow { point.col/RECORD_PAGE } else { 0u64 })
+    let start = page*RECORD_PAGE
+    if last != 0 {
+        v.row("pages",ui.Box.row(4.0)) { mut v =>
+            if page > 0 { chip(mut v,"prev","Previous",origin.control(.Page(page-1)),p) }
+            v.space()
+            p.label(mut v,"number","${page+1} / ${last+1}",p.muted,12.0)
+            v.space()
+            if page < last { chip(mut v,"next","Next",origin.control(.Page(page+1)),p) }
+        }
+    }
+    if found.limited { p.label(mut v,"bounded","Search limited · more matches may exist",p.amber,12.0) }
+    if sh.deleting.contains(r) { p.label(mut v,"delete","Staged for deletion",p.amber,12.0,ui.FACE_MEDIUM) }
+    rule(mut v,"divider",p)
+    let focus = if follow { point.col } else { start }
+    let end = std.num.min(found.columns.len(),start+RECORD_PAGE)
+    v.col("values",ui.Box { gap: 8.0 }) { mut v =>
+        if end <= start { p.label(mut v,"empty","No matching fields",p.muted); return }
+        let room = RecordBudget {}
+        let term = search_key(text_prefix(state.search,1024))
+        for pos in start..end {
+            let k = if pos == start { focus } else if pos <= focus { pos-1 } else { pos }
+            let c = found.columns[k]
+            v.col("field$c",ui.Box { gap: 8.0 }) { mut v =>
+                let target = FieldTarget { origin: origin.clone(),column: c }
+                let col = sh.source.columns[c]
+                let cap = positive((width-45.0)/7.5)
+                let name = short_text("#$c  ${col.name}  ·  ${col.data_type}",cap)
+                p.label(mut v,"label",name,if c == point.col { p.accent } else { p.body },13.0,ui.FACE_SEMIBOLD)
+                let changed = origin is .Live(_) && sh.assigned.get_view(sh.cell_index(r,c)).is_some()
+                record_value(mut v,sh.source.rows[r][c],col.data_type,target,changed,p,state,term,cap,mut room)
+                if changed && sh.assigned.get_view(sh.cell_index(r,c)) is .Some(value) {
+                    target.staged = true
+                    record_value(mut v,value,col.data_type,target,true,p,state,term,cap,mut room)
+                }
+            }
+            rule(mut v,"line$c",p)
+        }
+        if room.limited { p.label(mut v,"limited","Preview limited · open a value for more",p.amber,12.0) }
+        p.label(mut v,"paths","Paths start at /0 for the first column, followed by JSON keys or array indexes.",p.muted,12.0)
+    }
+}
+
+@derive(Copy)
+struct RecordBudget { bytes: u64 = 262144,nodes: u64 = 192,limited: bool = false }
+
+/// A declared JSON column may contain a scalar. Other text must look like
+/// an object or array before it consumes the shared rendering budget.
+fn RecordBudget.admit(mut room: RecordBudget,data_type: str,raw: str) -> bool {
+    let typed = data_type.len() >= 4 && data_type.is_char_boundary(4) && std.text.eq_ignore_ascii_case(data_type[0..4],"json")
+    if !typed {
+        let at = trim_space_span(raw,0,raw.len()).start
+        if at == raw.len() || raw.byte(at) != '{' && raw.byte(at) != '[' { return false }
+    }
+    let charge = std.num.min(raw.len(),TREE_BYTES)
+    if charge > room.bytes || room.nodes == 0 { room.limited = true; return false }
+    room.bytes -= charge
+    true
+}
+
+fn record_value(mut v: ui.View<Msg>,value: Cell,data_type: str,target: FieldTarget,changed: bool,p: Palette,state: RecordState,
+    term: str,cap: u64,mut room: RecordBudget) {
+    let key = target.base()
+    let color = if target.staged { p.amber } else { cell_color(value,p) }
+    if changed { p.label(mut v,"tag$key",if target.staged { "Staged" } else { "Original" },if target.staged { p.amber } else { p.muted },12.0) }
+    let preview = match value {
+        .Null => "SQL NULL"
+        .Text("") => "Empty text"
+        .Binary(bytes) => short_text(record_binary(bytes),cap)
+        _ => cell_preview(value,cap)
+    }
+    p.label(mut v,"value$key",preview,color,13.0,ui.FACE_MONO)
+    v.row("actions$key",ui.Box.row(4.0)) { mut v =>
+        chip(mut v,"copy","Copy value",target.action(.Copy),p,false,.Hug,25.0)
+        let detail = if target.staged { "staged" } else { "original" }
+        v.describe(0,"Copy value · $detail · column ${target.column+1}")
+        chip(mut v,"path","Copy path",target.action(.Path),p,false,.Hug,25.0)
+        v.describe(0,"Copy path · $detail · column ${target.column+1} · /${target.column}")
+        chip(mut v,"open",if value is .Binary(_) { "Hex…" } else { "Raw…" },target.action(.Open),p,true,.Hug,25.0)
+    }
+    let .Text(raw) = value else { return }
+    if !room.admit(data_type,raw) { return }
+    if raw.len() > TREE_BYTES { p.label(mut v,"limit$key","Text exceeds the 64 KiB tree limit",p.muted,12.0); return }
+    let tree = try { JsonTree.parse(raw)? } catch {
+        Error.Limit(reason) => { p.label(mut v,"depth$key",reason,p.amber,12.0); return }
+        Error.Input(_) => { p.label(mut v,"invalid$key","Raw text · invalid JSON",p.muted,12.0); return }
+        e => { p.label(mut v,"issue$key",short_text(e.message(),40),p.amber,12.0); return }
+    }
+    let expanded = state.opened(target,tree)
+    let nodes = tree.visible(raw,expanded,term,room.nodes+1)
+    for i in nodes {
+        if room.nodes == 0 { room.limited = true; break }
+        room.nodes -= 1
+        let part = tree.parts[i]
+        let open = expanded.contains(part.start) || !term.is_empty()
+        record_node(mut v,"node$key-$i",part,raw,target,i,open,p,cap)
+    }
+    if tree.truncated { p.label(mut v,"truncated$key","First 512 JSON nodes · Copy value for all",p.amber,12.0) }
+}
+
+fn record_node(mut v: ui.View<Msg>,key: str,part: JsonPart,raw: str,target: FieldTarget,i: u64,open: bool,p: Palette,cap: u64) {
+    let offset = std.num.min(std.num.min(part.depth*2,12u64),cap/5)
+    let room = std.u64.saturating_sub(cap,offset+17)
+    let label = if part.kind is .Object { "${part.name}  { … }" }
+        else if part.kind is .Array { "${part.name}  [ … ]" }
+        else if part.kind is .Null { "${part.name}: JSON null" }
+        else { "${part.name}: ${part.original(raw)}" }
+    let style = v.style(ui.Style { font: p.font(12.0,ui.FACE_MONO),color: .Some(rgb(if part.container() { p.accent } else { p.body })),
+        hover_bg: .Some(rgb(p.hover)),radius: 4.0,pad: ui.Insets.xy(4.0,3.0),text_align: .Some(.Left) })
+    v.row(key,ui.Box.row(2.0)) { mut v =>
+        if offset > 0 { v.spacer("indent",.Fixed(offset.to_f32()*7.0),.Fixed(1.0)) }
+        if part.container() {
+            let prefix = if open { "−" } else { "+" }
+            v.button_box("toggle","$prefix ${short_text(label,std.u64.saturating_sub(room,2))}",.Fill,.Fixed(26.0),style,
+                target.action(.Toggle(part.start)))
+            v.describe(if open { ui.EXPANDED } else { 0 },if open { "Collapse ${part.name}" } else { "Expand ${part.name}" })
+        } else { v.text_box("name",short_text(label,room),.Fill,.Fixed(26.0),style) }
+        chip(mut v,"copy","Copy",target.action(.Node(i,false)),p,false,.Hug,25.0)
+        v.describe(0,"Copy JSON value · ${short_text(part.name,48)}")
+        chip(mut v,"path","Path",target.action(.Node(i,true)),p,false,.Hug,25.0)
+        v.describe(0,"Copy JSON Pointer · ${short_text(part.name,48)}")
+    }
+}

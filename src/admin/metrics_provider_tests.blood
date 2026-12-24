@@ -1,0 +1,48 @@
+namespace rowboat
+
+test "metrics require provider and origin independently of other server tools" {
+    let d = Engine.PostgreSQL.descriptor()
+    d.tools = ServerTools { metrics: .Some(.PgCatalog) }
+    assert d.supports(.Metrics) && !d.supports(.InspectServer) && !d.supports(.Roles)
+    d.origin = .None
+    assert !d.supports(.Metrics)
+    assert (try Engine.SQLite.metrics_provider()) is .Err(.Unsupported(_))
+    assert (try std.json.decode<MetricsSample>(r#"{"sampled_at_unix_ms":1}"#)).is_err()
+}
+
+test "saved metrics follow owner syntax and leave unavailable profile definitions inert" {
+    let m = CustomMetric { id: "count",name: "Count",connection_id: "p",sql: r"SELECT $$;$$" }
+    let b = Dashboard { id: "b",name: "Board",connection_id: "p",columns: 1,refresh_interval_secs: 5,
+        cards: [DashboardCard { id: "c",title: "Connections",metric: "numbackends",column: 0,row: 0,column_span: 1 }] }
+    let s = State { connections: [Profile.offline("File","p")],custom_metrics: [m.clone()] }
+    assert (try s.validate()).is_err()
+    s.connections[0].engine = .Postgres
+    s.dashboards.push(b.clone())
+    s.validate()?
+    s.connections[0].engine = .Unsupported
+    s.custom_metrics[0].sql = "unknown syntax"
+    s.dashboards[0].cards[0].metric = "unknown counter"
+    let before = std.json.encode(s)
+    s.validate()?
+    assert (try s.change_metric(m,.Some(s.custom_metrics[0].clone()),false)).is_err()
+    assert (try s.change_dashboard(b,.Some(s.dashboards[0].clone()),false)).is_err()
+    assert std.json.encode(s) == before
+}
+
+test "SQLite rejects both metrics routes before preparing custom SQL" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let temp = std.r#test.TempDir.with_prefix("rowboat-metrics")?
+        defer temp.close_quiet()
+        let p = Profile { file: .Some(FileOptions { path: temp.join("db.sqlite")?,mode: .CreateIfMissing }), ..Profile.offline() }
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        provide { Connected(db,t) } {
+            assert (try metrics()) is .Err(.Unsupported(_))
+            assert (try sample_custom("SELECT 1")) is .Err(.Unsupported(_))
+            assert (try Database.sample("invalid")) is .Err(.Unsupported(_))
+            assert Database.transaction() is .Idle
+        }
+    }
+}

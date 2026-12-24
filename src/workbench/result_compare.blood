@@ -1,0 +1,201 @@
+namespace rowboat
+
+/// A comparison is a local operation. It can be interrupted, and has no
+/// Database effect. Input grids are borrowed; the only output is row ordinals.
+service CompareProgress {
+    fn check() fails { Error }
+}
+
+layer CheckedCompare(t: Ticket): CompareProgress needs { Native } {
+    fn check() fails { Error } { t.check()? }
+}
+
+@derive(Copy,Eq,Show)
+struct ColumnPair { left: u64,right: u64 }
+
+@derive(Eq,Show)
+struct ResultMapping { keys: Vec<ColumnPair> = [],columns: Vec<ColumnPair> = [] }
+
+@derive(Copy,Eq,Show)
+enum RowDelta { Added(u64), Removed(u64), Changed(u64,u64) }
+
+struct RowComparison {
+    rows: Vec<RowDelta> = []
+    unchanged: u64 = 0
+    added: u64 = 0
+    removed: u64 = 0
+    changed: u64 = 0
+    partial: bool = false
+}
+
+fn comparison_bytes(before: u64,after: u64) -> u64 {
+    // Output reserved once, plus an ordinal and sort scratch for each row.
+    2048 + (before+after)*64
+}
+
+fn ColumnPair.side(pair: ColumnPair,right: bool) -> u64 { if right { pair.right } else { pair.left } }
+fn Column.compatible(a: Column,b: Column) -> bool {
+    let x = trim_space_span(a.data_type,0,a.data_type.len())
+    let y = trim_space_span(b.data_type,0,b.data_type.len())
+    std.text.eq_ignore_ascii_case(a.data_type[x.start..x.end],b.data_type[y.start..y.end])
+}
+
+priv fn unique_names(cols: Vec<Column>) -> Map<str,u64> {
+    let result = Map.new<str,u64>()
+    for i in 0..cols.len() {
+        let name = cols[i].name
+        if name.is_empty() { continue }
+        let pos = if result.lookup(name).is_none() { i } else { cols.len() }
+        let _ = result.put(name.clone(),pos)
+    }
+    result
+}
+
+/// Byte ordering without SQL coercion. In particular, "1", "1.0", a
+/// single binary byte 0x31 and SQL NULL are four different values.
+fn exact_order(a: Cell,b: Cell) -> std.Ordering {
+    if a is .Null { return if b is .Null { .Equal } else { .Less } }
+    if b is .Null { return .Greater }
+    if a is .Text(x) {
+        if b is .Text(y) { return x.cmp(y) }
+        return .Less
+    }
+    if a is .Binary(x) && b is .Binary(y) {
+        for i in 0..std.num.min(x.len(),y.len()) {
+            if x[i] != y[i] { return x[i].cmp(y[i]) }
+        }
+        return x.len().cmp(y.len())
+    }
+    .Greater
+}
+
+priv fn unique_id(g: Grid,c: u64) -> bool {
+    if g.rows.is_empty() { return false }
+    let order = Vec.with_capacity<u64>(g.rows.len())
+    for i in 0..g.rows.len() {
+        if c >= g.rows[i].len() || g.rows[i][c] is .Null { return false }
+        order.push(i)
+    }
+    order.sort_unstable_by(|a: u64,b: u64| -> std.Ordering { exact_order(g.rows[a][c],g.rows[b][c]) })
+    for i in 1..order.len() { if g.rows[order[i-1]][c] == g.rows[order[i]][c] { return false } }
+    true
+}
+
+fn suggest_mapping(a: Grid,b: Grid) -> ResultMapping {
+    let left = unique_names(a.columns)
+    let right = unique_names(b.columns)
+    let count_a = 0u64
+    let count_b = 0u64
+    let map = ResultMapping {}
+    for col in b.columns { if col.primary_key { count_b += 1 } }
+    for i in 0..a.columns.len() {
+        let col = a.columns[i]
+        if col.primary_key { count_a += 1 }
+        if left.lookup(col.name) != .Some(i) { continue }
+        let j = right.lookup(col.name) ?? continue
+        if j >= b.columns.len() || !col.compatible(b.columns[j]) { continue }
+        let pair = ColumnPair { left: i,right: j }
+        map.columns.push(pair)
+        if col.primary_key && b.columns[j].primary_key { map.keys.push(pair) }
+    }
+    if map.keys.len() != count_a || map.keys.len() != count_b { map.keys.clear() }
+    else if map.keys.is_empty() {
+        for pair in map.columns {
+            if a.columns[pair.left].name == "id" && unique_id(a,pair.left) && unique_id(b,pair.right) {
+                map.keys.push(pair)
+                break
+            }
+        }
+    }
+    map
+}
+
+priv fn validate_pairs(left: Grid,right: Grid,pairs: Vec<ColumnPair>) fails { Error } {
+    let a = Set.new<u64>()
+    let b = Set.new<u64>()
+    for p in pairs {
+        if p.left >= left.columns.len() || p.right >= right.columns.len() { fail .Input("Column outside the retained schema") }
+        if a.contains(p.left) || b.contains(p.right) { fail .Input("Each column can occur only once in a key or value mapping") }
+        let _ = a.insert(p.left)
+        let _ = b.insert(p.right)
+        if !left.columns[p.left].compatible(right.columns[p.right]) {
+            fail .Input("Columns ${p.left+1} and ${p.right+1} have incompatible type metadata")
+        }
+    }
+}
+
+fn ResultMapping.validate(m: ResultMapping,a: Grid,b: Grid) fails { Error } {
+    if m.keys.is_empty() || m.columns.is_empty() { fail .Input("Choose at least one key and one column to compare") }
+    validate_pairs(a,b,m.keys)?
+    validate_pairs(a,b,m.columns)?
+}
+
+priv fn key_order(a: Vec<Cell>,b: Vec<Cell>,keys: Vec<ColumnPair>,ar: bool,br: bool) -> std.Ordering {
+    for pair in keys {
+        let cmp = exact_order(a[pair.side(ar)],b[pair.side(br)])
+        if !(cmp is .Equal) { return cmp }
+    }
+    .Equal
+}
+
+priv fn sorted_ordinals(g: Grid,keys: Vec<ColumnPair>,right: bool) -> Vec<u64>
+    needs { CompareProgress } fails { Error } {
+    let side = if right { "After" } else { "Before" }
+    let ordinals = Vec.with_capacity<u64>(g.rows.len())
+    for i in 0..g.rows.len() {
+        if i % 256 == 0 { CompareProgress.check()? }
+        let row = g.rows[i]
+        if row.len() != g.columns.len() { fail .Conflict("$side row ${i+1} has the wrong number of fields") }
+        for pair in keys {
+            let c = pair.side(right)
+            if row[c] is .Null { fail .Input("$side row ${i+1}, column ${c+1} has a NULL key") }
+        }
+        ordinals.push(i)
+    }
+    ordinals.sort_by(|a: u64,b: u64| -> std.Ordering {
+        CompareProgress.check()?
+        key_order(g.rows[a],g.rows[b],keys,right,right)
+    })?
+    for i in 1..ordinals.len() {
+        if i % 256 == 0 { CompareProgress.check()? }
+        let x = ordinals[i-1]
+        let y = ordinals[i]
+        if key_order(g.rows[x],g.rows[y],keys,right,right) is .Equal {
+            fail .Input("$side rows ${x+1} and ${y+1} have a duplicate key. Choose a unique combination.")
+        }
+    }
+    ordinals
+}
+
+fn compare_rows(a: Grid,b: Grid,m: ResultMapping,room: u64,partial: bool = false) -> RowComparison
+    needs { CompareProgress } fails { Error } {
+    CompareProgress.check()?
+    m.validate(a,b)?
+    if comparison_bytes(a.rows.len(),b.rows.len()) > room { fail .Limit("Comparison exceeds the shared result budget") }
+    let l = sorted_ordinals(a,m.keys,false)?
+    let r = sorted_ordinals(b,m.keys,true)?
+    let result = RowComparison { rows: Vec.with_capacity<RowDelta>(l.len()+r.len()),
+        partial: partial || !a.complete || !b.complete || a.truncated || b.truncated }
+    let i = 0u64
+    let j = 0u64
+    while i < l.len() || j < r.len() {
+        if (i+j)%128 < 2 { CompareProgress.check()? }
+        let cmp: std.Ordering = if j == r.len() { .Less } else if i == l.len() { .Greater }
+            else { key_order(a.rows[l[i]],b.rows[r[j]],m.keys,false,true) }
+        match cmp {
+            .Less => { result.removed += 1; result.rows.push(.Removed(l[i])); i += 1 }
+            .Greater => { result.added += 1; result.rows.push(.Added(r[j])); j += 1 }
+            .Equal => {
+                let same = for p in m.columns {
+                    if a.rows[l[i]][p.left] != b.rows[r[j]][p.right] { break false }
+                } else { true }
+                if same { result.unchanged += 1 }
+                else { result.changed += 1; result.rows.push(.Changed(l[i],r[j])) }
+                i += 1
+                j += 1
+            }
+        }
+    }
+    CompareProgress.check()?
+    result
+}

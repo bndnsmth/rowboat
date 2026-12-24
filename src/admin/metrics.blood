@@ -1,0 +1,158 @@
+namespace rowboat
+
+fn MetricsProvider.sample(provider: MetricsProvider,s: Session,t: Ticket,text: str) -> Grid
+    needs { Drivers,Events,std.sys.Clock } fails { Error } {
+    match provider { .PgCatalog => pg_sample(s,t,text)? }
+}
+
+@derive(std.Json,Copy,Eq,Show)
+enum MetricKind { Counter,Gauge }
+
+@derive(std.Json,Eq,Show)
+struct Metric { name: str, value: u64, unit: str = "count", kind: MetricKind = .Counter }
+
+@derive(std.Json)
+struct MetricsSample {
+    engine: str
+    sampled_at_unix_ms: u64
+    scope: str = "current database"
+    counters_reset_at: Option<str> = .None
+    metrics: Vec<Metric> = []
+    raw: std.json.Value = .Null
+}
+
+fn unix_ms() -> u64 needs { std.sys.Clock } { std.num.max(0i64,std.sys.Clock.wall().ns).to_u64()/1000000 }
+
+fn Engine.metrics_provider(e: Engine) -> MetricsProvider fails { Error } {
+    e.require(.Metrics)?
+    e.descriptor().tools.metrics ?? fail .Unsupported("Metrics unavailable")
+}
+
+priv fn decode_pg_metrics(engine: Engine,g: Grid,at: u64) -> MetricsSample fails { Error } {
+    if g.truncated || !g.complete || g.rows.len() != 1 { fail .Query("Expected one complete set of database counters") }
+    let sample = MetricsSample { engine: engine.wire(),sampled_at_unix_ms: at,raw: load_json(raw_results([g.clone()]))? }
+    for i in 0..g.columns.len() {
+        if g.rows[0][i] is .Null { continue }
+        let name = g.columns[i].name
+        let text = g.value(0,i)
+        if name == "stats_reset" { sample.counters_reset_at = .Some(move text); continue }
+        let value = std.num.parse_u64(text) ?? fail .Query("Invalid counter: $name")
+        let kind: MetricKind = if name == "numbackends" || name == "database_bytes" { .Gauge } else { .Counter }
+        let unit = if name.contains("bytes") { "bytes" } else if name == "numbackends" { "connections" } else { "count" }
+        sample.metrics.push(Metric { name: name.clone(),value,unit,kind })
+    }
+    sample.metrics.sort_by(|a: Metric,b: Metric| -> std.Ordering { a.name.cmp(b.name) })
+    sample
+}
+
+fn metrics() -> MetricsSample needs { Database,std.sys.Clock } fails { Error } {
+    let engine = Database.engine()
+    match engine.metrics_provider()? {
+        .PgCatalog => decode_pg_metrics(engine,metadata(sql"""
+            SELECT numbackends,xact_commit,xact_rollback,blks_read,blks_hit,tup_returned,tup_fetched,
+              tup_inserted,tup_updated,tup_deleted,conflicts,temp_files,temp_bytes,deadlocks,
+              pg_catalog.pg_database_size(datid) AS database_bytes,stats_reset::text
+              FROM pg_catalog.pg_stat_database WHERE datname=current_database()
+        """,1)?,unix_ms())?
+    }
+}
+
+struct DashboardSample { origin: std.json.Value, sample: MetricsSample }
+@derive(Eq,Show,Copy)
+enum Delta { Gauge,Counter(u64),MissingPrevious,Reset,Incompatible,InvalidInterval }
+struct DashboardDelta { elapsed_ms: u64, states: Vec<Delta> = [],missing_current: Vec<str> = [],warnings: Vec<str> = [] }
+
+/// Keep the numerator as an integer. Only display code should choose a
+/// precision for a rate; a reset or a different source never produces a rate.
+fn dashboard_delta(old: DashboardSample, new: DashboardSample) -> DashboardDelta {
+    let a = old.sample
+    let b = new.sample
+    let compatible = old.origin == new.origin && a.scope == b.scope && a.engine == b.engine
+    let reset = a.counters_reset_at != b.counters_reset_at
+    let ms = std.u64.saturating_sub(b.sampled_at_unix_ms,a.sampled_at_unix_ms)
+    let result = DashboardDelta { elapsed_ms: ms }
+    if !compatible { result.warnings.push("The connection or scope changed. Counter rates are unavailable.") }
+    if reset { result.warnings.push("Database statistics were reset.") }
+    if ms == 0 { result.warnings.push("Sample timestamps did not increase.") }
+    let previous = Map.new<str,u64>()
+    for i in 0..a.metrics.len() { let _ = previous.put(a.metrics[i].name.clone(),i) }
+    for m in b.metrics {
+        let index = previous.remove(m.name)
+        let state: Delta = if !compatible { .Incompatible }
+            else if m.kind is .Gauge { .Gauge }
+            else if ms == 0 { .InvalidInterval }
+            else if reset { .Reset }
+            else if index is .Some(i) {
+                let before = a.metrics[i]
+                if before.kind != m.kind || before.unit != m.unit { .Incompatible }
+                else if before.value > m.value { .Reset }
+                else { .Counter(m.value-before.value) }
+            } else { .MissingPrevious }
+        result.states.push(move state)
+    }
+    for m in a.metrics { if previous.lookup(m.name).is_some() { result.missing_current.push(m.name.clone()) } }
+    result
+}
+
+@derive(Eq,Show)
+enum Scalar { Value(str),Empty,Invalid(str) }
+struct CustomSample { sampled_at_unix_ms: u64, state: Scalar }
+
+/// Exact decimal syntax, including tiny nonzero exponents outside f64.
+fn finite_decimal(text: str) -> bool {
+    let n = text.len()
+    if n == 0 || n > 1024 { return false }
+    let i: u64 = if text.byte(0) == 43 || text.byte(0) == 45 { 1 } else { 0 }
+    let count: u64 = 0
+    while i < n && digit(text.byte(i)) { count += 1; i += 1 }
+    if i < n && text.byte(i) == 46 {
+        i += 1
+        while i < n && digit(text.byte(i)) { count += 1; i += 1 }
+    }
+    if count == 0 { return false }
+    if i < n && (text.byte(i) == 69 || text.byte(i) == 101) {
+        i += 1
+        if i < n && (text.byte(i) == 43 || text.byte(i) == 45) { i += 1 }
+        if i == n { return false }
+        let exponent: u64 = 0
+        while i < n && digit(text.byte(i)) {
+            exponent = exponent*10 + (text.byte(i)-48u8).to_u64()
+            if exponent > 100000 { return false }
+            i += 1
+        }
+    }
+    i == n
+}
+
+fn scalar_state(g: Grid) -> Scalar {
+    if g.truncated || !g.complete { return .Invalid("Custom metric result exceeded sampling limits") }
+    if g.columns.len() != 1 { return .Invalid("Custom metric requires exactly one column") }
+    if g.rows.is_empty() { return .Empty }
+    if g.rows.len() != 1 || g.rows[0].len() != 1 { return .Invalid("Custom metric requires exactly one scalar row") }
+    match g.rows[0][0] {
+        .Text(s) => if finite_decimal(s) { .Value(s.clone()) } else { .Invalid("Custom metric requires a finite decimal (at most 1024 bytes, exponent magnitude at most 100000)") }
+        .Binary(_) => .Invalid("Custom metric returned binary data")
+        .Null => .Invalid("Custom metric returned NULL")
+    }
+}
+
+fn sample_custom(text: str) -> CustomSample needs { Database,std.sys.Clock } fails { Error } {
+    Database.engine().require(.Metrics)?
+    let state = scalar_state(Database.sample(text)?)
+    CustomSample { state,sampled_at_unix_ms: unix_ms() }
+}
+
+fn CustomSample.json(s: CustomSample) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut root =>
+        root.field_u64("sampled_at_unix_ms",s.sampled_at_unix_ms)
+        root.field_object("state") { mut o =>
+            match s.state {
+                .Value(v) => { o.field_str("kind","value"); o.field_str("decimal",v) }
+                .Empty => o.field_str("kind","empty")
+                .Invalid(r) => { o.field_str("kind","invalid"); o.field_str("reason",r) }
+            }
+        }
+    }
+    pretty(w.finish())
+}

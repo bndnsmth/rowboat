@@ -1,0 +1,46 @@
+namespace rowboat
+
+priv fn sequence_change(a: std.json.Value,b: std.json.Value,key: str) -> Option<i64> fails { Error } {
+    let n = decode_value<i64>(item(a,key))?
+    if n == decode_value<i64>(item(b,key))? { .None } else { .Some(n) }
+}
+
+/// Compare declarations only. The destination's identity, body, grants and
+/// mutable sequence counter remain untouched.
+priv fn pg_attribute_changes(kind: ObjectKind,a: std.json.Value,b: std.json.Value) -> Vec<AttributeChange> fails { Error } {
+    let changes: Vec<AttributeChange> = []
+    match kind {
+        .Function | .Procedure => {
+            let desired = pg_routine_attributes(a)
+            let current = pg_routine_attributes(b)
+            if desired.comment != current.comment {
+                changes.push(AttributeChange { difference: "routine comment",patch: .RoutineComment { comment: desired.comment.clone() } })
+            }
+            if desired.definer != current.definer {
+                changes.push(AttributeChange { difference: "routine security mode",patch: .RoutineSecurity { definer: desired.definer } })
+            }
+        }
+        .Trigger => {
+            let state = pg_trigger_state(a)?
+            if state != pg_trigger_state(b)? {
+                changes.push(AttributeChange { difference: "trigger enabled mode",patch: .TriggerEnabled { state } })
+            }
+        }
+        .Sequence => {
+            if item(a,"type") != item(b,"type") { fail .Unsupported("Sequence type conversion requires an explicit policy") }
+            let x = item(a,"sequence")
+            let y = item(b,"sequence")
+            let patch = SequencePatch {
+                increment: sequence_change(x,y,"seqincrement")?,min_value: sequence_change(x,y,"seqmin")?,
+                max_value: sequence_change(x,y,"seqmax")?,start: sequence_change(x,y,"seqstart")?,
+                cache: sequence_change(x,y,"seqcache")?
+            }
+            if item(x,"seqcycle") != item(y,"seqcycle") { patch.cycle = .Some(decode_value<bool>(item(x,"seqcycle"))?) }
+            if patch != (SequencePatch {}) {
+                changes.push(AttributeChange { difference: "sequence declaration (not current counter)",patch: .Sequence { patch } })
+            }
+        }
+        _ => fail .Unsupported("Attribute comparison supports routines, sequences and triggers. Use --definition-scope view-query for ordinary views.")
+    }
+    changes
+}

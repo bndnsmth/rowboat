@@ -1,0 +1,482 @@
+namespace rowboat
+
+/// Workers and drag scrolling need frequent turns. Recovery and completion
+/// have deadlines but no worker to poll yet. The runner can wake sooner for
+/// input, animation or another window.
+fn Workbench.work_wait_ms(s: Workbench,now: u64) -> Option<u64> {
+    if s.pending != 0 || s.probing != 0 || s.manager.job != 0 || s.writing != 0 || s.saving != 0 ||
+        s.appearance.reading { return .Some(16) }
+    let wait: Option<u64> = .None
+    if s.recovery_pending && s.closing.is_none() {
+        let age = std.u64.saturating_sub(now,s.recovery_since)/1000000
+        wait = .Some(std.u64.saturating_sub(RECOVERY_DELAY_MS,age))
+    }
+    for d in s.spaces {
+        if d.running != 0 || d.assistant.pending != 0 || d.suggesting != 0 ||
+            d.indexing != 0 || d.discovery is .Reading(_) || d.scrolling() { return .Some(16) }
+        if d.suggest_at != 0 {
+            // A restore or comparison may temporarily block a due offer.
+            let ms = if d.suggest_at <= now { 16u64 } else { 1+(d.suggest_at-now-1)/1000000 }
+            wait = .Some(std.num.min(wait ?? 1000,ms))
+        }
+    }
+    wait
+}
+
+fn Workbench.busy(s: Workbench) -> bool needs { std.sys.Clock } {
+    s.work_wait_ms(std.sys.Clock.now()).is_some()
+}
+
+fn Workbench.error(mut s: Workbench, e: Error) {
+    if s.browser || s.active >= s.spaces.len() { s.notice(e.message(),true) }
+    else { s.spaces[s.active].notice(e.message(),true) }
+}
+
+fn Workbench.route(mut s: Workbench, move m: WindowMessage, pool: Workers, store: Store, writer: ArchiveWriter, host: u64)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, ui.WindowHost, Native } fails { Error } {
+    if !s.current_message(m) { return }
+    if s.closing.is_some() {
+        if m.action is .CloseAnswer(choice) { s.answer_close(m.window,choice,writer) }
+        return
+    }
+    if s.syncing is .Some(lease) && lease.binding.contains(m.workspace) {
+        if (m.action is .Desk(.Stop) || m.action is .Dismiss) && s.index(m.workspace) is .Some(i) {
+            s.spaces[i].act(.Stop,pool,s.state,host)?
+        }
+        return
+    }
+    if s.restoring is .Some(gate) {
+        if (m.action is .Desk(.Stop) || m.action is .Dismiss) && m.workspace == gate.owner.id && s.index(gate.owner.id) is .Some(i) {
+            s.spaces[i].act(.Stop,pool,s.state,host)?
+        }
+        return
+    }
+    if m.action is .Quit {
+        if m.window == 0 && m.workspace == 0 { s.request_close(0,pool,writer)? }
+        return
+    }
+    if m.workspace != 0 {
+        let i = s.index(m.workspace) ?? return
+        // The replacement may already be installed on the worker before
+        // its reply is drawn. Never queue work for it from the old display.
+        if s.pending != 0 && s.target == m.workspace {
+            if m.action is .Desk(a) && a.cancels_job() {
+                let .Document(view) = m.source else { return }
+                m.action = .Stop(view.connecting)
+            }
+            if !(m.action is .Stop(_) || m.action is .Desk(.Edit(_,_,_,_,_)) || m.action is .Desk(.Search(_))) { return }
+        }
+        if !s.spaces[i].document_input(m.action) { return }
+        if s.pending != 0 && s.target == m.workspace && m.action is .Desk(.Search(text)) {
+            s.spaces[i].filter_explorer(text.clone())
+            return
+        }
+        if m.action is .Actions(event) {
+            // Resolve the typed menu choice at its original window before the
+            // same ownership and close checks as a direct button press.
+            try {
+                m.action = if s.spaces[i].popup.is_some() { s.spaces[i].grid_menu(event,pool,s.state.preferences.page_size)? ?? return }
+                    else { s.menu_input(i,event)? ?? return }
+            }
+            catch { e => { s.spaces[i].notice(e.message(),true); return } }
+        } else if (s.spaces[i].actions.is_some() || s.spaces[i].popup.is_some()) && !(m.action is .CloseWorkspace || m.action is .Desk(.Stop)) {
+            // A key already queued for the covered editor cannot run SQL.
+            if !(m.action is .Desk(.Edit(_,_,e,_,_)) && e.kind is .Blur) { return }
+        }
+        if m.action is .CloseWorkspace { s.request_close(m.workspace,pool,writer)?; return }
+        if s.pending != 0 && s.testing.is_none() && m.action.changes_owner(s.spaces[i]) {
+            s.spaces[i].notice("Finish or cancel the current connection first.",true)
+            return
+        }
+        if m.window != 0 {
+            let previous = s.active
+            let browser = s.browser
+            if browser && (s.manager.job != 0 || s.pending != 0 || s.options.is_some() ||
+                !(s.manager.page is .List) || s.assign.is_some()) && m.action.changes_owner(s.spaces[i]) {
+                s.spaces[i].notice("Finish the connection dialog in the main window first.",true)
+                s.activation = .Some(0)
+                return
+            }
+            s.active = i
+            s.browser = false
+            defer {
+                // A palette action can reattach this workspace during dispatch.
+                // Restore the main window only if the satellite still owns it.
+                if s.active == i && s.spaces[i].separate {
+                    s.active = previous
+                    if s.browser { s.activation = .Some(0) }
+                    else { s.browser = browser }
+                }
+            }
+            try { provide { OrderedState(writer.states) } { s.dispatch(move m.action,pool,host,store,writer)? } }
+            catch { e => s.spaces[i].notice(e.message(),true) }
+            return
+        }
+    }
+    provide { OrderedState(writer.states) } { s.dispatch(move m.action,pool,host,store,writer)? }
+}
+
+fn Destination.changes_owner(item: Destination,preview: bool) -> bool {
+    match item {
+        .Workspace(_) | .Connection(_,_) | .Command(.Move) | .Command(.Connections) | .Command(.Reconnect) |
+        .Command(.ConnectionSettings) | .Command(.ConnectionUrl) | .Command(.ImportProfiles) |
+        .Command(.ExportProfiles) | .Command(.Drafts) | .Command(.Key(.Connection)) => true
+        .Database(_) => preview
+        _ => false
+    }
+}
+
+fn Msg.changes_owner(action: Msg,d: Desk) -> bool {
+    match action {
+        .Activate(_) | .Browser | .New | .Offline | .ConnectWorkspace(_) | .Manage(_) | .Database(_,true) | .MoveWindow | .Attach(_) |
+        .Login(.Connect) | .Login(.Settings) => true
+        .Library(.Open(_)) => d.panel is .Library(f) && f.page is .History
+        .Picker(.Choose(.Some(item),preview)) | .Picker(.Confirm(item,preview)) => item.changes_owner(preview)
+        .Picker(.Choose(.None,preview)) => d.panel is .Picker(f) && f.selected is .Some(n) && n < f.items.len() &&
+            f.items[n].target.changes_owner(preview)
+        _ => false
+    }
+}
+
+/// One request per input dispatch. Resolve the generation-tagged handles at
+/// the last moment and let the compositor decide whether to grant activation.
+fn Workbench.raise_window(mut s: Workbench,runner: ui.app.Runner<u64,WindowMessage>,source: u64) needs { ui.WindowHost } {
+    let .Some(destination) = std.mem.replace(mut s.activation,.None) else { return }
+    if source == destination || s.headless { return }
+    if destination != 0 {
+        let i = s.index(destination) ?? return
+        if !s.spaces[i].separate { return }
+    }
+    let from = runner.window_handle(source)
+    let to = runner.window_handle(destination)
+    if from != 0 && to != 0 && ui.WindowHost.activate(from,to) != 0 { return }
+    let detail = "Switch to the other Rowboat window using your desktop."
+    if source != 0 && s.index(source) is .Some(i) { s.spaces[i].notice(detail) }
+    else if !s.browser && s.active < s.spaces.len() { s.spaces[s.active].notice(detail) }
+    else { s.notice(detail) }
+}
+
+/// A field edit has to reach the model before the runner draws the next
+/// draft, even when several keys arrived in one poll. Keep the original
+/// window and document stamps and apply older focus messages first.
+fn Workbench.deliver_input(mut s: Workbench, pool: Workers, store: Store, writer: ArchiveWriter, runner: ui.app.Runner<u64,WindowMessage>) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, ui.WindowHost, Native } {
+    if s.inbox.is_empty() || s.quit { return false }
+    if s.inbox.len() > 1 { s.inbox.reverse() }
+    while !s.inbox.is_empty() {
+        let msg = s.inbox.pop() ?? break
+        let source = msg.window
+        let host = runner.window_handle(source)
+        try { s.route(move msg,pool,store,writer,host)? } catch { e => s.error(e) }
+        if s.quit { break }
+        s.raise_window(runner,source)
+    }
+    true
+}
+
+fn Workbench.turn(mut s: Workbench, pool: Workers, store: Store, writer: ArchiveWriter, runner: ui.app.Runner<u64,WindowMessage>, input: bool = false) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, ui.WindowHost, Native } {
+    let changed = s.deliver_input(pool,store,writer,runner) || input
+    if s.quit { return true }
+    // Row delivery affects the live sheet and status, not the recovery archive.
+    // Keep other changes sticky when several replies share a turn.
+    let recover = changed
+    // Retire stale permissions before accepting a reply. An idle timer tick
+    // has no new workspace or policy, so it needs no owned scope snapshot.
+    if changed || s.probing != 0 { s.sync_agents(pool) }
+    let received = false
+    for _ in 0..8 {
+        let .Ok(done) = pool.output.try_recv() else { break }
+        received = true
+        if done.answer is .Agent(_) {
+            let .Agent(event) = move done.answer else { continue }
+            s.agent_reply(done.key,move event,pool)
+            changed = true
+            recover = true
+            continue
+        }
+        if done.answer is .Frame(_) {
+            let .Frame(frame) = move done.answer else { continue }
+            if s.index(done.key.workspace) is .Some(i) {
+                let update = !(frame is .Rows(_,_)) && s.spaces[i].panel is .Picker(f) && f.mode is .Results
+                let effect = s.spaces[i].frame(done.key,move frame,done.elapsed_ms,s.state.preferences,pool)
+                if effect is .Ignored { continue }
+                if effect is .Transition { recover = true }
+                if update { s.recollect(i) }
+                changed = true
+            }
+            continue
+        }
+        try {
+            if done.key.serial == s.manager.job {
+                provide { OrderedState(writer.states) } { s.finish_manager(move done,pool,store,writer)? }
+            }
+            else { s.finish(move done,pool)? }
+        } catch { e => s.error(e) }
+        changed = true
+        recover = true
+    }
+    s.raise_window(runner,0)
+    let now = std.sys.Clock.now()
+    if received && changed { s.sync_agents(pool) }
+    let progress = false
+    if s.poll_dashboard(pool,now) { progress = true }
+    for i in 0..s.spaces.len() {
+        if s.spaces[i].job_progress(pool.gate,now) { progress = true }
+        if s.closing.is_none() && s.restoring.is_none() && s.syncing.is_none() && s.pending == 0 &&
+            s.spaces[i].discover(pool) { progress = true }
+        let visible = s.workspace_visible(i)
+        let interactive = visible && s.closing.is_none() && s.restoring.is_none() && s.syncing.is_none()
+        if (interactive || changed) && s.spaces[i].tick_grid(now,if !interactive { .Covered } else if changed { .Presented } else { .Timer }) {
+            progress = true
+        }
+        if changed {
+            let editing = visible && s.closing.is_none() && s.spaces[i].panel is .None && s.spaces[i].tab_close.is_none() &&
+                s.spaces[i].actions.is_none() && s.spaces[i].approval.is_none()
+            for j in 0..s.spaces[i].tabs.len() {
+                if !editing || j != s.spaces[i].active { s.spaces[i].tabs[j].editor.preedit = .None }
+            }
+        }
+        let connecting = s.pending != 0 && s.target == s.spaces[i].id
+        if !s.spaces[i].check_suggestions(pool,visible && s.closing.is_none() && !connecting) { continue }
+        if s.restoring.is_none() && s.spaces[i].suggest_at != 0 && now >= s.spaces[i].suggest_at && s.spaces[i].suggesting == 0 {
+            if (try s.spaces[i].completions(pool,.Automatic)).is_err() {
+                s.spaces[i].suggestion_note = "Suggestions unavailable · Retry with ${shortcut_label(s.keys,.Complete)}"
+                progress = true
+            }
+        }
+    }
+    if changed { s.prune_dialogs() }
+    if recover { s.changed() }
+    s.autosave(writer,store,pool,changed) || changed || progress
+}
+
+/// The ordinary editor fits in the initial scene. Larger views grow through
+/// Scene.ensure_capacity, retaining focus, routes and accessibility state.
+const INITIAL_SCENE_NODES: u64 = 128
+
+fn desktop_shell(s: Workbench, mut sh: ui.app.Shell<u64,WindowMessage>) {
+    // Keep Cmd+W in the document key map. AppKit retains Cmd+Shift+W for
+    // the whole window and sends it through the checked close path below.
+    let spec = ui.app.WindowSpec { kind: .Standard {
+        initial_size: ui.app.Size.new(1280.0,800.0),min: .Some(ui.app.Size.new(760.0,540.0)),tabbed: true
+    },capacity: INITIAL_SCENE_NODES,theme: s.palette.theme(),motion: if s.palette.reduced { .Reduced } else { .Full } }
+    sh.window_with(0,"Rowboat",spec)
+    if s.headless { return }
+    sh.on_close(s.message(0,0,.Quit))
+    for d in s.spaces {
+        if d.separate {
+            sh.window_with(d.id,"Rowboat — ${d.profile.name}",spec)
+            sh.on_close(s.message(d.id,d.id,.CloseWorkspace))
+        }
+    }
+}
+
+fn desktop_draw(id: u64, s: Workbench, mut v: ui.View<WindowMessage>) {
+    let owner = if id != 0 { id } else if s.browser || s.active >= s.spaces.len() { 0 } else { s.spaces[s.active].id }
+    let host_epoch = s.host_epoch(owner)
+    let close_epoch = s.close_epoch
+    let source = s.window_view(owner)
+    v.scope("window",|move m: Msg| -> WindowMessage {
+        WindowMessage { window: id,workspace: owner,host_epoch,close_epoch,source: source.clone(),action: move m }
+    }) { mut v =>
+        if s.closing is .Some(req) && !req.silent {
+            if req.window == id {
+                let frame = s.dialogs.frame(id,.Close,ui.Size { w: v.width(),h: v.height() })
+                close_dialog(mut v,req,s.palette,frame)
+            } else {
+                let style = fill(mut v,s.palette.bg)
+                v.col("waiting",ui.Box { h: .Fill,style,align: .Center,justify: .Center }) { mut v =>
+                    s.palette.label(mut v,"freeze","Confirm or cancel closing in the other Rowboat window.",s.palette.body)
+                }
+            }
+        } else if s.syncing is .Some(lease) && lease.binding.source.id() == owner {
+            let style = fill(mut v,s.palette.bg)
+            v.col("source",ui.Box { h: .Fill,gap: 18.0,style,align: .Center,justify: .Center }) { mut v =>
+                s.palette.label(mut v,"waiting","This workspace is the source of an active schema comparison.",s.palette.body)
+                chip(mut v,"cancel","Cancel operation",.Desk(.Stop),s.palette,true)
+            }
+        } else if s.restoring is .Some(gate) && gate.owner.id != owner {
+            let style = fill(mut v,s.palette.bg)
+            v.col("waiting",ui.Box { h: .Fill,style,align: .Center,justify: .Center }) { mut v =>
+                s.palette.label(mut v,"freeze","A database restore is in progress in another window.",s.palette.body)
+            }
+        }
+        else if id == 0 { draw(s,mut v) }
+        else if s.index(id) is .Some(i) { draw_desk(s,s.spaces[i],mut v) }
+    }
+}
+
+fn desktop(mut s: Workbench, pool: Workers, store: Store, writer: ArchiveWriter, watch: ThemeWatch, args: Vec<str>)
+    -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process, ui.WindowHost, Native, AppKitAppearance } {
+    let runner = ui.app.Runner.open<u64,WindowMessage>()
+    defer runner.close()
+    if !s.headless { runner.use_appkit_queue(args) }
+    s.appearance = Appearance.new()
+    s.appearance.bundled = private_fonts()
+    if std.os.target() is .Linux && !s.appearance.bundled.is_empty() {
+        let path = std.path.join(s.appearance.bundled,"NotoEmoji.ttf")
+        if present(path) ?? false { s.appearance.emoji = .Some(move path) }
+    }
+    s.resolve_style(mut runner)
+    let _ = s.poll_theme(watch)
+    let opened = false
+    let focus = FocusBook {}
+    while !s.quit {
+        s.project_profiles()
+        runner.set_idle_wait_ms(s.work_wait_ms(std.sys.Clock.now()) ?? 1000)
+        let input = false
+        let alive = runner.next_with_windows(mut s,desktop_shell,desktop_draw) { mut app, move msg, mut cmds, windows =>
+            update(mut app,move msg,mut cmds)
+            if app.deliver_input(pool,store,writer,windows) { input = true }
+        }
+        if !alive { break }
+        if !opened {
+            if !runner.is_open(0) { return 2 }
+            opened = true
+        }
+        let resized = s.surface_sizes(mut runner)
+        if s.turn(pool,store,writer,runner,input) || resized { runner.invalidate_all() }
+        let system_changed = s.observe_mac()
+        if s.poll_theme(watch) || system_changed || s.style_dirty { s.resolve_style(mut runner); runner.invalidate_all() }
+        focus.restore(mut runner,mut s)
+    }
+    if s.headless && !s.preview.is_empty() {
+        if s.spaces.is_empty() || s.busy() { std.sys.Stdio.eprintln("Query preview did not complete: ${s.status}"); return 1 }
+        let d = s.spaces[0]
+        if d.problem || d.tabs[0].results.is_empty() { std.sys.Stdio.eprintln(d.status); return 1 }
+    }
+    0
+}
+
+fn launch(mut s: Workbench, store: Store, move flags: Startup, args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, Drivers, CoreText, AppKitAppearance, ui.WindowHost, std.tasks.Tasks } fails { Error } {
+    let pool = Workers.new()
+    defer pool.close()
+    let writer = ArchiveWriter.new()
+    defer writer.close()
+    let watch = ThemeWatch.new()
+    defer watch.close()
+    if s.headless {
+        let path = ""
+        let panel = ""
+        for i in 0..args.len() {
+            if i+1 < args.len() && args[i] == "--database-file" { path = args[i+1].clone() }
+            if i+1 < args.len() && args[i] == "--preview-sql" { s.preview = read_text(args[i+1],65536)? }
+            if i+1 < args.len() && args[i] == "--preview-panel" { panel = args[i+1].clone() }
+        }
+        if !s.preview.is_empty() {
+            let profile = file_profile(path,.ReadOnly)?
+            let _ = read_statements(s.preview,profile.kind()?,.Sample)?
+            s.connect(pool,Request { profile })?
+        } else if s.preview_session && !panel.is_empty() {
+            s.preview_panel(panel)?
+        }
+    } else {
+        try { s.startup(pool,move flags)? } catch { e => {
+            s.autorun = .None
+            s.error(e)
+        } }
+        if !s.spaces.is_empty() { s.changed() }
+    }
+    scope {
+        let a = fork { pool.start(0) }
+        let b = fork { pool.start(1) }
+        let c = fork { pool.start(2) }
+        let agents = fork { pool.start_agents() }
+        let saving = fork { writer.start(store) }
+        let states = fork { writer.states.start() }
+        let theme = fork { provide { HostSettings } { watch.start() } }
+        let status = desktop(mut s,pool,store,writer,watch,args)
+        watch.requests.close()
+        watch.answers.close()
+        writer.stop()
+        pool.stop()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move agents)
+        std.tasks.Task.join_ok(move saving)
+        std.tasks.Task.join_ok(move states)
+        std.tasks.Task.join_ok(move theme)
+        status
+    }
+}
+
+fn Workbench.preview_panel(mut s: Workbench, name: str) fails { Error } {
+    if s.active >= s.spaces.len() { fail .Input("A preview workspace is required") }
+    let i = s.active
+    let n = s.spaces[i].tab_for(s.spaces[i].sql_id) ?? fail .Input("A preview SQL tab is required")
+    s.spaces[i].focus_sql(n)
+    match name {
+        "parameters" => s.spaces[i].ask_parameters(Intent { scope: .Current })?
+        "queries" => s.spaces[i].library_form(.Queries,s.state)?
+        "history" => s.spaces[i].library_form(.History,s.state)?
+        "snippets" => s.spaces[i].library_form(.Templates,s.state)?
+        "split" => s.spaces[i].split_editors()
+        "settings" => {
+            let draft = Settings.new(s.state.preferences,.Appearance)
+            draft.draft.theme = "catppuccin-latte"
+            s.spaces[i].panel = .Settings(move draft)
+        }
+        "light" => s.state.preferences.theme = "light"
+        "connections" | "postgres" | "tls" | "ssh" => {
+            s.browser = true
+            if name != "connections" {
+                s.new_form(URL_ENGINE,match name { "tls" => .Tls, "ssh" => .Ssh, _ => .General })
+                s.draft.name = "Sales analytics"
+                s.draft.net.host = "db.example.com"
+                s.draft.net.database = "shop"
+                s.draft.net.username = "analyst"
+                s.draft.net.mode = "verify-full"
+                s.draft.net.ssh = true
+                s.draft.net.jump_host = "bastion.example.com"
+                s.draft.net.jump_user = "analyst"
+                s.draft.read_only = true
+            }
+        }
+        _ => fail .Input("Unknown preview panel")
+    }
+}
+
+fn start_workbench() -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, Drivers, CoreText, AppKitAppearance, ui.WindowHost, std.tasks.Tasks } fails { Error } {
+    if keychain_helper() is .Some(code) { return code }
+    let args = std.os.args()
+    let flags = Startup.parse(args)?
+    if flags.action is .Version { out_line("Rowboat $ROWBOAT_VERSION")?; return 0 }
+    if flags.action is .Help {
+        out_line("Rowboat — native PostgreSQL and SQLite workbench\n\nUsage: rowboat [--connection <saved-name-or-id>] [--query <sql-file>]\n\nROWBOAT_PASSWORD supplies a session-only network password; SQLite uses its saved file path.\n--query loads SQL into a new tab; with --connection, it runs after connecting.\nROWBOAT_DATA_DIR selects the local state directory.")?
+        return 0
+    }
+    let s = Workbench {}
+    s.arch = std.os.host_arch()
+    s.backup_defaults = BackupDefaults.load()?
+    s.headless = flags.action is .Preview
+    s.preview_session = s.headless && args.contains("--preview-session")
+    if s.headless && std.sys.Env.var("ROWBOAT_DATA_DIR").is_none() {
+        s.writable = false
+        return launch(mut s,Store { path: "" },move flags,args)?
+    }
+    let store = try { Store.open()? } catch { e => {
+        if s.headless { fail e }
+        s.restrict_storage(e.message())
+        return launch(mut s,Store { path: "" },move flags,args)?
+    } }
+    let lock = try { store.lock()? } catch { e => {
+        s.load_storage(store,.Some(move e))?
+        return launch(mut s,store,move flags,args)?
+    } }
+    defer std.sys.close_quiet(move lock)
+    s.load_storage(store,.None,flags)?
+    launch(mut s,store,move flags,args)?
+}
+
+pub fn main() -> u8 {
+    let ready = provide { StartupDrivers,std.sys.Env.Snapshot,std.sys.SystemStdio } { start_drivers() }
+    if !ready { return 1 }
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot,
+        std.sys.SystemStdio, std.sys.Random.Live, Drivers, CoreText, AppKitAppearance, ui.WindowHost, std.tasks.PoolTasks } {
+        try { start_workbench()? } catch { e => { std.sys.Stdio.eprintln("Rowboat: ${e.message()}"); 1u8 } }
+    }
+}

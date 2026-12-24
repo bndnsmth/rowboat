@@ -1,0 +1,156 @@
+namespace rowboat
+
+fn LiveForm.focus_key(f: LiveForm) -> ui.Id {
+    let key = field_target("live")
+    if !(f.page is .Inputs) { return key.child("document") }
+    let form = key.child("inputs")
+    if f.mode is .Tables { form.child("schemas").child("from").child("input") }
+    else { form.child("object").child("name").child("input") }
+}
+
+fn live_panel(mut v: ui.View<Msg>,s: Workbench,d: Desk,f: LiveForm,p: Palette,frame: DialogFrame) {
+    let source = s.live_source(f)
+    let from = if source is .Some(i) { s.spaces[i].profile.name.clone() } else { "Source unavailable" }
+    let current = source is .Some(i) && f.bound is .Some(b) && b.source == s.spaces[i].live_endpoint() &&
+        b.destination == d.live_endpoint()
+    let policy = if d.profile.read_only { "  ·  Read-only destination" } else { "" }
+    let sub = if f.page is .Inputs { "Destination: ${d.profile.name}  /  ${d.explorer.database}$policy" }
+        else { "$from  /  ${quote(f.from)}    →    ${d.profile.name}  /  ${quote(f.into)}$policy" }
+    panel(mut v,frame,"Compare schemas",sub,p,panel_problem(d)) { mut v,footer =>
+        if footer { live_footer(mut v,d,f,p,frame.size.w,current) }
+        else if d.running != 0 { draw_progress(mut v,d,p,frame.content.w) }
+        else if f.page is .Inputs { live_inputs(mut v,s,d,f,p,frame.content.w) }
+        else { live_results(mut v,d,f,p,frame.content,current) }
+    }
+    if f.page is .Inputs && d.running == 0 { v.key(.Enter,ui.Mods { cmd: true },.Live(.Compare)) }
+}
+
+fn live_footer(mut v: ui.View<Msg>,d: Desk,f: LiveForm,p: Palette,width: f32,current: bool) {
+    if d.running != 0 { chip(mut v,"stop","Cancel operation",.Desk(.Stop),p,true); return }
+    chip(mut v,"close","Close",.Dismiss,p)
+    if !(f.page is .Inputs) {
+        chip(mut v,"settings",if width < 600.0 { "Edit" } else { "Edit inputs" },.Live(.View(.Inputs)),p)
+        if f.accepts(.Copy) && (current || !(f.page is .SQL)) {
+            let copy = if f.page is .Report { if width < 600.0 { "Copy JSON" } else { "Copy report JSON" } }
+                else if width < 600.0 { "Copy" } else if f.page is .SQL { "Copy SQL" } else { "Copy text" }
+            chip(mut v,"copy",copy,.Live(.Copy),p)
+        }
+    }
+    v.space()
+    if f.page is .Inputs {
+        if width > 830.0 { p.label(mut v,"read","Compare reads both catalogs without making changes.",p.muted,12.0) }
+        action(mut v,"compare","Compare",.Live(.Compare),p,true)
+    } else {
+        chip(mut v,"refresh",if width < 600.0 { "Compare" } else { "Compare again" },.Live(.Compare),p)
+        if current && !d.profile.read_only && f.review is .Some(r) && r.can_apply() {
+            if f.confirmation == f.into && !f.into.is_empty() {
+                action(mut v,"apply",if width < 600.0 { "Apply" } else { "Apply to destination" },.Live(.Apply(f.serial)),p,true)
+            } else { p.label(mut v,"disabled","Confirm to apply",p.muted,13.0) }
+        }
+    }
+}
+
+fn live_inputs(mut v: ui.View<Msg>,s: Workbench,d: Desk,f: LiveForm,p: Palette,width: f32) {
+    let cap = positive((width-160.0)/7.7)
+    v.scroll("inputs",ui.Box { h: .Fill,gap: 14.0 }) { mut v =>
+        p.label(mut v,"heading","Source workspace",p.text,15.0,ui.FACE_MEDIUM)
+        let found = false
+        for src in s.spaces {
+            if !src.can_compare_to(d) { continue }
+            found = true
+            let name = short_text("${src.profile.name}   /   ${src.explorer.database}     ·     ${src.profile.endpoint()}",cap)
+            let owner = src.session_owner()
+            chip(mut v,"source${src.id}",name,.Live(.Select(owner)),p,f.source == .Some(owner),.Fill,35.0)
+        }
+        if !found { p.label(mut v,"none","Connect and verify a second ${d.engine.label()} workspace, then return here.",p.amber) }
+        else if s.live_source(f).is_none() { p.label(mut v,"changed","Choose a source before comparing.",p.amber) }
+        v.row("schemas",ui.Box.row(13.0)) { mut v =>
+            panel_field(mut v,"from",FieldLabel { title: "Source schema",hint: "Exact name" },f.from,p) { move t => .Live(.Field(.Source,move t)) }
+            panel_field(mut v,"into",FieldLabel { title: "Destination schema",hint: "Exact name" },f.into,p) { move t => .Live(.Field(.Destination,move t)) }
+        }
+        rule(mut v,"line",p)
+        p.label(mut v,"scope","What to compare",p.text,15.0,ui.FACE_MEDIUM)
+        v.row("attributes",ui.Box.row(6.0)) { mut v =>
+            for mode in [LiveMode.Tables,.Function,.Procedure,.Trigger,.Sequence] {
+                if !mode.available(d.engine.descriptor()) { continue }
+                chip(mut v,mode.label(),mode.label(),.Live(.Mode(mode)),p,mode == f.mode,.Fill,32.0)
+            }
+        }
+        v.row("definitions",ui.Box.row(6.0)) { mut v =>
+            for mode in [LiveMode.ViewQuery,.FunctionBody,.ProcedureBody] {
+                if !mode.available(d.engine.descriptor()) { continue }
+                chip(mut v,mode.label(),mode.label(),.Live(.Mode(mode)),p,mode == f.mode,.Fill,32.0)
+            }
+        }
+        if f.mode is .Tables {
+            check_box(mut v,"extra","Drop destination-only tables, columns, constraints and indexes",f.drop,.Live(.ToggleDrop),p)
+            if f.drop { p.label(mut v,"danger","Destination-only data may be lost. Review every DROP before applying.",p.amber) }
+            else { p.label(mut v,"keep","Destination-only objects are preserved. Renames are never inferred.",p.muted) }
+            p.label(mut v,"scope-note","Compares supported table definitions. Row data and grants are outside this scope.",p.muted)
+        } else { live_object_inputs(mut v,f,p) }
+    }
+}
+
+fn live_object_inputs(mut v: ui.View<Msg>,f: LiveForm,p: Palette) {
+    let .Some(kind) = f.mode.kind() else { return }
+    v.row("object",ui.Box.row(13.0)) { mut v =>
+        panel_field(mut v,"name",FieldLabel { title: "${kind.label()} name",hint: "Same exact name in both schemas" },f.name,p) { move t =>
+            .Live(.Field(.Name,move t))
+        }
+        if kind.routine() {
+            panel_field(mut v,"signature",FieldLabel { title: "Identity arguments",hint: "Optional · use () for no arguments" },f.signature,p) { move t =>
+                .Live(.Field(.Signature,move t))
+            }
+        } else if kind is .Trigger {
+            panel_field(mut v,"parent",FieldLabel { title: "Parent table",hint: "Optional for a unique trigger" },f.parent,p) { move t => .Live(.Field(.Parent,move t)) }
+        }
+    }
+    let hint = match f.mode {
+        .Function | .Procedure => "Compare comments and security mode. The destination body is preserved."
+        .Trigger => "Compare the enabled mode only. The trigger function is preserved."
+        .Sequence => "Compare sequence settings. The current counter is preserved."
+        .ViewQuery => "Compare the query and verify references, types and dependencies before replacement."
+        .FunctionBody | .ProcedureBody => "Compare only the body. Unsupported languages, signatures and dependencies block Apply."
+        .Tables => ""
+    }
+    matrix_note(mut v,"scope-note",hint,p)
+}
+
+fn live_results(mut v: ui.View<Msg>,d: Desk,f: LiveForm,p: Palette,size: ui.Size,current: bool) {
+    let height = size.h-226.0-if d.problem { 36.0 } else { 0.0 }
+    if f.review is .Some(r) {
+        let can_apply = current && !d.profile.read_only && r.can_apply()
+        let wide = size.w >= 880.0
+        let diffs = if r.changed == 1 { "1 difference" } else { "${r.changed} differences" }
+        let steps = if r.steps == 1 { "1 statement" } else { "${r.steps} statements" }
+        let summary = if !current { "Workspace changed  ·  Check inputs and compare again" }
+            else if r.blocked > 0 { if r.blocked == 1 { "1 blocker  ·  Apply unavailable" } else { "${r.blocked} blockers  ·  Apply unavailable" } }
+            else if r.steps == 0 { "No changes required" }
+            else { "$diffs  ·  $steps  ·  ${r.destructive} destructive" }
+        let color = if !current || r.blocked > 0 || r.destructive > 0 { p.amber } else { p.green }
+        v.row("tabs",ui.Box.row(5.0)) { mut v =>
+            if r.steps > 0 { chip(mut v,"sql","SQL",.Live(.View(.SQL)),p,f.page is .SQL) }
+            chip(mut v,"details",if wide { "Differences & notes" } else { "Details" },.Live(.View(.Details)),p,f.page is .Details)
+            if !r.source.is_empty() { chip(mut v,"source","Source",.Live(.View(.Source)),p,f.page is .Source) }
+            if !r.destination.is_empty() { chip(mut v,"dest","Destination",.Live(.View(.Destination)),p,f.page is .Destination) }
+            chip(mut v,"report",if wide && f.mode.scope().is_some() { "Evidence & report" } else { "Report" },.Live(.View(.Report)),p,f.page is .Report)
+            v.space()
+            if wide { p.label(mut v,"summary",summary,color,13.0) }
+        }
+        if !wide { p.label(mut v,"summary",summary,color,13.0); height -= 31.0 }
+        if can_apply { height -= 46.0 }
+        panel_editor(mut v,"document",f.editor,p,height) { move e,w,h => .Live(.Text(move e,w,h)) }
+        if can_apply {
+            v.row("confirm",ui.Box.row(12.0)) { mut v =>
+                p.label(mut v,"label","Confirm destination schema",p.body,13.0,ui.FACE_MEDIUM)
+                light_field(mut v,"name","Type ${quote(f.into)} without the outer quotes",f.confirmation,p,.Fill) { move t =>
+                    .Live(.Field(.Confirm,move t))
+                }
+                if wide { p.label(mut v,"info","Apply rechecks both connections.",p.muted,12.0) }
+            }
+        }
+    } else {
+        p.label(mut v,"outcome","Comparison outcome",p.text,16.0,ui.FACE_MEDIUM)
+        panel_editor(mut v,"document",f.editor,p,height) { move e,w,h => .Live(.Text(move e,w,h)) }
+    }
+}

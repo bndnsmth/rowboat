@@ -1,0 +1,168 @@
+namespace rowboat
+
+test "connection chooser covers each registered engine and only offers supported URL entry points" {
+    let choices = connection_choices()
+    let keys = Set.new<str>()
+    for choice in choices {
+        assert keys.insert(choice.key.clone())
+        assert choice.engine.descriptor().profile.executable()? == choice.engine
+        let s = Workbench {}
+        s.new_form(choice.engine,choice.section)
+        assert s.draft.engine == choice.engine && s.draft.section == choice.section
+        if choice.section is .Url {
+            assert choice.engine.supports(.ConnectionUrl) && s.draft.focus is .Url
+            assert (choice.action() is .StartUrl) == choice.engine.info().primary_url
+        } else if choice.engine.descriptor().connection is .File {
+            assert s.draft.focus is .Path
+        } else { assert s.draft.focus is .Host }
+    }
+    assert keys.contains("file") && keys.contains("pg") && keys.contains("url")
+    for engine in engines() {
+        let general: u64 = 0
+        let urls: u64 = 0
+        for choice in choices {
+            if choice.engine != engine { continue }
+            if choice.section is .General { general += 1 }
+            if choice.section is .Url { urls += 1 }
+        }
+        assert general == 1 && urls == (if engine.supports(.ConnectionUrl) { 1u64 } else { 0u64 })
+    }
+}
+
+test "generic URL forms resolve a scheme once and keep explicit or saved engines pinned" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let s = Workbench {}
+        s.manage(.StartUrl,pool,0,Store { path: "" },writer)?
+        assert s.draft.url_binding is .Scheme && s.draft.focus is .Url
+        assert url_example_engine() == .Some(s.draft.engine)
+        assert (try s.draft.fill_url(s.state,"unknown://private@host/db")) is .Err(.Input(_))
+        assert s.draft.url_binding is .Scheme && s.draft.invalid == .Some(.Url)
+        s.draft.net.url.fill(.Some("postgres://reader:private@host/db"))
+        s.manage(.Fill(false),pool,0,Store { path: "" },writer)?
+        assert s.draft.url_binding is .Selected && s.draft.section is .General
+        assert !s.draft.net.url.supplied && s.draft.net.password.read() == .Some("private")
+        assert s.draft.drafts.is_empty() && s.pending == 0 && s.state.connections.is_empty()
+        let saved = s.draft.request(s.state)?.profile
+        let edit = ConnectForm.from(saved)?
+        edit.show(.Url)
+        assert edit.url_binding is .Selected && edit.engine == saved.kind()?
+    }
+}
+
+test "connection drafts isolate private inputs and file creation by engine and round trip wire identity" {
+    provide { std.sys.Host } {
+        let f = ConnectForm {}
+        let state = State {}
+        for engine in engines() {
+            f.switch_engine(engine,state)?
+            assert !f.net.password.supplied && !f.create && f.path.is_empty()
+            if engine.descriptor().connection is .File {
+                f.path = "${engine.wire()}.db"
+                f.create = true
+            } else if engine.descriptor().transport.url is .Some(route) {
+                let secret = if engine.supports(.Credentials) { ":${engine.wire()}" } else { "" }
+                f.fill_url(state,"${route.scheme}://user$secret@host/db")?
+                assert f.engine == engine
+                assert !f.share_url()?.contains(":${engine.wire()}@")
+            } else {
+                assert (try f.fill_url(state,"postgres://user@host/db")) is .Err(.Unsupported(_))
+                assert (try f.share_url()) is .Err(.Unsupported(_))
+                f.net.database = "db"
+                f.net.username = "user"
+                if engine.supports(.Credentials) { f.net.password.fill(.Some(engine.wire())) }
+            }
+        }
+        for engine in engines() {
+            f.switch_engine(engine,state)?
+            let r = f.request(state)?
+            assert r.profile.engine == engine.descriptor().profile
+            assert ConnectForm.from(r.profile)?.engine == engine
+            if engine.descriptor().connection is .File {
+                assert r.password.is_none() && !f.net.password.supplied
+                assert r.profile.file is .Some(file) && file.path == "${engine.wire()}.db" && file.mode is .CreateIfMissing
+            } else {
+                assert r.profile.file.is_none() && r.profile.database == "db" && r.profile.username == "user"
+                if engine.supports(.Credentials) { assert r.password == .Some(engine.wire()) }
+                else { assert r.password.is_none() }
+            }
+        }
+    }
+}
+
+test "unsupported and mismatched profiles cannot receive a saved credential or investigation approval" {
+    provide { std.sys.Host } {
+        let saved = parse_url("postgres://user@host/db")?.profile
+        let stale = saved.clone()
+        stale.engine = .Unsupported
+        assert (try ConnectForm.from(stale)) is .Err(.Unsupported(_))
+        assert !same_agent_target(stale,stale,true) && !stale.engine.supports(.Credentials)
+        stale.engine = FILE_ENGINE.descriptor().profile
+        assert (try ConnectForm.from(stale)).is_err()
+        assert !same_agent_target(stale,stale,true)
+        let s = Workbench { draft: ConnectForm.from(saved)?,state: State { connections: [stale.clone()] } }
+        assert (try s.current_profile()) is .Err(.Conflict(_))
+        assert s.session_request(true)?.password == .Some("")
+        stale.engine = saved.engine
+        stale.file = .Some(FileOptions { path: "wrong.db" })
+        assert (try ConnectForm.from(stale)).is_err()
+        assert !same_agent_target(saved,stale,true)
+        s.state.connections = [stale.clone()]
+        assert s.session_request(true)?.password == .Some("")
+    }
+}
+
+test "a saved destination changed under an open form rejects the old keyring reply and probe" {
+    provide { std.sys.Host,IsolatedState } {
+        let p = parse_url("postgres://user@reviewed.example/db")?.profile
+        let s = Workbench { draft: ConnectForm.from(p)?,state: State { connections: [p.clone()] },
+            manager: Manager { page: .Edit,job: 7,task: .Load(p.clone(),0) } }
+        s.state.connections[0].host = "changed.example"
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let done = Finished { key: TaskKey { serial: 7,workspace: 0 },answer: .Credential(.Some("private")) }
+        s.finish_manager(move done,pool,store,writer)?
+        assert !s.draft.net.password.supplied && !s.draft.net.remember
+        assert (try s.submit_form(pool,store,writer,.Test)) is .Err(.Conflict(_))
+        assert s.pending == 0 && s.manager.job == 0
+    }
+}
+
+priv layer ConnectionTestCredentials: Credentials {
+    fn get(id: str) -> Option<str> fails { Error } {
+        if id != "fixture" { fail .Conflict("Unexpected keyring lookup") }
+        .Some("saved")
+    }
+    fn remember(id: str,password: str) fails { Error } { fail .Conflict("Unexpected credential write") }
+    fn forget(id: str) fails { Error } { fail .Conflict("Unexpected credential removal") }
+}
+
+test "URL fallback keeps the default file draft and workspace credentials respect engine capability" {
+    provide { std.sys.Host,ConnectionTestCredentials } {
+        let state = State {}
+        let f = ConnectForm { path: "example.db",create: true }
+        assert f.engine == FILE_ENGINE
+        f.fill_url(state,"postgres://reader@host/books")?
+        assert f.engine == URL_ENGINE && f.focus is .Host
+        let r = f.request(state)?
+        r.profile.id = "fixture"
+        assert r.secret(.Workspace)? == ""
+        r.password = .None
+        assert r.secret(.Workspace)? == "saved"
+        r.profile.engine = .Unsupported
+        assert (try r.secret(.Workspace)) is .Err(.Unsupported(_))
+        f.switch_engine(FILE_ENGINE,state)?
+        let local = f.request(state)?
+        assert f.focus is .Path && f.path == "example.db" && f.create
+        assert local.secret(.Workspace)? == ""
+        local.password = .Some("ignored")
+        assert local.secret(.Workspace)? == ""
+        assert (try local.profile.url()) is .Err(.Unsupported(_))
+    }
+}

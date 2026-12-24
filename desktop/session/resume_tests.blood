@@ -1,0 +1,306 @@
+namespace rowboat
+
+/// Leave the reply in the test's hands so a real catalog read or page can
+/// finish before an input event, just as it can on a busy native window.
+priv fn saved_table_reply(d: Desk,pool: Workers,loading: bool = false) -> Finished
+    needs { Database,std.sys.Fs } fails { Error } {
+    let .Ok(job) = pool.inputs[d.id%pool.inputs.len()].try_recv() else { fail .Input("Missing saved table read") }
+    assert job.key.serial == d.running && job.key.document == d.tabs[d.active].id
+    assert job.work is .LoadSaved(_,_) && loading || job.work is .Resume(_) && !loading
+    let answer = try { session_work(job.work,d.profile,d.explorer.target)? } catch { e => Answer.Failed(move e) }
+    Finished { key: job.key,answer: move answer,transaction: Database.transaction() }
+}
+
+test "a table check requires its displayed owner again before reading rows or publishing a page" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-check-table")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        db.identify(7)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,ticket) } {
+            let d = row_fixture(p)?
+            let state = State { connections: [p.clone()] }
+            d.tabs[0].editor.replace("DELETE FROM items;",.SQLite)
+            d.tabs[1].results[0].show_record(true)
+            d.tabs[1].results[0].bottom = true
+            d.renew(p.clone(),inspect_session(p,"main")?,state,.None)
+            let s = Workbench { spaces: [move d],browser: false,state }
+            let original = s.snapshot()
+            for pass in 0..7 {
+                s.spaces[0].active = 1
+                s.spaces[0].resume(pool,s.state)?
+                let done = saved_table_reply(s.spaces[0],pool)?
+                assert done.answer is .TableChecked(_) && pool.inputs[1].len() == 0
+                let wrong = done.key
+                wrong.document = 1
+                s.finish(Finished { key: wrong,answer: .Failed(.Deadline),transaction: .Unknown },pool)?
+                assert s.spaces[0].running == done.key.serial && s.spaces[0].transaction is .Idle
+                if pass == 0 { s.spaces[0].focus_sql(0) }
+                if pass == 1 { s.spaces[0].act(.Stop,pool,s.state,0)? }
+                if pass == 2 { s.spaces[0].host_epoch += 1 }
+                if pass == 3 { s.spaces[0].tabs[1].execution += 1 }
+                s.finish(move done,pool)?
+                if pass >= 4 {
+                    let page = saved_table_reply(s.spaces[0],pool,true)?
+                    assert page.answer is .SavedPage(_,_,g) && g.rows.len() == 3
+                    if pass == 4 { s.spaces[0].focus_sql(0) }
+                    if pass == 5 { s.spaces[0].act(.Stop,pool,s.state,0)? }
+                    s.finish(move page,pool)?
+                }
+                let desk = s.spaces[0]
+                assert desk.running == 0 && desk.resuming.is_none() && desk.transaction is .Idle
+                assert pool.inputs[1].len() == 0 && s.state.history.is_empty()
+                assert desk.active == if pass == 0 || pass == 4 { 0 } else { 1 }
+                assert desk.tabs[0].editor.text == "DELETE FROM items;"
+                if pass < 6 {
+                    assert desk.tabs[1].restore.is_some() && desk.tabs[1].results.is_empty() && desk.tabs[1].structure.is_none()
+                    if pass == 1 || pass == 5 {
+                        assert desk.jobs.recent[0].outcome is .Cancelled && desk.tabs[1].resume_issue is .Some(f) && f.reset.is_none()
+                    }
+                } else {
+                    assert desk.tabs[1].restore.is_none() && desk.tabs[1].fresh && desk.tabs[1].results.len() == 1
+                    let sh = desk.tabs[1].results[0]
+                    assert sh.inspect && sh.bottom && !sh.selected && sh.source.edits.is_some()
+                    assert s.snapshot() == original
+                }
+            }
+            assert scalar("SELECT count(*) FROM items")? == "3"
+        }
+    }
+}
+
+test "saved Structure fits the workspace before publication and never reads a page while retrying" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-resume-limit")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,ticket) } {
+            let d = row_fixture(p)?
+            let state = State { connections: [p.clone()] }
+            d.tabs[1].mode = .Structure
+            d.renew(p.clone(),inspect_session(p,"main")?,state,.None)
+            d.tabs[0].store(Report { results: [Grid { complete: true,columns: [Column { name: "other" }] }] })
+            let s = Workbench { browser: false,spaces: [move d],state }
+            let original = s.snapshot()
+            for pass in 0..2 {
+                s.spaces[0].resume(pool,s.state)?
+                let done = saved_table_reply(s.spaces[0],pool)?
+                let .TableChecked(check) = done.answer else { fail Error.Input("Missing metadata") }
+                let size = check.info.retained()
+                s.spaces[0].tabs[0].results[0].retained = s.state.preferences.result_budget()-size+(1-pass)
+                s.finish(move done,pool)?
+                let tab = s.spaces[0].tabs[1]
+                assert tab.mode is .Structure && tab.results.is_empty() && pool.inputs[1].len() == 0
+                assert tab.structure.is_some() == (pass == 1) && tab.restore.is_some() == (pass == 0)
+                if pass == 0 { assert tab.resume_issue is .Some(issue) && issue.message.contains(SHARED_LIMIT) && issue.reset.is_none() }
+                assert s.snapshot() == original && s.state.history.is_empty()
+            }
+        }
+    }
+}
+
+test "a covered table does not read or install rows; a separate window retains its own verification" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-covered-resume")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,ticket) } {
+            let d = row_fixture(p)?
+            let state = State { connections: [p.clone()] }
+            d.renew(p.clone(),inspect_session(p,"main")?,state,.None)
+            for n in 0..8 {
+                let other = Desk.new(2,Profile.offline(),Explorer {},false)
+                let s = Workbench { browser: false,spaces: [d.clone(),move other],state: state.clone() }
+                s.spaces[0].separate = n >= 6
+                s.spaces[0].resume(pool,s.state)?
+                let done = saved_table_reply(s.spaces[0],pool)?
+                if n%2 != 0 {
+                    s.finish(move done,pool)?
+                    done = saved_table_reply(s.spaces[0],pool,true)?
+                }
+                if n < 2 { s.activate_space(1) }
+                else if n < 4 || n >= 6 { s.browser = true }
+                else {
+                    s.closing = .Some(CloseRequest { workspace: n%2,window: 0,review: CloseReview { busy: true } })
+                }
+                if n == 2 { done.transaction = .Unknown }
+                s.finish(move done,pool)?
+                if n == 6 {
+                    let page = saved_table_reply(s.spaces[0],pool,true)?
+                    s.finish(move page,pool)?
+                }
+                let owner = s.spaces[0]
+                assert pool.inputs[1].len() == 0 && owner.resuming.is_none() && owner.running == 0
+                assert owner.tabs[1].restore.is_some() == (n < 6) && owner.tabs[1].has_grid() == (n >= 6)
+                assert !owner.unverified.is_empty() == (n == 2) && s.state.history.is_empty()
+                assert s.spaces[1].tabs[0].results.is_empty()
+            }
+        }
+    }
+}
+
+test "verification refreshes a changed catalog without redirecting a focused Explorer search" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-resume-search")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,ticket) } {
+            let d = row_fixture(p)?
+            let _ = select_sql("CREATE TABLE prior_items(id INTEGER PRIMARY KEY)")?
+            let state = State { connections: [p.clone()] }
+            d.renew(p.clone(),inspect_session(p,"main")?,state,.None)
+            d.sidebar.groups[1].expanded = false
+            d.accept_relations([])
+            assert d.indexed
+            let s = Workbench { browser: false,spaces: [move d],state }
+            let _ = select_sql("CREATE TABLE archived_items(id INTEGER PRIMARY KEY)")?
+            s.spaces[0].resume(pool,s.state)?
+            let check = saved_table_reply(s.spaces[0],pool)?
+            s.spaces[0].act(.Search("items"),pool,s.state,0)?
+            s.spaces[0].act(.TreeMove(.End),pool,s.state,0)?
+            assert s.spaces[0].sidebar.cursor == 1
+            let focus = s.spaces[0].initial_key()
+            s.finish(move check,pool)?
+            let page = saved_table_reply(s.spaces[0],pool,true)?
+            s.finish(move page,pool)?
+            let owner = s.spaces[0]
+            assert owner.initial_key() == focus && owner.explorer_focus && owner.search == "items"
+            assert owner.sidebar.cursor == 2 && !owner.sidebar.groups[1].expanded && !owner.indexed
+            assert owner.explorer.tables.len() == 3 && owner.explorer.tables[2].table.name == "prior_items"
+            assert owner.tabs[1].has_grid() && owner.tabs[1].results[0].source.rows.len() == 3
+        }
+    }
+}
+
+test "an explicit reset is bound to one saved table check and a second definition change renews it" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-reset-table")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,ticket) } {
+            let d = row_fixture(p)?
+            let state = State { connections: [p.clone()] }
+            d.tabs[1].page.filter = .Some(.Leaf(Condition { column: "name",op: .Eq,value: .Text("private predicate") }))
+            d.renew(p.clone(),inspect_session(p,"main")?,state,.None)
+            let s = Workbench { spaces: [move d],browser: false,state }
+            assert !std.json.encode(s.snapshot()).contains("private predicate")
+            s.spaces[0].notice("Unrelated failure",true)
+            s.spaces[0].act(.Resume(.Some(1)),pool,s.state,0)?
+            assert pool.inputs[1].len() == 0
+            s.spaces[0].resume(pool,s.state)?
+            let check = saved_table_reply(s.spaces[0],pool)?
+            let first = check.key.serial
+            s.finish(move check,pool)?
+            assert s.spaces[0].tabs[1].resume_issue is .Some(issue) && issue.reset is .Some(reset) && reset.cause is .Temporary
+            // A valid, retained SQL result behind the unresolved table is
+            // never an implicit target for toolbar, palette or file actions.
+            s.spaces[0].focus_sql(0)
+            let sql = "SELECT 1"
+            s.spaces[0].tabs[0].editor.replace(sql,.SQLite)
+            s.spaces[0].run(pool,s.state.preferences,Intent { scope: .All })?
+            let run = pool.inputs[1].try_recv()?
+            let cols: Vec<Column> = [Column { name: "n" }]
+            s.spaces[0].frame(run.key,.Schema(0,cols.clone()),1,s.state.preferences,pool)
+            s.spaces[0].frame(run.key,.Rows(0,[[.Text("1")]]),2,s.state.preferences,pool)
+            s.spaces[0].frame(run.key,.End(0,1,0,false,3),3,s.state.preferences,pool)
+            let grid = Grid { columns: cols,complete: true,emitted: 1,seen: 1,elapsed_ms: 3 }
+            s.finish(Finished { key: run.key,answer: .Executed(Report { results: [move grid] }) },pool)?
+            assert s.spaces[0].matching_result_scope(false) == .Some(.All) && s.spaces[0].pin_reason().is_empty()
+            s.spaces[0].active = 1
+            assert !s.spaces[0].pin_reason().is_empty() && s.spaces[0].matching_result_scope(false).is_none()
+            for mode in [TransferMode.Loaded,.Selection,.Select,.Matching,.Entire,.Import] {
+                assert !CommandAction.Transfer(mode).reason(s.spaces[0]).is_empty()
+                assert (try s.spaces[0].show_transfer(mode,BackupDefaults {})).is_err()
+            }
+            assert (try s.spaces[0].pin(s.state.preferences)).is_err() && (try s.spaces[0].grid_origin()).is_err()
+            assert !s.spaces[0].row_reason(.Update).is_empty() && s.spaces[0].panel is .None
+            let click = s.message(0,1,.Desk(.Resume(.Some(first))))
+            assert s.current_message(click)
+            let _ = select_sql("ALTER TABLE items ADD COLUMN more TEXT")?
+            s.spaces[0].act(.Resume(.Some(first)),pool,s.state,0)?
+            let changed = saved_table_reply(s.spaces[0],pool)?
+            let second = changed.key.serial
+            s.finish(move changed,pool)?
+            assert !s.current_message(click) && s.spaces[0].running == 0
+            assert s.spaces[0].tabs[1].resume_issue is .Some(issue) && issue.reset is .Some(reset) && reset.cause is .Definition
+            s.spaces[0].act(.Resume(.Some(first)),pool,s.state,0)?
+            assert pool.inputs[1].len() == 0
+            s.spaces[0].act(.Resume(.Some(second)),pool,s.state,0)?
+            let accepted = saved_table_reply(s.spaces[0],pool)?
+            s.finish(move accepted,pool)?
+            let page = saved_table_reply(s.spaces[0],pool,true)?
+            assert page.answer is .SavedPage(_,q,_) && q.filter.is_none()
+            s.finish(move page,pool)?
+            assert s.spaces[0].tabs[1].resume_issue.is_none() && s.spaces[0].tabs[1].results[0].source.columns.len() == 5
+            assert s.snapshot().workspaces[0].view.tables[0].filter is .None
+            assert s.state.history.len() == 1 && s.state.history[0].sql == sql && Database.transaction() is .Idle
+        }
+    }
+}
+
+test "read-only SQLite restores verify the VFS file again after the catalog handoff" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-restore-vfs")?
+        defer dir.close_quiet()
+        let path = dir.join("db")?
+        let p = file_profile(path,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        {
+            let writable = Session.open(p,"",t)?
+            defer writable.close()
+            provide { Connected(writable,t) } {
+                let _ = select_sql("CREATE TABLE entries(id INTEGER PRIMARY KEY)")?
+                let _ = select_sql("INSERT INTO entries VALUES(21)")?
+            }
+        }
+        let reader = existing_profile(p)
+        reader.read_only = true
+        let db = Session.open(reader,"",t)?
+        defer db.close()
+        provide { Connected(db,t) } {
+            let target = inspect_session(reader,"main")?.target
+            let table = Table { schema: "main",name: "entries" }
+            let view = TableView { kind: .Some("TABLE"),..TableView.new(target,table,1,column_digest(structure(table)?.columns)) }
+            let check = view.subject().check(reader,target)?
+            let .Ready(v,page) = view.resume_plan(check,State {},reader.id)? else { fail Error.Input("Missing page") }
+            let grid = v.load_page(page,target)?
+            assert grid.value(0,0) == "21" && grid.edits.is_none()
+            std.sys.Fs.rename(path,dir.join("old")?)?
+            let replacement = Session.open(p,"",t)?
+            replacement.close()
+            assert (try v.load_page(page,target)).is_err()
+            assert Database.transaction() is .Idle && (try v.subject().check(reader,target)).is_err()
+        }
+    }
+}

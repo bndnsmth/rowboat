@@ -1,0 +1,437 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum RunKind { Query, Editing, Estimate, Analyze }
+
+@derive(Copy,Eq,Show)
+struct Intent { scope: RunScope, kind: RunKind = .Query }
+
+/// A command can stay open while the underlying document or session changes.
+/// A revision alone cannot identify a replacement document.
+struct SqlInputs {
+    target: ResultTarget
+    second: bool
+    owner: str
+    engine: Engine
+    database: str
+    schema: str
+    text: str
+    parameters: str
+    selection: Span
+    caret: u64
+}
+
+fn Desk.sql_inputs(d: Desk) -> SqlInputs {
+    let tab = d.tabs[d.active]
+    SqlInputs { target: d.result_target(),second: tab.editor.second,owner: d.profile.id.clone(),engine: d.engine,
+        database: d.explorer.database.clone(),schema: d.explorer.schema.clone(),
+        text: tab.editor.text.clone(),parameters: tab.parameters.clone(),selection: tab.editor.span(),caret: tab.editor.caret() }
+}
+
+fn SqlInputs.same_owner(input: SqlInputs,d: Desk) -> bool {
+    input.target == d.result_target() && input.second == d.tabs[d.active].editor.second &&
+        input.owner == d.profile.id && input.engine == d.engine &&
+        input.database == d.explorer.database && input.schema == d.explorer.schema &&
+        input.parameters == d.tabs[d.active].parameters
+}
+
+fn SqlInputs.unchanged(input: SqlInputs,d: Desk) -> bool {
+    let ed = d.tabs[d.active].editor
+    input.same_owner(d) && input.selection == ed.span() && input.caret == ed.caret() && input.text == ed.text
+}
+
+/// A grid can still own the exact submitted SQL when the rest of a large
+/// document has been omitted. Only a full link permits editor-based actions.
+@derive(Copy,Eq)
+enum SourceLimit { Document, Submission, Allowance }
+
+fn SourceLimit.reason(limit: SourceLimit) -> str {
+    match limit {
+        .Document => "Editor exceeds 1 MiB"
+        .Submission => "Submitted SQL exceeds 1 MiB"
+        .Allowance => "Insufficient workspace result budget"
+    }
+}
+
+@derive(Eq)
+struct EditorLink {
+    editor: str
+    span: Span
+    parameters: str
+    expanded: str
+    table_hint: str
+}
+
+@derive(Eq)
+enum RunCapture { Linked(EditorLink), Result(str,SourceLimit), Omitted(SourceLimit) }
+
+@derive(Eq)
+struct RunSource {
+    workspace: u64
+    owner: str
+    engine: Engine
+    tab: u64
+    session: u64
+    database: str
+    schema: str
+    intent: Intent
+    rewritten: bool
+    capture: RunCapture
+}
+
+fn RunSource.executed(source: RunSource) -> Option<view str> {
+    match source.capture {
+        .Linked(link) => Option<view str>.Some { value: link.expanded }
+        .Result(text,_) => Option<view str>.Some { value: text }
+        .Omitted(_) => Option<view str>.None
+    }
+}
+
+fn RunSource.map_position(source: RunSource,at: u64) -> Option<u64> {
+    let .Linked(link) = source.capture else { return .None }
+    if source.rewritten || at > link.expanded.len() || !link.expanded.is_char_boundary(at) { return .None }
+    .Some(link.span.start+at)
+}
+
+fn RunSource.retained(source: RunSource) -> u64 {
+    let bytes = match source.capture {
+        .Linked(link) => link.editor.len()+link.parameters.len()+link.expanded.len()+link.table_hint.len()
+        .Result(text,_) => text.len()
+        .Omitted(_) => 0u64
+    }
+    4096+source.owner.len()+source.database.len()+source.schema.len()+bytes
+}
+
+/// Retain only complete evidence. History has its own in-flight template;
+/// neither a prefix nor the live editor can stand in for a submitted query.
+fn Desk.capture_run(d: Desk,intent: Intent,span: Span,submitted: str,room: u64) -> RunSource {
+    let tab = d.tabs[d.active]
+    let editor = tab.editor.text
+    let source = RunSource { workspace: d.id,owner: d.profile.id.clone(),engine: d.engine,tab: tab.id,session: d.generation,
+        database: d.explorer.database.clone(),schema: d.explorer.schema.clone(),intent,
+        rewritten: editor[span.start..span.end] != submitted,capture: .Omitted(.Submission) }
+    if submitted.len() > MIB { return source }
+    let available = std.u64.saturating_sub(room,source.retained())
+    if submitted.len() > available { source.capture = .Omitted(.Allowance); return source }
+    if editor.len() > MIB { source.capture = .Result(submitted.clone(),.Document); return source }
+    let hint = if (try edit_select(submitted,d.engine)) is .Ok(parsed) { parsed.table.name.clone() } else { "" }
+    if editor.len()+tab.parameters.len()+submitted.len()+hint.len() > available {
+        source.capture = .Result(submitted.clone(),.Allowance)
+    } else {
+        source.capture = .Linked(EditorLink { editor: editor.clone(),span,parameters: tab.parameters.clone(),
+            expanded: submitted.clone(),table_hint: move hint })
+    }
+    source
+}
+
+/// An existing result belongs to the session that created it. Pinning or
+/// staging from it does not depend on where the caret has since moved.
+fn RunSource.belongs_to(source: RunSource,d: Desk) -> bool {
+    d.online && source.workspace == d.id && source.owner == d.profile.id && source.engine == d.engine && source.session == d.generation &&
+        source.tab == d.tabs[d.active].id && source.database == d.explorer.database
+}
+
+/// A new document can reuse a revision number; undo may restore the original
+/// text at another revision. Check the full editor snapshot in both cases.
+fn RunSource.matches_editor(source: RunSource,tab: Tab) -> bool {
+    tab.id == source.tab && source.capture is .Linked(link) && link.editor == tab.editor.text
+}
+
+fn RunSource.current(source: RunSource, d: Desk) -> bool {
+    let tab = d.tabs[d.active]
+    let .Linked(link) = source.capture else { return false }
+    if !source.belongs_to(d) || !d.unverified.is_empty() || source.schema != d.explorer.schema ||
+        !source.matches_editor(tab) || tab.parameters != link.parameters { return false }
+    let r = tab.editor.run_span(source.intent.scope) ?? return false
+    let selected = tab.editor.span()
+    if selected.start != selected.end && selected != r { return false }
+    r == link.span
+}
+
+/// Streaming export can repeat a complex query. Editing requires a single
+/// direct SELECT as well. The cached hint is never used to address a write.
+fn Desk.matching_result_scope(d: Desk,editing: bool) -> Option<RunScope> {
+    let tab = d.tabs[d.active]
+    if d.running != 0 || !(tab.mode is .SQL) || !tab.has_grid() || !tab.fresh || !tab.problem.is_empty() ||
+        tab.streaming() || tab.progress.phase is .Finished(.Previous) || tab.results.len() != 1 ||
+        !tab.results[0].source.complete { return .None }
+    let .Some(src) = tab.source else { return .None }
+    let .Linked(link) = src.capture else { return .None }
+    if editing && link.table_hint.is_empty() || !src.current(d) { return .None }
+    .Some(src.intent.scope)
+}
+
+@derive(Copy,Eq,ui.Choice)
+enum ParamKind { Text, Number, Boolean, Empty, Null }
+struct Parameter { name: str, kind: ParamKind = .Text, text: str = "" }
+struct ParamDraft {
+    input: SqlInputs
+    scope: Intent
+    span: Span
+    names: Vec<str>
+    scan_issue: Option<Error> = .None
+    fields: Vec<Parameter> = []
+    focus: u64 = 0
+    values: Map<str,std.json.Value> = Map.new<str,std.json.Value>()
+    raw: Option<Editor> = .None
+}
+enum ParamMsg {
+    Show
+    Type(u64,ParamKind)
+    Input(u64,str)
+    Raw(ui.InputEvent,f32,f32)
+    Switch
+    Done(bool)
+}
+
+fn Parameter.value(p: Parameter, switching: bool) -> Option<std.json.Value> fails { Error } {
+    match p.kind {
+        .Text => {
+            if p.text.is_empty() {
+                if switching { return .None }
+                fail .Input("Enter :${p.name} or choose Empty text or SQL NULL")
+            }
+            .Some(json_string(p.text))
+        }
+        .Number => {
+            let num = std.json.decode<std.json.Number>(p.text) ?? fail .Input(":${p.name} requires a JSON number")
+            if num.text.len() != p.text.len() { fail .Input(":${p.name} requires a JSON number") }
+            .Some(.Number { value: std.json.Number { text: exact_json_number(num) } })
+        }
+        .Boolean => {
+            if p.text != "true" && p.text != "false" { fail .Input(":${p.name} requires true or false") }
+            .Some(.Bool { value: p.text == "true" })
+        }
+        .Empty => .Some(json_string(""))
+        .Null => .Some(.Null)
+    }
+}
+
+fn ParamDraft.load(mut form: ParamDraft, text: str, engine: Engine, raw: bool = false) {
+    form.fields.clear()
+    form.raw = .None
+    form.focus = 0
+    let force = raw || form.names.is_empty() || form.names.len() > 64
+    if !force {
+        form.values = parameter_values(text) ?? { force = true; Map.new<str,std.json.Value>() }
+    }
+    if !force {
+        for name in form.names {
+            let field = Parameter { name: name.clone() }
+            if form.values.get_view(name) is .Some(v) {
+                match v {
+                    .Str { value } => {
+                        if value.is_empty() { field.kind = .Empty }
+                        if value.contains("\n") || value.contains("\r") { force = true; break }
+                        field.text = value.clone()
+                    }
+                    .Null => field.kind = .Null
+                    .Number { .. } => { field.kind = .Number; field.text = v.encode() }
+                    .Bool { .. } => { field.kind = .Boolean; field.text = v.encode() }
+                    _ => { force = true; break }
+                }
+            }
+            form.fields.push(move field)
+        }
+    }
+    if force {
+        // Keep malformed text editable, without exposing partial values.
+        // Done, Switch and Run all validate the current document again.
+        form.fields.clear()
+        form.values = Map.new<str,std.json.Value>()
+        form.raw = .Some(Editor.new(text,engine))
+    }
+    else {
+        let first: Option<u64> = .None
+        for i in 0..form.fields.len() {
+            if !form.values.contains(form.fields[i].name) { first = .Some(i); break }
+            if first.is_none() && form.fields[i].editable() { first = .Some(i) }
+        }
+        form.focus = first ?? 0
+    }
+}
+
+fn Parameter.editable(p: Parameter) -> bool { !(p.kind is .Null || p.kind is .Empty) }
+
+fn ParamDraft.field_key(f: ParamDraft,i: u64,selector: bool = false) -> ui.Id {
+    let body = field_target("parameters")
+    if f.raw.is_some() { return body.child("raw") }
+    if i >= f.fields.len() { return ui.Id.none() }
+    let row = body.child("fields").child("p$i")
+    if !selector && f.fields[i].editable() { return row.child("field") }
+    let label = match f.fields[i].kind {
+        .Text => "Text",.Number => "Number",.Boolean => "Boolean",.Empty => "Empty text",.Null => "SQL NULL"
+    }
+    row.child("type").child("kind").child("items").child(label)
+}
+
+fn ParamDraft.text(form: ParamDraft, switching: bool = false) -> str fails { Error } {
+    if form.raw is .Some(editor) {
+        if editor.composing() { fail .Conflict("Finish composing parameter values") }
+        let _ = parameter_values(editor.text)?
+        return editor.text.clone()
+    }
+    let values = form.values.clone()
+    for field in form.fields {
+        if field.value(switching)? is .Some(value) { let _ = values.put(field.name.clone(),move value) }
+        else { let _ = values.remove(field.name) }
+    }
+    std.json.encode_pretty(values)
+}
+
+fn ParamDraft.check(form: ParamDraft, d: Desk, text: str, run: bool) fails { Error } {
+    let tab = d.tabs[d.active]
+    if !form.input.same_owner(d) { fail .Conflict("This workspace changed. Reopen parameters.") }
+    if !run { return }
+    if form.scan_issue is .Some(error) { fail error.clone() }
+    if tab.editor.text != form.input.text || tab.editor.run_span(form.scope.scope)? != form.span {
+        fail .Conflict("SQL or selection changed. Close and review the new scope.")
+    }
+    let values = parameter_values(text)?
+    for name in form.names { if !values.contains(name) { fail .Input("Missing parameter :$name") } }
+}
+
+fn ParamDraft.can_run(f: ParamDraft,d: Desk) -> bool {
+    if f.scan_issue.is_some() || !d.online || d.running != 0 || d.staged.is_some() || !d.unverified.is_empty() ||
+        d.transaction is .Unknown || d.transaction is .Failed || f.span.start == f.span.end { return false }
+    if f.scope.kind is .Editing && (d.profile.read_only || !(d.transaction is .Idle)) { return false }
+    let tab = d.tabs[d.active]
+    tab.mode is .SQL && f.input.same_owner(d) && f.input.text == tab.editor.text &&
+        (try tab.editor.run_span(f.scope.scope)) is .Ok(span) && span == f.span
+}
+
+fn ParamDraft.checked_text(mut f: ParamDraft,switching: bool) -> str fails { Error } {
+    try { f.text(switching)? } catch {
+        e => {
+            for i in 0..f.fields.len() {
+                if (try f.fields[i].value(switching)).is_err() { f.focus = i; break }
+            }
+            fail move e
+        }
+    }
+}
+
+fn Desk.ask_parameters(mut d: Desk, intent: Intent) fails { Error } {
+    let tab = d.tabs[d.active]
+    if !(tab.mode is .SQL) { fail .Input("Choose a SQL document first") }
+    if tab.editor.composing() { fail .Conflict("Finish composing SQL first") }
+    let span = tab.editor.run_span(intent.scope) ?? Span {}
+    let form = ParamDraft { input: d.sql_inputs(),scope: intent,span,names: [] }
+    try {
+        let template = parameters(tab.editor.text[span.start..span.end],d.engine)?
+        form.names = move template.names
+    } catch { issue => form.scan_issue = .Some(move issue) }
+    form.load(tab.parameters,d.engine)
+    d.open_tool(.Parameters(move form))
+    d.notice("")
+}
+
+fn Desk.param(mut d: Desk, move msg: ParamMsg, pool: Workers, prefs: Preferences, host: u64)
+    needs { ui.WindowHost,std.sys.Clock } fails { Error } {
+    if msg is .Show { d.ask_parameters(Intent { scope: d.tabs[d.active].editor.scope() })?; return }
+    if !(d.panel is .Parameters(current) && current.accepts(msg)) { return }
+    if msg is .Type(_,_) || msg is .Switch || msg is .Done(_) { d.tool_serial += 1 }
+    let .Parameters(form) = std.mem.replace(mut d.panel,.None) else { return }
+    errdefer { d.focus_request += 1; d.panel = .Parameters(move form) }
+    if msg is .Done(run) {
+        let text = form.checked_text(false)?
+        form.check(d,text,run)?
+        if run && !form.can_run(d) { fail .Conflict("Verify the SQL scope and session before running.") }
+        let intent = form.scope
+        // Opening and closing the form without changing a value preserves
+        // the exact original input used by any existing result.
+        let changed = !same_parameters(d.tabs[d.active].parameters,text)?
+        if changed { d.tabs[d.active].parameters = move text }
+        if run {
+            // A full queue or exhausted result budget leaves the form open
+            // and retryable, without changing the live tab underneath it.
+            errdefer { if changed { d.tabs[d.active].parameters = form.input.parameters.clone() } }
+            d.run(pool,prefs,intent)?
+        } else { d.notice("Parameters kept in this tab only") }
+        return
+    }
+    match move msg {
+        .Type(i,kind) => if i < form.fields.len() {
+            form.fields[i].kind = kind
+            form.focus = i
+            d.focus_request += 1
+            d.notice("")
+        }
+        .Input(i,text) => if i < form.fields.len() { form.fields[i].text = move text; d.notice("") }
+        .Raw(e,w,h) => if std.mem.replace(mut form.raw,.None) is .Some(ed) {
+            defer form.raw = .Some(move ed)
+            let before = ed.document.rev()
+            ed.handle(false,e,w,h,d.engine,host)?
+            if ed.document.rev() != before { d.notice("") }
+        }
+        .Switch => {
+            let text = form.checked_text(true)?
+            let raw = form.raw.is_none()
+            form.load(text,d.engine,raw)
+            d.focus_request += 1
+            if !raw && form.raw.is_some() { d.notice("Use raw JSON for multiline values.",true) }
+            else { d.notice("") }
+        }
+        _ => ()
+    }
+    d.panel = .Parameters(move form)
+}
+
+fn parameter_panel(mut v: ui.View<Msg>, f: ParamDraft, d: Desk, p: Palette,frame: DialogFrame) {
+    let scope = f.scope.scope.label()
+    let error = if d.problem { d.status.clone() } else if f.scan_issue is .Some(issue) { issue.message() } else { "" }
+    panel(mut v,frame,"Query parameters","${f.names.len()} distinct names · $scope · values stay in this tab",p,error) { mut v,footer =>
+        parameter_section(mut v,f,d,p,footer,frame.content)
+    }
+    // Only the labeled footer action can submit the reviewed scope.
+    v.key(.Enter,ui.Mods { cmd: true },.Handled)
+    v.key(.Enter,ui.Mods { cmd: true,shift: true },.Handled)
+}
+
+fn parameter_section(mut v: ui.View<Msg>, f: ParamDraft, d: Desk, p: Palette, footer: bool,size: ui.Size) {
+        let scope = f.scope.scope.label()
+        if !footer {
+            v.row("info",ui.Box.row(10.0)) { mut v =>
+                p.label(mut v,"hint","Non-NULL values expand as escaped text literals.",p.muted)
+                v.space()
+                if !f.names.is_empty() && f.names.len() <= 64 {
+                    chip(mut v,"switch",if f.raw.is_some() { "Fields" } else { "Raw JSON" },.Param(.Switch),p,true)
+                }
+            }
+            if f.raw is .Some(ed) {
+                panel_editor(mut v,"raw",ed,p,size.h-230.0-if d.problem { 36.0 } else { 0.0 },"Query parameters · JSON object") { move e,w,h => .Param(.Raw(move e,w,h)) }
+            } else {
+                v.scroll("fields",ui.Box { h: .Fill,gap: 14.0 }) { mut v =>
+                    for i in 0..f.fields.len() {
+                        let param = f.fields[i]
+                        let style = box_style(mut v,p.panel,p.line)
+                        v.col("p$i",ui.Box { pad: ui.Insets.all(13.0),gap: 10.0,style }) { mut v =>
+                            v.row("type",ui.Box.row(10.0)) { mut v =>
+                                p.label(mut v,"name",":${short_text(param.name,std.num.min(22u64,positive((size.w-538.0)/8.5)))}",p.accent,14.0,ui.FACE_MONO)
+                                v.describe(0,":${param.name}")
+                                v.space()
+                                let after = f.field_key(if param.editable() { i } else { i+1 })
+                                ui.kit.choice_segments(mut v,"kind",":${param.name}",["Text","Number","Boolean","Empty text","SQL NULL"],
+                                    ui.Choice.index(param.kind),442.0,p.theme(),after,|id| { Msg.Focus(id) }) { n =>
+                                    .Param(.Type(i,ui.Choice.from_index<ParamKind>(n) ?? .Text))
+                                }
+                            }
+                            if param.editable() {
+                                light_field(mut v,"field","Value for :${param.name}",param.text,p,.Fill) { move text => .Param(.Input(i,move text)) }
+                                v.on_key(.Tab,ui.Mods { shift: true },.Focus(f.field_key(i,true)))
+                                if i+1 < f.fields.len() { v.on_key(.Tab,ui.Mods {},.Focus(f.field_key(i+1))) }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            chip(mut v,"cancel","Cancel",.Dismiss,p)
+            v.space()
+            action(mut v,"save","Done",.Param(.Done(false)),p)
+            if f.can_run(d) {
+                let verb = match f.scope.kind { .Estimate => "Explain",.Analyze => "Analyze",.Query => "Run",.Editing => "Run for editing ·" }
+                action(mut v,"go","$verb $scope",.Param(.Done(true)),p,true)
+            }
+        }
+}

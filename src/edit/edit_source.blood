@@ -1,0 +1,329 @@
+namespace rowboat
+
+/// A handoff between two phases on the same physical session. Keep the
+/// server's identity evidence verbatim. A display label is never a target.
+@derive(Eq)
+struct EditTarget {
+    table: Table
+    engine: Engine
+    session: u64
+    identity: Vec<Vec<Cell>>
+    columns: Vec<Column> = []
+    writable: Vec<bool> = []
+    origins: Vec<Origin> = []
+}
+
+@derive(Eq)
+struct EditSpec {
+    target: EditTarget
+    query: bool
+    columns: Vec<Column> = []
+    writable: Vec<bool> = []
+    labels: Vec<str> = []
+    origins: Vec<Origin> = []
+}
+
+/// Kept out of every serializer, pin, clipboard and recovery record. Only
+/// row indices from the immutable fetch order can be used to mint originals.
+struct EditCapture {
+    spec: EditSpec
+    priv rows: Vec<Vec<Cell>>
+    priv storage: Vec<Vec<StorageClass>>
+    retained: u64
+}
+
+fn EditCapture.same_source(a: EditCapture,b: EditCapture) -> bool {
+    a.spec == b.spec && a.rows == b.rows && a.storage == b.storage
+}
+
+/// The target can retain much more than the projected columns: SQLite's
+/// CREATE statement and PostgreSQL's full attribute signature are kept
+/// verbatim for the recheck. Charge both independently of the display grid.
+fn EditSpec.retained(spec: EditSpec) -> u64 {
+    let bytes = schema_cost(spec.target.columns)+schema_cost(spec.columns)+
+        origin_cost(spec.target.origins)+origin_cost(spec.origins)+
+        spec.target.table.schema.len()+spec.target.table.name.len()
+    for label in spec.labels { bytes += 32+label.len() }
+    for row in spec.target.identity { bytes += row_cost(row) }
+    bytes
+}
+
+fn EditTarget.project(move t: EditTarget, projections: Vec<Projection>, query: bool) -> EditSpec fails { Error } {
+    let spec = EditSpec { target: move t,query }
+    let names = Set.new<str>()
+    let labels = Set.new<str>()
+    let all = projections.is_empty()
+    let count = if all { spec.target.columns.len() } else { projections.len() }
+    for i in 0..count {
+        let j = i
+        if !all {
+            j = spec.target.columns.len()
+            for k in 0..spec.target.columns.len() {
+                if same_identifier(spec.target.engine,projections[i].column,spec.target.columns[k].name) { j = k; break }
+            }
+        }
+        if j >= spec.target.columns.len() { fail .Input("Only direct source columns are editable") }
+        let col = spec.target.columns[j]
+        let label = if all { col.name.clone() } else { projections[i].label.clone() }
+        if !names.insert(col.name.clone()) || !labels.insert(label.clone()) {
+            fail .Input("Repeated columns and duplicate labels are ambiguous for editing")
+        }
+        spec.columns.push(col.clone())
+        spec.writable.push(spec.target.writable[j])
+        spec.labels.push(move label)
+        spec.origins.push(spec.target.origins[j].clone())
+    }
+    let keys = false
+    for c in spec.target.columns {
+        if !c.primary_key { continue }
+        keys = true
+        if !names.contains(c.name) { fail .Input("Select every column of the primary key before editing") }
+        if query && c.nullable { fail .Input("Editing requires a non-nullable primary key") }
+    }
+    if !keys { fail .Input("Editing requires a primary key") }
+    spec
+}
+
+/// An ordinary SQLite table can declare a primary key which permits NULL.
+/// It can accept new rows, but a key cannot prove which existing row to edit.
+fn EditSpec.insert_only(spec: EditSpec) -> bool {
+    for c in spec.columns { if c.primary_key && c.nullable { return true } }
+    false
+}
+
+fn EditSpec.key_indices(spec: EditSpec) -> Vec<u64> {
+    let indices = Vec.new<u64>()
+    for i in 0..spec.columns.len() { if spec.columns[i].primary_key { indices.push(i) } }
+    indices
+}
+
+/// Encode the full key with unambiguous, length-prefixed cell boundaries.
+/// SQLite numeric and text keys can have identical display projections.
+fn row_key(row: Vec<Cell>,indices: Vec<u64>) -> str fails { Error } {
+    let key = ""
+    for i in indices {
+        if i >= row.len() || row[i] is .Null { fail .Input("Every key value must be present and non-NULL") }
+        key.push(if row[i] is .Binary(_) { "b" } else { "t" })
+        let text = row[i].display()
+        key.push("${text.len()}:")
+        key.push(text)
+    }
+    key
+}
+
+fn EditSpec.bind(move spec: EditSpec, mut grid: Grid, delivery: Delivery = .Buffered) fails { Error } {
+    let width = spec.columns.len()
+    let adapter = spec.target.engine.descriptor()
+    let check_origins = adapter.origin_proof.required(spec.query)
+    let inserts = spec.insert_only()
+    let storage = adapter.values.needs_storage() && !inserts
+    if !grid.complete || grid.columns.len() != width || grid.origins.len() != width || grid.emitted != grid.rows.len() ||
+        storage && grid.storage.len() != grid.rows.len() { fail .Conflict("The result has incomplete execution evidence") }
+    for i in 0..width {
+        if !same_identifier(spec.target.engine,grid.columns[i].name,spec.labels[i]) ||
+            check_origins && grid.origins[i] != spec.origins[i] {
+            fail .Conflict("The returned column does not match its base-table origin")
+        }
+    }
+    let metadata = spec.retained()
+    let bytes = metadata
+    // The stream limits account emitted rows separately from metadata and
+    // the workspace's conservative allocation estimate.
+    if grid.rows.len() > EDIT_ROWS || schema_bytes(grid.columns) > MIB { fail .Limit(EDIT_LIMIT) }
+    let emitted = 0u64
+    let keys = spec.key_indices()
+    let unique = Set.new<str>()
+    for i in 0..grid.rows.len() {
+        if grid.rows[i].len() != width || storage && grid.storage[i].len() != width {
+            fail .Conflict("A row does not match the captured projection")
+        }
+        emitted += 24+32*width
+        for cell in grid.rows[i] { emitted += cell.bytes() }
+        bytes += row_cost(grid.rows[i])
+        if storage { bytes += 48+32*width }
+        if emitted > EDIT_BYTES { fail .Limit(EDIT_LIMIT) }
+        if !inserts && !unique.insert(row_key(grid.rows[i],keys)?) { fail .Conflict("Result has ambiguous or duplicate primary keys") }
+    }
+    if !(delivery is .EditStream) { grid.edit_columns(spec) }
+    if inserts {
+        grid.storage.clear()
+        grid.edits = .Some(EditCapture { spec: move spec,rows: [],storage: [],retained: metadata })
+    } else {
+        let rows = if delivery is .EditStream { std.mem.take(mut grid.rows) } else { grid.rows.clone() }
+        grid.edits = .Some(EditCapture { spec: move spec,rows: move rows,
+            storage: std.mem.take(mut grid.storage),retained: bytes })
+    }
+}
+
+fn Grid.edit_columns(mut grid: Grid,spec: EditSpec) {
+    for i in 0..grid.columns.len() {
+        grid.columns[i].primary_key = spec.columns[i].primary_key
+        grid.columns[i].nullable = spec.columns[i].nullable
+    }
+}
+
+priv struct ProvenSelect { sql: str, spec: EditSpec }
+
+/// Qualify only the parsed FROM range after resolution under lock. A query
+/// outside the supported grammar is rejected before any of its SQL is run.
+priv fn prove_select(text: str) -> ProvenSelect needs { Database } fails { Error } {
+    if Database.read_only() { fail .Conflict("This connection is read-only") }
+    if !(Database.transaction() is .Idle) { fail .Conflict("Finish the open transaction before running for editing") }
+    let parsed = edit_select(text,Database.engine())?
+    let resolved = resolve_edit_target(parsed.table)?
+    Database.begin(.Read)?
+    try {
+        lock_edit_target(resolved,false)?
+        let target = edit_target(resolved)?
+        if target.table != resolved { fail .Conflict("Table identity changed while acquiring its lock") }
+        let spec = EditTarget.project(move target,parsed.projections,true)?
+        ProvenSelect { sql: "${text[0..parsed.start]}${resolved.sql_name(Database.engine())}${text[parsed.stop..text.len()]}",spec }
+    } catch { e => {
+        Database.finish(false)?
+        fail e
+    } }
+}
+
+/// The proof can fail before the user's SQL is submitted. Preserve this
+/// distinction even if rollback fails or the server cancels the SELECT.
+fn capture_select(text: str,options: Options,mut timing: QueryTiming) -> Report needs { Database,std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let proof = try prove_select(text)
+    timing.proof_ms = elapsed(start)
+    let source = match move proof {
+        .Ok(verified) => move verified
+        .Err(e) => {
+            timing.submission = .ProofRejected
+            return Report { error: .Some(move e) }
+        }
+    }
+    let settings = source.spec.target.engine.descriptor().capture_options(options)
+    timing.submission = .Submitted
+    let report = execute(source.sql,settings)
+    timing.execution_ms = report.elapsed_ms
+    // Qualifying FROM changes byte offsets. Never offer an approximate jump.
+    report.position = .None
+    let cleanup = std.sys.Clock.now()
+    try {
+        if report.error.is_none() {
+            if report.results.len() != 1 || !report.results[0].complete { fail Error.Query("Expected one complete result") }
+            if edit_target(source.spec.target.table)? != source.spec.target {
+                fail Error.Conflict("The source changed during execution. Rerun explicitly.")
+            }
+        }
+    } catch { e => report.error = .Some(move e) }
+    try { Database.finish(false)? } catch { e => report.error = .Some(.Conflict("Could not confirm rollback: ${e.message()}")) }
+    if report.error.is_none() && report.results[0].edit_reason.is_empty() {
+        try { EditSpec.bind(move source.spec,mut report.results[0],settings.delivery)? }
+        catch {
+            Error.Limit(reason) => {
+                report.results[0].edit_reason = move reason
+                report.results[0].storage.clear()
+                if settings.delivery is .EditStream { report.results[0].rows.clear() }
+            }
+            e => report.error = .Some(move e)
+        }
+    }
+    if report.error.is_some() && settings.delivery is .EditStream {
+        for result in mut report.results {
+            // Rows in a complete result have already reached the GUI. The
+            // unsuccessful proof must never become a second batch of rows.
+            if result.complete { result.rows.clear() }
+            result.storage.clear()
+        }
+    }
+    timing.cleanup_ms = elapsed(cleanup)
+    report
+}
+
+fn edit_page(table: Table,page: Page,move spec: EditSpec) -> Grid needs { Database } fails { Error } {
+    let engine = Database.engine()
+    let query = page_sql(engine,table,spec.columns,page)?
+    let (text,params) = query.build(engine.dialect()) ?? fail .Input("Invalid page query")
+    let g = Report.single(Database.execute(text,params,Options { limit: page_limit(page.limit),
+        storage_classes: engine.descriptor().values.needs_storage() && !spec.insert_only(),single: true }))?
+    if g.columns.len() != spec.columns.len() || edit_target(table)? != spec.target {
+        fail .Conflict("The table definition changed while fetching this page")
+    }
+    g.columns = spec.columns.clone()
+    try { EditSpec.bind(move spec,mut g)? } catch { e => { g.edit_reason = e.message(); g.storage.clear() } }
+    g
+}
+
+/// Ordinary table pages retain exact native storage only on a writable,
+/// identified session. Views and unsupported tables remain browsable.
+fn browse_editable(table: Table,page: Page) -> Grid needs { Database } fails { Error } {
+    let g = page_grid(table,page)?
+    g.mark_references(table)?
+    g
+}
+
+priv fn page_grid(table: Table,page: Page) -> Grid needs { Database } fails { Error } {
+    if Database.read_only() || Database.session_id() == 0 { return browse(table,page)? }
+    let owned = Database.transaction() is .Idle
+    if owned { Database.begin(.Read)? }
+    errdefer { if owned { let _ = try Database.finish(false) } }
+    let planned = try {
+        let target = edit_target(table)?
+        EditTarget.project(move target,[],false)?
+    }
+    let grid = match move planned {
+        .Err(e) => {
+            let fallback = browse(table,page)?
+            fallback.edit_reason = e.message()
+            fallback
+        }
+        .Ok(spec) => edit_page(table,page,move spec)?
+    }
+    if owned { Database.finish(false)? }
+    grid
+}
+
+struct TableData {
+    grid: Grid
+    info: Option<Structure> = .None
+}
+
+/// A large definition need not evict an otherwise usable page. Structure
+/// can still be loaded on its own, replacing the page if necessary.
+fn TableData.fit(mut data: TableData,budget: u64) -> bool {
+    let used = data.grid.retained()
+    if used > budget { return false }
+    if data.info is .Some(info) && info.retained() > budget-used { data.info = .None }
+    true
+}
+
+/// The row projection and the Structure tab share one snapshot. A restricted
+/// role can have SELECT without access to every catalog; protect its caller
+/// transaction and allow a later explicit Structure read in that case.
+fn browse_table(table: Table,page: Page) -> TableData needs { Database } fails { Error } {
+    table.check_for(Database.engine())?
+    with_catalog_read(.Page) { read_table_page(table,page)? }?
+}
+
+priv fn read_table_page(table: Table,page: Page) -> TableData needs { Database } fails { Error } {
+    let grid = page_grid(table,page)?
+    let read = try catalog_details(table,grid.columns.clone())
+    match move read {
+        .Ok(details) => {
+            if details.info.columns != grid.columns { fail .Conflict("Table definition changed during browse") }
+            if !details.singles.is_empty() {
+                let names = Set.new<str>()
+                for name in move details.singles { let _ = names.insert(move name) }
+                for c in grid.columns { grid.references.push(names.contains(c.name)) }
+            }
+            TableData { grid,info: .Some(move details.info) }
+        }
+        .Err(e) => {
+            if !(e is .Query(_) || e is .Limit(_)) { fail e }
+            // A client-side catalog limit can leave the page snapshot usable.
+            // Never restart it or query an aborted transaction before cleanup.
+            match Database.transaction() {
+                .Active => grid.mark_references(table)?
+                .Failed => {}
+                .Unknown | .Idle => fail e
+            }
+            TableData { grid }
+        }
+    }
+}

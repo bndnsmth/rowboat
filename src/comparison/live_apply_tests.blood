@@ -1,0 +1,89 @@
+namespace rowboat
+
+test "live permits bind both sessions, native metadata, exact destination and the complete immutable program" {
+    let source = Survey.Schema(test_schema("origin",["id","entry"])?)
+    let target = Survey.Schema(test_schema("reviewed",["id","extra"])?)
+    let spec = ComparisonRequest { mapping: NamespaceMapping { source: "origin",destination: "reviewed" } }
+    let a = LiveSource { spec: spec.clone(),session: 71,digest: survey_digest(source)?,catalog: source }
+    let r = review_live_pair(a,target,72)?
+    assert r.report == compare_surveys(spec,a.catalog,target)?.json
+    assert (try review_live_pair(a,target,71)).is_err()
+    assert r.can_apply() && r.steps == 1 && r.destructive == 0 && r.details.contains("Preserve")
+    assert r.sql == "ALTER TABLE \"reviewed\".\"entries\" ADD COLUMN \"entry\" INTEGER NULL;"
+    assert (try r.confirm(spec,"reviewed ")).is_err()
+    assert (try r.confirm(spec,"REVIEWED")).is_err()
+    let p = r.confirm(spec,"reviewed")?
+    assert p.source_session == 71 && p.destination_session == 72 && p.source_digest == a.digest
+    assert p.target.digest == survey_digest(target)? && p.target.plan_digest == digest_text(std.json.encode(p.plan))
+    assert p.target.locks == [Table { schema: "reviewed",name: "entries" }]
+    let next = test_schema("reviewed",["id","extra"])?
+    next.catalog.r#namespace = [json_string("metadata changed")]
+    assert p.target.digest != survey_digest(.Schema(next.clone()))?
+    next.tables[0].unsupported.push("unrecognized storage")
+    let blocked = review_live_pair(a,.Schema(move next),72)?
+    assert !blocked.can_apply() && blocked.blocked > 0 && blocked.sql.is_empty()
+    assert blocked.report.contains("unrecognized storage")
+    assert (try blocked.confirm(spec,"reviewed")).is_err()
+    let equal = review_live_pair(a,.Schema(test_schema("reviewed",["id","entry"])?),72)?
+    assert !equal.can_apply() && equal.blocked == 0 && equal.steps == 0
+    assert item(load_json(equal.report)?,"plan") != std.json.Value.Null
+    r.sql.push("SELECT 1")
+    assert (try r.confirm(spec,"reviewed")).is_err()
+    let different = spec.clone()
+    different.drop_extras = true
+    assert (try review_live_pair(a,target,72)?.confirm(different,"reviewed")).is_err()
+}
+
+fn test_live_review(spec: ComparisonRequest) -> LiveReview fails { Error } {
+    let a = LiveSource { spec: spec.clone(),session: 71,digest: "",catalog: .Schema(test_schema(spec.mapping.source,["id","added"])?) }
+    review_live_pair(a,.Schema(test_schema(spec.mapping.destination,["id"])?),72)?
+}
+
+fn test_blocked_view() -> LiveReview fails { Error,std.json.Bad } {
+    let spec = ComparisonRequest { mapping: NamespaceMapping { source: "a",destination: "b" },
+        kind: .Some(.View),name: .Some("entries"),scope: .Some(.ViewQuery) }
+    let evidence = std.json.decode<DefinitionEvidence>(r#"{"environment":{"role":"reader"},"locale":{},"dependencies":[],"resolution":{"operators":[],"casts":[]}}"#)?
+    evidence.dependencies.push(json_string("界".repeat(6000)))
+    evidence.dependencies.push(json_string("last dependency"))
+    let src = DefinitionSnapshot { object: ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "a",kind: .View,name: "entries" },
+        catalog: load_json(r#"{"record":{"relacl":["reader=r/owner"]}}"#)?,origin: .Null,definition: "SELECT 1" },
+        scope: .ViewQuery,evidence,blockers: ["unsupported definition"] }
+    let dst = src.clone()
+    dst.object.identity.schema = "b"
+    dst.evidence.environment = load_json(r#"{"role":"writer"}"#)?
+    let a = LiveSource { spec,session: 71,digest: "",catalog: .Definition(move src) }
+    review_live_pair(a,.Definition(move dst),72)?
+}
+
+test "comparison scopes cannot combine destructive table options with attributes or bodies" {
+    let spec = ComparisonRequest { mapping: NamespaceMapping { source: "s",destination: "t" } }
+    let p = Engine.PostgreSQL.comparison_provider()?
+    spec.validate(p)?
+    spec.kind = .Some(.View)
+    spec.name = .Some("customers")
+    assert (try spec.validate(p)).is_err()
+    spec.scope = .Some(.ViewQuery)
+    spec.validate(p)?
+    spec.drop_extras = true
+    assert (try spec.validate(p)).is_err()
+    spec.drop_extras = false
+    spec.kind = .Some(.Function)
+    assert (try spec.validate(p)).is_err()
+    spec.scope = .Some(.RoutineBody)
+    spec.signature = .Some("")
+    spec.validate(p)?
+    spec.kind = .Some(.Trigger)
+    spec.scope = .None
+    spec.parent = .Some("parent")
+    assert (try spec.validate(p)).is_err()
+    spec.signature = .None
+    spec.validate(p)?
+    spec.parent = .Some("")
+    assert (try spec.validate(p)).is_err()
+    spec.parent = .None
+    spec.validate(p)?
+    spec.kind = .Some(.Sequence)
+    spec.validate(p)?
+    spec.mapping.source = "界".repeat(22)
+    assert (try spec.validate(p)).is_err()
+}

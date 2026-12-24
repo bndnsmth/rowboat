@@ -1,0 +1,267 @@
+namespace rowboat
+
+/// The side review and the expanded dialog read the same staged row. No
+/// originals, SQL or execution proofs are copied into presentation state.
+@derive(Copy)
+struct ReviewDock {
+    shown: bool = true
+    index: u64 = 0
+    sql: bool = true
+    original: bool = false
+}
+
+@derive(Copy,Eq)
+struct ReviewTarget {
+    result: ResultTarget
+    changes: u64
+    row: u64
+    transaction: Transaction
+}
+
+@derive(Copy)
+enum DockAction { Hide, Select(u64), Original, Sql, Copy, Jump, Undo, Expand, Apply }
+
+/// Expanded Review replaces the grid in the native input tree. The palette
+/// can inspect this row, but never dispatch to a covered editor or apply a batch.
+@derive(Copy,Eq,Show)
+enum ReviewCommand { Resume, Previous, Next, ToggleSql, CopySql, CopyChange, Jump }
+
+struct ReviewReturn { form: ReviewForm, target: ReviewTarget, serial: u64 }
+
+fn Desk.review_return(d: Desk) -> Option<ReviewReturn> {
+    let .Review(form) = d.panel else { return .None }
+    if form.discard { return .None }
+    let target = d.review_target(form.index) ?? return .None
+    .Some(ReviewReturn { form,target,serial: d.row_serial })
+}
+
+fn ReviewReturn.current(r: ReviewReturn,d: Desk) -> bool {
+    r.serial == d.row_serial && d.review_target(r.form.index) == .Some(r.target)
+}
+
+fn ReviewReturn.items(r: ReviewReturn,s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
+    let .Some(st) = d.staged else { return [] }
+    let n = r.form.index
+    if n >= st.batch.rows.len() { return [] }
+    let rows = [Pick { title: "Return to review",target: .Review(.Resume),aliases: "review changes|review staged edits" }]
+    if n > 0 { rows.push(Pick { title: "Previous change",target: .Review(.Previous) }) }
+    if n+1 < st.batch.rows.len() { rows.push(Pick { title: "Next change",target: .Review(.Next) }) }
+    rows.push(Pick { title: if r.form.sql { "Hide SQL preview" } else { "Show SQL preview" },target: .Review(.ToggleSql) })
+    rows.push(Pick { title: "Copy SQL preview",target: .Review(.CopySql),aliases: "copy sql" })
+    rows.push(Pick { title: "Copy change as JSON",target: .Review(.CopyChange),aliases: "copy json" })
+    if st.batch.rows[n].index.is_some() { rows.push(Pick { title: "Jump to original row",target: .Review(.Jump) }) }
+    for item in move command_items(s,d,empty) {
+        if item.target is .Command(.ReviewRows) { continue }
+        item.disabled = "Close Review first"
+        rows.push(move item)
+    }
+    rows
+}
+
+fn Desk.return_to_review(mut d: Desk,r: ReviewReturn,action: ReviewCommand) -> Option<Msg> {
+    if !r.current(d) { return .None }
+    d.row_serial += 1
+    d.panel = .Review(r.form)
+    d.focus_request += 1
+    let n = r.form.index
+    match action {
+        .Resume => .None
+        .Previous => if n > 0 { .Some(.Rows(.Review(n-1))) } else { .None }
+        .Next => .Some(.Rows(.Review(n+1)))
+        .ToggleSql => .Some(.Rows(.ToggleSql))
+        .CopySql => .Some(.Rows(.CopySql))
+        .CopyChange => .Some(.Rows(.CopyChange))
+        .Jump => .Some(.Rows(.Jump))
+    }
+}
+
+fn Desk.review_target(d: Desk,n: u64) -> Option<ReviewTarget> {
+    let .Some(st) = d.staged else { return .None }
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() || st.target != d.result_target() || n >= st.batch.rows.len() ||
+        d.running != 0 || st.submitting { return .None }
+    .Some(ReviewTarget { result: d.result_target(),changes: tab.results[tab.index].changes,row: n,transaction: d.transaction })
+}
+
+fn Desk.review_width(d: Desk,width: f32) -> f32 {
+    if !d.dock.shown || d.assistant.open || d.review_target(d.dock.index).is_none() { return 0.0 }
+    let room = width-d.explorer_width(width)
+    let sql = d.tabs[d.active].mode is .SQL
+    if room < (if sql { 900.0 } else { 690.0 }) { return 0.0 }
+    clamp(room*0.338,319.0,420.0)
+}
+
+/// A stale click must never undo a newer value or authorize a replacement
+/// batch. Only the Apply branch opens the same gate as the review dialog.
+fn Desk.dock_action(mut d: Desk,target: ReviewTarget,a: DockAction,host: u64) -> bool
+    needs { ui.WindowHost,std.sys.Random } fails { Error } {
+    if !(d.panel is .None) || d.approval.is_some() || !d.dock.shown || d.tab_close.is_some() ||
+        d.actions.is_some() || d.popup.is_some() || d.assistant.open || d.review_target(d.dock.index) != .Some(target) { return false }
+    let .Some(st) = d.staged else { return false }
+    match a {
+        .Hide => { d.dock.shown = false; d.focus_request += 1 }
+        .Select(n) => if n < st.batch.rows.len() { d.dock.index = n }
+        .Original => d.dock.original = !d.dock.original
+        .Sql => d.dock.sql = !d.dock.sql
+        .Copy => { clip_write(host,st.preview)?; d.notice("Copied SQL preview") }
+        .Expand => d.review(target.row)?
+        .Apply => {
+            if !d.apply_blocked().is_empty() { return false }
+            d.review(target.row)?
+            return true
+        }
+        .Undo | .Jump => {
+            d.review(target.row)?
+            d.review_input(if a is .Jump { .Jump } else { .Undo },host)?
+            d.panel = .None
+            d.show_find = false
+            d.grid_focus = true
+            d.focus_request += 1
+        }
+    }
+    false
+}
+
+fn apply_label(count: u64) -> str { if count == 1 { "Apply change" } else { "Apply $count changes" } }
+
+priv fn delta_line(mut v: ui.View<Msg>,key: str,cell: Cell,p: Palette,width: f32,staged: bool) {
+    let title = if staged { "Staged" } else { "Original" }
+    let tone = if staged { p.green } else { p.error }
+    let style = v.style(ui.Style { bg: .Some(rgb(blend(p.side,tone,9))),radius: 5.0 })
+    let cap = positive((width-103.0)/8.0)
+    let text = grid_preview(cell,cap)
+    v.row(key,ui.Box { h: .Fixed(31.0),align: .Center,gap: 7.0,pad: ui.Insets.xy(9.0,0.0),style }) { mut v =>
+        p.label(mut v,"sign",if staged { "+" } else { "−" },tone,14.0,ui.FACE_MONO)
+        p.label(mut v,"value",text,tone,12.5,ui.FACE_MONO)
+        v.describe(0,"$title value · $text")
+        v.space()
+        p.label(mut v,"kind",title,tone,11.5)
+    }
+}
+
+priv fn original_fields(mut v: ui.View<Msg>,fields: Vec<NamedCell>,p: Palette,width: f32) {
+    let style = box_style(mut v,p.bg,p.line,6.0)
+    let cap = positive((width-26.0)/16.0)
+    v.col("originals",ui.Box { gap: 6.0,pad: ui.Insets.all(9.0),style }) { mut v =>
+        for i in 0..std.num.min(fields.len(),128u64) {
+            let f = fields[i]
+            v.row("field$i",ui.Box.row(5.0)) { mut v =>
+                p.label(mut v,"name",short_text(f.name,cap),p.muted,12.0)
+                v.space()
+                p.label(mut v,"value",grid_preview(f.value,cap),p.body,12.0,ui.FACE_MONO)
+            }
+        }
+        if fields.len() > 128 { p.label(mut v,"more","First 128 fields · Expand for JSON",p.amber,12.0) }
+    }
+}
+
+priv fn review_delta(mut v: ui.View<Msg>,change: RowChange,keys: Vec<str>,width: f32,p: Palette) {
+    let cap = positive((width-26.0)/8.0)
+    let fields = if change.op is .Insert { change.values } else { change.original }
+    for i in 0..std.num.min(keys.len(),16u64) {
+        for field in fields {
+            if field.name != keys[i] { continue }
+            let name = short_text(field.name,cap/2)
+            let value = grid_preview(field.value,std.u64.saturating_sub(cap,name.str_width()+3))
+            p.label(mut v,"pk$i","$name = $value",p.amber,12.5,ui.FACE_MONO)
+            break
+        }
+    }
+    if keys.len() > 16 { p.label(mut v,"moreKeys","First 16 key fields · Expand for JSON",p.amber,12.0) }
+    if change.op is .Delete {
+        p.label(mut v,"deleting","This row will be deleted.",p.error,13.0,ui.FACE_MEDIUM)
+        return
+    }
+    if change.values.is_empty() { p.label(mut v,"defaults","All values use database defaults.",p.muted,12.0) }
+    for i in 0..std.num.min(change.values.len(),64u64) {
+        let f = change.values[i]
+        v.col("change$i",ui.Box { gap: 4.0 }) { mut v =>
+            p.label(mut v,"field",short_text(f.name,cap),p.text,13.0,ui.FACE_SEMIBOLD)
+            for old in change.original {
+                if old.name == f.name { delta_line(mut v,"old",old.value,p,width,false); break }
+            }
+            delta_line(mut v,"new",f.value,p,width,true)
+        }
+    }
+    if change.values.len() > 64 { p.label(mut v,"more","First 64 changes · Expand for JSON",p.amber,12.0) }
+}
+
+fn review_dock(mut v: ui.View<Msg>,d: Desk,p: Palette,width: f32) {
+    let .Some(st) = d.staged else { return }
+    let n = d.dock.index
+    let target = d.review_target(n) ?? return
+    let count = st.batch.rows.len()
+    let row = st.batch.rows[n]
+    let table = st.batch.spec.target.table.quoted()
+    let cap = positive((width-35.0)/8.0)
+    let inner = width-29.0
+    let bg = fill(mut v,p.side)
+    rule(mut v,"reviewLine",p,true)
+    v.col("review",ui.Box { w: .Fixed(width-1.0),h: .Fill,pad: ui.Insets.xy(14.0,11.0),gap: 9.0,style: bg }) { mut v =>
+        v.row("header",ui.Box.row(4.0)) { mut v =>
+            p.label(mut v,"heading","Review changes",p.text,15.0,ui.FACE_SEMIBOLD)
+            v.space()
+            chip(mut v,"expand","Expand",.Rows(.Dock(target,.Expand)),p)
+            v.describe(0,"Expand review")
+            chip(mut v,"hide","×",.Rows(.Dock(target,.Hide)),p,false,.Fixed(27.0))
+            v.describe(0,"Hide review")
+        }
+        let source = "${d.profile.name}  /  $table"
+        p.label(mut v,"table",short_text(source,cap),p.body,12.5,ui.FACE_MONO)
+        v.describe(0,"$source · ${d.profile.endpoint()}")
+        rule(mut v,"line",p)
+        v.row("steps",ui.Box.row(3.0)) { mut v =>
+            p.label(mut v,"operation","${row.intent.op.label()} row",p.text,13.0,ui.FACE_MEDIUM)
+            if count > 1 {
+                chip(mut v,"prev","‹",.Rows(.Dock(target,.Select((n+count-1)%count))),p,false,.Fixed(23.0))
+                v.describe(0,"Previous staged change")
+                p.label(mut v,"index","${n+1}/$count",p.muted,12.0)
+                chip(mut v,"next","›",.Rows(.Dock(target,.Select((n+1)%count))),p,false,.Fixed(23.0))
+                v.describe(0,"Next staged change")
+            }
+            v.space()
+            if row.index.is_some() { chip(mut v,"jump","Jump",.Rows(.Dock(target,.Jump)),p) }
+            chip(mut v,"undo","Undo",.Rows(.Dock(target,.Undo)),p)
+            v.describe(0,"Undo staged change")
+        }
+        v.scroll("change${target.changes}:$n",ui.Box { h: .Fill,gap: 9.0 }) { mut v =>
+            review_delta(mut v,row.intent,st.marker.keys,inner,p)
+            if !row.intent.original.is_empty() {
+                let show = d.dock.original || row.intent.op is .Delete
+                if !(row.intent.op is .Delete) {
+                    chip(mut v,"original",if show { "⌄  Original row" } else { "›  Original row" },.Rows(.Dock(target,.Original)),p)
+                    v.describe(if show { ui.EXPANDED } else { ui.EXPANDABLE },"Original row")
+                }
+                if show { original_fields(mut v,row.intent.original,p,inner) }
+            }
+            rule(mut v,"divide",p)
+            v.row("preview",ui.Box.row(4.0)) { mut v =>
+                let label = if count > 1 { "SQL · All $count" } else { "SQL preview" }
+                chip(mut v,"sql",if d.dock.sql { "⌄  $label" } else { "›  $label" },.Rows(.Dock(target,.Sql)),p)
+                v.describe(if d.dock.sql { ui.EXPANDED } else { ui.EXPANDABLE },"SQL preview · ${quantity(count,"change")}")
+                v.space()
+                chip(mut v,"copy","Copy SQL",.Rows(.Dock(target,.Copy)),p)
+            }
+            if d.dock.sql { source_block(mut v,"code",st.preview,p,inner,60) }
+            if st.batch.spec.query { p.label(mut v,"query","The SELECT will not run again.",p.muted,12.0) }
+            else if d.tabs[d.active].page.filter.is_some() {
+                p.label(mut v,"filter","Edited rows may leave this view.",p.muted,12.0)
+            }
+        }
+        rule(mut v,"foot",p)
+        let blocked = d.apply_blocked()
+        if !blocked.is_empty() {
+            p.label(mut v,"blocked",blocked,p.amber,12.5,ui.FACE_MEDIUM)
+            if d.transaction is .Unknown {
+                p.label(mut v,"keep","Keep these edits for inspection only.",p.muted,12.0)
+                action(mut v,"recover","Review reconnect…",.ConnectWorkspace(true),p,true,.Fill,35.0)
+            }
+            return
+        }
+        p.label(mut v,"check","Rowboat checks for conflicts before writing.",p.muted,12.0)
+        let tx = d.transaction is .Active
+        p.label(mut v,"commit",if tx { "Apply leaves the transaction open." } else { "Apply commits immediately." },
+            if tx { p.amber } else { p.text },12.5,ui.FACE_MEDIUM)
+        action(mut v,"apply",apply_label(count),.Rows(.Dock(target,.Apply)),p,true,.Fill,35.0)
+    }
+}

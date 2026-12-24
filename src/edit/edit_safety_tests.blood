@@ -1,0 +1,236 @@
+namespace rowboat
+
+/// Count only frames exposed to the result consumer. Metadata probes run on
+/// the same session but must never leak a schema, row or end event.
+@derive(Copy)
+priv struct EditFrames {
+    schemas: u64 = 0
+    rows: u64 = 0
+    ends: u64 = 0
+    seen: u64 = 0
+    truncated: bool = false
+}
+
+priv layer ObserveEdits(frames: std.sync.Shared<std.sync.Mutex<EditFrames>>,t: Ticket,stop: bool,blob: Vec<u8>): Events needs { Native } {
+    fn schema(index: u64,columns: Vec<Column>,metadata: Metadata) fails { Error } {
+        if index != 0 || columns.is_empty() || !(metadata is .Complete) { fail .Conflict("Unexpected schema") }
+        frames.with_mutex { mut f => f.schemas += 1 }
+        if stop { Native.cancel(t.token) }
+    }
+    fn rows(_index: u64,_columns: Vec<Column>,move values: Vec<Vec<Cell>>) fails { Error } {
+        let count = frames.with_mutex { f => f.rows }
+        if !blob.is_empty() {
+            for i in 0..values.len() {
+                if values[i].len() != 2 || values[i][0] != .Text("${count+i+1}") ||
+                    !(values[i][1] is .Binary(data) && data == blob) {
+                    fail .Conflict("Row changed between SQLite and the consumer")
+                }
+            }
+        }
+        frames.with_mutex { mut f => f.rows += values.len() }
+    }
+    fn end(_index: u64,g: Grid) {
+        frames.with_mutex { mut f => f.ends += 1; f.seen = g.seen; f.truncated = g.truncated }
+    }
+}
+
+test "explicit edit rejection never executes user SQL, emits frames or ends a caller transaction" {
+    provide { std.sys.Host,Drivers } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-edit-rejection")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(15000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(71)?
+        let frames = std.sync.Shared.new_mutex(EditFrames {})
+        defer frames.release_mutex()
+        let options = Options { delivery: .EditStream }
+        provide { ObserveEdits(frames,t,false,[]),Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE records(id INTEGER PRIMARY KEY,note TEXT)")?
+            let _ = select_sql("INSERT INTO records VALUES(1,'original')")?
+            let _ = select_sql("CREATE TABLE composite(a INT NOT NULL,b INT NOT NULL,note TEXT,PRIMARY KEY(a,b))")?
+            let _ = select_sql("CREATE TABLE no_key(note TEXT)")?
+            let _ = select_sql("CREATE VIEW notes AS SELECT * FROM records")?
+            for text in ["UPDATE records SET note='wrong'","INSERT INTO records VALUES(2,'wrong')",
+                "SELECT * FROM records; DELETE FROM records","WITH x AS (SELECT * FROM records) SELECT * FROM x",
+                "SELECT id+1 AS id,note FROM records","SELECT * FROM nonexistent","SELECT note FROM records",
+                "SELECT a,note FROM composite","SELECT * FROM no_key","SELECT * FROM notes",
+                "SELECT id AS duplicate,note AS duplicate FROM records","SELECT id,id,note FROM records",
+                "SELECT * FROM records WHERE id=1.2.3","SELECT * FROM records WHERE id=1."] {
+                let timing = QueryTiming {}
+                let rejected = capture_select(text,options,mut timing)
+                assert rejected.error.is_some() && rejected.results.is_empty() && timing.submission is .ProofRejected
+                assert Database.transaction() is .Idle
+            }
+            assert scalar("SELECT count(*) FROM records")? == "1" && scalar("SELECT note FROM records")? == "original"
+            Database.begin(.Manual)?
+            let _ = select_sql("INSERT INTO records VALUES(2,'caller')")?
+            let time = QueryTiming {}
+            assert capture_select("SELECT * FROM records",options,mut time).error.is_some()
+            assert time.submission is .ProofRejected && Database.transaction() is .Active
+            assert scalar("SELECT count(*) FROM records")? == "2"
+            Database.finish(false)?
+            assert scalar("SELECT count(*) FROM records")? == "1"
+        }
+        let readonly = p.clone()
+        readonly.read_only = true
+        readonly.file = .Some(FileOptions { path: dir.join("db")? })
+        let ro = Session.open(readonly,"",t)?
+        defer ro.close()
+        ro.identify(72)?
+        provide { ObserveEdits(frames,t,false,[]),Connected(ro,t) } {
+            let timing = QueryTiming {}
+            let rejected = capture_select("SELECT * FROM records",options,mut timing)
+            assert rejected.error is .Some(e) && e.message().contains("read-only")
+            assert timing.submission is .ProofRejected && Database.transaction() is .Idle
+        }
+        assert frames.with_mutex { f => f.schemas+f.rows+f.ends } == 0
+        let cancel = Ticket.new(5000)?
+        defer cancel.close()
+        provide { ObserveEdits(frames,cancel,true,[]),Connected(db,cancel) } {
+            let time = QueryTiming {}
+            let result = capture_select("SELECT * FROM records",options,mut time)
+            assert time.submission is .Submitted && result.error is .Some(.Cancelled(_))
+            assert result.results.len() == 1 && result.results[0].edits.is_none()
+            assert Database.transaction() is .Idle
+        }
+        assert frames.with_mutex { f => f.schemas == 1 && f.rows == 0 && f.ends == 0 }
+        provide { Buffered,Connected(db,t) } { assert scalar("SELECT count(*) FROM records")? == "1" }
+    }
+}
+
+test "large SQLite delivery drops only overflowing evidence and preserves an editable bounded prefix" {
+    provide { std.sys.Host,Drivers } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-edit-size")?
+        defer dir.close_quiet()
+        let t = Ticket.new(90000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("db")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        db.identify(1)?
+        let blob = Vec.new<u8>()
+        blob.resize_u8(768*1024,0)
+        let text = "SELECT id,payload FROM large_rows ORDER BY id"
+        provide { Buffered,Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE large_rows(id INTEGER PRIMARY KEY,payload BLOB)")?
+            let _ = select_sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<96) INSERT INTO large_rows SELECT i,zeroblob(786432) FROM n")?
+        }
+        for attempt in 0..3 {
+            let frames = std.sync.Shared.new_mutex(EditFrames {})
+            defer frames.release_mutex()
+            let capped = attempt == 2
+            let options = Options { delivery: if attempt == 0 { .Stream } else { .EditStream },
+                bytes: if capped { EDIT_BYTES } else { 256*MIB },batch_rows: 2,max_cell: MIB,max_batch: MIB }
+            provide { ObserveEdits(frames,t,false,blob),Connected(db,t) } {
+                let timing = QueryTiming {}
+                let result = if attempt == 0 { execute(text,options) } else { capture_select(text,options,mut timing) }
+                if result.error is .Some(e) { fail e.clone() }
+                let expected = if capped { 85u64 } else { 96u64 }
+                let g = result.results[0]
+                assert g.complete && g.seen == 96 && g.emitted == expected && g.truncated == capped
+                assert g.rows.is_empty() && g.storage.is_empty() && Database.transaction() is .Idle
+                if capped {
+                    assert g.edits is .Some(proof) && proof.rows.len() == 85 && proof.storage.len() == 85 &&
+                        proof.rows[84][0] == .Text("85") && proof.storage[84][1] is .Blob
+                } else {
+                    assert g.edits.is_none()
+                    assert (g.edit_reason == EDIT_LIMIT) == (attempt == 1)
+                }
+                assert frames.with_mutex { f => f.schemas == 1 && f.ends == 1 && f.seen == 96 &&
+                    f.rows == expected && f.truncated == capped }
+            }
+        }
+    }
+}
+
+priv fn change_note(g: Grid,value: str) -> EditBatch fails { Error } {
+    let .Some(c) = g.edits else { fail .Conflict("Missing edit source: ${g.edit_reason}") }
+    let batch = c.batch()
+    batch.stage(c,.Update,.Some(0),[NamedCell { name: "note",value: .Text(value.clone()) }])?
+    batch
+}
+
+test "reattached SQLite databases and replaced live files invalidate query and table edit sources" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-edit-attachment")?
+        defer dir.close_quiet()
+        let t = Ticket.new(15000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("db")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        db.identify(9)?
+        let table = Table { schema: "aux",name: "records" }
+        let path = dir.join("aux.db")?
+        let text = "SELECT id,note FROM aux.records"
+        provide { Connected(db,t) } {
+            for memory in [true,false] {
+                let source = if memory { ":memory:" } else { path.clone() }
+                let _ = select_sql("ATTACH ? AS aux",[.Text(source.clone())])?
+                let _ = select_sql("CREATE TABLE aux.records(id INTEGER PRIMARY KEY,note TEXT)")?
+                let _ = select_sql("INSERT INTO aux.records VALUES(1,'old')")?
+                let query = change_note(query_for_edit(text,Options {})?,"wrong")?
+                let page = change_note(browse_editable(table,Page {})?,"wrong")?
+                let _ = select_sql("DETACH aux")?
+                if !memory { std.sys.Fs.rename(path,dir.join("old.db")?)? }
+                let _ = select_sql("ATTACH ? AS aux",[.Text(source)])?
+                let _ = select_sql("CREATE TABLE aux.records(id INTEGER PRIMARY KEY,note TEXT)")?
+                let _ = select_sql("INSERT INTO aux.records VALUES(1,'old')")?
+                assert query.apply(1).state is .NotSubmitted && page.apply(2).state is .NotSubmitted
+                assert Database.transaction() is .Idle && scalar("SELECT note FROM aux.records")? == "old"
+                let next = change_note(query_for_edit(text,Options {})?,"fresh")?
+                assert next.apply(3).state is .Committed && scalar("SELECT note FROM aux.records")? == "fresh"
+                if !memory {
+                    let fresh = change_note(browse_editable(table,Page {})?,"wrong")?
+                    std.sys.Fs.rename(path,dir.join("moved.db")?)?
+                    let other = Session.open(file_profile(path,.CreateIfMissing)?,"",t)?
+                    defer other.close()
+                    assert fresh.apply(4).state is .NotSubmitted && Database.transaction() is .Idle
+                    assert (try query_for_edit(text,Options {})).is_err()
+                }
+                let _ = select_sql("DETACH aux")?
+            }
+        }
+    }
+}
+
+test "SQLite ambiguous display keys stay read-only and deferred Apply failures release the owned transaction" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-edit-conflict")?
+        defer dir.close_quiet()
+        let t = Ticket.new(15000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("db")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        db.identify(61)?
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE ambiguous(id PRIMARY KEY NOT NULL,note TEXT)")?
+            let _ = select_sql("INSERT INTO ambiguous VALUES(1,'old'),('1','old')")?
+            let grid = browse_editable(Table { schema: "main",name: "ambiguous" },Page {})?
+            assert grid.rows.len() == 2 && grid.rows[0] == grid.rows[1]
+            assert grid.edits.is_none() && grid.edit_reason.contains("ambiguous")
+            assert (try query_for_edit("SELECT id,note FROM ambiguous",Options {})).is_err()
+            assert Database.transaction() is .Idle && scalar("SELECT count(*) FROM ambiguous WHERE note='old'")? == "2"
+            let _ = select_sql("CREATE TABLE parent(id INTEGER PRIMARY KEY)")?
+            let _ = select_sql("CREATE TABLE child(id INTEGER PRIMARY KEY,note INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")?
+            let _ = select_sql("INSERT INTO parent VALUES(1)")?
+            let _ = select_sql("INSERT INTO child VALUES(1,1)")?
+            let table = Table { schema: "main",name: "child" }
+            for query in [true,false] {
+                let source = if query { query_for_edit("SELECT id,note FROM child",Options {})? }
+                    else { browse_editable(table,Page {})? }
+                let report = change_note(source,"999")?.apply(8)
+                assert report.error.is_some() && report.state is .RolledBack && report.affected == 0
+                assert Database.transaction() is .Idle && scalar("SELECT note FROM child")? == "1"
+            }
+            Database.begin(.Manual)?
+            let _ = select_sql("INSERT INTO parent VALUES(2)")?
+            let changes = change_note(browse_editable(table,Page {})?,"2")?
+            assert changes.apply(9).state is .InTransaction && Database.transaction() is .Active
+            assert scalar("SELECT note FROM child")? == "2"
+            Database.finish(false)?
+            assert scalar("SELECT note FROM child")? == "1" && scalar("SELECT count(*) FROM parent")? == "1"
+        }
+    }
+}

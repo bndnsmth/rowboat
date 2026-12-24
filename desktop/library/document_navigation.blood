@@ -1,0 +1,156 @@
+namespace rowboat
+
+/// A table can follow a relationship without changing its tab id. Include
+/// the displayed relation so a delayed click cannot load the replacement.
+@derive(Eq,Show)
+struct TabTarget { tab: u64, table: Option<Table> = .None }
+
+fn Tab.target(tab: Tab) -> TabTarget { TabTarget { tab: tab.id,table: tab.table.clone() } }
+
+fn Desk.can_navigate(d: Desk) -> bool {
+    d.panel is .None && d.approval.is_none() && d.tab_close.is_none() && d.file.is_none() &&
+        d.actions.is_none() && d.popup.is_none()
+}
+
+fn Desk.table_slot(d: Desk) -> Option<u64> {
+    if d.tabs[d.active].table.is_some() { return .Some(d.active) }
+    let first: Option<u64> = .None
+    for i in 0..d.tabs.len() {
+        let tab = d.tabs[i]
+        if tab.table.is_none() { continue }
+        if tab.id == d.table_id { return .Some(i) }
+        if first.is_none() || tab.has_grid() || tab.structure.is_some() { first = .Some(i) }
+    }
+    first
+}
+
+fn Desk.tab_reason(d: Desk,tab: Tab) -> str {
+    if tab.table.is_some() {
+        if d.running != 0 { return "Operation in progress" }
+        if d.staged is .Some(st) && st.target.tab != tab.id { return "Review staged edits first" }
+    }
+    ""
+}
+
+/// Returning from SQL to the current table restores its original grid.
+/// Only changing tables or opening a restored document needs a fresh read.
+fn Desk.select_tab(mut d: Desk,target: TabTarget,pool: Workers,state: State)
+    needs { std.sys.Clock } fails { Error } {
+    if !d.can_navigate() { return }
+    let n = d.tab_for(target.tab) ?? return
+    if d.tabs[n].table != target.table { return }
+    let reason = d.tab_reason(d.tabs[n])
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    d.strip = StripPosition {}
+    d.assistant.focus = false
+    if d.tabs[n].mode is .SQL {
+        d.focus_sql(n)
+        d.focus_request += 1
+        return
+    }
+    d.dismiss_suggestions()
+    let describe = d.tabs[n].mode is .Structure
+    let retained = if describe { d.tabs[n].structure.is_some() } else { d.tabs[n].has_grid() }
+    if n != d.active && d.staged.is_none() && !(d.tabs[n].fresh && retained && d.tabs[n].restore.is_none()) {
+        d.activate_table(n,describe,pool,state)?
+        return
+    }
+    d.active = n
+    d.grid_focus = !describe
+    d.explorer_focus = false
+    d.show_find = false
+    d.focus_request += 1
+    d.show_document_status()
+}
+
+/// SQL and table documents have independent selection. Closing the last
+/// SQL buffer leaves an empty editor. Closing a table first tries a peer,
+/// then returns to the previous SQL document, including its retained rows.
+fn Desk.after_tab_close(mut d: Desk,table: bool) {
+    let next: Option<u64> = .None
+    for n in 0..d.tabs.len() {
+        if d.tabs[n].table.is_some() != table { continue }
+        next = .Some(n)
+        if !table || n >= d.active { break }
+    }
+    if table {
+        d.table_id = 0
+        if next.is_none() { next = d.tab_for(d.sql_id) }
+    } else if d.other_sql is .Some(peer) {
+        // Closing either half of a split promotes the surviving editor.
+        // A hidden first tab must not take its place or retain the split.
+        if d.tab_for(peer) is .Some(n) { next = .Some(n) }
+        d.other_sql = .None
+        d.right_pane = false
+    }
+    d.show_find = false
+    d.grid_focus = false
+    d.explorer_focus = false
+    if next is .Some(n) {
+        d.active = n
+        if d.tabs[n].mode is .SQL { d.sql_id = d.tabs[n].id }
+        if d.other_sql == .Some(d.sql_id) { d.other_sql = .None; d.right_pane = false }
+        if !d.problem { d.document_status = true }
+        d.show_document_status()
+    } else {
+        d.active = d.tabs.len()
+        d.other_sql = .None
+        d.right_pane = false
+        d.new_tab("")
+    }
+    d.focus_request += 1
+}
+
+/// A wheel move can leave the active document offscreen. Idle frames keep
+/// that position; changing selection, count or available slots reveals it.
+@derive(Copy)
+struct StripPosition {
+    owner: u64 = 0
+    count: u64 = 0
+    slots: u64 = 0
+    first: u64 = 0
+}
+
+fn Desk.tab_strip(d: Desk,slots: u64) -> StripPosition {
+    let owner = d.tabs[d.active].id
+    let count = d.tabs.len()
+    let visible = std.num.min(count,std.num.max(1u64,slots))
+    let first = if d.strip.owner == owner && d.strip.count == count && d.strip.slots == visible { d.strip.first }
+        else { std.u64.saturating_sub(d.active+1,visible) }
+    StripPosition { owner,count,slots: visible,first: std.num.min(first,count-visible) }
+}
+
+fn StripPosition.scroll(pos: StripPosition,e: ui.InputEvent) -> ui.Reply<Msg> {
+    let .Wheel { dx,dy,.. } = e.kind else { return .Pass }
+    let delta = if dx != 0.0 { dx } else { dy }
+    if delta == 0.0 || pos.count <= pos.slots { return .Pass }
+    let next = pos
+    next.first = if delta < 0.0 { std.u64.saturating_sub(pos.first,1) } else { std.num.min(pos.first+1,pos.count-pos.slots) }
+    .Send(.Desk(.ScrollTabs(next)))
+}
+
+fn tab_caption(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette,limit: f32) -> (str,str) {
+    let preview = d.preview_tab == .Some(tab.id)
+    let staged = d.staged is .Some(st) && st.target.tab == tab.id
+    let dirty = tab.dirty()
+    let suffix = if staged || dirty { "  •" } else if preview { "  ◇" } else { "" }
+    let label = if tab.table is .Some(t) { t.quoted() } else { tab.title.clone() }
+    let title = tab.title.clone()
+    if tab.table is .Some(t) {
+        for other in d.tabs {
+            if other.table is .Some(b) && b.name == t.name && b.schema != t.schema { title = picker_name(t); break }
+        }
+        if !tab.trail.back.is_empty() { title = "↳ $title" }
+    }
+    if preview { label.push(" · Preview") }
+    if dirty { label.push(" · Unsaved") }
+    if staged { label.push(" · Staged edits") }
+    let cap = 22u64
+    let text = "${short_text(title,cap)}$suffix"
+    let font = p.font(13.0,ui.FACE_MEDIUM)
+    while cap > 2 && v.measure_text(text,font) > limit-20.0 {
+        cap -= 1
+        text = "${short_text(title,cap)}$suffix"
+    }
+    (move text,move label)
+}

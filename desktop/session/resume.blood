@@ -1,0 +1,176 @@
+namespace rowboat
+
+/// A reset decision applies to one checked revision of one table. Ordinary
+/// workspace notices and transport failures cannot grant a less selective read.
+struct ResumeIssue { message: str,serial: u64 = 0,reset: Option<TableReset> = .None }
+
+fn reset_message(cause: ResetCause) -> str {
+    match cause {
+        .Definition => "Table definition changed. Reset columns, order and filter?"
+        .Temporary => "The previous filter was temporary. Open without it?"
+        .Missing => "The saved filter is unavailable. Open without it?"
+    }
+}
+
+enum ResumeStage {
+    Check(Option<TableReset>)
+    Load(TableView,Page,Structure)
+}
+
+struct ResumeRequest {
+    key: TaskKey
+    owner: SessionOwner
+    displayed: ResultTarget
+    original: TableView
+    stage: ResumeStage
+}
+
+fn ResumeRequest.current(r: ResumeRequest,d: Desk) -> bool {
+    d.online && r.owner == d.session_owner() && r.displayed == d.result_target() &&
+        d.tabs[d.active].restore is .Some(v) && v == r.original && d.tabs[d.active].table is .Some(t) && t == v.table
+}
+
+fn Desk.resume_issue(mut d: Desk,move issue: ResumeIssue) {
+    d.notice(issue.message.clone(),true)
+    d.tabs[d.active].resume_issue = .Some(move issue)
+}
+
+fn Desk.resume(mut d: Desk,pool: Workers,state: State,reset: Option<u64> = .None) needs { std.sys.Clock } fails { Error } {
+    let i = d.active
+    let .Some(saved) = d.tabs[i].restore else { return }
+    if !d.online { d.notice("Connect this workspace to load the table."); return }
+    if saved.target != d.explorer.target && d.explorer.matches_file_layout(d.profile,saved.target) {
+        d.tabs[i].restore = .Some(TableView { target: d.explorer.target.clone(),..saved.clone() })
+    }
+    let .Some(v) = d.tabs[i].restore else { return }
+    let consent: Option<TableReset> = .None
+    if reset is .Some(serial) {
+        let .Some(issue) = d.tabs[i].resume_issue else { return }
+        if issue.serial != serial || issue.reset.is_none() { return }
+        consent = issue.reset.clone()
+    }
+    let subject = v.subject()
+    try { subject.require(d.explorer.target,d.engine,d.transaction)? }
+    catch { e => { d.resume_issue(ResumeIssue { message: e.message() }); return } }
+    let original = v.clone()
+    d.queue(pool,.Resume(move subject),"Checking saved table")?
+    d.tabs[i].execution += 1
+    d.tabs[i].resume_issue = .None
+    d.resuming = .Some(ResumeRequest { key: TaskKey { workspace: d.id,document: d.tabs[i].id,serial: d.running },
+        owner: d.session_owner(),displayed: d.result_target(),original,stage: .Check(move consent) })
+    d.park_others(state)
+}
+
+/// A successful check can also repair an earlier failed Explorer read.
+/// If a relation was added or removed under the same schema, keep the
+/// user's keyboard target by name, even if its ordinal or page changed.
+priv fn Desk.resume_catalog(mut d: Desk,move info: Explorer,table: Table) {
+    let same = info.selected == d.explorer.selected
+    if d.discovery is .Pending || !same && ExplorerScope.for_adapter(d.engine.descriptor()).follows_schema() {
+        d.accept_context(.Verified(move info))
+    } else if same && (!d.explorer.warning.is_empty() || info.tables != d.explorer.tables ||
+        info.namespaces != d.explorer.namespaces || info.schema != d.explorer.schema) {
+        let selected: Option<Table> = .None
+        if d.explorer_focus {
+            let rows = d.tree(d.page)
+            if d.sidebar.cursor >= rows.first && d.sidebar.cursor-rows.first < rows.items.len() {
+                let row = rows.items[d.sidebar.cursor-rows.first]
+                if row.group < 2 { selected = .Some(d.explorer.tables[row.index].table.clone()) }
+            }
+        }
+        let tables = d.sidebar.groups[0].expanded
+        let views = d.sidebar.groups[1].expanded
+        d.accept_context(.Verified(move info))
+        d.sidebar.groups[0].expanded = tables
+        d.sidebar.groups[1].expanded = views
+        if selected is .Some(t) { d.follow_relation(t) }
+    }
+    if !d.explorer_focus { d.follow_relation(table) }
+}
+
+/// The original view stays in recovery until a complete replacement fits.
+/// Switching to SQL or covering this workspace during verification therefore
+/// never queues a hidden read. Still reconcile the physical session below.
+fn Desk.finish_resume(mut d: Desk,move done: Finished,pool: Workers,state: State,covered: bool) needs { std.sys.Clock } {
+    let .Some(request) = std.mem.replace(mut d.resuming,.None) else { return }
+    let stopped = d.jobs.cancelling
+    let physical = request.owner.same_connection(d)
+    if physical { d.transaction = done.transaction; d.accept_context(move done.context) }
+    d.running = 0
+    if !request.current(d) || covered {
+        d.record_job(if stopped { .Cancelled } else { .Stopped },done.elapsed_ms)
+        if physical && !d.unverified.is_empty() { d.notice(d.unverified.clone(),true) }
+        else if physical {
+            d.document_status = true
+            d.show_document_status()
+        }
+        return
+    }
+    if stopped { done.answer = .Failed(.Cancelled(2)) }
+    d.record_job(job_result(done.answer),done.elapsed_ms)
+    try {
+        if done.answer is .Failed(e) { fail e.clone() }
+        if !d.unverified.is_empty() { fail Error.Conflict(d.unverified.clone()) }
+        request.original.subject().require(d.explorer.target,d.engine,d.transaction)?
+        let i = d.active
+        match std.mem.replace(mut request.stage,.Check(.None)) {
+            .Check(consent) => {
+                let .TableChecked(check) = move done.answer else { fail Error.Conflict("Missing table verification") }
+                let plan = request.original.resume_plan(check,state,d.profile.id,consent)?
+                if plan is .Review(reset) {
+                    let message = reset_message(reset.cause)
+                    d.resume_issue(ResumeIssue { message,serial: done.key.serial,reset: .Some(reset.clone()) })
+                    return
+                }
+                let .Ready(view,page) = move plan else { return }
+                let info = move check.explorer
+                if info.target != d.explorer.target || info.selected != view.table.schema ||
+                    info.database != d.explorer.database {
+                    fail Error.Conflict("Database context changed. Reconnect and verify the target.")
+                }
+                if check.info.retained() > d.available(state.preferences,.Some(d.tabs[i].id)) { fail Error.Limit(SHARED_LIMIT) }
+                d.resume_catalog(move info,view.table)
+                if view.structure {
+                    d.tabs[i].resumed(move view,move page,move check.info,.None)
+                    d.notice("Restored structure · data loads when opened")
+                } else {
+                    d.queue(pool,.LoadSaved(view.clone(),page.clone()),"Loading saved table")?
+                    request.key.serial = d.running
+                    request.stage = .Load(move view,move page,move check.info)
+                    d.resuming = .Some(move request)
+                }
+            }
+            .Load(view,page,structure) => {
+                let .SavedPage(table,applied,grid) = move done.answer else { fail Error.Conflict("Missing table page") }
+                if table != view.table || applied != page || grid.columns != structure.columns || !grid.complete {
+                    fail Error.Conflict("The table changed during verification. Verify it again.")
+                }
+                if view.filter is .Saved(id) && state.table_filter(d.profile.id,table,id) != page.filter {
+                    fail Error.Conflict("The saved filter changed. Verify it again.")
+                }
+                if grid.retained()+structure.retained() > d.available(state.preferences,.Some(d.tabs[i].id)) { fail Error.Limit(SHARED_LIMIT) }
+                d.tabs[i].resumed(move view,move page,move structure,.Some(move grid))
+                d.size_rows(state.preferences)
+                d.notice("Restored table · fresh rows loaded")
+            }
+        }
+    } catch { e => d.resume_issue(ResumeIssue { message: e.message() }) }
+}
+
+fn Tab.resumed(mut tab: Tab,move view: TableView,move page: Page,move structure: Structure,move data: Option<Grid>) {
+    tab.parked = .None
+    tab.restore = .None
+    tab.resume_issue = .None
+    tab.filter_id = .None
+    if view.filter is .Saved(id) { tab.filter_id = .Some(id.clone()) }
+    tab.structure = .Some(move structure)
+    tab.page = move page
+    tab.fresh = true
+    tab.mode = if view.structure { .Structure } else { .Data }
+    tab.result_started = tab.pending_start.clone()
+    if move data is .Some(g) {
+        tab.store(Report { results: [move g] })
+        tab.results[0].restore_layout(view)
+    }
+    tab.layout = .Some(move view)
+}

@@ -1,0 +1,12 @@
+namespace ui.app
+
+/// Borrow a live window in place for post-layout work. A missing window
+/// needs no repaint. Keep the runner borrowed for the entire callback.
+/// Blood 0.0.19 requires an unindexed place for an inline mut argument;
+/// lend the fixed-length slice and resolved index together.
+@inline
+pub fn Runner.with_slot<WinId: std.Eq,Msg>(mut r: ui.app.Runner<WinId,Msg>,id: WinId,
+    body: |mut [ui.app.WindowSlot<WinId,Msg>],u64| -> bool) -> bool {
+    let slot = r.find_slot(id) ?? return false
+    body(mut r.live,slot)
+}

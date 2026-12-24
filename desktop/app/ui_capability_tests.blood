@@ -1,0 +1,197 @@
+namespace rowboat
+
+test "row editing and Apply require a reversible batch in the current transaction" {
+    for engine in engines() {
+        let d = engine.descriptor()
+        for support in [SavepointSupport.Supported,.Unsupported] {
+            d.transactions.savepoints = support
+            for query in [false,true] {
+                assert edit_scope_reason(d,.Idle,query).is_empty()
+                assert edit_scope_reason(d,.Active,query).is_empty() == (!query && support is .Supported)
+                assert !edit_scope_reason(d,.Unknown,query).is_empty()
+                assert !edit_scope_reason(d,.Failed,query).is_empty()
+            }
+        }
+    }
+}
+
+test "role command discovery follows each advertised operation" {
+    let adapter = URL_ENGINE.descriptor()
+    adapter.tools.roles = .Some(.PgCatalog(RoleFeatures { directory: true,inspect: true,matrix: true }))
+    for op in role_tools() { assert CommandAction.Role(op).offered(adapter) == !op.write() }
+    assert role_shortcut(adapter,.Directory) && role_shortcut(adapter,.Matrix) && !role_shortcut(adapter,.Inspect)
+    adapter.tools.roles = .Some(.PgCatalog(RoleFeatures { inspect: true }))
+    for op in role_tools() { assert role_shortcut(adapter,op) == (op is .Inspect) }
+    adapter.tools.roles = .Some(.PgCatalog(RoleFeatures { matrix: true,revoke: true,clear_password: true }))
+    for op in role_tools() {
+        assert CommandAction.Role(op).offered(adapter) == (op is .Matrix || op is .Revoke || op is .ClearPassword)
+    }
+    adapter.tools.roles = .Some(.PgCatalog(RoleFeatures {}))
+    assert !adapter.supports(.Roles)
+    for op in role_tools() { assert !CommandAction.Role(op).offered(adapter) }
+}
+
+test "desktop capabilities keep optional providers independent of network transport and database selection" {
+    let adapter = URL_ENGINE.descriptor()
+    adapter.tools = ServerTools { metrics: .Some(.PgCatalog),roles: .Some(.PgCatalog(RoleFeatures { directory: true })) }
+    adapter.selection = .Fixed
+    // An adapter may produce JSON estimates without executing queries.
+    adapter.analyze = false
+    assert adapter.supports(.ConnectionUrl) && adapter.supports(.Metrics) && adapter.supports(.Roles)
+    assert !adapter.supports(.InspectServer) && !adapter.supports(.Compare) && !adapter.supports(.Objects)
+    assert !adapter.supports(.SwitchDatabase) && !adapter.supports(.Analyze)
+    assert adapter.plans is .JsonPlan
+    assert CommandAction.Metrics(false).offered(adapter) && CommandAction.Role(.Directory).offered(adapter)
+    assert !CommandAction.Activity.offered(adapter) && !CommandAction.Pick(.Databases).offered(adapter)
+    assert CommandAction.Explain.offered(adapter) && !CommandAction.Analyze.offered(adapter)
+    adapter.tools = ServerTools { inspection: .Some(.PgCatalog),objects: .Some(.PgCatalog(ObjectKinds { views: true })),comparison: .Some(.PgCatalog) }
+    assert !adapter.supports(.Roles) && !adapter.supports(.Metrics)
+    assert adapter.supports(.InspectServer) && adapter.supports(.Compare) && adapter.supports(.Objects)
+}
+
+test "engine-specific menu and palette rows exclude unsupported commands even when recent" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let commands: Vec<CommandAction> = [.Analyze,.Activity,.ConnectionInfo,.CompareLive,.Metrics(false),
+            .Metrics(true),.Objects,.Pick(.Databases),.Role(.Directory),.Role(.SetPassword),.Role(.Grant),.Role(.Drop)]
+        for engine in engines() {
+            let d = designer_desk(engine)
+            d.new_tab("SELECT 1")
+            let s = Workbench { browser: false,spaces: [move d],recent: commands.clone() }
+            let query = s.action_list(s.spaces[0],.Query)?
+            let spaces = s.action_list(s.spaces[0],.Workspaces)?
+            assert query.targets.contains(.Command(.Analyze)) == engine.supports(.Analyze)
+            assert spaces.targets.contains(.Command(.CompareLive)) == engine.supports(.Compare)
+            assert query.targets.contains(.Command(.Explain))
+            s.spaces[0].running = 92
+            for empty in [true,false] {
+                let items = command_items(s,s.spaces[0],empty)
+                for a in commands {
+                    let found = false
+                    for item in items {
+                        if item.target == Destination.Command(a) {
+                            assert !item.disabled.is_empty()
+                            found = true
+                        }
+                    }
+                    assert found == a.offered(engine.descriptor())
+                }
+            }
+            s.spaces[0].running = 0
+            for a in commands {
+                if !a.offered(engine.descriptor()) { assert (try s.navigate(.Command(a),false,pool)).is_err() }
+            }
+            if !engine.supports(.Analyze) {
+                let _ = s.picker(.Show(.Commands),pool)?
+                let _ = s.picker(.Text("Explain Analyze"),pool)?
+                assert s.picker(.Choose(.None,false),pool)?.is_none()
+                assert (try s.picker(.Choose(.Some(.Command(.Analyze)),false),pool)).is_err()
+                assert pool.inputs[1].try_recv().is_err()
+            }
+        }
+    }
+}
+
+test "direct callbacks reject unavailable SQL intents before resolving missing parameters" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        for engine in engines() {
+            let d = designer_desk(engine)
+            d.new_tab("SELECT :missing")
+            let focus = d.focus_request
+            if engine.supports(.Analyze) { d.assistant.pending = 42 }
+            assert !CommandAction.Analyze.reason(d).is_empty()
+            assert (try d.act(.Plan(true),pool,State {},0)).is_err()
+            d.assistant.pending = 0
+            d.profile.read_only = true
+            assert (try d.act(.Capture(.None),pool,State {},0)).is_err()
+            d.profile.read_only = false
+            d.transaction = .Active
+            assert (try d.act(.Capture(.None),pool,State {},0)).is_err()
+            assert d.focus_request == focus && d.panel is .None && d.running == 0
+            assert pool.inputs[1].try_recv().is_err()
+        }
+    }
+}
+
+test "staged edits block Quick Open indexing, template insertion and expansion shortcuts" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-quick")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        provide { Connected(db,t) } {
+            let pool = Workers.new()
+            defer pool.close()
+            let d = row_fixture(p)?
+            d.paste_text("blue")?
+            d.focus_sql(0)
+            d.tabs[0].editor.replace("amt",d.engine)
+            assert d.staged.is_some() && !d.indexed
+            let s = Workbench { browser: false,spaces: [move d] }
+            s.state.snippet_templates.push(Snippet { id: "one",name: "Amount",trigger: "amt",body: "SELECT 1" })
+            provide { Native } { s.spaces[0].act(.Expand,pool,s.state,0)? }
+            assert (try s.picker(.Show(.Tables),pool)).is_err()
+            let _ = s.picker(.Show(.Quick),pool)?
+            let _ = s.picker(.Text("amt"),pool)?
+            assert s.spaces[0].panel is .Picker(f) && f.selected.is_none() && !f.items[0].disabled.is_empty()
+            assert (try s.picker(.Choose(.Some(.Template("one")),false),pool)).is_err()
+            assert s.spaces[0].tabs[0].editor.text == "amt" && s.spaces[0].indexing == 0
+            assert pool.inputs[1].try_recv().is_err()
+        }
+    }
+}
+
+test "desktop capabilities distinguish unsupported commands from offline, unverified and read-only workspaces" {
+    let commands: Vec<CommandAction> = [.Activity,.ConnectionInfo,.CompareLive,.Metrics(false),.Metrics(true),
+        .Objects,.Pick(.Databases),.Role(.Directory),.Role(.Inspect),.Role(.Matrix)]
+    let local = designer_desk(FILE_ENGINE)
+    let remote = designer_desk(URL_ENGINE)
+    remote.profile.read_only = true
+    for cmd in commands {
+        assert cmd.reason(local).contains(FILE_ENGINE.label())
+        assert cmd.reason(remote).is_empty()
+    }
+    assert CommandAction.Role(.Create).reason(remote) == "Read-only connection"
+    assert remote.database_reason(.Objects,true) == "Read-only connection"
+    assert CommandAction.Analyze.reason(local) == capability_reason(FILE_ENGINE,.Analyze)
+    remote.explorer.selected = ""
+    assert CommandAction.Objects.reason(remote) == "Choose an Explorer schema"
+    assert CommandAction.Activity.reason(remote).is_empty()
+    remote.unverified = "Changed"
+    for cmd in commands { assert cmd.reason(remote) == "Verify the connection first" }
+    remote.online = false
+    for cmd in commands { assert cmd.reason(remote) == "Connect this workspace" }
+}
+
+test "desktop capabilities recheck menu, palette, direct tools and captured analysis before dispatch" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench { browser: false,spaces: [designer_desk(URL_ENGINE)] }
+        let _ = s.menu_input(0,.Show(.Workspaces))?
+        let .Some(menu) = s.spaces[0].actions else { assert false; return }
+        let row = menu.position(.Command(.CompareLive))
+        let serial = menu.serial
+        assert menu.entries[row].is_selectable()
+        s.spaces[0].unverified = "Check the session"
+        assert (try s.menu_input(0,.Choose(serial,.Some(row)))).is_err()
+        assert (try s.navigate(.Command(.Metrics(true)),false,pool)).is_err()
+        assert (try s.spaces[0].inspect_catalog(.Account("reader"),pool)).is_err()
+        assert (try s.spaces[0].object_action(.List(.View),pool,0)).is_err()
+        s.spaces[0].unverified = ""
+        s.spaces[0].new_tab("SELECT 1")
+        let source = s.spaces[0].plan_capture("SELECT 1","SELECT 1")
+        s.spaces[0].request_analysis(move source)?
+        let review = s.spaces[0].plan_review
+        s.spaces[0].generation += 1
+        assert (try s.spaces[0].plan_action(review,.Execute,pool,0)).is_err()
+        assert s.spaces[0].running == 0 && pool.inputs[1].try_recv().is_err()
+    }
+}

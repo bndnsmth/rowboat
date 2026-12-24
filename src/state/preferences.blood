@@ -1,0 +1,206 @@
+namespace rowboat
+
+/// Persisted shortcuts are shared with the CLI. The desktop translates these
+/// keys to its host input types only after validating the full override set.
+@derive(Copy,Eq,Show)
+enum Shortcut {
+    Run
+    New
+    Format
+    Comment
+    Definition
+    Quick
+    Connection
+    Copy
+    Complete
+    Close
+    Reopen
+    Commands
+    Settings
+}
+
+struct Binding { action: Shortcut,id: str,label: str,default: str }
+
+fn Shortcut.binding(action: Shortcut) -> Binding {
+    let (id,label,key) = match action {
+        .Run => ("run_query","Run selection or current statement","ctrl-enter")
+        .New => ("new_query","New SQL tab","ctrl-t")
+        .Format => ("format_query","Format SQL","ctrl-shift-f")
+        .Comment => ("toggle_comment","Toggle comment","ctrl-/")
+        .Definition => ("go_to_definition","Go to table definition…","ctrl-f12")
+        .Quick => ("quick_open","Quick Open…","ctrl-p")
+        .Connection => ("new_connection","New connection…","ctrl-n")
+        .Copy => ("copy_cell","Copy cell","ctrl-shift-c")
+        .Complete => ("complete_sql","Complete SQL","ctrl-space")
+        .Close => ("close_query","Close tab","ctrl-w")
+        .Reopen => ("reopen_tab","Reopen closed tab","ctrl-shift-t")
+        .Commands => ("command_palette","Command Palette…","ctrl-shift-p")
+        .Settings => ("preferences","Preferences…","ctrl-,")
+    }
+    Binding { action,id,label,default: key }
+}
+
+fn bindings() -> Vec<Binding> {
+    let result: Vec<Binding> = []
+    let actions: Vec<Shortcut> = [.Run,.New,.Format,.Comment,.Definition,.Quick,.Connection,
+        .Copy,.Complete,.Close,.Reopen,.Commands,.Settings]
+    for a in actions { result.push(a.binding()) }
+    result
+}
+
+@derive(Copy,Eq,Show)
+enum ShortcutKey {
+    Char(u32), F(u8), Enter, Space, Tab, Backspace, Delete, Home, End,
+    PageUp, PageDown, Up, Down, Left, Right
+}
+
+@derive(Copy,Eq,Show)
+struct ShortcutMods { cmd: bool = false, opt: bool = false, shift: bool = false }
+
+@derive(Eq,Show)
+struct KeyBinding { action: Shortcut, key: ShortcutKey, mods: ShortcutMods, text: str }
+
+priv fn key_name(key: str) -> ShortcutKey fails { Error } {
+    if key.len() == 1 && (std.text.is_ascii_alnum(key.byte(0)) || ",./;[]=\\".contains(key)) {
+        return .Char(key.byte(0).to_u32())
+    }
+    if key.starts_with("f") {
+        let n = std.num.parse_u64(key[1..key.len()]) ?? 0
+        if n > 0 && n <= 12 && key == "f$n" { return .F(n.to_u8()) }
+    }
+    match key {
+        "enter" => .Enter
+        "space" => .Space
+        "tab" => .Tab
+        "backspace" => .Backspace
+        "delete" => .Delete
+        "home" => .Home
+        "end" => .End
+        "pageup" => .PageUp
+        "pagedown" => .PageDown
+        "up" => .Up
+        "down" => .Down
+        "left" => .Left
+        "right" => .Right
+        _ => fail .Input("Unsupported shortcut key: $key")
+    }
+}
+
+fn chord(action: Shortcut, input: str) -> KeyBinding fails { Error } {
+    check_text(input,"Shortcut")?
+    if input.len() > 64 { fail .Limit("Shortcuts are limited to 64 bytes") }
+    let parts = std.text.split(lower(trim_space(input)),"-")
+    if parts.len() < 2 || parts.len() > 5 { fail .Input("Use modifiers and one key, e.g. ctrl-shift-f") }
+    let mods = ShortcutMods {}
+    for i in 0..parts.len()-1 {
+        if parts[i] == "ctrl" && !mods.cmd { mods.cmd = true }
+        else if parts[i] == "shift" && !mods.shift { mods.shift = true }
+        else if parts[i] == "alt" && !mods.opt { mods.opt = true }
+        else { fail .Input("Use Ctrl, Alt and Shift at most once. Super is reserved.") }
+    }
+    if !mods.cmd && !mods.opt { fail .Input("A shortcut requires Ctrl or Alt") }
+    let text = ""
+    if mods.cmd { text.push("ctrl-") }
+    if mods.opt { text.push("alt-") }
+    if mods.shift { text.push("shift-") }
+    let key = key_name(parts[parts.len()-1])?
+    text.push(parts[parts.len()-1])
+    match text {
+        "ctrl-c" | "ctrl-v" | "ctrl-x" | "ctrl-a" | "ctrl-z" | "ctrl-y" | "ctrl-shift-z" |
+        "alt-tab" | "alt-shift-tab" | "alt-f4" => fail .Input("$text is reserved for editing or window management")
+        _ => ()
+    }
+    KeyBinding { action,key,mods,text }
+}
+
+fn effective_shortcuts(p: Preferences) -> Vec<KeyBinding> fails { Error } {
+    let all = bindings()
+    let overrides = Set.new<str>()
+    for id in p.shortcuts.keys_view() {
+        for b in all { if b.id == id { break } }
+        else { fail .Input("Unknown shortcut action: $id") }
+        let _ = overrides.insert(p.shortcuts.get(id) ?? "")
+    }
+    let result: Vec<KeyBinding> = []
+    let used = Set.new<str>()
+    for b in all {
+        let value = p.shortcuts.lookup(b.id)
+        if value.is_none() && (b.action is .Reopen || b.action is .Comment || b.action is .Definition)
+            && overrides.contains(b.default) { continue }
+        let text = p.shortcuts.get(b.id) ?? b.default.clone()
+        let binding = chord(b.action,text)?
+        if text != binding.text { fail .Input("Use ${binding.text} for ${b.label}") }
+        if !used.insert(binding.text.clone()) { fail .Conflict("Shortcut $text is assigned more than once") }
+        result.push(move binding)
+    }
+    result
+}
+
+fn validate_settings(p: Preferences) fails { Error } {
+    if p.theme.is_empty() || p.theme.len() > 80 { fail .Input("Invalid palette ID") }
+    for i in 0..p.theme.len() {
+        let b = p.theme.byte(i)
+        if !(b >= 'a' && b <= 'z' || b == '-' || digit(b)) { fail .Input("Invalid palette ID") }
+    }
+    for name in [p.interface_font.clone(),p.mono_font.clone()] {
+        check_text(name,"Font family",false)?
+        if name.len() > 256 || trim_space(name) != name { fail .Input("Invalid font family") }
+    }
+    if !(p.interface_font_size >= 11.0 && p.interface_font_size <= 16.0) { fail .Input("Interface size must be 11–16") }
+    if !(p.editor_font_size >= 10.0 && p.editor_font_size <= 32.0) { fail .Input("Editor size must be 10–32") }
+    if !(p.grid_font_size >= 10.0 && p.grid_font_size <= 32.0) { fail .Input("Grid size must be 10–32") }
+    if !(p.grid_row_height >= 20.0 && p.grid_row_height <= 64.0) { fail .Input("Grid row height must be 20–64") }
+    if p.page_size < 1 || p.page_size > 10000 { fail .Input("Rows per page must be 1–10000") }
+    if p.query_row_limit < 1 || p.query_row_limit > 100000 { fail .Input("Query row limit must be 1–100000") }
+    if p.query_result_limit_mib < 16 || p.query_result_limit_mib > 512 { fail .Input("Result budget must be 16–512 MiB") }
+    // Only overrides introduce user input. Check the built-in bindings in
+    // tests instead of rebuilding the desktop keymap on every state read.
+    if !p.shortcuts.is_empty() { let _ = effective_shortcuts(p)? }
+    p.ai.validate()?
+}
+
+/// Loading and writing state use the same metadata rules in both executables.
+/// A missing or ambiguous owner must never bind a filter or a custom query to
+/// another connection. This checks definitions without consulting a database.
+fn State.validate(s: State) fails { Error } {
+    validate_templates(s.snippet_templates)?
+    validate_settings(s.preferences)?
+    if s.saved_filters.is_empty() && s.dashboards.is_empty() && s.custom_metrics.is_empty() { return }
+    if s.saved_filters.len() > 512 || s.dashboards.len() > 128 || s.custom_metrics.len() > 512 {
+        fail .Limit("Saved metadata limit exceeded")
+    }
+    let owners = Map.new<str,ProfileEngine>()
+    for p in s.connections {
+        if owners.contains(p.id) { fail .Conflict("Saved metadata requires unambiguous connection IDs") }
+        let _ = owners.put(p.id.clone(),p.engine)
+    }
+    let metrics = Set.new<str>()
+    let counts = Map.new<str,u64>()
+    for m in s.custom_metrics {
+        let engine = owners.get(m.connection_id) ?? fail .Conflict("Custom metric references a missing connection")
+        if !metrics.insert(m.id.clone()) { fail .Conflict("Duplicate custom metric ID") }
+        let count = (counts.get(m.connection_id) ?? 0) + 1
+        if count > 32 { fail .Limit("At most 32 custom metrics per connection") }
+        let _ = counts.put(m.connection_id.clone(),count)
+        // Leave definitions for engines outside this build inert and intact.
+        if (try engine.executable()) is .Ok(e) { m.validate(e)? }
+    }
+    let filters = Set.new<str>()
+    for f in s.saved_filters {
+        if !owners.contains(f.connection_id) { fail .Conflict("Saved filter references a missing connection") }
+        if !filters.insert(f.id.clone()) { fail .Conflict("Duplicate saved-filter ID") }
+        for label in [f.id.clone(),f.connection_id.clone(),f.name.clone(),f.table.name.clone()] {
+            check_text(label,"Saved filter name or ID")?
+            if label.len() > 256 { fail .Limit("Saved filter names and IDs must fit in 256 bytes") }
+        }
+        check_text(f.table.schema,"Saved filter schema",false)?
+        if f.table.schema.len() > 256 { fail .Limit("Saved filter schema must fit in 256 bytes") }
+        f.expression.validate()?
+    }
+    let dashboards = Set.new<str>()
+    for b in s.dashboards {
+        let engine = owners.get(b.connection_id) ?? fail .Conflict("Dashboard references a missing connection")
+        if !dashboards.insert(b.id.clone()) { fail .Conflict("Duplicate dashboard ID") }
+        if (try engine.executable()) is .Ok(e) { b.validate(s,e)? }
+    }
+}

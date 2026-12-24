@@ -1,0 +1,230 @@
+namespace rowboat
+
+/// A scope carries only small references. A table's column names belong to the
+/// connection cache; each derived list belongs to just one analysis of a draft.
+/// Repeated aliases and CTE references never clone the backing list.
+@derive(Copy,Eq)
+enum ColumnOrigin { Catalog(u64), Derived(u64) }
+
+@derive(Copy,Eq)
+struct ColumnSet { origin: ColumnOrigin = .Derived(0), known: bool = false }
+
+fn ColumnSet.names(c: ColumnSet,index: NameIndex,derived: Vec<Vec<str>>) -> view Vec<str> from { index,derived } {
+    match c.origin {
+        .Catalog(id) => index.loaded.get_view(id) ?? derived[0]
+        .Derived(id) => derived[id]
+    }
+}
+
+@derive(Copy)
+struct InferenceBudget {
+    projected: u64 = 0
+    bytes: u64 = 0
+    examined: u64 = 0
+    scanned: u64 = 0
+    limited: bool = false
+}
+
+/// Charge extensions as a whole. A partial star expansion would silently shift
+/// ordinal aliases, so discard the entire unprovable list on exhaustion.
+priv fn InferenceBudget.reserve(mut b: InferenceBudget,count: u64,bytes: u64) -> bool {
+    if b.projected+count > 100000 || b.bytes+bytes > 4194304 {
+        b.limited = true
+        return false
+    }
+    b.projected += count
+    b.bytes += bytes
+    true
+}
+
+priv fn InferenceBudget.extend(mut b: InferenceBudget,mut out: Vec<str>,names: Vec<str>,skip: u64 = 0) -> bool {
+    let bytes: u64 = 0
+    for i in skip..names.len() { bytes += names[i].len() }
+    if !b.reserve(names.len()-skip,bytes) { return false }
+    for i in skip..names.len() { out.push(names[i].clone()) }
+    true
+}
+
+priv fn retain_unique(mut names: Vec<str>,engine: Engine) -> bool {
+    let rules = engine.descriptor().identifiers
+    let seen = Set.new<str>()
+    let repeated = Set.new<str>()
+    for name in names {
+        let key = rules.catalog_key(name)
+        if !seen.insert(key.clone()) { let _ = repeated.insert(move key) }
+    }
+    if repeated.is_empty() { return true }
+    names.retain { name => !repeated.contains(rules.catalog_key(name)) }
+    false
+}
+
+fn ScopeAnalysis.store_columns(mut a: ScopeAnalysis,move names: Vec<str>,known: bool,engine: Engine) -> ColumnSet {
+    let complete = retain_unique(mut names,engine) && known
+    let slot = a.derived.len()
+    a.derived.push(move names)
+    ColumnSet { origin: .Derived(slot),known: complete }
+}
+
+/// A PostgreSQL output list can rename a prefix. SQLite CTEs require the
+/// exact arity. Unknown positions only justify the names explicitly provided.
+fn ScopeAnalysis.rename(mut a: ScopeAnalysis,cols: ColumnSet,aliases: Vec<str>,index: NameIndex) -> ColumnSet {
+    if aliases.is_empty() { return ColumnSet {} }
+    let old = cols.names(index,a.derived)
+    if cols.known && (aliases.len() > old.len() || !a.select.partial_output_list && aliases.len() != old.len()) {
+        return ColumnSet {}
+    }
+    let out: Vec<str> = []
+    if !a.budget.extend(mut out,aliases) { return ColumnSet {} }
+    if cols.known && !a.budget.extend(mut out,old,aliases.len()) { return ColumnSet {} }
+    a.store_columns(move out,cols.known,index.engine)
+}
+
+fn reserved(t: Token) -> bool {
+    if !(t.kind is .Word) { return false }
+    match t.key {
+        "SELECT" | "FROM" | "WHERE" | "ON" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "OFFSET" |
+        "FETCH" | "UNION" | "EXCEPT" | "INTERSECT" | "AS" | "INNER" | "LEFT" | "RIGHT" | "FULL" |
+        "OUTER" | "CROSS" | "NATURAL" | "JOIN" | "USING" | "SET" | "VALUES" | "RETURNING" |
+        "LATERAL" | "FOR" | "WINDOW" | "CASE" | "WHEN" | "THEN" | "ELSE" | "END" => true
+        _ => false
+    }
+}
+
+priv fn expression_word(t: Token) -> bool {
+    if !(t.kind is .Word) { return false }
+    match t.key {
+        "NULL" | "TRUE" | "FALSE" | "UNKNOWN" | "IS" | "NOT" | "AND" | "OR" | "XOR" | "IN" |
+        "LIKE" | "ILIKE" | "BETWEEN" | "COLLATE" | "OVER" | "FILTER" | "AT" | "TIME" | "ZONE" |
+        "INTERVAL" | "DEFAULT" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" => true
+        _ => false
+    }
+}
+
+priv fn column_word(t: Token) -> bool {
+    t.identifier() && !reserved(t) && !expression_word(t) && !(t.kind is .Word && !t.key.is_empty() && digit(t.key.byte(0)))
+}
+
+priv fn reference_path(sql: str,tokens: Vec<Token>,lo: u64,hi: u64,rules: IdentifierRules) -> Vec<str> {
+    let start = lo
+    let end = hi
+    while start+1 < end && tokens[start].sym("(") && tokens[end-1].sym(")") &&
+        closing(tokens,start,end) == end-1 { start += 1; end -= 1 }
+    if end <= start || end-start > 5 || (end-start)%2 == 0 { return [] }
+    let path: Vec<str> = []
+    for i in start..end {
+        if (i-start)%2 == 1 { if !tokens[i].sym(".") { return [] } }
+        else if column_word(tokens[i]) { path.push(tokens[i].identifier_name(sql,rules)) }
+        else { return [] }
+    }
+    path
+}
+
+priv fn projection_alias(sql: str,tokens: Vec<Token>,start: u64,end: u64,rules: IdentifierRules) -> Option<str> {
+    if end < start+2 || !tokens[end-1].identifier() { return .None }
+    let next = tokens[end-2]
+    if next.depth == tokens[start].depth && next.word("AS") { return .Some(tokens[end-1].identifier_name(sql,rules)) }
+    if !column_word(tokens[end-1]) { return .None }
+    let simple = if end == start+2 { !expression_word(next) && (next.identifier() || next.kind is .Literal) }
+        else if end == start+4 && tokens[start+1].sym(".") { tokens[start].identifier() && next.identifier() }
+        else { next.sym(")") || !reference_path(sql,tokens,start,end-1,rules).is_empty() }
+    if simple { .Some(tokens[end-1].identifier_name(sql,rules)) } else { .None }
+}
+
+/// Preserve the catalog spelling of a proven column. An unknown source may
+/// hide an unqualified collision; it cannot hide another source's explicit q.x.
+priv fn InferenceBudget.reference(mut b: InferenceBudget,move path: Vec<str>,sources: Vec<ScopeName>,
+    index: NameIndex,derived: Vec<Vec<str>>) -> Option<str> {
+    let name = path.pop() ?? return .None
+    let rules = index.engine.descriptor().identifiers
+    let hits: u64 = 0
+    let count: u64 = 0
+    for source in sources {
+        if !source.matches_path(path,rules) { continue }
+        if path.is_empty() && !source.cols.known { return .None }
+        hits += 1
+        count += source.cols.names(index,derived).len()
+    }
+    if !path.is_empty() && hits != 1 { return .None }
+    b.examined += count
+    if b.examined > 2000000 { b.limited = true; return .None }
+    let found: Option<str> = .None
+    for source in sources {
+        if !source.matches_path(path,rules) { continue }
+        for col in source.cols.names(index,derived).view_of() {
+            b.scanned += col.len()
+            if b.scanned > 67108864 { b.limited = true; return .None }
+            if !rules.same(col,name) { continue }
+            if found.is_some() { return .None }
+            found = .Some(col.clone())
+        }
+    }
+    found
+}
+
+priv fn projection_end(t: Token) -> bool {
+    if !(t.kind is .Word) { return false }
+    match t.key {
+        "FROM" | "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "QUALIFY" | "ORDER" |
+        "LIMIT" | "OFFSET" | "FETCH" | "FOR" | "INTO" => true
+        _ => false
+    }
+}
+
+fn ScopeAnalysis.project(mut a: ScopeAnalysis,sql: str,tokens: Vec<Token>,start: u64,end: u64,
+    scope: Scope,index: NameIndex) -> ColumnSet {
+    if start >= end { return ColumnSet {} }
+    let engine = index.engine
+    let rules = engine.descriptor().identifiers
+    let depth = tokens[start].depth
+    let at = start
+    while at < end && !(tokens[at].depth == depth && tokens[at].word("SELECT")) { at += 1 }
+    if at == end { return ColumnSet {} }
+    at += 1
+    let stop = end
+    let merged = false
+    for i in at..end {
+        if tokens[i].depth != depth { continue }
+        if stop == end && projection_end(tokens[i]) { stop = i }
+        if tokens[i].word("USING") || tokens[i].word("NATURAL") { merged = true }
+    }
+    if at < stop && (tokens[at].word("DISTINCT") || tokens[at].word("ALL")) {
+        at += 1
+        if at < stop && tokens[at].word("ON") {
+            if !a.select.distinct_on || at+1 >= stop || !tokens[at+1].sym("(") { return ColumnSet {} }
+            at = closing(tokens,at+1,stop)+1
+        }
+    }
+    let known = !scope.partial
+    let names: Vec<str> = []
+    while at <= stop {
+        let j = at
+        while j < stop && !(tokens[j].depth == depth && tokens[j].sym(",")) { j += 1 }
+        if projection_alias(sql,tokens,at,j,rules) is .Some(alias) {
+            if !a.budget.reserve(1,alias.len()) { return ColumnSet {} }
+            names.push(alias.clone())
+        } else if j == at+1 && tokens[at].sym("*") {
+            if merged || scope.sources.is_empty() { known = false }
+            else {
+                for s in scope.sources {
+                    if !a.budget.extend(mut names,s.cols.names(index,a.derived)) { return ColumnSet {} }
+                    if !s.cols.known { known = false }
+                }
+            }
+        } else if (j == at+3 || j == at+5) && tokens[at].identifier() && tokens[j-2].sym(".") && tokens[j-1].sym("*") {
+            let path = reference_path(sql,tokens,at,j-2,rules)
+            if !path.is_empty() && scope.unique_source(path,engine) is .Some(k) {
+                let cols = scope.sources[k].cols
+                if !a.budget.extend(mut names,cols.names(index,a.derived)) { return ColumnSet {} }
+                if !cols.known { known = false }
+            } else { known = false }
+        } else {
+            let path = reference_path(sql,tokens,at,j,rules)
+            if a.budget.reference(move path,scope.sources,index,a.derived) is .Some(name) {
+                if !a.budget.reserve(1,name.len()) { return ColumnSet {} }
+                names.push(name.clone())
+            } else { known = false }
+        }
+        at = j+1
+    }
+    a.store_columns(move names,known,engine)
+}

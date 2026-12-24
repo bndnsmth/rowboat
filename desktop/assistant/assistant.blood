@@ -1,0 +1,437 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum AssistantEntry { Workspace,Plan,Performance,Snapshot(u64) }
+@derive(Copy,Eq)
+enum ShareKey { SQL,Schema,Metrics,Cells,Plan,Snapshot }
+@derive(Copy,Eq)
+enum SharePage { Edit,Payload,Sent,Answer }
+
+@derive(Copy,Eq)
+enum QuestionPreset { Write,Explain,Results }
+
+fn QuestionPreset.title(p: QuestionPreset) -> str {
+    match p {
+        .Write => "Help write SQL"
+        .Explain => "Explain current SQL"
+        .Results => "Understand these results"
+    }
+}
+
+fn QuestionPreset.question(p: QuestionPreset) -> str {
+    match p {
+        .Write => "Help me write SQL for this DB.\nAsk for missing schema details."
+        .Explain => "Explain the selected or current\nSQL and flag likely problems."
+        .Results => "Explain these results. Point out\nmissing or incomplete data."
+    }
+}
+
+@derive(Copy,Eq)
+enum PlanOption { Schema,Metrics }
+
+/// Only the original preview can be regenerated automatically. Once an
+/// option changes under a redaction, keep the text but block submission.
+enum PlanPreview { None, Generated(str), Changed }
+
+struct ShareForm {
+    page: SharePage
+    stamp: u64
+    settings: AiPreferences
+    body: Editor = Editor {}
+    turn: u64 = 0
+    suggestion: u64 = 0
+}
+
+enum AssistantMsg {
+    Open(AssistantEntry)
+    Close
+    New
+    Switch
+    Stop
+    Toggle
+    Enable
+    Trust
+    Confirm(bool)
+    Share(ShareKey)
+    Preset(QuestionPreset)
+    Estimate(std.Box<SqlInputs>,bool)
+    Evidence(PlanOption)
+    Rebuild(u64)
+    Resize(ui.DragEvent,f32)
+    Prompt(ui.InputEvent,f32,f32)
+    Preview
+    Discard
+    Input(ui.InputEvent,f32,f32)
+    Page(SharePage)
+    Send(u64)
+    Turn(u64)
+    Copy
+    CopySql(u64,u64)
+    Select(u64)
+    Suggestion(u64,u64)
+}
+
+struct AgentTurn {
+    serial: u64
+    question: str
+    input: str
+    agent: str
+    trusted: bool
+    reply: str = ""
+    error: str = ""
+    complete: bool = false
+    tools: u64 = 0
+    suggestions: Vec<str> = []
+}
+
+/// Neither conversations nor review drafts are serializable. A performance
+/// analysis and a workspace conversation keep separate evidence and history.
+struct Dialogue {
+    sharing: Sharing = Sharing {}
+    expanded: bool = true
+    prompt: Editor = Editor.plain("",16384)
+    pinned: Option<Editor> = .None
+    plan: Option<str> = .None
+    pin: Option<u64> = .None
+    turns: Vec<AgentTurn> = []
+    selected: u64 = 0
+    analysis: Option<PlanEvidence> = .None
+    preview: PlanPreview = .None
+}
+
+struct PlanEvidence {
+    engine: Engine
+    sql: str
+    report: str
+    schema: Option<str>
+    metrics: Option<str>
+}
+
+struct Assistant {
+    open: bool = false
+    focus: bool = false
+    width: f32 = 448.0
+    drag: f32 = 0.0
+    confirm: bool = false
+    scope: Option<AssistantScope> = .None
+    active: Dialogue = Dialogue {}
+    other: Dialogue = Dialogue {}
+    // Stable across keystrokes. Identifies the displayed conversation,
+    // review page, permission prompt or in-flight request.
+    surface: u64 = 0
+    stamp: u64 = 0
+    pending: u64 = 0
+    policy: Option<AiPreferences> = .None
+    status: str = ""
+}
+
+fn Assistant.trusted(a: Assistant,p: AiPreferences) -> bool {
+    a.active.analysis.is_none() && a.scope is .Some(s) && s.connection_id is .Some(id) && p.investigation_allowed(id)
+}
+
+fn Assistant.stop(mut a: Assistant,pool: Workers,why: str) needs { Native } {
+    if a.pending == 0 { return }
+    interrupt(pool.gate,a.pending)
+    for i in 0..a.active.turns.len() {
+        if a.active.turns[i].serial == a.pending { a.active.turns[i].error = why.clone() }
+    }
+    a.pending = 0
+    a.policy = .None
+    a.surface += 1
+}
+
+fn Assistant.sync(mut a: Assistant,move scope: AssistantScope,p: AiPreferences,pool: Workers,changing: bool)
+    needs { Native } {
+    if a.scope.is_none() || !(a.scope is .Some(s) && s == scope) {
+        let why = if a.scope.is_some() { "Session changed. Started a new chat and kept the unsent question." } else { "" }
+        a.stop(pool,"Session changed")
+        let question = if a.active.analysis.is_some() { Editor.plain(a.other.prompt.text,16384) }
+            else { Editor.plain(a.active.prompt.text,16384) }
+        question.select(question.text.len(),question.text.len())
+        let share = if a.scope.is_none() { Sharing { schema: p.include_schema,metrics: p.include_metrics } }
+            else if a.active.analysis.is_some() { a.other.sharing } else { a.active.sharing }
+        share.cells = false
+        a.active = Dialogue { prompt: question,sharing: share }
+        a.other = Dialogue {}
+        a.scope = .Some(move scope)
+        a.confirm = false
+        a.stamp += 1
+        a.surface += 1
+        a.status = why
+    }
+    if a.confirm && !(a.policy is .Some(original) && original == p) {
+        a.confirm = false
+        a.policy = .None
+        a.surface += 1
+        a.status = "Agent settings changed. Review investigation permission again."
+    }
+    if a.pending != 0 && (changing || !(a.policy is .Some(original) && original == p)) {
+        a.stop(pool,"The connection or AI settings changed. Request stopped.")
+    }
+}
+
+fn Desk.sync_assistant(mut d: Desk,p: AiPreferences,pool: Workers,replacing: bool = false) needs { Native } {
+    if d.assistant.scope.is_none() { return }
+    let scope = d.assistant_scope()
+    let changed = !(d.assistant.scope is .Some(old) && old == scope)
+    if changed && d.panel is .Share(_) { d.panel = .None }
+    let changing = replacing || d.running != 0 && (d.jobs.kind is .Connect || d.jobs.kind is .Disconnect || d.jobs.kind is .Restore)
+    d.assistant.sync(move scope,p,pool,changing)
+}
+
+fn Assistant.switch_thread(mut a: Assistant) {
+    let previous = std.mem.replace(mut a.other,std.mem.replace(mut a.active,Dialogue {}))
+    a.active = move previous
+    a.stamp += 1
+    a.surface += 1
+    a.status = ""
+    a.focus = true
+    a.confirm = false
+}
+
+fn Dialogue.chat_full(thread: Dialogue) -> bool { thread.analysis.is_none() && thread.turns.len() >= 8 }
+
+fn Dialogue.input(thread: Dialogue) -> str fails { Error } {
+    let .Some(draft) = thread.pinned else { fail .Conflict("Review the context before sending") }
+    if thread.chat_full() { fail .Limit("Eight turns reached. Start a new chat.") }
+    if thread.preview is .Changed { fail .Conflict("Update the preview before sending the changed evidence.") }
+    if thread.analysis.is_some() { validate_context(draft.text)?; return draft.text.clone() }
+    let history: Vec<ChatMessage> = []
+    for turn in thread.turns {
+        if !turn.complete || !turn.error.is_empty() { continue }
+        history.push(ChatMessage { role: "user",text: turn.question.clone() })
+        history.push(ChatMessage { role: "assistant",text: turn.reply.clone() })
+    }
+    conversation(draft.text,move history,thread.prompt.text)?
+}
+
+fn PlanEvidence.context(plan: PlanEvidence,sharing: Sharing) -> str fails { Error } {
+    performance_context(plan.engine,plan.sql,plan.report,
+        if sharing.schema { plan.schema.clone() } else { .None },
+        if sharing.metrics { plan.metrics.clone() } else { .None })?
+}
+
+fn Dialogue.capture(thread: Dialogue,d: Desk) -> str needs { std.sys.Clock } fails { Error } {
+    if thread.analysis is .Some(plan) {
+        let n = thread.turns.len()
+        if n > 0 {
+            let last = thread.turns[n-1]
+            if !last.complete {
+                if blank_text(thread.prompt.text) { return last.input.clone() }
+                return plan_follow_up(last.input,"",thread.prompt.text)?
+            }
+            return plan_follow_up(last.input,last.reply,thread.prompt.text)?
+        }
+        return plan.context(thread.sharing)?
+    }
+    d.capture_assistant(thread.sharing,thread.pin,thread.plan)?.preview()?
+}
+
+fn Assistant.review(mut a: Assistant,mut d: Desk,p: AiPreferences) needs { std.sys.Clock } fails { Error } {
+    if a.active.prompt.composing() { fail .Conflict("Finish composing your question") }
+    if !p.allowed(d.profile.id) { fail .Conflict("Enable AI for this connection before sending") }
+    if a.pending != 0 || a.confirm || !a.open { fail .Conflict("Finish the previous request first") }
+    if a.active.pinned.is_none() {
+        let text = a.active.capture(d)?
+        a.active.pinned = .Some(Editor.plain(text,CONTEXT_LIMIT))
+        if a.active.analysis.is_some() && a.active.turns.is_empty() { a.active.preview = .Generated(move text) }
+    }
+    a.stamp += 1
+    a.surface += 1
+    a.status = ""
+    a.focus = true
+    d.panel = .Share(ShareForm { page: .Edit,stamp: a.stamp,settings: p.clone() })
+    d.focus_request += 1
+}
+
+/// Revisit only the frozen plan and the evidence already in memory. This
+/// path has no database, file, clock or agent effects.
+fn Assistant.plan_options(mut a: Assistant,mut d: Desk,p: AiPreferences,option: Option<PlanOption>,stamp: u64) fails { Error } {
+    if !a.open || a.pending != 0 || !a.active.turns.is_empty() || !p.allowed(d.profile.id) ||
+        !(a.scope is .Some(s) && s == d.assistant_scope()) || a.stamp != stamp ||
+        !(d.panel is .Share(f) && f.page is .Edit && f.settings == p && f.stamp == stamp) {
+        fail .Conflict("Reopen the plan review before changing evidence.")
+    }
+    let .Some(plan) = a.active.analysis else { fail .Conflict("Review a captured plan first.") }
+    let .Some(draft) = a.active.pinned else { fail .Conflict("No plan preview to update.") }
+    if draft.composing() { fail .Conflict("Finish composing the reviewed context") }
+    let sharing = a.active.sharing
+    let automatic = a.active.preview is .Generated(text) && draft.text == text
+    match option {
+        .Some(.Schema) => sharing.schema = !sharing.schema
+        .Some(.Metrics) => sharing.metrics = !sharing.metrics
+        .None => if !(a.active.preview is .Changed) { return }
+    }
+    if option.is_none() || automatic {
+        let text = plan.context(sharing)?
+        a.active.pinned = .Some(Editor.plain(text,CONTEXT_LIMIT))
+        a.active.preview = .Generated(move text)
+        d.focus_request += 1
+    } else { a.active.preview = .Changed }
+    a.active.sharing = sharing
+    a.surface += 1
+    a.stamp += 1
+    d.panel = .Share(ShareForm { page: .Edit,stamp: a.stamp,settings: p.clone() })
+}
+
+fn Assistant.begin(mut a: Assistant,mut d: Desk,entry: AssistantEntry,p: AiPreferences,pool: Workers)
+    needs { std.sys.Clock,Native } fails { Error } {
+    a.sync(d.assistant_scope(),p,pool,false)
+    if a.pending != 0 { fail .Conflict("Stop the current request first") }
+    let chat_pinned = if a.active.analysis.is_some() { a.other.pinned.is_some() } else { a.active.pinned.is_some() }
+    if chat_pinned && (entry is .Plan || entry is .Snapshot(_)) {
+        fail .Conflict("Discard or send the pinned workspace context before attaching other evidence.")
+    }
+    if !(d.panel is .None || d.panel is .Tools || d.panel is .Snapshots) ||
+        d.tab_close.is_some() || d.approval.is_some() { fail .Conflict("Close the current dialog first") }
+    let tab = d.tabs[d.active]
+    if entry is .Performance || entry is .Plan {
+        if d.running != 0 || !d.online || !d.unverified.is_empty() || tab.plan.is_none() {
+            fail .Conflict("Wait for a verified query plan")
+        }
+    }
+    if entry is .Performance {
+        if a.active.analysis.is_some() && a.active.pinned.is_some() || a.other.analysis.is_some() && a.other.pinned.is_some() {
+            fail .Conflict("Finish the pinned plan review before starting another.")
+        }
+        let .Some(plan) = tab.plan else { return }
+        let .Some(source) = tab.plan_source else { fail .Conflict("Missing plan source") }
+        let report = std.json.encode(plan)
+        if report.len()+source.sql.len() > CONTEXT_LIMIT { fail .Limit("Plan exceeds the 192 KiB context limit") }
+        let evidence = PlanEvidence { engine: d.engine,sql: source.sql.clone(),report,
+            schema: d.loaded_schema(),metrics: d.loaded_metrics() }
+        if a.active.analysis.is_none() { a.switch_thread() }
+        a.active = Dialogue { analysis: .Some(move evidence),prompt: Editor.plain("",CONTEXT_LIMIT),
+            sharing: Sharing { schema: p.include_schema,metrics: p.include_metrics } }
+    } else {
+        if a.active.analysis.is_some() { a.switch_thread() }
+        if entry is .Plan {
+            let text = tab.captured_plan()?
+            if text.len() > 49152 { fail .Limit("Captured plan exceeds 48 KiB. Use the performance review instead.") }
+            a.active.plan = .Some(move text)
+            a.active.pin = .None
+            a.active.pinned = .None
+            a.active.prompt = Editor.plain("Review this captured query plan. Explain likely bottlenecks, next measurements and possible SQL changes.",16384)
+        } else if entry is .Snapshot(id) {
+            if !(d.panel is .Snapshots) || !(d.pins.page is .Grid) || d.pins.active != id || d.pins.index(id).is_none() || d.pins.running != 0 {
+                fail .Conflict("Select an available snapshot")
+            }
+            a.active.pin = .Some(id)
+            a.active.plan = .None
+            a.active.pinned = .None
+            a.active.sharing.cells = false
+        }
+    }
+    a.open = true
+    a.surface += 1
+    a.focus = true
+    if !(entry is .Workspace) { a.active.expanded = true }
+    a.status = ""
+    a.confirm = false
+    d.panel = .None
+    d.dismiss_suggestions()
+    d.focus_request += 1
+    if entry is .Performance && p.allowed(d.profile.id) { a.review(mut d,p)? }
+}
+
+fn Assistant.mode(a: Assistant,d: Desk,p: AiPreferences) -> AdviceMode needs { std.sys.Fs } fails { Error } {
+    if !p.allowed(d.profile.id) || !(a.scope is .Some(scope) && scope == d.assistant_scope()) {
+        fail .Conflict("AI permission or session changed. Review this connection first.")
+    }
+    if a.active.analysis.is_some() { return .Performance }
+    if !a.trusted(p) { return .Workspace }
+    if !d.online || !d.unverified.is_empty() || d.running != 0 || !(d.transaction is .Idle) || d.staged.is_some() {
+        fail .Conflict("Investigation needs an idle, verified connection with no pending edits")
+    }
+    let target = existing_profile(d.profile)
+    if target.kind()? != d.engine { fail .Conflict("Connection type changed. Reconnect first.") }
+    if d.engine.supports(.NetworkAddress) {
+        target.database = d.engine.shared_database(d.explorer.database) ?? fail .Conflict("Verify the active database first")
+    } else {
+        let .Some(file) = d.explorer.file else { fail .Conflict("Missing ${d.engine.label()} identity. Reconnect first.") }
+        if !same_database(target,file) { fail .Conflict("${d.engine.label()} file changed. Reconnect first.") }
+    }
+    target.read_only = true
+    target.validate()?
+    .Investigation(move target)
+}
+
+fn Assistant.send(mut a: Assistant,mut d: Desk,p: AiPreferences,pool: Workers,stamp: u64)
+    needs { std.sys.Fs } fails { Error } {
+    if a.active.pinned is .Some(ed) && ed.composing() { fail .Conflict("Finish composing the reviewed context") }
+    let .Share(form) = d.panel else { fail .Conflict("Open the review before sending") }
+    if !a.open || a.confirm || a.pending != 0 || form.stamp != stamp || stamp != a.stamp ||
+        !(form.page is .Edit && a.active.analysis.is_some() || form.page is .Payload) || form.settings != p {
+        fail .Conflict("The AI settings or review changed. Return to the assistant and review again.")
+    }
+    let mode = a.mode(d,p)?
+    let input = a.active.input()?
+    if form.page is .Payload && form.body.text != input { fail .Conflict("Request changed. Review again.") }
+    let trusted = mode is .Investigation(_)
+    let serial = pool.agent(d.id,p.clone(),.Request(input.clone(),move mode))?
+    a.policy = .Some(p.clone())
+    a.pending = serial
+    let model = if p.model.is_empty() { "default model" } else { p.model.clone() }
+    let question = if a.active.analysis.is_some() && a.active.turns.is_empty() { "Analyze the reviewed execution plan" }
+        else { a.active.prompt.text.clone() }
+    // Each plan request contains its complete, explicitly reviewed input.
+    // Keep only the eight most recent receipts in the sidebar. Evict after
+    // dispatch succeeds so a rejected send cannot erase earlier evidence.
+    if a.active.analysis.is_some() && a.active.turns.len() >= 8 { a.active.turns.drop_front(1) }
+    a.active.selected = a.active.turns.len()
+    a.active.turns.push(AgentTurn { serial,question,input,agent: "${p.provider.label()} · $model",trusted })
+    a.active.pinned = .None
+    a.active.preview = .None
+    a.active.prompt = Editor.plain("",if a.active.analysis.is_some() { CONTEXT_LIMIT } else { 16384 })
+    a.stamp += 1
+    a.surface += 1
+    a.active.expanded = false
+    a.focus = true
+    a.status = ""
+    d.panel = .None
+    d.focus_request += 1
+}
+
+fn Assistant.receive(mut a: Assistant,serial: u64,move event: AgentEvent,pool: Workers) needs { Native } {
+    if serial == 0 || a.pending != serial || a.active.turns.is_empty() { return }
+    let i = a.active.turns.len()-1
+    if a.active.turns[i].serial != serial { return }
+    match move event {
+        .Activity => a.active.turns[i].tools += 1
+        .Text(text) => {
+            if a.active.turns[i].reply.len()+text.len() > ADVICE_LIMIT { a.stop(pool,"Advice exceeded 128 KiB"); return }
+            a.active.turns[i].reply.push(text)
+        }
+        .Finished(result) => {
+            a.pending = 0
+            a.policy = .None
+            a.surface += 1
+            match move result {
+                .Ok(text) => {
+                    if text.len() > ADVICE_LIMIT { a.active.turns[i].error = "Advice exceeded 128 KiB"; return }
+                    a.active.turns[i].suggestions = suggested_sql(text)
+                    a.active.turns[i].reply = move text
+                    a.active.turns[i].complete = true
+                }
+                .Err(e) => a.active.turns[i].error = operation_error(e)
+            }
+        }
+        .Checked(_) => ()
+    }
+}
+
+fn Assistant.suggestion(a: Assistant,d: Desk,serial: u64,index: u64) -> str fails { Error } {
+    if !a.open || a.pending != 0 || !(a.scope is .Some(scope) && scope == d.assistant_scope()) {
+        fail .Conflict("The suggestion belongs to another session or is incomplete")
+    }
+    if !(d.panel is .None || d.panel is .Share(f) && f.page is .Answer && f.turn == serial && f.suggestion == index) {
+        fail .Conflict("Select the suggestion in the current answer.")
+    }
+    if a.active.selected < a.active.turns.len() {
+        let turn = a.active.turns[a.active.selected]
+        if turn.serial == serial && turn.complete && turn.error.is_empty() && index < turn.suggestions.len() {
+            return turn.suggestions[index].clone()
+        }
+    }
+    fail .Input("No complete SQL suggestion at this position")
+}

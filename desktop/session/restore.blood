@@ -1,0 +1,186 @@
+namespace rowboat
+
+/// A SQLite restore owns the UI only while checking same-inode sessions and
+/// copying the image. Physical transaction checks run on each owning worker.
+/// No worker waits on another worker, including when aliases share a queue.
+struct RestoreGate {
+    owner: SessionOwner
+    tab: u64
+    form: u64
+    file: std.sys.Stat
+    scope: str
+    matches: Vec<SessionOwner> = []
+    remaining: Vec<SessionOwner> = []
+    checking: Option<SessionOwner> = .None
+    serial: u64 = 0
+    task: Option<TransferTask> = .None
+    started: u64
+}
+
+fn same_database(profile: Profile,target: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let .Some(options) = profile.file else { return false }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(options.path)) ?? return false
+    st.file_id() == target.file_id()
+}
+
+fn Workbench.restore_checks(s: Workbench,move task: TransferTask) -> RestoreGate
+    needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    if s.pending != 0 || s.manager.job != 0 || s.closing.is_some() || s.restoring.is_some() || s.syncing.is_some() || s.browser {
+        fail .Conflict("Finish other connection and workspace operations before restoring")
+    }
+    let d = s.spaces[s.active]
+    let .Some(target) = d.explorer.file else { fail .Conflict("Missing file identity. Reconnect.") }
+    if !d.online || d.profile.read_only || !same_database(d.profile,target) || !d.unverified.is_empty() {
+        fail .Conflict("The ${d.engine.label()} destination changed. Reconnect and review the file.")
+    }
+    let gate = RestoreGate { owner: d.session_owner(),tab: d.tabs[d.active].id,form: d.tool_serial,
+        file: target,scope: d.explorer.selected.clone(),task: .Some(move task),started: std.sys.Clock.now() }
+    for other in s.spaces {
+        let own = other.id == d.id
+        let linked = other.explorer.file is .Some(st) && st.file_id() == target.file_id()
+        if !own && !linked && !same_database(other.profile,target) { continue }
+        if other.running != 0 || other.assistant.pending != 0 || !(other.transaction is .Idle) || other.staged.is_some() ||
+            other.approval.is_some() || other.tab_close.is_some() || other.popup.is_some() || !own && !(other.panel is .None) ||
+            other.online && (!other.unverified.is_empty() || !linked) {
+            fail .Conflict("Finish operations, transactions and drafts in same-file workspace ‘${other.profile.name}’ before restoring.")
+        }
+        gate.matches.push(other.session_owner())
+        if other.online { gate.remaining.push(other.session_owner()) }
+    }
+    gate
+}
+
+fn RestoreGate.submit(mut gate: RestoreGate,pool: Workers) fails { Error } {
+    if (try gate.remaining.pop()) is .Ok(session) {
+        gate.checking = .Some(session)
+        gate.serial = pool.queue(session.id,0,.CheckRestore(gate.file))?
+    } else {
+        gate.checking = .None
+        let task = std.mem.replace(mut gate.task,.None) ?? fail .Conflict("The restore review expired")
+        gate.serial = pool.queue(gate.owner.id,gate.tab,.Transfer(move task),0,.Catalog(gate.scope.clone()))?
+    }
+}
+
+fn RestoreGate.accepts(gate: RestoreGate,key: TaskKey) -> bool {
+    if key.serial != gate.serial { return false }
+    if gate.checking is .Some(session) { return key.workspace == session.id && key.document == 0 }
+    key.workspace == gate.owner.id && key.document == gate.tab
+}
+
+/// A successful check is evidence about the session that answered it.
+/// Recheck earlier responders before dispatching the actual provider.
+fn RestoreGate.current(gate: RestoreGate,s: Workbench,owner: u64) -> bool {
+    let d = s.spaces[owner]
+    if gate.owner != d.session_owner() || gate.tab != d.tabs[d.active].id || gate.scope != d.explorer.selected ||
+        d.document_panel() != .Tool(.Transfer,gate.form) ||
+        !(d.panel is .Transfer(f) && f.mode is .Restore && f.current(d) && f.accepts(.Apply,d)) ||
+        !d.online || d.profile.read_only || d.running != gate.serial { return false }
+    for session in gate.matches {
+        let i = s.index(session.id) ?? return false
+        let other = s.spaces[i]
+        if session != other.session_owner() || !(other.transaction is .Idle) || other.staged.is_some() ||
+            i != owner && other.running != 0 || other.online && (!other.unverified.is_empty() ||
+            !(other.explorer.file is .Some(file) && file.file_id() == gate.file.file_id())) { return false }
+    }
+    true
+}
+
+fn Workbench.start_restore(mut s: Workbench,pool: Workers,move task: TransferTask)
+    needs { std.sys.Fs,std.sys.Clock } fails { Error } {
+    let gate = s.restore_checks(move task)?
+    gate.submit(pool)?
+    for d in mut s.spaces {
+        pool.withdraw_suggestions(d.suggesting)
+        d.dismiss_suggestions()
+    }
+    s.spaces[s.active].begin_job(gate.serial,.Restore,"Checking same-file sessions")
+    s.restoring = .Some(move gate)
+}
+
+fn Desk.drop_table_tabs(mut d: Desk,preserve_sql: bool = false) {
+    let sql = d.tabs[d.active].mode is .SQL
+    let id = if sql { d.tabs[d.active].id } else { d.sql_id }
+    d.tabs.retain { t => t.table.is_none() }
+    d.preview_tab = .None
+    d.table_id = 0
+    d.strip = StripPosition {}
+    if d.tabs.is_empty() { d.new_tab("") }
+    d.active = d.tab_for(id) ?? 0
+    d.sql_id = d.tabs[d.active].id
+    if sql && preserve_sql { return }
+    d.grid_focus = false
+    d.show_find = false
+    d.explorer_focus = false
+    d.actions = .None
+    d.popup = .None
+}
+
+fn Desk.invalidate_restored(mut d: Desk) {
+    d.approval = .None
+    d.assistant = Assistant {}
+    d.monitor = Monitor {}
+    d.drop_table_tabs()
+    d.closed.retain { old => old.view.is_none() }
+    d.recent_tables.clear()
+    d.clear_relations()
+    d.panel = .None
+    d.suggesting = 0
+    d.suggest_at = 0
+    for tab in mut d.tabs { tab.clear_session_results() }
+    d.notice("${d.engine.label()} restore attempted · live results cleared")
+}
+
+fn Workbench.finish_restore(mut s: Workbench,done: Finished,pool: Workers) -> bool needs { std.sys.Clock } {
+    let .Some(current) = s.restoring else { return false }
+    if current.serial != done.key.serial { return false }
+    if !current.accepts(done.key) { return true }
+    let gate = std.mem.replace(mut s.restoring,.None) ?? return true
+    if gate.checking.is_none() {
+        if done.answer is .Transferred(.Restored(_)) {
+            for session in gate.matches {
+                if session == gate.owner { continue }
+                let i = s.index(session.id) ?? continue
+                if !session.same_connection(s.spaces[i]) { continue }
+                s.spaces[i].invalidate_restored()
+                if s.spaces[i].online {
+                    let schema = s.spaces[i].explorer.selected.clone()
+                    s.spaces[i].unverified = "Refresh the catalog to verify this restored database."
+                    s.spaces[i].explorer.tables.clear()
+                    try { s.spaces[i].queue(pool,.Refresh(move schema),"Refreshing catalog")? } catch { e =>
+                        s.spaces[i].notice("Restored · Refresh the catalog manually: ${e.message()}",true)
+                    }
+                }
+            }
+        }
+        // The final receipt has the transfer's real key. Desk.finish_tool
+        // reconciles the original connection even after its form disappeared.
+        return false
+    }
+    let owner = s.index(gate.owner.id) ?? return true
+    if gate.checking is .Some(session) && s.index(session.id) is .Some(i) && session.same_connection(s.spaces[i]) {
+        s.spaces[i].transaction = done.transaction
+        s.spaces[i].accept_context(done.context.clone())
+    }
+    if s.spaces[owner].running != gate.serial { return true }
+    let result = try {
+        if s.spaces[owner].jobs.cancelling { fail Error.Cancelled(2) }
+        if done.answer is .Failed(e) { fail e.clone() }
+        if !(done.answer is .RestoreReady) || !(done.transaction is .Idle) || !gate.current(s,owner) {
+            fail Error.Conflict("The same-file session could not be verified")
+        }
+        gate.submit(pool)?
+    }
+    if result is .Err(e) {
+        s.spaces[owner].running = 0
+        s.spaces[owner].jobs.tool = .None
+        s.spaces[owner].record_job(job_issue(e),elapsed(gate.started))
+        if gate.owner == s.spaces[owner].session_owner() && s.spaces[owner].document_panel() == .Tool(.Transfer,gate.form) {
+            s.spaces[owner].file_error(e)
+        } else { s.spaces[owner].notice("The restore workspace changed. No restore submitted.",true) }
+    } else {
+        s.spaces[owner].running = gate.serial
+        if gate.checking.is_none() { s.spaces[owner].notice("Restoring ${s.spaces[owner].engine.label()} snapshot…") }
+        s.restoring = .Some(move gate)
+    }
+    true
+}

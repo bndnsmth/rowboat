@@ -1,0 +1,497 @@
+namespace rowboat
+
+/// Pins deliberately have no recovery representation, session, edit evidence
+/// or staging overlay. Only the presentation (selection, order, Find) varies.
+struct ResultPin {
+    id: u64
+    name: str
+    connection: str
+    owner: str
+    engine: Engine
+    database: str
+    source: str
+    started: str
+    captured: str
+    index: u64
+    coverage: str
+    partial: bool
+    bytes: u64
+    sheet: Sheet
+}
+
+@derive(Copy,Eq)
+enum PinPage { Grid, Source, Mapping, Choose(u64,bool), Differences }
+
+const PIN_ROWS: u64 = 20
+
+/// A mouse action belongs to the selection on the presented frame. Keyboard
+/// navigation and Copy instead run in order, including repeats in one frame.
+@derive(Copy,Eq)
+struct PinSelection {
+    projection: u64
+    bounds: Option<Region>
+}
+
+fn Sheet.pin_selection(sh: Sheet) -> PinSelection {
+    let bounds: Option<Region> = if (try sh.region()) is .Ok(r) { .Some(r) } else { .None }
+    PinSelection { projection: sh.projection,bounds }
+}
+
+fn Sheet.pin_text(sh: Sheet,format: CopyAs,lossless: bool) -> str fails { Error } {
+    let range = sh.region()?
+    if format is .TSV && range.first == range.last {
+        let point = sh.selected_point() ?? fail .Input("Select a pinned value")
+        return record_text(sh.source.rows[point.row][point.col],point.col,.Copy)?
+    }
+    clipboard_grid(sh.project(.Selection)?,format,lossless)?
+}
+
+struct Snapshots {
+    items: Vec<ResultPin> = []
+    serial: u64 = 0
+    next: u64 = 0
+    active: u64 = 0
+    before: u64 = 0
+    after: u64 = 0
+    mapping: ResultMapping = ResultMapping {}
+    page: PinPage = .Grid
+    renaming: Option<str> = .None
+    query: str = ""
+    offset: u64 = 0
+    row: u64 = 0
+    field: u64 = 0
+    reveal: bool = true
+    viewport: ui.Size = ui.Size { w: 0.0,h: 0.0 }
+    compared: Option<RowComparison> = .None
+    running: u64 = 0
+    cancelled: bool = false
+    reserved: u64 = 0
+    source: Editor = Editor {}
+    panes: PaneSizes = PaneSizes {}
+}
+
+enum PinMsg {
+    Pin(ResultTarget)
+    Show
+    Select(u64)
+    Rename
+    Name(str)
+    Save
+    Close(u64)
+    Find(str)
+    FocusGrid
+    Copy(CopyAs)
+    CopySelection(PinSelection)
+    Grid(ui.InputEvent)
+    Source
+    SourceInput(ui.InputEvent,f32,f32)
+    CopySource
+    Map
+    Use(u64,bool)
+    Reset
+    Choose(u64,bool)
+    Search(str)
+    Offset(u64)
+    Pair(Option<u64>)
+    Compare
+    Cancel
+    Differences
+    Row(u64)
+    Field(u64)
+    Move(ui.KeyIn)
+    CopySide(bool,Point)
+    CopyCurrent(bool,Point)
+    CopyBefore
+}
+
+/// Only commands belonging to the displayed snapshot page can act on it.
+/// Live result commands can open the dialog, but cannot target a covered grid.
+fn Snapshots.accepts(pins: Snapshots,msg: PinMsg) -> bool {
+    if pins.running != 0 { return msg is .Cancel }
+    match msg {
+        .Pin(_) | .Show | .Cancel => false
+        .Select(_) => true
+        .Rename | .Find(_) | .Close(_) | .Source => pins.page is .Grid && pins.renaming.is_none()
+        .Name(_) | .Save => pins.page is .Grid && pins.renaming.is_some()
+        .Grid(_) | .FocusGrid | .Copy(_) | .CopySelection(_) => pins.page is .Grid && pins.renaming.is_none()
+        .CopySource | .SourceInput(_,_,_) => pins.page is .Source
+        .Map => !(pins.page is .Source)
+        .Use(_,_) | .Reset | .Choose(_,_) | .Compare => pins.page is .Mapping
+        .Pair(_) => pins.page is .Choose(_,_)
+        .Search(_) | .Offset(_) => pins.page is .Mapping || pins.page is .Choose(_,_)
+        .Differences => (pins.page is .Grid || pins.page is .Mapping) && pins.compared.is_some()
+        .Row(_) | .Field(_) | .Move(_) | .CopySide(_,_) | .CopyCurrent(_,_) | .CopyBefore => pins.page is .Differences
+    }
+}
+
+fn Snapshots.index(pins: Snapshots,id: u64) -> Option<u64> {
+    for i in 0..pins.items.len() { if pins.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn mapping_bytes(m: ResultMapping) -> u64 { 32*(m.keys.len()+m.columns.len()) }
+
+fn Snapshots.retained(pins: Snapshots) -> u64 {
+    let bytes = pins.reserved+mapping_bytes(pins.mapping)
+    for pin in pins.items { bytes += pin.bytes }
+    bytes
+}
+
+fn Tab.pin_source(tab: Tab) -> str fails { Error } {
+    let src = if tab.table is .Some(t) {
+        if tab.has_grid() && tab.results[tab.index].checked_only { return "Table ${t.quoted()}\nRecovery check · explicit primary keys only" }
+        let filter = if tab.page.filter is .Some(p) { std.json.encode(p) } else { "none" }
+        "Table ${t.quoted()}\nOffset ${tab.page.offset} · limit ${tab.page.limit}\nOrder: ${std.json.encode(tab.page.sort)}\nFilter: $filter\nGenerated SQL is not exposed by the browse adapter."
+    } else if tab.source is .Some(s) && s.executed() is .Some(text) { text.to_owned() }
+    else { fail .Conflict("The execution source is unavailable") }
+    if src.len() > MIB { fail .Limit("Execution source exceeds the 1 MiB pin limit") }
+    src
+}
+
+fn Desk.pin_reason(d: Desk) -> str {
+    if d.panel is .Snapshots { return "Return to the live result to pin it" }
+    if d.running != 0 { return "Wait for the current operation to finish" }
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() { return "Open a result grid to pin it" }
+    if tab.table.is_none() {
+        let .Some(src) = tab.source else { return "The execution source is unavailable" }
+        if !src.belongs_to(d) { return "Result belongs to a previous connection session" }
+        if src.capture is .Omitted(why) { return "${why.reason()} · Execution source unavailable" }
+    }
+    ""
+}
+
+fn Desk.pin(mut d: Desk,prefs: Preferences) needs { std.sys.Clock } fails { Error } {
+    let reason = d.pin_reason()
+    if !reason.is_empty() { fail .Conflict(reason) }
+    if d.pins.items.len() >= 8 { fail .Limit("Close a snapshot first · maximum 8 per workspace") }
+    let tab = d.tabs[d.active]
+    let src = tab.pin_source()?
+    let sh = tab.results[tab.index]
+    let g = sh.source
+    let database = if tab.source is .Some(run) { run.database.clone() } else { d.explorer.database.clone() }
+    let bytes = 2048+schema_cost(g.columns)+src.len()+database.len()+d.profile.id.len()+d.profile.name.len()
+    for row in g.rows {
+        if row.len() != g.columns.len() { fail .Conflict("Result schema does not match the retained rows") }
+        bytes += row_cost(row)
+    }
+    if bytes > 32*MIB { fail .Limit("Snapshot exceeds 32 MiB. Retain fewer rows or columns.") }
+    if bytes > d.available(prefs) { fail .Limit(SHARED_LIMIT) }
+    let coverage = if sh.checked_only { "Recovery rows only · staged edits excluded" }
+        else if tab.table.is_some() { "Table page only · staged edits excluded" }
+        else if !g.complete { "Unfinished result" }
+        else if g.truncated { "Truncated result" }
+        else if tab.index+1 == tab.results.len() && !tab.problem.is_empty() { "Execution interrupted" }
+        else { "Complete result" }
+    let partial = coverage != "Complete result"
+    let grid = Grid { columns: g.columns.clone(),rows: g.rows.clone(),complete: g.complete,truncated: g.truncated,
+        seen: g.seen,affected: g.affected,elapsed_ms: g.elapsed_ms,emitted: g.emitted }
+    for i in 0..grid.columns.len() { grid.columns[i].primary_key = sh.key_column(i) }
+    let sheet = Sheet.new(move grid)
+    sheet.size_rows(prefs)
+    sheet.select(Point {},false)
+    let id = d.pins.next+1
+    let item = ResultPin { id,name: "Snapshot $id",connection: d.profile.name.clone(),owner: d.profile.id.clone(),engine: d.engine,
+        database,source: move src,started: tab.result_started.clone(),captured: std.time.format_rfc3339(std.sys.Clock.wall()),
+        index: tab.index,coverage,partial,bytes,sheet: move sheet }
+    d.pins.next = id
+    d.pins.items.push(move item)
+    if d.pins.before == 0 { d.pins.before = id }
+    else if d.pins.after == 0 { d.pins.after = id }
+    d.pins.select(id)?
+    d.pins.serial += 1
+    d.panel = .Snapshots
+    d.notice("Pinned snapshot $id")
+}
+
+fn Snapshots.select(mut pins: Snapshots,id: u64) fails { Error } {
+    if pins.index(id).is_none() { fail .Conflict("Snapshot no longer exists") }
+    pins.active = id
+    pins.renaming = .None
+    pins.page = .Grid
+    pins.source = Editor {}
+}
+
+fn Snapshots.clear_diff(mut pins: Snapshots) {
+    pins.compared = .None
+    pins.reserved = 0
+    pins.row = 0
+    pins.field = 0
+    pins.reveal = true
+}
+
+fn Snapshots.sides(pins: Snapshots) -> (u64,u64) fails { Error } {
+    let a = pins.index(pins.before) ?? fail .Input("Choose a Before snapshot")
+    let b = pins.index(pins.after) ?? fail .Input("Choose an After snapshot")
+    if a == b { fail .Input("Choose two different snapshots") }
+    (a,b)
+}
+
+fn Snapshots.use_side(mut pins: Snapshots,id: u64,right: bool) fails { Error } {
+    if pins.index(id).is_none() { fail .Conflict("Snapshot no longer exists") }
+    if right {
+        if id == pins.before { pins.before = pins.after }
+        pins.after = id
+    } else {
+        if id == pins.after { pins.after = pins.before }
+        pins.before = id
+    }
+    pins.reset_mapping()
+}
+
+fn Snapshots.reset_mapping(mut pins: Snapshots) {
+    pins.clear_diff()
+    pins.page = .Mapping
+    pins.query = ""
+    pins.offset = 0
+    pins.renaming = .None
+    pins.source = Editor {}
+    pins.mapping = ResultMapping {}
+    if (try pins.sides()) is .Ok(pair) {
+        let (a,b) = pair
+        pins.mapping = suggest_mapping(pins.items[a].sheet.source,pins.items[b].sheet.source)
+    }
+}
+
+fn mapped_to(pairs: Vec<ColumnPair>,left: u64) -> Option<u64> {
+    for p in pairs { if p.left == left { return .Some(p.right) } }
+    .None
+}
+
+fn set_pair(mut pairs: Vec<ColumnPair>,left: u64,right: Option<u64>) fails { Error } {
+    if right is .Some(r) {
+        for p in pairs {
+            if p.left != left && p.right == r { fail .Input("Already paired with column ${p.left+1}. Remove that mapping first.") }
+        }
+    }
+    pairs.retain { p => p.left != left }
+    if right is .Some(r) { pairs.push(ColumnPair { left,right: r }) }
+}
+
+fn Snapshots.pair(mut pins: Snapshots,right: Option<u64>) fails { Error } {
+    let .Choose(left,key) = pins.page else { return }
+    let (a,b) = pins.sides()?
+    if left >= pins.items[a].sheet.source.columns.len() { fail .Conflict("The selected column changed") }
+    if right is .Some(r) {
+        let cols = pins.items[b].sheet.source.columns
+        if r >= cols.len() || !cols[r].compatible(pins.items[a].sheet.source.columns[left]) {
+            fail .Input("Type metadata must match")
+        }
+    }
+    if key { set_pair(mut pins.mapping.keys,left,right)? }
+    else { set_pair(mut pins.mapping.columns,left,right)? }
+    pins.clear_diff()
+    pins.page = .Mapping
+    pins.offset = left/PIN_PAGE*PIN_PAGE
+    pins.query = ""
+}
+
+fn Snapshots.return_grids(mut pins: Snapshots,move request: CompareJob) {
+    if pins.index(request.left) is .Some(i) { pins.items[i].sheet.source = move request.before }
+    if pins.index(request.right) is .Some(j) { pins.items[j].sheet.source = move request.after }
+    pins.mapping = move request.mapping
+    pins.running = 0
+}
+
+fn Desk.compare_pins(mut d: Desk,pool: Workers,prefs: Preferences) needs { std.sys.Clock } fails { Error } {
+    if d.running != 0 || d.pins.running != 0 { fail .Conflict("Another operation is running") }
+    let (a,b) = d.pins.sides()?
+    let left = d.pins.items[a].sheet.source
+    let right = d.pins.items[b].sheet.source
+    d.pins.mapping.validate(left,right)?
+    let required = comparison_bytes(left.rows.len(),right.rows.len())
+    if required > d.available(prefs)+d.pins.reserved { fail .Limit(SHARED_LIMIT) }
+    let mapping = mapping_bytes(d.pins.mapping)
+    d.pins.clear_diff()
+    d.pins.page = .Mapping
+    let request = CompareJob { left: d.pins.before,right: d.pins.after,room: required,
+        partial: d.pins.items[a].partial || d.pins.items[b].partial,
+        before: std.mem.replace(mut d.pins.items[a].sheet.source,Grid {}),
+        after: std.mem.replace(mut d.pins.items[b].sheet.source,Grid {}),
+        mapping: std.mem.replace(mut d.pins.mapping,ResultMapping {}) }
+    match pool.enqueue(d.id,d.tabs[d.active].id,.Compare(move request)) {
+        .Ok(serial) => {
+            d.pins.running = serial
+            d.pins.cancelled = false
+            d.pins.reserved = required+mapping
+            d.begin_job(serial,.Compare,"Comparing snapshots")
+        }
+        .Err(.Compare(task)) => { d.pins.return_grids(move task); fail .Limit("The job queue is full") }
+        .Err(_) => fail .Conflict("Unexpected comparison response")
+    }
+}
+
+fn Desk.finish_comparison(mut d: Desk,move job: CompareJob,move outcome: Result<RowComparison,Error>,ms: u64) {
+    d.pins.serial += 1
+    d.pins.return_grids(move job)
+    d.running = 0
+    d.pins.page = .Mapping
+    d.pins.clear_diff()
+    if d.pins.cancelled { d.notice("Comparison cancelled"); return }
+    match move outcome {
+        .Ok(changes) => {
+            let (a,b) = d.pins.sides() ?? return
+            d.pins.reserved = comparison_bytes(d.pins.items[a].sheet.source.rows.len(),d.pins.items[b].sheet.source.rows.len())
+            d.pins.page = .Differences
+            d.pins.compared = .Some(move changes)
+            d.notice("Compared retained rows in $ms ms")
+        }
+        .Err(e) => d.notice(e.message(),true)
+    }
+}
+
+fn delta_index(delta: RowDelta,right: bool) -> Option<u64> {
+    match delta {
+        .Added(r) => if right { .Some(r) } else { .None }
+        .Removed(l) => if right { .None } else { .Some(l) }
+        .Changed(l,r) => .Some(if right { r } else { l })
+    }
+}
+
+fn Snapshots.exact(pins: Snapshots,right: bool,k: u64) -> str fails { Error } {
+    let (a,b) = pins.sides()?
+    let .Some(diff) = pins.compared else { fail .Conflict("Run comparison first") }
+    if pins.row >= diff.rows.len() || k >= pins.mapping.columns.len() { fail .Input("Select a cell") }
+    let r = delta_index(diff.rows[pins.row],right) ?? fail .Input("There is no row on this side")
+    let c = pins.mapping.columns[k].side(right)
+    record_text(pins.items[if right { b } else { a }].sheet.source.rows[r][c],c,.Copy)?
+}
+
+fn Snapshots.move_selection(mut pins: Snapshots,key: ui.KeyIn) {
+    let .Some(diff) = pins.compared else { return }
+    if diff.rows.is_empty() || pins.mapping.columns.is_empty() { return }
+    let last = diff.rows.len()-1
+    match key {
+        .Up => pins.row = std.u64.saturating_sub(pins.row,1)
+        .Down => pins.row = std.num.min(last,pins.row+1)
+        .Home => pins.row = 0
+        .End => pins.row = last
+        .PageUp => pins.row = std.u64.saturating_sub(pins.row,PIN_ROWS)
+        .PageDown => pins.row = std.num.min(last,pins.row+PIN_ROWS)
+        .Left => pins.field = std.u64.saturating_sub(pins.field,1)
+        .Right => pins.field = std.num.min(pins.mapping.columns.len()-1,pins.field+1)
+        _ => return
+    }
+    pins.reveal = true
+}
+
+fn Sheet.pin_grid(mut sh: Sheet,e: ui.InputEvent) {
+    if e.kind is .Key { key,.. } && (key is .PageUp || key is .PageDown) && (e.mods == ui.Mods {}) {
+        let at = if sh.selected { sh.focus } else { Point {} }
+        at.row = if key is .PageUp { std.u64.saturating_sub(at.row,PIN_ROWS) } else { at.row+PIN_ROWS }
+        sh.select(at,false)
+    } else { sh.readonly_input(e) }
+}
+
+fn Desk.pin_action(mut d: Desk,move msg: PinMsg,pool: Workers,prefs: Preferences,host: u64)
+    needs { Native,std.sys.Clock,ui.WindowHost } fails { Error } {
+    if d.panel is .Snapshots && !d.pins.accepts(msg) { return }
+    if msg is .Pin(target) {
+        if !(d.panel is .None) || target != d.result_target() { fail .Conflict("The result changed. Select it again before pinning.") }
+        d.pin(prefs)?
+        return
+    }
+    // A queued source copy, column pairing or assistant request must refer
+    // to the same pin and page that were presented when it was requested.
+    if msg is .Select(_) || msg is .Show || msg is .Map || msg is .Use(_,_) || msg is .Choose(_,_) ||
+        msg is .Pair(_) || msg is .Compare || msg is .Differences || msg is .Close(_) || msg is .Source ||
+        msg is .Reset || msg is .Rename || msg is .Save { d.pins.serial += 1 }
+    if msg is .Show || msg is .Map {
+        if d.pins.items.is_empty() { fail .Input("Pin a result first") }
+        d.panel = .Snapshots
+        if msg is .Show { d.pins.reveal = true; return }
+    }
+    if !(d.panel is .Snapshots) { return }
+    if d.pins.running != 0 {
+        if msg is .Cancel {
+            interrupt(pool.gate,d.pins.running)
+            d.pins.cancelled = true
+            d.notice("Cancelling comparison…")
+        }
+        return
+    }
+    let i = d.pins.index(d.pins.active) ?? fail .Conflict("Snapshot was closed")
+    if msg is .CopySelection(presented) {
+        if presented != d.pins.items[i].sheet.pin_selection() { return }
+        msg = .Copy(.TSV)
+    }
+    if msg is .CopyBefore {
+        let .Some(diff) = d.pins.compared else { return }
+        if d.pins.row >= diff.rows.len() || diff.rows[d.pins.row] is .Added(_) { return }
+        msg = .CopySide(false,Point { row: d.pins.row,col: d.pins.field })
+    }
+    if msg is .CopyCurrent(right,at) {
+        if at.col != d.pins.field { return }
+        msg = .CopySide(right,at)
+    }
+    if msg is .CopySide(_,at) && at.row != d.pins.row { return }
+    if !(msg is .Grid(_) || msg is .SourceInput(_,_,_)) { d.notice("") }
+    match move msg {
+        .Select(id) => { d.pins.select(id)?; d.focus_request += 1 }
+        .Rename => d.pins.renaming = .Some(d.pins.items[i].name.clone())
+        .Name(s) => d.pins.renaming = .Some(move s)
+        .Save => if d.pins.renaming is .Some(s) {
+            let name = trim_space(s)
+            if name.is_empty() || name.len() > 128 { fail .Input("Use 1–128 UTF-8 bytes for a snapshot name") }
+            d.pins.items[i].name = name.clone()
+            d.pins.renaming = .None
+        }
+        .Close(id) => {
+            let pos = d.pins.index(id) ?? return
+            let _ = d.pins.items.remove(pos) ?? return
+            if d.pins.before == id { d.pins.before = 0 }
+            if d.pins.after == id { d.pins.after = 0 }
+            if d.pins.items.is_empty() { d.panel = .None; d.pins = Snapshots { next: d.pins.next,serial: d.pins.serial }; return }
+            if d.pins.before == 0 || d.pins.after == 0 {
+                for p in d.pins.items {
+                    if p.id == d.pins.before || p.id == d.pins.after { continue }
+                    if d.pins.before == 0 { d.pins.before = p.id } else { d.pins.after = p.id; break }
+                }
+                d.pins.reset_mapping()
+            }
+            d.pins.select(d.pins.items[std.num.min(pos,d.pins.items.len()-1)].id)?
+        }
+        .Grid(e) => {
+            if !(d.pins.page is .Grid) { return }
+            d.pins.items[i].sheet.pin_grid(e)
+        }
+        .Find(s) => d.pins.items[i].sheet.search(move s)
+        .FocusGrid => { d.pins.items[i].sheet.focus_grid(); d.focus_request += 1 }
+        .Copy(format) => {
+            clip_write(host,d.pins.items[i].sheet.pin_text(format,d.lossless)?)?
+            d.notice("Copied selection")
+        }
+        .Source => {
+            d.pins.page = .Source
+            d.pins.source = readonly_text(text_prefix(d.pins.items[i].source,12000))
+        }
+        .SourceInput(e,a,h) => d.pins.source.read_input(e,a,h,host)?
+        .CopySource => { clip_write(host,d.pins.items[i].source)?; d.notice("Copied exact source") }
+        .Map => {
+            if d.pins.mapping.columns.is_empty() && d.pins.mapping.keys.is_empty() { d.pins.reset_mapping() }
+            d.pins.page = .Mapping
+            d.pins.renaming = .None
+            d.pins.query = ""
+            d.pins.offset = 0
+            d.pins.source = Editor {}
+        }
+        .Use(id,side) => d.pins.use_side(id,side)?
+        .Reset => d.pins.reset_mapping()
+        .Choose(c,key) => { d.pins.query = ""; d.pins.offset = 0; d.pins.page = .Choose(c,key) }
+        .Search(q) => { d.pins.query = move q; d.pins.offset = 0 }
+        .Offset(n) => d.pins.offset = n
+        .Pair(c) => d.pins.pair(c)?
+        .Compare => d.compare_pins(pool,prefs)?
+        .Differences => if d.pins.compared.is_some() { d.pins.page = .Differences; d.pins.reveal = true }
+        .Row(r) => if d.pins.compared is .Some(f) && r < f.rows.len() { d.pins.row = r; d.pins.reveal = true }
+        .Field(c) => if c < d.pins.mapping.columns.len() { d.pins.field = c; d.pins.reveal = true }
+        .Move(key) => d.pins.move_selection(key)
+        .CopySide(right,at) => {
+            clip_write(host,d.pins.exact(right,at.col)?)?
+            d.pins.field = at.col
+            d.pins.reveal = true
+            d.notice("Copied exact value")
+        }
+        _ => ()
+    }
+}

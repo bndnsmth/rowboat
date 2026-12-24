@@ -1,6 +1,6 @@
-# Northstar Supply launch fixture
+# Northstar Supply PostgreSQL demo
 
-A fictional home-goods retailer and wholesale supplier, created for Rowboat launch screenshots. All names, businesses, street addresses and transactions are invented. Emails use the reserved `example.com` domain; addresses use fictional cities and `00000` postal codes.
+Explore sales, inventory and fulfillment for a fictional home-goods retailer. All names, addresses and transactions are invented. Emails use the reserved `example.com` domain.
 
 ## Start and connect
 
@@ -25,12 +25,9 @@ bash scripts/launch-demo.sh status
 
 Requires rootless Podman and the already-cached `docker.io/library/postgres:18` image. The script never pulls an image. Only loopback TCP port 15436 is published. Container and volume have `io.rowboat.launch=true` and a checkout-path ownership label; mismatched ownership, mounts, images or port bindings are rejected.
 
-## Screenshot data
+## Explore the database
 
-Launch capture uses [`orders.sql`](orders.sql): a readable October-orders query
-above its actual results in every bundled Rowboat theme. Generated PNGs, gallery,
-contact sheet and reproduction instructions are in
-[`assets/launch/`](../../assets/launch/README.md).
+Open [`orders.sql`](orders.sql) in the workbench to query October orders.
 
 `public.orders` contains exactly **240 deterministic rows** on initial creation, dated **October 6–26, 2026**. Its visible leading columns are `order_number`, `customer`, `email`, `status`, `total`, `currency`, and `placed_at`. Further columns include channel, region, item count, JSON shipping address and nullable notes. `order_number` is the primary key. Amounts on refunded orders are the original order amounts, not net revenue.
 
@@ -80,10 +77,8 @@ podman exec -e PGPASSWORD=rowboat-demo rowboat-launch-postgres \
   -c 'SELECT status, count(*) FROM public.orders GROUP BY status ORDER BY status;'
 ```
 
-### Verified fixture — 2026-10-26
+### Expected seed data
 
-- PostgreSQL **18.6**; **22 tables**, **27 foreign keys**, **60 indexes** (including primary/unique indexes).
+- **22 tables**, **27 foreign keys**, **60 indexes** (including primary/unique indexes).
 - **240 orders**, **30 fictional customers**, **80 distinct totals**, **180 NULL notes**; all other tables empty.
 - Status counts: Delivered **188**, Paid **11**, Processing **9**, Refunded **15**, Shipped **17**.
-- Validated column order, reserved email domain, positive totals/item counts, JSON addresses, date bounds, and all FK/check constraints.
-- Repeated `up` and `stop` → `up` preserved the table OID, row transaction versions and complete order-data fingerprint. Container left running for captures.

@@ -1,0 +1,97 @@
+namespace rowboat
+
+priv fn decimal_field(field: str) -> bool {
+    if field.is_empty() { return false }
+    for i in 0..field.len() { if !digit(field.byte(i)) { return false } }
+    true
+}
+
+/// History has calendar-day filters. Storing a day index also handles
+/// entries outside the range of an i64 nanosecond timestamp.
+priv fn history_date(text: str) -> Option<std.time.Date> {
+    if (try std.time.parse_date(text)) is .Ok(date) { return .Some(date) }
+    // %Y-%m-%d allows unpadded fields, a signed extended year and whitespace
+    // before numeric fields. An unsigned year has at most four digits.
+    let signed = text.starts_with("-") || text.starts_with("+")
+    let at = if signed { 1u64 } else { 0u64 }
+    let first = std.text.split_once(text[at..text.len()],"-") ?? return .None
+    let second = std.text.split_once(first.after,"-") ?? return .None
+    let year = first.before
+    if !signed && year.len() > 4 { return .None }
+    let m = second.before
+    let month = m[trim_space_span(m,0,m.len()).start..m.len()]
+    let d = second.after
+    let day = d[trim_space_span(d,0,d.len()).start..d.len()]
+    if month.len() > 2 || day.len() > 2 { return .None }
+    if !decimal_field(year) || !decimal_field(month) || !decimal_field(day) { return .None }
+    let n = std.num.parse_i32(year) ?? return .None
+    let y = if text.starts_with("-") { -n } else { n }
+    if y < -262143 || y > 262142 { return .None }
+    let mm = std.time.Month.check(std.num.parse_u8(month) ?? return .None) ?? return .None
+    let dd = std.time.Day.check(std.num.parse_u8(day) ?? return .None) ?? return .None
+    .Some(std.time.date(y,mm,dd) ?? return .None)
+}
+
+fn history_bound(input: str) -> Option<i64> fails { Error } {
+    let span = trim_space_span(input,0,input.len())
+    if span.start == span.end { return .None }
+    let date = history_date(input[span.start..span.end]) ?? fail .Input("Use YYYY-MM-DD for UTC dates")
+    .Some(std.time.days_from_civil(date))
+}
+
+/// RFC 3339 includes :60 and offsets spanning midnight. Preserve a leap
+/// second in the minute written, even when converting to another UTC day.
+@derive(Copy)
+struct HistoryStamp { utc: std.time.DateTime, leap: bool }
+
+priv fn history_pair(text: str,at: u64) -> Option<u8> {
+    if at+2 > text.len() { return .None }
+    let a = text.byte(at)
+    let b = text.byte(at+1)
+    if !digit(a) || !digit(b) { return .None }
+    .Some((a-'0')*10+(b-'0'))
+}
+
+priv fn history_minutes(text: str,at: u64) -> Option<i64> {
+    if at+5 > text.len() || text.byte(at+2) != ':' { return .None }
+    let h = std.time.Hour.check(history_pair(text,at) ?? return .None) ?? return .None
+    let m = std.time.Minute.check(history_pair(text,at+3) ?? return .None) ?? return .None
+    .Some(h.to_i64()*60+m.to_i64())
+}
+
+fn history_stamp(text: str) -> Option<HistoryStamp> {
+    if text.len() < 20 || text.byte(16) != ':' { return .None }
+    let sep = text.byte(10)
+    if sep != 'T' && sep != 't' && sep != ' ' { return .None }
+    let date = std.time.parse_date(text[0..10]) ?? return .None
+    let minutes = history_minutes(text,11) ?? return .None
+    let seconds = history_pair(text,17) ?? return .None
+    if seconds > 60 { return .None }
+    let at = 19u64
+    if text.byte(at) == '.' {
+        at += 1
+        if at == text.len() || !digit(text.byte(at)) { return .None }
+        while at < text.len() && digit(text.byte(at)) { at += 1 }
+    }
+    let zone = text[at..text.len()]
+    if zone != "Z" && zone != "z" {
+        let sign = if zone.starts_with("−") { 3u64 }
+            else if zone.starts_with("+") || zone.starts_with("-") { 1u64 }
+            else { return .None }
+        if zone.len() != sign+5 { return .None }
+        let offset = history_minutes(zone,sign) ?? return .None
+        minutes += if zone.starts_with("+") { -offset } else { offset }
+    }
+    if minutes < 0 { date = std.time.add_days(date,-1); minutes += 1440 }
+    else if minutes >= 1440 { date = std.time.add_days(date,1); minutes -= 1440 }
+    let time = std.time.TimeOfDay { hour: std.time.Hour((minutes/60).to_u8()),
+        minute: std.time.Minute((minutes%60).to_u8()),second: std.time.Second(std.num.min(seconds,59)),nano: 0 }
+    .Some(HistoryStamp { utc: std.time.DateTime { date,time },leap: seconds == 60 })
+}
+
+fn history_label(text: str) -> str {
+    let stamp = history_stamp(text) ?? return text.clone()
+    let label = if stamp.utc.date.year > 9999 { "+" } else { "" }
+    std.time.push_civil(mut label,stamp.utc,if stamp.leap { "%F %H:%M:60 UTC" } else { "%F %T UTC" })
+    label
+}

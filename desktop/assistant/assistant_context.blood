@@ -1,0 +1,178 @@
+namespace rowboat
+
+@derive(Copy,Eq)
+struct Sharing { sql: bool = true,schema: bool = false,metrics: bool = false,cells: bool = false }
+
+fn Desk.assistant_scope(d: Desk) -> AssistantScope {
+    let scope = AssistantScope { workspace: d.id,session_generation: d.generation }
+    if !d.profile.id.is_empty() {
+        scope.connection_id = .Some(d.profile.id.clone())
+        scope.engine = .Some(d.profile.engine.wire())
+        let name = if d.explorer.database.is_empty() { d.profile.database } else { d.explorer.database }
+        scope.database = d.engine.shared_database(name)
+        if d.engine.supports(.DatabaseFile) { scope.database = .Some("${d.engine.label()} file (path not shared)") }
+    }
+    scope
+}
+
+fn Tab.query_evidence(tab: Tab,share: bool) -> QueryEvidence {
+    let span = tab.editor.span()
+    let info = QueryEvidence { tab: tab.id,title: tab.title.clone(),revision: tab.editor.document.rev() }
+    let selected = span.start != span.end
+    if selected { info.selected_bytes = .Some([span.start,span.end]) }
+    if !share { return info }
+    let first = if selected { span.start } else { 0u64 }
+    let end = if selected { span.end } else { tab.editor.text.len() }
+    let at = std.num.min(end,first+32768)
+    while at > first && !tab.editor.text.is_char_boundary(at) { at -= 1 }
+    info.sql = .Some(tab.editor.text[first..at].clone())
+    info.truncated = at < end
+    if !tab.problem.is_empty() { info.error = .Some(text_prefix(tab.problem,4096)) }
+    info
+}
+
+fn selected_evidence(mut info: ResultEvidence,sh: Sheet) {
+    let area = sh.region() ?? return
+    let chosen = (area.last.row-area.first.row+1)*(area.last.col-area.first.col+1)
+    let cost = 0u64
+    let inspected = 0u64
+    for r in area.first.row..std.num.min(area.last.row+1,area.first.row+20) {
+        let row = sh.visible.at(r)
+        if row >= sh.source.rows.len() { continue }
+        for c in area.first.col..area.last.col+1 {
+            if inspected == 100 { break }
+            inspected += 1
+            let column = sh.columns[c]
+            if column >= sh.source.rows[row].len() { continue }
+            let value = sh.source.rows[row][column]
+            let n = match value { .Null => 8u64,.Text(s) => s.len()*6,.Binary(b) => b.len()*5 }
+            if n > 4096 || cost+n > 24576 { continue }
+            info.selected_cells.push(SelectedEvidence { row,column,value: value.clone() })
+            cost += n
+        }
+    }
+    info.omitted_selected_cells = chosen-info.selected_cells.len()
+}
+
+fn capture_result(sh: Sheet,share: Sharing,kind: str,index: u64,source: str,database: str,engine: Engine,
+    move completeness: str,mut notes: Vec<str>) -> ResultEvidence {
+    let g = sh.source
+    let info = ResultEvidence { kind: kind.clone(),result_index: index,retained_rows: g.rows.len(),truncated: g.truncated,completeness }
+    if share.sql && !source.is_empty() {
+        info.source = .Some(text_prefix(source,32768))
+        if source.len() > 32768 { notes.push("Executed result source was truncated to 32 KiB.") }
+    }
+    info.database = engine.shared_database(database)
+    if g.columns.len() > 128 { notes.push("Only the first 128 result columns are described.") }
+    for i in 0..std.num.min(g.columns.len(),128u64) {
+        let col = g.columns[i]
+        info.columns.push(Column { name: col.name.clone(),data_type: col.data_type.clone(),nullable: col.nullable,primary_key: col.primary_key })
+    }
+    if share.cells { selected_evidence(mut info,sh) }
+    info
+}
+
+fn Desk.result_evidence(d: Desk,share: Sharing,pin: Option<u64>,mut notes: Vec<str>) -> Option<ResultEvidence> fails { Error } {
+    if pin is .Some(id) {
+        let n = d.pins.index(id) ?? fail .Conflict("The selected snapshot is no longer available")
+        if d.pins.running != 0 { fail .Conflict("Wait for snapshot comparison to finish") }
+        let p = d.pins.items[n]
+        return .Some(capture_result(p.sheet,share,"pinned",p.index,p.source,p.database,p.engine,p.coverage.clone(),mut notes))
+    }
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() { return .None }
+    let sh = tab.results[tab.index]
+    let text = if tab.streaming() || !sh.source.complete { "Pending or incomplete execution." }
+        else { "Loaded rows may be a page or partial result. Whole-table coverage is unknown." }
+    if tab.table.is_some() {
+        let summary = if share.sql { tab.pin_source() ?? "" } else { "" }
+        return .Some(capture_result(sh,share,"table page",tab.index,summary,d.explorer.database,d.engine,text,mut notes))
+    }
+    if tab.source is .Some(run) {
+        if run.executed() is .Some(sql) {
+            return .Some(capture_result(sh,share,"query",tab.index,sql,run.database,d.engine,text,mut notes))
+        }
+        if share.sql { notes.push("The executed SQL for this result was not retained.") }
+        return .Some(capture_result(sh,share,"query",tab.index,"",run.database,d.engine,text,mut notes))
+    }
+    .Some(capture_result(sh,share,"query",tab.index,"","",d.engine,text,mut notes))
+}
+
+fn Desk.loaded_schema(d: Desk) -> Option<str> {
+    let i = d.table_slot() ?? return .None
+    let tab = d.tabs[i]
+    let .Some(t) = tab.table else { return .None }
+    let .Some(info) = tab.structure else { return .None }
+    if info.columns.is_empty() || tab.restore.is_some() { return .None }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field("selected_table",t)
+        o.field("structure",info)
+        o.field_str("scope","Already loaded selected table only. Other relations may be missing and metadata may be stale.")
+    }
+    .Some(w.finish())
+}
+
+/// Sharing existing evidence never requests a new sample. Keep the captured
+/// engine identity check even when live sampling is unavailable.
+fn Desk.loaded_metrics(d: Desk) -> Option<str> {
+    let .Some(last) = d.monitor.latest else { return .None }
+    let sample = last.sample
+    if d.profile.engine.wire() != sample.engine { return .None }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("engine",sample.engine)
+        o.field_u64("sampled_at_unix_ms",sample.sampled_at_unix_ms)
+        o.field_str("scope",sample.scope)
+        o.field("counters_reset_at",sample.counters_reset_at)
+        o.field("metrics",sample.metrics)
+        o.field_str("limits","Existing point-in-time sample only. Rates and query resource use are unknown. Raw rows excluded.")
+    }
+    .Some(w.finish())
+}
+
+fn Tab.captured_plan(tab: Tab) -> str fails { Error } {
+    let .Some(plan) = tab.plan else { fail .Input("Capture an execution plan first") }
+    let .Some(source) = tab.plan_source else { fail .Conflict("Missing plan source") }
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_str("captured_sql",source.sql)
+        o.field("report",plan)
+        o.field_str("scope","Captured plan. The current editor may have changed. Predicates can contain parameter values.")
+    }
+    w.finish()
+}
+
+/// Capturing context has only a clock effect. It can never issue a query,
+/// resolve a credential, read a file, start a process or take a new sample.
+fn Desk.capture_assistant(d: Desk,share: Sharing,pin: Option<u64> = .None,plan: Option<str> = .None)
+    -> WorkspaceEvidence needs { std.sys.Clock } fails { Error } {
+    let tab = d.tabs[d.active]
+    let data = WorkspaceEvidence { scope: d.assistant_scope(),captured_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        destination: if pin.is_some() { "Pinned snapshot" } else if tab.mode is .SQL { "SQL editor" } else { "Table" } }
+    data.limits.push("Only already loaded evidence. No credentials, saved profiles, query history or parameter inputs are attached. Executed SQL and plan predicates may contain expanded values.")
+    data.limits.push("Explorer selection can differ from SQL search_path. Metadata and metrics may be stale. Selected cells use original loaded values. Executed SQL can differ from editor SQL.")
+    if !d.session_status().connected() { data.limits.push("Disconnected workspace. No live investigation target.") }
+    else if !d.unverified.is_empty() { data.limits.push("Database context is unverified. The last observed target may have changed.") }
+    else if !d.explorer.schema.is_empty() { data.sql_context = .Some(d.explorer.schema.clone()) }
+    if d.session_status().connected() { data.transaction = .Some(!(d.transaction is .Idle)) }
+    if d.staged is .Some(st) { data.pending_edits = st.batch.rows.len() }
+    if pin.is_none() {
+        if d.table_slot() is .Some(i) && d.tabs[i].restore.is_none() { data.selected_table = d.tabs[i].table.clone() }
+        if tab.mode is .SQL { data.query = .Some(tab.query_evidence(share.sql)) }
+    }
+    data.result = d.result_evidence(share,pin,mut data.limits)?
+    if share.schema && d.loaded_schema() is .Some(text) {
+        let value = data.section("Selected table schema",text,49152)
+        data.schema_and_indexes = move value
+    }
+    if share.metrics && d.loaded_metrics() is .Some(text) {
+        let value = data.section("Metrics",text,16384)
+        data.existing_metric_sample = move value
+    }
+    if plan is .Some(text) {
+        let value = data.section("Captured plan",text,49152)
+        data.captured_plan = move value
+    }
+    data
+}

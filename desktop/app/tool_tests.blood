@@ -1,0 +1,409 @@
+namespace rowboat
+
+test "parameter submissions follow their form in a satellite, including failed validation and a return from JSON" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let dir = std.r#test.TempDir.with_prefix("rowboat-parameter-owner")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let d = Desk.new(1,Profile.offline("Test"),Explorer {},true)
+        d.tabs[0].editor = Editor.new("SELECT :n",.SQLite)
+        d.separate = true
+        let app = Workbench { browser: true,spaces: [move d] }
+        app.route(app.message(1,1,.Param(.Show)),pool,store,writer,0)?
+        let initial = app.message(1,1,.Param(.Done(true)))
+        let other = app.message(0,1,.Param(.Input(0,"wrong window")))
+        assert app.current_message(initial) && !app.current_message(other)
+        app.route(move other,pool,store,writer,0)?
+        app.route(app.message(1,1,.Desk(.Run(false))),pool,store,writer,0)?
+        assert app.spaces[0].panel is .Parameters(f) && f.fields[0].text.is_empty()
+        app.route(app.message(1,1,.Param(.Done(true))),pool,store,writer,0)?
+        assert !app.current_message(initial) && app.spaces[0].problem
+        app.route(app.message(1,1,.Param(.Input(0,"first"))),pool,store,writer,0)?
+        app.route(move initial,pool,store,writer,0)?
+        let typed = app.message(1,1,.Param(.Input(0,"obsolete")))
+        let submit = app.message(1,1,.Param(.Done(true)))
+        app.route(app.message(1,1,.Param(.Switch)),pool,store,writer,0)?
+        assert !app.spaces[0].document_input(.Param(.Input(0,"late")))
+        app.route(app.message(1,1,.Param(.Switch)),pool,store,writer,0)?
+        assert !app.current_message(typed) && !app.current_message(submit)
+        app.route(move typed,pool,store,writer,0)?
+        app.route(move submit,pool,store,writer,0)?
+        assert app.browser && app.spaces[0].running == 0 && pool.inputs[1].try_recv().is_err()
+        assert app.spaces[0].panel is .Parameters(f) && f.fields[0].text == "first"
+        let again = app.message(1,1,.Param(.Done(true)))
+        app.route(app.message(1,1,.Dismiss),pool,store,writer,0)?
+        app.route(app.message(1,1,.Param(.Show)),pool,store,writer,0)?
+        assert !app.current_message(again)
+        app.route(app.message(1,1,.Param(.Type(0,.Null))),pool,store,writer,0)?
+        app.route(move again,pool,store,writer,0)?
+        app.route(app.message(1,1,.Param(.Done(true))),pool,store,writer,0)?
+        let job = pool.inputs[1].try_recv()?
+        assert job.work is .Run { text,.. } && text == "SELECT NULL"
+        assert pool.inputs[1].try_recv().is_err() && app.spaces[0].panel is .None && app.browser
+    }
+}
+
+test "a schema review covers its parent, and neither Apply nor an old column index survives navigation" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-approval-owner")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(17)?
+        provide { Connected(db,t) } {
+            let app = Workbench { browser: false,spaces: [row_fixture(p)?] }
+            app.route(app.message(0,1,.Transfer(.Tools)),pool,store,writer,0)?
+            let covered = app.message(0,1,.Transfer(.Jobs))
+            app.route(app.message(0,1,.Design(.Open(.CreateTable,"invoice"))),pool,store,writer,0)?
+            assert !app.current_message(covered) && !app.spaces[0].document_input(.Design(.Cascade))
+            for name in ["removed","kept"] {
+                app.route(app.message(0,1,.Design(.Add)),pool,store,writer,0)?
+                let i = if name == "removed" { 1u64 } else { 2u64 }
+                app.route(app.message(0,1,.Design(.Column(i,false,name.clone()))),pool,store,writer,0)?
+            }
+            let remove = app.message(0,1,.Design(.Remove(1)))
+            let input = app.message(0,1,.Design(.Column(1,false,"replacement")))
+            app.route(app.message(0,1,.Design(.Remove(1))),pool,store,writer,0)?
+            assert !app.current_message(remove) && !app.current_message(input)
+            app.route(move remove,pool,store,writer,0)?
+            app.route(move input,pool,store,writer,0)?
+            let parent = app.message(0,1,.Design(.Remove(1)))
+            app.route(app.message(0,1,.Design(.Review)),pool,store,writer,0)?
+            let job = pool.inputs[1].try_recv()?
+            let .PrepareChange(req) = job.work else { fail Error.Input("Expected a schema review") }
+            assert !app.current_message(parent) && !app.spaces[0].document_input(.Design(.Add))
+            let busy = app.message(0,1,.Dismiss)
+            let r = prepare_change(req)?
+            assert r.preview().sql().contains("\"kept\"") && !r.preview().sql().contains("\"removed\"")
+            app.finish(Finished { key: job.key,answer: .PreparedChange(move r) },pool)?
+            assert !app.current_message(busy)
+            let apply = app.message(0,1,.Approval(.Apply(job.key.serial)))
+            assert app.spaces[0].document_input(apply.action)
+            assert !app.spaces[0].document_input(.Approval(.Apply(job.key.serial+1)))
+            app.route(app.message(0,1,.Approval(.Details(true))),pool,store,writer,0)?
+            app.route(app.message(0,1,.Approval(.Details(false))),pool,store,writer,0)?
+            assert !app.current_message(apply)
+            app.route(move apply,pool,store,writer,0)?
+            let dismiss = app.message(0,1,.Dismiss)
+            app.route(app.message(0,1,.Dismiss),pool,store,writer,0)?
+            assert !app.current_message(dismiss) && !app.current_message(parent)
+            app.route(move parent,pool,store,writer,0)?
+            app.route(move dismiss,pool,store,writer,0)?
+            assert app.spaces[0].approval.is_none() && app.spaces[0].panel is .Design(f) && f.design.len() == 2
+            assert pool.inputs[1].try_recv().is_err() && scalar("SELECT count(*) FROM sqlite_master WHERE name='invoice'")? == "0"
+        }
+    }
+}
+
+test "a preview authorizes one import of the reviewed file and expires after edits or an unsuccessful submission" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-import-owner")?
+        defer dir.close_quiet()
+        let path = dir.join("items.csv")?
+        save_private(path,"id,name\n7,seventh\n")?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let pool = Workers.new()
+        defer pool.close()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(19)?
+        provide { Connected(db,t) } {
+            let app = Workbench { browser: false,spaces: [row_fixture(p)?] }
+            app.transfer_action(.Show(.Import),pool,0)?
+            app.transfer_action(.Path(path.clone()),pool,0)?
+            assert !app.spaces[0].document_input(.Transfer(.Apply))
+            let early = app.message(0,1,.Transfer(.Apply))
+            app.transfer_action(.Start,pool,0)?
+            let job = pool.inputs[1].try_recv()?
+            assert job.work is .Transfer(.Preview(_,_))
+            let stop = app.message(0,1,.Desk(.Stop))
+            assert !app.spaces[0].document_input(.Transfer(.Path("other")))
+            app.finish(Finished { key: job.key,answer: .Transferred(.Preview(preview_import(path,.Csv,t)?)) },pool)?
+            assert !app.current_message(early) && !app.current_message(stop)
+            assert app.spaces[0].document_input(.Transfer(.Apply))
+            let first = app.message(0,1,.Transfer(.Apply))
+            app.transfer_action(.Path("other"),pool,0)?
+            assert !app.spaces[0].document_input(first.action)
+            app.transfer_action(.Path(path.clone()),pool,0)?
+            app.transfer_action(.Start,pool,0)?
+            let next = pool.inputs[1].try_recv()?
+            app.finish(Finished { key: next.key,answer: .Transferred(.Preview(preview_import(path,.Csv,t)?)) },pool)?
+            assert !app.current_message(first)
+            let retry = app.message(0,1,.Transfer(.Apply))
+            pool.inputs[1].close()
+            assert (try app.transfer_action(.Apply,pool,0)) is .Err(.Limit(_))
+            assert !app.current_message(retry) && app.spaces[0].running == 0
+            assert app.spaces[0].document_input(.Transfer(.Apply)) && scalar("SELECT count(*) FROM items")? == "3"
+        }
+    }
+}
+
+test "catalog value, principal selection, object and comparison pages cannot use input from a different page" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let app = Workbench { browser: false,spaces: [designer_desk(.PostgreSQL)] }
+        app.spaces[0].roles_page(pool,0)?
+        let job = pool.inputs[1].try_recv()?
+        let names = PrincipalPage { principals: [Principal { role: "Rita" },Principal { role: "Alex" }] }
+        let old = app.message(0,1,.Role(.Choose(1)))
+        assert !app.spaces[0].document_input(old.action)
+        app.finish(Finished { key: job.key,answer: .Principals(0,move names) },pool)?
+        assert !app.current_message(old)
+        app.spaces[0].role_action(.Choose(0),pool,0)?
+        let change = app.message(0,1,.Role(.Open(.Drop,"Rita")))
+        assert app.spaces[0].document_input(change.action)
+        app.spaces[0].role_action(.Choose(1),pool,0)?
+        assert !app.current_message(change) && !app.spaces[0].document_input(change.action)
+        app.spaces[0].role_action(.Field(.Search,"al"),pool,0)?
+        assert !app.spaces[0].document_input(.Role(.Choose(0)))
+        app.spaces[0].role_action(.Open(.Inspect,"Alex"),pool,0)?
+        let read = pool.inputs[1].try_recv()?
+        let g = Grid { columns: [Column { name: "value" }],rows: [[.Text("old")]],complete: true }
+        app.finish(Finished { key: read.key,answer: .InspectedCatalog(.Account("Alex"),[g.clone(),g.clone(),g.clone()]) },pool)?
+        let .Catalog(f) = std.mem.replace(mut app.spaces[0].panel,.None) else { fail Error.Input("Missing catalog") }
+        f.pages[0].select(Point {},false)
+        app.spaces[0].open_tool(.Catalog(move f))
+        for shift in [false,true] {
+            let e = input_at(.Key { key: .Char { ch: 'c' },repeat: false },0.0,0.0)
+            e.mods = ui.Mods { cmd: true,shift }
+            let .Send(copy) = readonly_reply(move e,.Catalog) else { fail Error.Input("Missing keyboard Copy") }
+            assert app.spaces[0].document_input(copy)
+            assert if shift { copy is .Catalog(.Copy(.Headers)) } else { copy is .Catalog(.Copy(.TSV)) }
+        }
+        let text = app.message(0,1,.Catalog(.Find("old")))
+        app.spaces[0].catalog_action(.Value(true),pool,0)?
+        let back = app.message(0,1,.Catalog(.Value(false)))
+        assert !app.current_message(text) && !app.spaces[0].document_input(text.action)
+        assert !app.spaces[0].document_input(.Catalog(.Copy(.JSON)))
+        app.spaces[0].catalog_action(.Page(1),pool,0)?
+        app.spaces[0].catalog_action(.Page(0),pool,0)?
+        assert !app.current_message(back) && !app.current_message(text)
+        let obj = ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "public",name: "price",kind: .Function,signature: .Some("") },
+            catalog: load_json(r#"{"record":{"prosrc":"SELECT 1","prosecdef":true},"language":"sql","comment":"Previous"}"#)?,
+            origin: .Null,definition: "SELECT 1" }
+        app.spaces[0].open_tool(.Object(ObjectPanel.inspected(app.spaces[0].management_target(),move obj)))
+        app.spaces[0].object_action(.Edit(.Comment),pool,0)?
+        let review = app.message(0,1,.Object(.Review))
+        app.spaces[0].object_action(.Edit(.Security),pool,0)?
+        assert !app.current_message(review) && app.spaces[0].document_input(.Object(.Definer))
+        assert !app.spaces[0].document_input(.Object(.Text(input_at(.Text { text: "late" },0.0,0.0),8.0,18.0)))
+        app.spaces[0].panel = .None
+        app.live_action(.Open,pool,0)?
+        let compare = app.message(0,1,.Live(.Compare))
+        app.live_action(.Mode(.FunctionBody),pool,0)?
+        assert !app.current_message(compare) && !app.spaces[0].document_input(.Live(.ToggleDrop))
+        assert app.spaces[0].document_input(.Live(.Field(.Signature,"()")))
+        app.live_action(.Mode(.Trigger),pool,0)?
+        assert !app.spaces[0].document_input(.Live(.Field(.Signature,"old")))
+        assert app.spaces[0].document_input(.Live(.Field(.Parent,"items")))
+        assert pool.inputs[1].try_recv().is_err() && app.spaces[0].running == 0
+    }
+}
+
+test "a late catalog read cannot populate the next copy of the same inspection" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        for n in 0..4 {
+            let d = designer_desk(.PostgreSQL)
+            d.inspect_catalog(.Connection,pool)?
+            let job = pool.inputs[1].try_recv()?
+            let wrong = job.key
+            wrong.document += 1
+            let _ = d.finish(Finished { key: wrong,transaction: .Unknown,answer: .Failed(.Deadline) },mut state)
+            assert d.running == job.key.serial && d.jobs.tool.is_some() && d.jobs.recent.is_empty() && d.transaction is .Idle
+            let g = Grid { columns: [Column { name: "database" }],rows: [[.Text("old")]],complete: true }
+            if n == 0 {
+                let replacement = CatalogPanel { target: d.management_target(),request: .Connection }
+                d.open_tool(.Catalog(move replacement))
+                d.notice("replacement")
+            }
+            if n == 1 { d.host_epoch += 1 }
+            if n == 2 { d.generation += 1 }
+            if n == 3 { d.panel = .None }
+            let _ = d.finish(Finished { key: job.key,transaction: .Active,
+                answer: .InspectedCatalog(.Connection,[g]) },mut state)
+            assert d.running == 0 && d.jobs.tool.is_none() && (d.transaction is .Active) == (n != 2)
+            if n == 0 {
+                assert d.panel is .Catalog(f) && f.pages.is_empty() && d.status == "replacement"
+            } else { assert d.panel is .None }
+            retire(job.key.serial,pool.gate)
+        }
+    }
+}
+
+test "definition reads keep local search, filter source actions and expire with the inspection" {
+    provide { std.sys.Host,ui.WindowHost,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        let a = Table { schema: "main",name: "invoices" }
+        let b = Table { schema: "main",name: "payments" }
+        for n in 0..6 {
+            let d = snapshot_fixture()
+            d.focus_sql(0)
+            d.tabs[0].editor = Editor.new("SELECT * FROM main.invoices",.SQLite)
+            if n == 4 {
+                d.tabs[0].editor.select(22,22)
+                d.act(.Definition,pool,state,0)?
+                let job = pool.inputs[1].try_recv()?
+                assert job.work is .LookupName(t) && t == a
+                d.act(.DefinitionSearch("PAY"),pool,state,0)?
+                d.act(.Stop,pool,state,0)?
+                let _ = d.finish(Finished { key: job.key,answer: .Definition(a.clone(),Structure {}) },mut state)
+                retire(job.key.serial,pool.gate)
+                assert d.panel is .Definition(f) && f.names.is_empty() && f.search == "PAY"
+                assert d.jobs.recent[0].outcome is .Cancelled && !d.document_input(.Desk(.DefinitionSource(b.clone())))
+                continue
+            }
+            let sql = "SELECT * FROM main.invoices JOIN main.payments ON true"
+            d.tabs[0].plan_source = .Some(d.plan_capture(sql.clone(),sql.clone()))
+            d.tabs[0].show_plan(Plan { engine: "Sqlite",raw_report: "SCAN invoices" },41)
+            d.plan_action(41,.Sources,pool,0)?
+            assert d.running == 0 && pool.inputs[1].try_recv().is_err()
+            d.act(.DefinitionSearch("PAY"),pool,state,0)?
+            assert !d.document_input(.Desk(.DefinitionSource(a.clone()))) && d.document_input(.Desk(.DefinitionSource(b.clone())))
+            d.act(.DefinitionSource(a.clone()),pool,state,0)?
+            assert pool.inputs[1].try_recv().is_err()
+            d.act(.DefinitionSource(b.clone()),pool,state,0)?
+            let read = pool.inputs[1].try_recv()?
+            assert read.work is .LookupName(t) && t == b
+            assert d.panel is .Definition(f) && f.search.is_empty()
+            d.act(.DefinitionSearch("id"),pool,state,0)?
+            if n == 1 { d.host_epoch += 1 }
+            if n == 2 { d.generation += 1 }
+            if n == 3 {
+                d.open_tool(.Definition(DefinitionView { session: d.session_owner(),plan: false,search: "new" }))
+            }
+            if n == 5 { d.act(.Stop,pool,state,0)? }
+            let info = Structure { columns: [Column { name: "id" }],definition: "CREATE TABLE payments(id INTEGER)" }
+            let _ = d.finish(Finished { key: read.key,answer: .Definition(b.clone(),move info),
+                transaction: if n == 2 { .Unknown } else { .Idle } },mut state)
+            retire(read.key.serial,pool.gate)
+            assert d.running == 0 && d.transaction is .Idle && state.history.is_empty()
+            if n == 0 {
+                assert d.panel is .Definition(f) && f.table == .Some(b.clone()) && f.search == "id" && f.names.is_empty()
+                assert d.document_input(.Desk(.CopyDefinition)) && !d.document_input(.Desk(.DefinitionSource(b.clone())))
+            } else if n == 5 {
+                assert d.panel is .Definition(f) && f.info.is_none() && f.search == "id" && d.problem
+                assert d.jobs.recent[0].outcome is .Cancelled && !d.document_input(.Desk(.CopyDefinition))
+            } else if n == 3 { assert d.panel is .Definition(f) && f.search == "new" && f.info.is_none() }
+            else { assert d.panel is .None && d.problem }
+        }
+    }
+}
+
+test "a late chooser cannot write into a replacement transfer or another physical session" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        for n in 0..4 {
+            let s = Workbench { browser: false,spaces: [snapshot_fixture()] }
+            s.transfer_action(.Show(.Loaded),pool,0)?
+            s.transfer_action(.Choose,pool,0)?
+            let job = pool.inputs[1].try_recv()?
+            assert job.work is .ChooseFile(true)
+            if n == 1 {
+                let .Transfer(f) = std.mem.replace(mut s.spaces[0].panel,.None) else { fail Error.Input("Missing transfer") }
+                f.path = "replacement.csv"
+                s.spaces[0].open_tool(.Transfer(move f))
+            }
+            if n == 2 { s.spaces[0].generation += 1 }
+            if n == 3 { s.spaces[0].act(.Stop,pool,s.state,0)? }
+            s.finish(Finished { key: job.key,answer: .Chosen(.Some("first.csv")),transaction: .Active },pool)?
+            retire(job.key.serial,pool.gate)
+            assert s.spaces[0].running == 0 && (s.spaces[0].transaction is .Active) == (n != 2)
+            if n == 2 { assert s.spaces[0].panel is .None && s.spaces[0].problem }
+            else if n == 3 {
+                assert s.spaces[0].panel is .Transfer(view) && view.path.is_empty()
+                assert s.spaces[0].jobs.recent[0].outcome is .Cancelled && s.spaces[0].problem
+            }
+            else {
+                let expected = if n == 0 { "first.csv" } else { "replacement.csv" }
+                assert s.spaces[0].panel is .Transfer(view) && view.path == expected
+            }
+        }
+    }
+}
+
+test "late DDL approvals cannot arm another form; confirmed writes keep their outcome and original session" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-change-receipt")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(75)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        provide { Connected(db,t) } {
+            for n in 0..6 {
+                let d = Desk.new(1,p.clone(),inspect_session(p,"")?,true)
+                let name = "invoice_$n"
+                d.schema_action(.Open(.CreateTable,name.clone()),pool)?
+                d.schema_action(.Review,pool)?
+                let job = pool.inputs[1].try_recv()?
+                let .PrepareChange(req) = move job.work else { fail Error.Input("Expected review") }
+                let review = prepare_change(req)?
+                if n == 0 {
+                    d.approval = .None
+                    d.open_tool(.Tools)
+                }
+                if n == 5 { d.approval_action(.Dismiss,pool,state,0)? }
+                let _ = d.finish(Finished { key: job.key,answer: .PreparedChange(move review) },mut state)
+                retire(job.key.serial,pool.gate)
+                if n == 5 {
+                    assert d.approval.is_none() && d.panel is .Design(_) && d.running == 0 && d.problem
+                    assert d.jobs.recent[0].outcome is .Cancelled && pool.inputs[1].try_recv().is_err()
+                    continue
+                }
+                if n == 0 {
+                    assert d.approval.is_none() && d.panel is .Tools && d.running == 0
+                    assert scalar("SELECT count(*) FROM sqlite_master WHERE name='invoice_0'")? == "0"
+                    continue
+                }
+                assert d.approval is .Some(page) && page.ready.is_some() && page.current(d)
+                d.approval_action(.Approval(.Apply(job.key.serial)),pool,state,0)?
+                let write = pool.inputs[1].try_recv()?
+                let .ApplyChange(approved) = move write.work else { fail Error.Input("Expected a reviewed change") }
+                assert d.jobs.tool is .Some(receipt) && receipt.page == d.document_panel()
+                let out = approved.apply()
+                assert out.status is .Committed
+                if n == 1 { d.host_epoch += 1 }
+                if n == 2 { d.generation += 1 }
+                if n == 3 { d.approval = .None; d.open_tool(.Tools) }
+                if n == 4 { d.jobs.cancelling = true }
+                d.tabs[0].fresh = true
+                let _ = d.finish(Finished { key: write.key,answer: .AppliedChange(move out),
+                    transaction: if n == 2 { .Unknown } else { .Idle } },mut state)
+                retire(write.key.serial,pool.gate)
+                assert d.running == 0 && d.transaction is .Idle && d.tabs[0].fresh == (n == 2)
+                assert d.jobs.recent[0].generation == 0 && d.jobs.recent[0].outcome is .Committed
+                assert d.status.contains("Committed") && pool.inputs[1].try_recv().is_err()
+                if n == 3 { assert d.panel is .Tools }
+                if n < 4 { assert d.approval.is_none() && d.problem }
+                else { assert d.approval is .Some(page) && page.success && page.ready.is_none() && !d.problem }
+            }
+            assert scalar("SELECT count(*) FROM sqlite_master WHERE name LIKE 'invoice_%'")? == "4"
+        }
+    }
+}

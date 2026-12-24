@@ -1,0 +1,316 @@
+namespace rowboat
+
+@derive(Copy, Eq, Show, std.Json)
+enum FilterOp { Eq, NotEq, Less, Greater, LessEq, GreaterEq, Contains, StartsWith, IsNull, IsNotNull }
+
+@derive(std.Json, Eq, Show)
+struct Condition { column: str, op: FilterOp, value: Cell }
+
+@derive(Eq, Show)
+enum Predicate {
+    Leaf(Condition)
+    Group { all: bool, children: Vec<Predicate> }
+    In { column: str, values: Vec<Cell>, negated: bool }
+    Between { column: str, low: Cell, high: Cell, negated: bool }
+}
+
+@derive(Eq, Show)
+struct Ordering { column: str, ascending: bool = true }
+
+@derive(Eq)
+struct Page {
+    limit: u64 = 100
+    offset: u64 = 0
+    sort: Vec<Ordering> = []
+    filter: Option<Predicate> = .None
+}
+
+fn tagged_cell(v: std.json.Value) -> Cell fails { Error } {
+    if v.as_str() == Option.Some("Null") { return .Null }
+    if !v.is_object() || v.len() != 1 { fail .Input("Expected a Text, Binary or Null cell") }
+    if (try v.get("Null")) is .Ok(.Null) { return .Null }
+    if item(v, "Text").as_str() is .Some(s) { return .Text(s.clone()) }
+    if item(v, "Binary").is_array() { return .Binary(decode_value<Vec<u8>>(item(v,"Binary"))?) }
+    fail .Input("Invalid cell")
+}
+
+/// Filter records allow forward-compatible annotations. Require every
+/// field that affects the predicate exactly once, including escaped keys.
+priv fn filter_fields(value: std.json.Value, fields: [str]) fails { Error } {
+    let .Object { keys,.. } = value else { fail .Input("Expected a filter object") }
+    for name in fields {
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] != name { continue }
+            if found { fail .Input("Duplicate filter field") }
+            found = true
+        }
+        if !found { fail .Input("Missing filter field: $name") }
+    }
+}
+
+priv fn parse_predicate(v: std.json.Value, depth: u64, mut budget: FilterBudget) -> Predicate fails { Error } {
+    budget.node(depth)?
+    let .Object { keys, values } = v else { fail .Input("Expected a filter expression") }
+    if keys.len() != 1 { fail .Input("Expected one filter operation") }
+    let op = keys[0]
+    let arg = values[0]
+    if op == "And" || op == "Or" {
+        let .List { items } = arg else { fail .Input("Expected a list of filters") }
+        let children: Vec<Predicate> = []
+        for i in 0..items.len() { children.push(parse_predicate(items[i], depth + 1, mut budget)?) }
+        return .Group { all: op == "And", children }
+    }
+    let column = field_text(arg, "column")
+    let negated = field_bool(arg, "negated")
+    let expr: Predicate = match op {
+        "Leaf" => {
+            filter_fields(arg, ["column","op","value"])?
+            .Leaf(Condition { column, op: decode_value<FilterOp>(item(arg,"op"))?, value: tagged_cell(item(arg,"value"))? })
+        }
+        "In" => {
+            filter_fields(arg, ["column","values","negated"])?
+            if !item(arg,"negated").is_bool() { fail .Input("Expected negated to be boolean") }
+            let .List { items } = item(arg,"values") else { fail .Input("Expected an array of values") }
+            if items.len() > 256 { fail .Limit("IN exceeds 256 values") }
+            let cells: Vec<Cell> = []
+            for i in 0..items.len() { cells.push(tagged_cell(items[i])?) }
+            .In { column, values: move cells, negated }
+        }
+        "Between" => {
+            filter_fields(arg, ["column","low","high","negated"])?
+            if !item(arg,"negated").is_bool() { fail .Input("Expected negated to be boolean") }
+            .Between { column, low: tagged_cell(item(arg,"low"))?, high: tagged_cell(item(arg,"high"))?, negated }
+        }
+        _ => fail .Input("Unknown filter expression")
+    }
+    budget.term(expr)?
+    expr
+}
+
+fn filter_json(text: str) -> Predicate fails { Error } {
+    let value = decode_document<std.json.Value>(text) ?? fail .Input("Invalid JSON")
+    Predicate.decode(value)?
+}
+
+fn Predicate.decode(value: std.json.Value) -> Predicate fails { Error } {
+    let budget = FilterBudget {}
+    parse_predicate(value,1,mut budget)?
+}
+
+fn column_position(columns: Vec<Column>, name: str) -> u64 fails { Error } {
+    for i in 0..columns.len() { if columns[i].name == name { return i } }
+    fail .Input("Unknown column: $name")
+}
+
+@derive(Copy)
+priv struct FilterBudget { count: u64 = 0, bytes: u64 = 0, nodes: u64 = 0 }
+
+priv fn FilterBudget.node(mut budget: FilterBudget, depth: u64) fails { Error } {
+    budget.nodes += 1
+    if budget.nodes > 256 || depth > 16 { fail .Limit("Filter exceeds maximum depth 16 or 256 nodes") }
+}
+
+priv fn FilterBudget.charge(mut budget: FilterBudget, cell: Cell) fails { Error } {
+    budget.bytes += cell.bytes()
+    budget.count += 1
+    if budget.bytes > MIB || budget.count > 4096 { fail .Limit("Filter exceeds 1 MiB or 4096 values") }
+}
+
+/// Apply the same non-SQL constraints to disk metadata, CLI input and
+/// programmatically composed predicates, including the bytes in identifiers.
+priv fn FilterBudget.term(mut budget: FilterBudget, expr: Predicate) fails { Error } {
+    let name = match expr {
+        .Leaf(f) => { budget.charge(f.value)?; f.column.clone() }
+        .In { column,values,.. } => {
+            if values.len() > 256 { fail .Limit("IN exceeds 256 values") }
+            for value in values { budget.charge(value)? }
+            column.clone()
+        }
+        .Between { column,low,high,.. } => {
+            if low is .Null || high is .Null { fail .Input("BETWEEN endpoints cannot be NULL") }
+            budget.charge(low)?
+            budget.charge(high)?
+            column.clone()
+        }
+        .Group { .. } => return
+    }
+    if name.is_empty() || name.contains("\0") { fail .Input("Missing filter column") }
+    budget.bytes += name.len()
+    if budget.bytes > MIB { fail .Limit("Filter exceeds 1 MiB") }
+}
+
+priv fn FilterBudget.walk(mut budget: FilterBudget,expr: Predicate,depth: u64) fails { Error } {
+    budget.node(depth)?
+    if expr is .Group { children,.. } {
+        for child in children { budget.walk(child,depth+1)? }
+    } else { budget.term(expr)? }
+}
+
+fn Predicate.validate(expr: Predicate) fails { Error } {
+    let budget = FilterBudget {}
+    budget.walk(expr,1)?
+}
+
+fn like_pattern(value: str, contains: bool) -> str {
+    let escaped = value.replace("!", "!!").replace("%","!%").replace("_","!_")
+    if contains { "%$escaped%" } else { "$escaped%" }
+}
+
+priv fn leaf_sql(mut b: sql.QueryBuilder, name: str, f: Condition, binding: ValueBinding) fails { Error } {
+    if f.op is .Contains || f.op is .StartsWith {
+        let .Text(text) = f.value else { fail .Input("Text filters require a text value") }
+        b.lit("CAST($name AS TEXT) LIKE ")
+        b.push_val(.Text(like_pattern(text, f.op is .Contains)))
+        b.lit(" ESCAPE '!'")
+        return
+    }
+    b.lit(name)
+    if f.op is .IsNull || (f.value is .Null && f.op is .Eq) { b.lit(" IS NULL"); return }
+    if f.op is .IsNotNull || (f.value is .Null && f.op is .NotEq) { b.lit(" IS NOT NULL"); return }
+    if f.value is .Null { fail .Input("NULL supports only equality or IS NULL filters") }
+    b.lit(match f.op {
+        .Less => " < ", .LessEq => " <= ", .Greater => " > ", .GreaterEq => " >= ",
+        .Eq => " = ", .NotEq => " <> ", _ => fail .Input("Invalid filter operator")
+    })
+    binding.push(mut b,f.value)
+}
+
+priv fn predicate_sql(mut b: sql.QueryBuilder, engine: Engine, columns: Vec<Column>, expr: Predicate,
+    mut budget: FilterBudget, depth: u64) fails { Error } {
+    budget.node(depth)?
+    if expr is .Group { all, children } {
+        // SQLite resolves bare TRUE and FALSE as columns when present.
+        if children.is_empty() { b.lit(if all { "1=1" } else { "1=0" }); return }
+        b.lit("(")
+        for i in 0..children.len() {
+            if i > 0 { b.lit(if all { " AND " } else { " OR " }) }
+            predicate_sql(mut b, engine, columns, children[i], mut budget, depth + 1)?
+        }
+        b.lit(")")
+        return
+    }
+    budget.term(expr)?
+    let column = match expr {
+        .Leaf(f) => f.column.clone()
+        .In { column, .. } | .Between { column, .. } => column.clone()
+        _ => fail .Input("Invalid filter")
+    }
+    let binding = engine.descriptor().values.binding(columns[column_position(columns, column)?].data_type)
+    let name = engine.quote(column)
+    match expr {
+        .Leaf(f) => {
+            leaf_sql(mut b,name,f,binding)?
+        }
+        .In { values, negated, .. } => {
+            let has_null = false
+            let n: u64 = 0
+            for value in values {
+                if value is .Null { has_null = true } else { n += 1 }
+            }
+            if n == 0 {
+                if has_null { b.lit(if negated { "$name IS NOT NULL" } else { "$name IS NULL" }) }
+                else { b.lit(if negated { "1=1" } else { "1=0" }) }
+                return
+            }
+            b.lit(if negated == has_null { "($name IS NOT NULL AND " } else { "($name IS NULL OR " })
+            b.lit(if negated { "$name NOT IN (" } else { "$name IN (" })
+            for value in values {
+                if value is .Null { continue }
+                binding.push(mut b,value)
+                n -= 1
+                if n > 0 { b.lit(", ") }
+            }
+            b.lit("))")
+        }
+        .Between { low, high, negated, .. } => {
+            b.lit(if negated { "($name NOT BETWEEN " } else { "($name BETWEEN " })
+            binding.push(mut b,low)
+            b.lit(" AND ")
+            binding.push(mut b,high)
+            b.lit(")")
+        }
+        .Group { .. } => ()
+    }
+}
+
+fn page_limit(limit: u64) -> u64 { if limit == 0 { 100 } else { std.num.min(limit,100000) } }
+
+/// A page boundary is evidence about the previous limit. A changed
+/// preference applies to the next read and always starts at the first row.
+fn Page.for_browse(move page: Page,preferred: u64) -> Page {
+    let limit = page_limit(preferred)
+    if page_limit(page.limit) != limit { page.offset = 0 }
+    page.limit = limit
+    page
+}
+
+/// Filters, sorting and assignments use exact membership in this projection.
+fn Engine.check_projection(engine: Engine,cols: Vec<Column>) fails { Error } {
+    if cols.is_empty() { fail .Input("No visible columns") }
+    let adapter = engine.descriptor()
+    // Small projections can compare borrowed names directly. Keep the set
+    // for wide tables so checking a full export never becomes quadratic.
+    if cols.len() <= 8 {
+        for i in 0..cols.len() {
+            adapter.names.validate(cols[i].name)?
+            for j in 0..i {
+                if adapter.identifiers.same(cols[i].name,cols[j].name) { fail .Input("Ambiguous source column") }
+            }
+        }
+        return
+    }
+    let names = Set.new<str>()
+    for c in cols {
+        adapter.names.validate(c.name)?
+        if !names.insert(adapter.identifiers.catalog_key(c.name)) { fail .Input("Ambiguous source column") }
+    }
+}
+
+fn page_sql(engine: Engine, t: Table, cols: Vec<Column>, page: Page, all: bool = false) -> sql.Query fails { Error } {
+    t.check_for(engine)?
+    engine.check_projection(cols)?
+    let b = sql.begin(8, 256)
+    b.lit("SELECT ")
+    for i in 0..cols.len() {
+        if i > 0 { b.lit(", ") }
+        engine.project_column(mut b,cols[i])
+    }
+    let source = engine.quote("__rowboat_source")
+    b.lit(" FROM ${t.sql_name(engine)} AS $source")
+    if page.filter is .Some(expr) {
+        b.lit(" WHERE ")
+        let budget = FilterBudget {}
+        predicate_sql(mut b, engine, cols, expr, mut budget, 1)?
+    }
+    let sort: Vec<str> = []
+    let ordered = Set.new<str>()
+    for order in page.sort {
+        let _ = column_position(cols, order.column)?
+        if !ordered.insert(order.column.clone()) { fail .Input("Duplicate order column") }
+        let direction = if order.ascending { "ASC" } else { "DESC" }
+        sort.push("$source.${engine.quote(order.column)} $direction")
+    }
+    for c in cols {
+        if c.primary_key && !ordered.contains(c.name) { sort.push("$source.${engine.quote(c.name)}") }
+    }
+    if !sort.is_empty() {
+        b.lit(" ORDER BY ")
+        b.lit(std.text.join(sort, ", "))
+    }
+    if !all { b.lit(" LIMIT ${page_limit(page.limit)+1} OFFSET ${page.offset}") }
+    b.finish()
+}
+
+fn browse(t: Table, page: Page) -> Grid needs { Database } fails { Error } {
+    let engine = Database.engine()
+    let catalog = engine.descriptor().catalog
+    let scope: CatalogScope = if Database.transaction() is .Idle { catalog.policy().browse } else { .Direct }
+    with_catalog_scope(scope) {
+        let (target,cols) = browse_source(t)?
+        let g = select_query(page_sql(engine,target,cols,page)?,page_limit(page.limit))?
+        if g.columns.len() != cols.len() { fail Error.Conflict("Table definition changed during browse") }
+        g.columns = move cols
+        g
+    }?
+}

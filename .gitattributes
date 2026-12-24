@@ -1,0 +1,4 @@
+* text=auto eol=lf
+# Preserve context markers in upstream patches and the original font licenses.
+scripts/*.patch -whitespace
+share/rowboat/fonts/*-OFL.txt whitespace=-blank-at-eol

@@ -1,0 +1,57 @@
+namespace rowboat
+
+@derive(Eq,Show)
+struct Chord { action: Shortcut, key: ui.KeyIn, mods: ui.Mods, text: str }
+
+priv fn host_key(key: ShortcutKey) -> ui.KeyIn {
+    match key {
+        .Char(c) => .Char(c)
+        .F(n) => .F(n)
+        .Enter => .Enter
+        .Space => .Space
+        .Tab => .Tab
+        .Backspace => .Backspace
+        .Delete => .Delete
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Up => .Up
+        .Down => .Down
+        .Left => .Left
+        .Right => .Right
+    }
+}
+
+fn shortcuts(p: Preferences) -> Vec<Chord> fails { Error } {
+    let out: Vec<Chord> = []
+    for b in move effective_shortcuts(p)? {
+        let mods = ui.Mods { cmd: b.mods.cmd,opt: b.mods.opt,shift: b.mods.shift }
+        out.push(Chord { action: b.action,key: host_key(b.key),mods,text: move b.text })
+    }
+    out
+}
+
+/// Both hosts dispatch ui.Mods.cmd and ui.Mods.opt. Keep stored shortcut
+/// strings portable and display the keys the current keyboard actually uses.
+fn key_hint(text: str, apple: bool) -> str {
+    if apple { text.replace("Ctrl","Cmd").replace("Alt","Option") } else { text.clone() }
+}
+
+fn host_hint(text: str) -> str { key_hint(text,std.os.macos()) }
+
+fn shortcut_label(keys: Vec<Chord>, action: Shortcut) -> str {
+    for c in keys {
+        if c.action == action {
+            let words = std.text.split(c.text,"-")
+            let out = ""
+            for word in words {
+                if !out.is_empty() { out.push(" ") }
+                out.push(upper(word[0..1].clone()))
+                out.push(word[1..word.len()])
+            }
+            return host_hint(out)
+        }
+    }
+    ""
+}

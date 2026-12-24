@@ -1,0 +1,189 @@
+namespace rowboat
+
+/// The desktop may submit a typed request, never executable SQL. The worker
+/// binds a preview to its session and keeps all evidence private to this file.
+enum ChangeRequest {
+    Object(ObjectSnapshot,ObjectPatch)
+    Tables(Vec<DdlOperation>)
+    Namespace(NamespaceChange)
+    Role(RoleRequest)
+    Access(AccessDecision)
+}
+
+priv enum ReviewedSource {
+    Object(ObjectSnapshot,ObjectPatch)
+    Tables(Vec<DdlOperation>,TableReview)
+    Namespace(NamespaceChange,PgEvidence)
+    Role(RoleReview)
+    Access(AccessDecision)
+    Mapped(LiveDestination)
+}
+
+struct ChangeReview {
+    priv session: u64
+    priv engine: Engine
+    priv source: ReviewedSource
+    priv plan: DdlPlan
+}
+
+fn ChangeReview.preview(r: ChangeReview) -> DdlPlan { r.plan.clone() }
+
+@derive(Copy,Eq,Show)
+enum ChangeStatus { Rejected, Stale, Failed, RolledBack, Committed, Unknown }
+
+struct ChangeOutcome {
+    status: ChangeStatus = .Rejected
+    completed: u64 = 0
+    failed: Option<u64> = .None
+    error: Option<Error> = .None
+    object: Option<ObjectSnapshot> = .None
+    access: Option<AccessSnapshot> = .None
+    refresh_error: str = ""
+}
+
+fn change_session() needs { Database } fails { Error } {
+    if Database.session_id() == 0 { fail .Conflict("Verify the physical session first") }
+    if !(Database.transaction() is .Idle) { fail .Conflict("End the transaction before reviewing or applying changes") }
+    if Database.read_only() { fail .Conflict("The connection is read-only") }
+}
+
+fn prepare_change(request: ChangeRequest) -> ChangeReview needs { Database,std.sys.Fs } fails { Error } {
+    if request is .Tables(_) || request is .Namespace(_) { Database.engine().require(.SchemaReview)? }
+    change_session()?
+    let (plan,source) = match request {
+        .Object(original,patch) => {
+            if read_object(original.identity)? != original { fail .Conflict("The object changed. Inspect it again before review.") }
+            (object_plan(original,patch)?,ReviewedSource.Object(original.clone(),patch.clone()))
+        }
+        .Tables(ops) => {
+            if ops.is_empty() || ops.len() > 10000 { fail .Input("Expected 1 to 10,000 table operations") }
+            let engine = Database.engine()
+            let plan = preview_ddl(engine,ops)?
+            let proof = engine.descriptor().review_tables(ops)?
+            (move plan,ReviewedSource.Tables(ops.clone(),move proof))
+        }
+        .Namespace(op) => (op.plan()?,ReviewedSource.Namespace(op.clone(),op.evidence()?))
+        .Role(req) => {
+            let (plan,role) = prepare_role(Database.engine().role_provider()?,req)?
+            (move plan,ReviewedSource.Role(move role))
+        }
+        .Access(change) => {
+            let _ = Database.engine().role_for(privilege_tool(change.action is .Revoke))?
+            let snapshot = read_access(change.args)?
+            (access_review_plan(Database.engine(),change,snapshot)?,ReviewedSource.Access(change.clone()))
+        }
+    }
+    plan.check_executable()?
+    ChangeReview { session: Database.session_id(),engine: Database.engine(),source,plan }
+}
+
+/// The review-only CLI can represent JSON strings with embedded NULs.
+/// A plan passed to a database driver must be representable in full.
+fn DdlPlan.check_executable(plan: DdlPlan) fails { Error } {
+    if plan.statements.is_empty() { fail .Input("No changes to apply") }
+    let bytes = plan.statements.len()-1
+    for step in plan.statements {
+        if step.sql.contains("\0") { fail .Input("A SQL statement cannot contain NUL") }
+        bytes += step.sql.len()
+    }
+    if bytes > 8*MIB || plan.statements.len() > 10000 { fail .Limit("Review exceeds 8 MiB or 10,000 statements") }
+}
+
+priv fn ChangeReview.current(r: ChangeReview) -> bool needs { Database,std.sys.Fs } fails { Error } {
+    match r.source {
+        .Object(original,patch) => {
+            let now = inspect_object(original.identity)?
+            now == original && object_plan(now,patch)? == r.plan
+        }
+        .Tables(ops,before) => before.current(ops)? && preview_ddl(r.engine,ops)? == r.plan
+        .Namespace(op,before) => op.evidence()? == before && op.plan()? == r.plan
+        .Role(role) => role_current(r.engine.role_provider()?,role,r.plan)?
+        .Access(change) => access_current(r.engine,change,r.plan)?
+        .Mapped(target) => live_current(target,r.plan)?
+    }
+}
+
+priv fn ChangeReview.execute_steps(r: ChangeReview,mut out: ChangeOutcome) needs { Database } fails { Error } {
+    for i in 0..r.plan.statements.len() {
+        let sql = r.plan.statements[i].sql
+        if r.source is .Tables(_,_) || r.source is .Mapped(_) {
+            r.engine.descriptor().ddl.before_statement(sql)?
+        }
+        out.failed = .Some(i+1)
+        out.status = .Unknown
+        if r.source is .Role(role) && role.verifier.is_some() {
+            if i != 0 || r.plan.statements.len() != 1 { fail .Conflict("Unexpected password operation") }
+            submit_password(r.engine.role_provider()?,role)?
+        } else {
+            let report = execute(sql,Options { single: true,limit: 0 })
+            let _ = report.single()?
+        }
+        out.completed += 1
+        out.failed = .None
+        if !(Database.transaction() is .Active) { fail .Conflict("The reviewed transaction ended unexpectedly") }
+    }
+}
+
+/// Roll back only our own open transaction. In particular an idle or lost
+/// connection after sending COMMIT is not evidence that it rolled back.
+priv fn ChangeReview.submit(r: ChangeReview,mut out: ChangeOutcome) needs { Database,std.sys.Fs } fails { Error } {
+    change_session()?
+    if Database.session_id() != r.session || Database.engine() != r.engine {
+        out.status = .Stale
+        fail .Conflict("This review belongs to another physical connection")
+    }
+    if r.plan.outside() {
+        // CREATE and DROP DATABASE require an idle PostgreSQL connection.
+        // No second statement can accompany the reviewed operation.
+        if !(r.source is .Namespace(_,_)) || r.plan.statements.len() != 1 || !r.current()? {
+            out.status = .Stale
+            fail .Conflict("Database review is no longer current")
+        }
+        out.failed = .Some(1)
+        out.status = .Unknown
+        let report = execute(r.plan.statements[0].sql,Options { single: true,limit: 0 })
+        if report.server_rejected { out.status = .Failed }
+        let _ = report.single()?
+        out.completed = 1
+        out.failed = .None
+        out.status = .Committed
+        return
+    }
+    try {
+        Database.begin(.Write)?
+        let current = try { r.current()? } catch { e => {
+            if e is .Conflict(_) { out.status = .Stale }
+            fail e
+        } }
+        if !current {
+            out.status = .Stale
+            fail .Conflict("The reviewed catalog or session changed. Inspect it again before applying.")
+        }
+        r.execute_steps(mut out)?
+        Database.finish(true)?
+    } catch { e => {
+        if Database.transaction() is .Active || Database.transaction() is .Failed {
+            Database.finish(false)?
+            if out.status is .Unknown { out.status = .RolledBack }
+        }
+        fail e
+    } }
+    out.status = .Committed
+}
+
+fn ChangeReview.apply(r: ChangeReview) -> ChangeOutcome needs { Database,std.sys.Fs } {
+    let out = ChangeOutcome {}
+    try { r.submit(mut out)? } catch { e => out.error = .Some(move e) }
+    out
+}
+
+/// Refresh is independent of the transaction result. A cancelled ticket or
+/// failed post-commit read must never turn an acknowledged commit into a retry.
+fn ChangeReview.refresh(r: ChangeReview,mut out: ChangeOutcome) needs { Database } {
+    if Database.session_id() != r.session || !(Database.transaction() is .Idle) { return }
+    if r.source is .Object(original,_) {
+        try { out.object = .Some(read_object(original.identity)?) } catch { e => out.refresh_error = e.message() }
+    } else if r.source is .Access(change) {
+        try { out.access = .Some(read_access(change.args)?) } catch { e => out.refresh_error = e.message() }
+    }
+}

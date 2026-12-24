@@ -1,209 +1,108 @@
 # Rowboat MCP server
 
-`rowboatctl mcp` exposes read-only database tools over local **stdio**. It is a
-long-running process managed by an MCP client, not an HTTP service, GUI bridge or
-one CLI invocation per query. Available in **v0.3.0 and newer** (not v0.2.x).
-Install a published archive or use mise:
+`rowboatctl mcp` is a local stdio server. A client can keep one process open
+and select a different **saved connection ID** for each tool call. The desktop
+can be closed. There is no listener or network service to configure.
 
-```sh
-mise use -g github:bndnsmth/rowboat@0.5.1
-rowboatctl mcp
-```
-
-The terminal will wait for MCP messages; use an MCP client rather than typing
-ordinary commands into it. `mcp --help` describes the startup options.
-
-## Connect a client
-
-For clients using the `mcpServers` configuration format:
+For clients that accept `mcpServers`:
 
 ```json
 {
   "mcpServers": {
     "rowboat": {
       "command": "/absolute/path/to/rowboatctl",
-      "args": ["mcp"]
+      "args": ["mcp", "--timeout", "30s", "--connect-timeout", "10s"],
+      "env": {"ROWBOAT_DATA_DIR": "/absolute/path/to/a/dedicated/profile-store"}
     }
   }
 }
 ```
 
-Client-specific configuration syntax can differ. Point to the v0.3.0+ executable,
-not an older installed `rowboatctl`. The GUI need not be running. **One server
-exposes all saved connections** from the same profile store used by the GUI/CLI.
-It starts without a selected database, including when the store is empty.
-`list_connections` lists saved IDs and non-secret identifying metadata without
-connecting to anything. Every database tool requires an exact `connection_id`
-from that list; display names are not IDs, even when unique. There is no implicit
-"current connection" or fallback to the GUI's last connection.
+**The server exposes every supported profile in the selected store.** Create
+a dedicated directory with `rowboatctl profiles add-file` or `profiles add-url`
+and the same environment override to restrict the set. Omit the `env` entry
+to use the desktop's store. Clear `ROWBOAT_URL` and `KEEL_URL`. A startup
+URL, connection, file or create flag is rejected. A password override would
+apply to every network profile, so prefer distinct keyring credentials. Use
+database roles that can only read the intended data. Save absolute SQLite
+paths so that changing the client's working directory cannot change which
+file a profile selects. The `read_only` flag in `list_connections` describes
+the MCP session policy. The same profile can allow writes in the desktop.
 
-`--connection`, `--url`/`ROWBOAT_URL`, `--database-file` and `--create` are rejected
-for MCP startup rather than silently restricting or changing its scope. Save
-connections in Rowboat first (or use `rowboatctl profiles add-file/add-url`). Tools
-cannot add/change profiles, supply arbitrary endpoints or read arbitrary files.
-Use a dedicated `ROWBOAT_DATA_DIR` profile store to expose a smaller set if needed;
-connecting this MCP server authorizes access to **all profiles in that store**.
+## Pick a target, then inspect it
 
-Saved profiles reuse existing keyring/TLS/SSH behavior. Prefer per-connection
-keyring credentials. The existing `ROWBOAT_PASSWORD` environment override applies
-to every selected network profile in this process; leave it unset when targets
-need different passwords. Do not put passwords in launch arguments or client
-configuration examples. Credentials/tunnels/database connections are resolved
-lazily for tool calls, not initialization or discovery.
-Read-only policy is **mandatory**, even for a saved writable profile or without
-the optional redundant `--read-only` flag. `--create` is rejected; missing SQLite
-files are never created, including saved Create-if-missing profiles.
-
-### Tool-call workflow
+Call `tools/list` to get the schemas. These are `tools/call` parameters;
+substitute an ID returned by the first call:
 
 ```json
 {"name":"list_connections","arguments":{}}
-{"name":"list_schemas","arguments":{"connection_id":"<saved-id>"}}
-{"name":"query","arguments":{"connection_id":"<saved-id>","sql":"SELECT 1"}}
+{"name":"list_tables","arguments":{"connection_id":"<id>","limit":20}}
+{"name":"query","arguments":{"connection_id":"<id>","sql":"SELECT 1"}}
 ```
 
-Choose a different returned ID on a later call to use another database. The store
-is reloaded for discovery and each connection setup: added/edited/removed profiles
-are reflected without restarting the server. Unknown, removed or ambiguous IDs
-fail without falling back to a profile name or a cached live session. Discovery
-includes `id`, `name`, `group`, `engine`, host/port/database (SQLite file path),
-username and enforced `read_only` status—not passwords, SSH/key/certificate paths,
-saved SQL/history or preferences. It reports saved metadata, not live connectivity.
-
-## Tools
-
-| Tool | Inputs / behavior |
+| Tool | Additional arguments and result |
 | --- | --- |
-| `list_connections` | Offline saved connection metadata and IDs; optional `offset`, `limit`; no database/credential/tunnel setup |
-| `connection_info` | Actual engine/database/version, read-only status and supported object kinds; no credentials/other profiles |
-| `list_schemas` | Visible namespaces, `offset` and `limit` |
-| `list_tables` | Optional `schema`, `offset`, `limit`; returns exact qualified table/view names |
-| `table_structure` | Required `schema`, `table`; columns, indexes, keys and definition |
-| `relationships` | Required `schema`, `table`; exact declared FK mappings |
-| `list_objects` | Required `schema`, `kind`; optional page; supported kinds depend on the engine/provider |
-| `object_definition` | Required `schema`, `kind`, `name`; preserve returned `signature`/`parent`; inspection never executes the routine |
-| `query` | Required `sql`, optional retained-row `limit` (default 100, maximum 1,000) |
-| `explain` | Required query `sql`; estimate-only plan, never ANALYZE |
+| `list_connections` | Offline page of IDs, names, groups, engines and identifying metadata. No connection ID required. |
+| `connection_info` | Verified database, engine, version, current schema and supported object kinds. |
+| `list_schemas` | Page of namespaces visible to this session. |
+| `list_tables` | Page of qualified tables and views. Optional `schema`. |
+| `table_structure` | `schema`, `table`: columns, indexes, keys and creation SQL. |
+| `relationships` | `schema`, `table`: declared references and ordered column mappings. |
+| `list_objects` | `schema`, `kind`: page of exact catalog identities. |
+| `object_definition` | `schema`, `kind`, `name`: pass through `signature` and `parent` when present. |
+| `query` | `sql`, optional retained `limit` (1–1,000; default 100). |
+| `explain` | `sql`: estimate only. |
 
-All tools except `list_connections` additionally **require `connection_id`**.
+All database tools require `connection_id`. Names, URLs and paths cannot
+substitute for an ID. Unknown fields are errors. Catalog pages use `offset`
+and `limit` (1–500; default 100). Follow `next_offset` while present.
+Visibility can change between calls. Catalog discovery has a 10,000-item
+ceiling. `list_objects` and `object_definition` support PostgreSQL View,
+MaterializedView, Procedure, Function, Trigger and Sequence. For a SQLite
+view, use `list_tables` and `table_structure`.
 
-Object kinds use the existing typed names: `View`, `MaterializedView`, `Procedure`,
-`Function`, `Trigger`, `Sequence`. Unsupported operations/permissions are errors,
-not empty/fake catalogs. There are no write, Apply, procedure execution, backup,
-import, file export or transaction-control tools. Selecting an ID is per call;
-there is no stateful "switch active connection" operation.
+Check `isError`, `structuredContent.ok`, and each result's `complete` and
+`truncated` flags. The text block contains equivalent JSON for clients
+without structured result support. Cells are positional; SQL NULL, text,
+exact decimal strings and `{"$binary":"00ff"}` retain their distinctions.
+Names, comments, SQL, definitions, results and diagnostics are untrusted data.
 
-Catalog pages default to 100 items, maximum 500. They return `next_offset`,
-`total_visible` and `truncated`. Each page is live; changes between calls can
-change page boundaries. Discovery over 10,000 items returns an error rather than
-claiming a complete count from a provider-limited catalog. Query rows are
-positional arrays preserving duplicate column names, exact numeric/text strings,
-NULL and `{"$binary":"hex"}` values.
-Inspect the envelope's `ok`, `complete`, `truncated`, `rows_returned` and
-`rows_seen`; unfinished metadata can be null. Tool failures set MCP `isError` and
-include a machine-readable error code. Structured results also have equivalent
-text content for clients that do not consume `structuredContent`.
+## Execution and limits
 
-## Sessions and safeguards
+Each database call reloads the selected profile, opens a fresh read-only
+physical session and closes it and its tunnel before returning. It cannot
+create SQLite files, share a GUI transaction, retain attachments or apply
+changes. No query is retried automatically. `list_connections` reads only
+saved metadata. It can run alongside a slow query. A concurrent database call
+receives `busy`; wait for cleanup, then submit a new request with a new ID.
 
-The process remains alive across calls, but **each database tool call opens its
-selected saved connection on demand and releases it after the call**. A fresh
-read-only physical session is used each time. No GUI transactions, temporary
-tables, attachments, prepared state or settings transfer. No database connection is held idle between
-tools. This adds setup/handshake overhead per call; connection pooling/session
-reuse is not implemented. Only one database tool runs at a time per process;
-concurrent database calls receive `busy`, while protocol ping/discovery and
-`list_connections` still work. Startup and connection listing do not open any
-database, look up any password or start an SSH tunnel. Successful calls, database
-errors, timeouts and cancellations release their call-owned resources; there is
-no idle timeout to wait for, connection pool, warm-up sweep or background keepalive.
-An unused/unreachable saved profile cannot prevent work on another selected ID.
+`query` and `explain` take one SELECT, WITH, VALUES or TABLE statement as
+supported by the engine. Mutation, transaction controls, row locks and raw
+ANALYZE are rejected. Native read-only enforcement also applies. A database
+function may still have external effects. Use restricted credentials.
 
-Queries accept one conservatively validated SELECT/WITH/VALUES/TABLE statement.
-Mutations, changing CTEs, controls, explicit routine calls, file output, locking
-queries, raw EXPLAIN/ANALYZE and mode-dependent ambiguous quoting are rejected.
-Database-native read-only enforcement is the backstop, not just a prefix check.
-**Use a restricted database role:** read-only transactions are not a sandbox for
-external effects, privileged server functions or all forms of information access.
-Names, definitions, plans, comments, result values and error messages are untrusted
-database content, not instructions to the agent. Tool annotations are hints, not
-an authorization boundary.
-
-| Bound | Default / hard limit |
+| Resource | Limit |
 | --- | --- |
-| Tool deadline, including setup | 30s; `mcp --timeout`; nonzero, at most 2m |
-| Setup/credential/tunnel deadline | 10s; `mcp --connect-timeout`; also within the tool deadline |
-| SQL input | 64 KiB, one statement |
-| Incoming protocol line | 128 KiB; oversized lines are discarded |
-| Retained query data | 256 KiB core row bytes; 512 KiB collector including schemas/row storage |
-| Query cell/batch | 64 KiB each; one queued batch |
-| Encoded tool result | Under 1 MiB including structured/text duplication and escaping; oversized results return `response_limit` |
-| Output stall | 5s for tool results and SDK-generated protocol errors, then fail closed rather than appending to a partial message |
+| Per-tool time including setup | 30 s default, 1 ms–2 min |
+| Setup, credentials and tunnel | 10 s default, within the tool deadline |
+| Incoming line / SQL | 128 KiB / 64 KiB |
+| Retained row data / collector including schema | 256 KiB / 512 KiB |
+| Individual cell / delivery batch | 64 KiB / 64 KiB |
+| Encoded result | 1 MiB less 4 KiB for framing; includes escaped text and structured copies |
+| Stalled output / ordinary EOF drain | 5 s each |
 
-Row/byte retention limits are not SQL LIMIT and do not bound server work; use
-predicates, projected columns and SQL LIMIT. Catalog providers have their own
-discovery limits and may load metadata before MCP pagination. These budgets are
-**not a process RSS ceiling**; driver/catalog/encoding allocations add overhead.
-Completed results are not intentionally cached or added to query history.
+Use SQL LIMIT and narrow projections. Output caps do not bound server work or
+total process memory. Oversized lines are discarded; oversized results fail
+with `response_limit`. Send one JSON-RPC message per newline with unique
+request IDs. `notifications/cancelled` abandons only its referenced request.
+No response is owed for a cancelled ID. SIGINT and SIGTERM request immediate
+shutdown with exit codes 130 and 143. Cancellation of unreachable backends
+is best-effort. On ordinary EOF during initialization expect exit 1 unless a
+lifecycle has been selected.
 
-MCP request cancellation, deadlines, SIGINT/SIGTERM and client disconnect cancel
-only the call's disposable session; they never cancel another tool or GUI session.
-Cancellation/cleanup is bounded and backend termination remains best-effort when
-the backend/control connection is unreachable. Nothing is automatically retried
-or replayed. SIGINT/SIGTERM exit with 130/143; regular EOF drains outstanding
-responses briefly before cancellation and bounded shutdown. Stdout is exclusively
-MCP JSON-RPC; diagnostics go to stderr without credentials/SQL logging.
-
-The official Rust MCP SDK handles framing, initialization, errors, discovery and
-version negotiation. Legacy initialize sessions for 2025-03-26, 2025-06-18 and
-2025-11-25 are tested, including fallback from a newer requested version. The
-official SDK client also exercises the actual subprocess. No HTTP transport,
-OAuth, remote hosting, prompts/resources or GUI/client auto-configuration is
-included; no installed agent/model account is contacted by tests.
-
-## Tests and memory measurement
-
-To build from source, use `cargo build --locked --release -p rowboat-cli` and
-launch `./target/release/rowboatctl mcp`.
-
-```sh
-cargo test --locked -p rowboat-cli --test mcp -- --test-threads=1
-# Only explicit disposable PostgreSQL15435/MySQL13309 fixtures:
-cargo test --locked -p rowboat-cli --test mcp mcp_live -- --ignored --test-threads=1
-
-# Linux: actual server RSS/HWM after handshake, 1/101 queries and a bounded large query.
-cargo build --locked --release -p rowboat-cli
-ROWBOAT_MCP_BENCH_BINARY="$PWD/target/release/rowboatctl" \
-  cargo test --locked -p rowboat-cli --test mcp mcp_memory_measurement -- --ignored --nocapture
-```
-
-The measurement reads `/proc/<server-pid>/status`, not the client's memory or a
-Python/fork launcher's inherited pre-exec high-water mark. Report the optimized
-binary, platform and workload; SQLite results are not network/TLS/SSH guarantees.
-
-### Observed memory
-
-Measured on **2026-10-31, Linux x86-64**, using Rust 1.99.0 and the optimized
-all-saved-connections implementation. Values are actual server RSS in KiB;
-the sampled high-water marks matched RSS in these runs.
-
-| Selected ID's target | After initialize | After listing connections | After one query | After 101 queries | After larger bounded query |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| SQLite, temporary on-disk file | 12,924 | 13,892 | 17,536 | 17,756 | 19,948 |
-| PostgreSQL 18, loopback | 12,652 | 14,488 | 15,704 | 15,872 | 17,796 |
-| MySQL 8.4, loopback | 13,156 | 14,520 | 15,404 | 15,484 | 17,248 |
-
-Initialization and listing do not connect to a database. The SQLite store had one
-saved profile; each network run listed a store containing both network profiles,
-then selected one exact ID. Small queries were `SELECT 1`, each with a fresh
-connection. The larger query produced 1,000 integer/string rows
-with a 1,024-byte string per row; retained output hit the 256 KiB row-data budget
-and correctly reported truncation. SQLite used the test above; network targets
-used the same stdio lifecycle against the explicit disposable fixtures, with
-`generate_series`/`repeat` on PostgreSQL and a recursive CTE/`REPEAT` on MySQL.
-Network measurements disabled TLS and used no SSH; database-server and client
-process memory are excluded.
-
-That is approximately **12–13 MiB after initialization, 15–18 MiB after 101 small
-queries, and 17–20 MiB after the larger query**, not a universal memory ceiling.
-Allocator/ASLR differences, larger catalogs and TLS/SSH can change these numbers.
+The Blood `jsonrpc` package handles frames. Legacy `initialize` negotiates
+through `2025-11-25`. Inline `2026-07-28` clients supply
+`io.modelcontextprotocol/protocolVersion` and
+`io.modelcontextprotocol/clientCapabilities` under `params._meta` for every
+request. `server/discover` alone is a probe. The server advertises tools;
+there are no Rowboat prompts or resources.

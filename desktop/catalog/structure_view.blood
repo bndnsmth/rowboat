@@ -1,0 +1,154 @@
+namespace rowboat
+
+/// The SQL/plan inspector and table tab share the same searchable catalog.
+/// Only the table tab can link to a schema form on a verified write target.
+@derive(Copy)
+struct StructureDisplay {
+    room: f32
+    engine: Engine
+    write: bool = false
+    tab: bool = false
+}
+
+fn draw_structure(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette) {
+    let room = d.work_width(v.width())-37.0
+    let layout = StructureDisplay { room,engine: d.engine,
+        write: tab.fresh && d.engine.supports(.SchemaReview) && d.management_reason(.ChangeTable).is_empty(),tab: true }
+    let strip = bar(mut v,p.side,44.0,8.0)
+    v.row("structurebar",strip) { mut v =>
+        light_field(mut v,"search","Search columns, keys and indexes…",tab.structure_search,p,.Fill) { move text =>
+            .Desk(.DefinitionSearch(move text))
+        }
+        v.on_key(.Escape,ui.Mods {},.Desk(.DefinitionSearch("")))
+        if !tab.structure_search.is_empty() { chip(mut v,"reset","Clear",.Desk(.DefinitionSearch("")),p) }
+        if layout.write && room > 710.0 {
+            chip(mut v,"rename","Rename table…",.Design(.Open(.RenameTable,"")),p)
+            chip(mut v,"drop","Drop table…",.Design(.Open(.DropTable,"")),p)
+        }
+        if tab.structure is .Some(info) && !info.definition.is_empty() {
+            action(mut v,"copy","Copy DDL",.Desk(.CopyDefinition),p)
+        }
+    }
+    rule(mut v,"structureline",p)
+    if tab.structure is .Some(info) {
+        definition_contents(mut v,info,search_key(trim_space(tab.structure_search)),layout,p)
+    } else {
+        v.col("pending",ui.Box { h: .Fill,pad: ui.Insets.all(18.0) }) { mut v =>
+            p.label(mut v,"notice",if d.running != 0 { "Reading catalog metadata…" } else { "No structure loaded. Refresh the table to retry." },p.muted)
+        }
+    }
+}
+
+fn structure_match(needle: str,parts: [str]) -> bool {
+    if needle.is_empty() { return true }
+    for part in parts { if search_key(part).contains(needle) { return true } }
+    false
+}
+
+fn structure_column(mut v: ui.View<Msg>,i: u64,c: Column,layout: StructureDisplay,p: Palette) {
+    let compact = layout.room < 690.0 || p.base_size > 15.0
+    let key = if compact { "PK" } else { "Primary key" }
+    let font = p.font(13.0,ui.FACE_MEDIUM)
+    let room = layout.room-38.0-v.measure_text(key,p.font(12.0,ui.FACE_MEDIUM))-v.measure_text("Not null",p.font(12.0))
+    if layout.write {
+        room -= v.measure_text("Rename…",font)+30.0
+        if !compact && layout.engine.supports(.AlterColumn) { room -= v.measure_text("Type…",font)+30.0 }
+    }
+    let label = clamp(room*0.52,62.0,240.0)
+    let kind = clamp(room*0.48,55.0,189.0)
+    v.row("column$i",ui.Box { gap: 9.0,align: .Center }) { mut v =>
+        let style = p.ink(mut v,p.text,13.0,ui.FACE_MONO)
+        let ty = p.ink(mut v,p.accent,12.5,ui.FACE_MONO)
+        v.text_box("name",short_text(c.name,positive(label/8.2)),.Fixed(label),.Fixed(24.0),style)
+        v.describe(0,c.name)
+        v.text_box("type",short_text(c.data_type,positive(kind/7.9)),.Fixed(kind),.Fixed(24.0),ty)
+        v.describe(0,c.data_type)
+        if c.primary_key { p.label(mut v,"pk",key,p.amber,12.0,ui.FACE_MEDIUM) }
+        p.label(mut v,"null",if c.nullable { "NULL" } else { "Not null" },p.muted,12.0)
+        v.space()
+        if layout.write {
+            chip(mut v,"rename","Rename…",.Design(.Open(.RenameColumn,c.name.clone())),p)
+            if !compact && layout.engine.supports(.AlterColumn) { chip(mut v,"typeForm","Type…",.Design(.Open(.SetType,c.name.clone())),p) }
+        }
+    }
+    if c.default_value is .Some(val) {
+        p.label(mut v,"default$i",short_text(val,positive(layout.room/7.8)),p.green,12.0,ui.FACE_MONO)
+    }
+    rule(mut v,"columnline$i",p)
+}
+
+fn structure_index(mut v: ui.View<Msg>,i: u64,ix: IndexInfo,layout: StructureDisplay,p: Palette) {
+    let edit = layout.write && !internal_index(layout.engine,ix.name)
+    v.row("index$i",ui.Box { gap: 10.0,align: .Center }) { mut v =>
+        p.single(mut v,"name",short_text(ix.name,160),p.text,.Fill,13.0,ui.FACE_MONO)
+        v.describe(0,ix.name)
+        if ix.unique { p.label(mut v,"unique","Unique",p.purple,12.0,ui.FACE_MEDIUM) }
+        if edit {
+            if layout.engine.supports(.RenameIndex) { chip(mut v,"rename","Rename…",.Design(.Open(.RenameIndex,ix.name.clone())),p) }
+            chip(mut v,"drop","Drop…",.Design(.Open(.DropIndex,ix.name.clone())),p)
+        }
+    }
+    p.label(mut v,"columns$i",ix.columns,p.body,12.5,ui.FACE_MONO)
+    if !ix.definition.is_empty() { p.label(mut v,"indexsql$i",ix.definition,p.muted,12.0,ui.FACE_MONO) }
+    rule(mut v,"ixline$i",p)
+}
+
+fn structure_fk(mut v: ui.View<Msg>,i: u64,fk: ForeignKey,layout: StructureDisplay,p: Palette) {
+    v.row("fk$i",ui.Box { gap: 10.0,align: .Center }) { mut v =>
+        p.single(mut v,"name",short_text(fk.name,160),p.text,.Fill,13.0,ui.FACE_MONO)
+        v.describe(0,fk.name)
+        if layout.write && layout.engine.supports(.AlterConstraints) { chip(mut v,"drop","Drop…",.Design(.Open(.DropForeign,fk.name.clone())),p) }
+    }
+    p.label(mut v,"mapping$i","${fk.columns} → ${fk.referenced_table} (${fk.referenced_columns})",p.accent,12.5,ui.FACE_MONO)
+    p.label(mut v,"actions$i","On update: ${fk.on_update}     On delete: ${fk.on_delete}",p.muted,12.0)
+    rule(mut v,"fkline$i",p)
+}
+
+fn structure_heading(mut v: ui.View<Msg>,key: str,title: str,total: u64,op: SchemaTool,layout: StructureDisplay,p: Palette) {
+    v.row(key,ui.Box { h: .Fixed(34.0),gap: 10.0,align: .Center }) { mut v =>
+        p.label(mut v,"title",title,p.text,15.0,ui.FACE_SEMIBOLD)
+        p.label(mut v,"count","$total",p.muted,13.0)
+        v.space()
+        if layout.write && op.supported(layout.engine) {
+            chip(mut v,"create","${op.label()}…",.Design(.Open(op,"")),p,true)
+        }
+    }
+}
+
+fn definition_contents(mut v: ui.View<Msg>,info: Structure,needle: str,layout: StructureDisplay,p: Palette) {
+    let pad = if layout.tab { 17.0 } else { 0.0 }
+    v.scroll("info",ui.Box { h: .Fill,gap: 7.0,pad: ui.Insets.all(pad) }) { mut v =>
+        let n = 0u64
+        structure_heading(mut v,"header","Columns",info.columns.len(),.AddColumn,layout,p)
+        for i in 0..info.columns.len() {
+            let c = info.columns[i]
+            if !needle.is_empty() && !structure_match(needle,[c.name.clone(),c.data_type.clone(),c.default_value.clone() ?? "",
+                if c.primary_key { "primary key" } else { "" },if c.nullable { "null" } else { "not null" }]) { continue }
+            structure_column(mut v,i,c,layout,p)
+            n += 1
+        }
+        structure_heading(mut v,"indexes","Indexes",info.indexes.len(),.CreateIndex,layout,p)
+        for i in 0..info.indexes.len() {
+            let ix = info.indexes[i]
+            if !needle.is_empty() && !structure_match(needle,[ix.name.clone(),ix.columns.clone(),ix.definition.clone(),
+                if ix.unique { "unique index" } else { "index" }]) { continue }
+            structure_index(mut v,i,ix,layout,p)
+            n += 1
+        }
+        structure_heading(mut v,"keys","Foreign keys",info.foreign_keys.len(),.AddForeign,layout,p)
+        for i in 0..info.foreign_keys.len() {
+            let fk = info.foreign_keys[i]
+            if !needle.is_empty() && !structure_match(needle,["foreign key",fk.name.clone(),fk.columns.clone(),
+                fk.referenced_table.clone(),fk.referenced_columns.clone(),fk.on_update.clone(),fk.on_delete.clone()]) { continue }
+            structure_fk(mut v,i,fk,layout,p)
+            n += 1
+        }
+        if n == 0 { p.label(mut v,"empty","No matching columns, keys or indexes",p.amber) }
+        if !info.definition.is_empty() {
+            rule(mut v,"line",p)
+            p.label(mut v,"ddl","Definition",p.text,15.0,ui.FACE_SEMIBOLD)
+            if reconstructed_ddl(layout.engine) && layout.tab { p.label(mut v,"note","Reconstructed from the catalog · may be incomplete",p.muted,12.0) }
+            source_block(mut v,"ddltext",info.definition,p,layout.room,450)
+        }
+    }
+}

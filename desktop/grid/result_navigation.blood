@@ -1,0 +1,180 @@
+namespace rowboat
+
+/// Text input and result buttons are delivered after their frame. A result
+/// can be replaced by a worker reply or a different tab before dispatch.
+/// Tab, session and execution counters are local to a workspace. Moving a
+/// workspace to another window keeps its identity; opening a second copy of
+/// the same saved profile does not.
+@derive(Copy,Eq)
+struct ResultTarget {
+    workspace: u64
+    generation: u64
+    tab: u64
+    execution: u64
+    index: u64
+}
+
+enum ResultAction { Select(u64), Find(str), CloseFind }
+
+fn Desk.result_target(d: Desk) -> ResultTarget {
+    let t = d.tabs[d.active]
+    ResultTarget { workspace: d.id,generation: d.generation,tab: t.id,execution: t.execution,index: t.index }
+}
+
+fn ResultTarget.field(t: ResultTarget) -> str { "find${t.workspace}:${t.generation}:${t.tab}:${t.execution}:${t.index}" }
+
+/// The displayed frame can outlive its document or execution. Give the
+/// whole output subtree a new identity before routing any more input.
+fn ResultTarget.output_index(t: ResultTarget) -> u64 {
+    ui.key("result").index(t.workspace).index(t.generation).index(t.tab).index(t.execution).index(t.index).hash()
+}
+
+fn ResultTarget.output_id(t: ResultTarget) -> ui.Id {
+    workspace_id(t.workspace).child("output").index(t.output_index())
+}
+
+fn Desk.copy_selection(mut d: Desk,host: u64,format: CopyAs,scope: CopyScope = .Selection) needs { ui.WindowHost } fails { Error } {
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() || !(d.panel is .None) { fail .Conflict("The grid is no longer visible") }
+    if d.running != 0 && !(format is .TSV) { fail .Conflict("Operation in progress") }
+    let g = tab.results[tab.index].project(scope)?
+    clip_write(host,clipboard_grid(g,format,d.lossless)?)?
+    d.notice("Copied ${grid_size(g.rows.len(),g.columns.len())}")
+}
+
+fn Sheet.search(mut sh: Sheet,move text: str) {
+    if text == sh.find { return }
+    sh.find = move text
+    sh.rebuild()
+}
+
+/// There is one local SQL search per workspace. Switching away and back
+/// retains it until another result takes ownership. Table history separately
+/// remembers a page's local search alongside its scroll and selection.
+fn Desk.open_find(mut d: Desk) {
+    let i = d.active
+    let j = d.tabs[i].index
+    if !(d.tabs[i].mode is .Structure) && !d.tabs[i].has_grid() { return }
+    if d.tabs[i].mode is .SQL {
+        for t in 0..d.tabs.len() {
+            if !(d.tabs[t].mode is .SQL) { continue }
+            for n in 0..d.tabs[t].results.len() {
+                if (t != i || n != j) && !d.tabs[t].results[n].find.is_empty() { d.tabs[t].results[n].search("") }
+            }
+        }
+    }
+    d.dismiss_suggestions()
+    d.assistant.focus = false
+    d.explorer_focus = false
+    d.show_find = true
+    d.focus_request += 1
+}
+
+fn Desk.result_action(mut d: Desk,target: ResultTarget,move action: ResultAction) {
+    if d.result_target() != target || !(d.panel is .None) || d.approval.is_some() { return }
+    let i = d.active
+    let j = target.index
+    match move action {
+        .Select(n) => {
+            if !(d.tabs[i].mode is .SQL) || n >= d.tabs[i].results.len() || d.staged.is_some() { return }
+            let inspector = d.sql_inspector(d.tabs[i])
+            d.tabs[i].index = n
+            d.tabs[i].results[n].install_inspector(inspector)
+            d.tabs[i].display_plan = false
+            d.show_find = !d.tabs[i].results[n].find.is_empty()
+            if !d.tabs[i].has_grid() { d.grid_focus = false }
+            d.show_document_status()
+            d.focus_request += 1
+        }
+        .Find(text) => if d.tabs[i].has_grid() {
+            if !d.show_find { d.open_find() }
+            d.tabs[i].results[j].search(move text)
+        }
+        .CloseFind => if d.tabs[i].has_grid() {
+            d.tabs[i].results[j].search("")
+            d.request_grid_focus()
+        }
+    }
+}
+
+fn result_page_key(key: ui.KeyIn,mods: ui.Mods) -> bool {
+    mods == ui.Mods { opt: true } && (key is .PageUp || key is .PageDown)
+}
+
+fn result_search(mut v: ui.View<Msg>,d: Desk,sh: Sheet,p: Palette,active_width: f32 = 135.0) {
+    let target = d.result_target()
+    let active = d.show_find || !sh.find.is_empty()
+    if !active && d.work_width(v.width()) <= 900.0 {
+        chip(mut v,"find","Find",.Desk(.OpenFind),p)
+        return
+    }
+    let field = target.field()
+    let hint = if active && active_width < 130.0 { "Find…" } else { "Find in results…" }
+    light_field(mut v,field,hint,sh.find,p,.Fixed(if active { active_width } else { 167.0 })) { move text =>
+        .Desk(.Result(target,.Find(move text)))
+    }
+    v.field_name("Find in loaded rows")
+    v.on_key(.Escape,ui.Mods {},.Desk(.Result(target,.CloseFind)))
+    v.on_key(.Enter,ui.Mods { cmd: true },.Handled)
+    if active {
+        chip(mut v,"closeFind","×",.Desk(.Result(target,.CloseFind)),p,false,.Fixed(27.0))
+        v.describe(0,"Clear Find and show all loaded rows")
+    }
+}
+
+/// Reserve the cells, Find and clipboard controls first. An optional action
+/// can use only room left after measuring the selected font and result count.
+/// A long count can ellipsize independently of the clickable labels.
+@derive(Copy)
+struct ResultBar {
+    gap: f32 = 5.0
+    find: f32 = 135.0
+    arrows: bool = true
+    edit: bool = false
+    pin: bool = false
+    pins: bool = false
+    columns: bool = false
+    export: bool = false
+}
+
+fn reserve_chip(mut v: ui.View<Msg>,mut room: f32,font: ui.Font,label: str,gap: f32) -> bool {
+    let width = v.measure_text(label,font)+20.0+gap
+    if width > room { return false }
+    room -= width
+    true
+}
+
+fn result_bar(mut v: ui.View<Msg>,d: Desk,t: Tab,p: Palette,title: str,copy: str) -> ResultBar {
+    let b = ResultBar {}
+    if !t.has_grid() { return b }
+    let sh = t.results[t.index]
+    let font = p.font(13.0,ui.FACE_MEDIUM)
+    let width = d.work_width(v.width())
+    if width < 660.0 { b.gap = 3.0 }
+    let gap = b.gap
+    // Padding, divider, the result selector and a flexible count.
+    let room = width-26.0-v.measure_text(title,font)-20.0-gap-54.0
+    if t.plan.is_some() { room -= v.measure_text("Plan",font)+20.0+gap }
+    room -= v.measure_text("Inspect",font)+v.measure_text(copy,font)+40.0+gap*2.0
+    let active = d.show_find || !sh.find.is_empty()
+    if active { room -= 96.0+27.0+gap*2.0 }
+    else { room -= if width > 900.0 { 167.0+gap } else { v.measure_text("Find",font)+20.0+gap } }
+    if t.results.len() > 1 && d.staged.is_none() {
+        b.arrows = room >= 54.0+gap*2.0
+        if b.arrows { room -= 54.0+gap*2.0 }
+    }
+    // A longer count can use spare space after navigation has been placed.
+    room -= clamp(v.measure_text(sh.count_label(t.progress.phase),p.font(12.0))+2.0,54.0,105.0)-54.0
+    if sh.source.edits.is_some() && sh.selected && d.row_reason(.Update).is_empty() {
+        b.edit = reserve_chip(mut v,mut room,font,"Edit row",gap)
+    }
+    if active {
+        b.find = clamp(96.0+room,96.0,135.0)
+        room -= b.find-96.0
+    }
+    b.pin = width > 820.0 && reserve_chip(mut v,mut room,font,"Pin",gap)
+    b.pins = b.pin && !d.pins.items.is_empty() && reserve_chip(mut v,mut room,font,"Pins ${d.pins.items.len()}",gap)
+    b.columns = width > 870.0 && reserve_chip(mut v,mut room,font,"Columns",gap)
+    b.export = width > 945.0 && reserve_chip(mut v,mut room,font,"Export…",gap)
+    b
+}

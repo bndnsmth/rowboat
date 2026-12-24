@@ -1,0 +1,506 @@
+namespace rowboat
+
+@derive(Copy,Eq)
+enum LibraryPage { Queries, History, Templates, OpenFile, SaveFile, Name, Rename, Delete, Template }
+@derive(Copy,Eq)
+enum LibraryField { Search, Path, Name, Folder, Start, Through, Trigger }
+enum LibraryMsg {
+    Show(LibraryPage)
+    Save
+    ChooseFile
+    Field(LibraryField,str)
+    Associate(Option<str>)
+    PickConnection
+    FilterConnections(str)
+    MoveConnection(MenuKey)
+    ChooseConnection
+    ConfirmConnection(Option<str>)
+    Status(HistoryStatus)
+    Page(MenuKey)
+    Open(str)
+    Edit(str)
+    Delete(str)
+    Body(ui.InputEvent,f32,f32)
+    Confirm
+    Review
+    Back
+}
+
+struct Library {
+    page: LibraryPage
+    tab: u64
+    revision: u64
+    generation: u64 = 0
+    owner: Option<str> = .None
+    source: Option<str> = .None
+    binding: Option<SqlDocument> = .None
+    search: str = ""
+    name: str = ""
+    folder: str = ""
+    path: str = ""
+    associated: Option<str> = .None
+    template: Option<Snippet> = .None
+    original: Option<LibraryCopy> = .None
+    trigger: str = ""
+    editor: Editor = Editor {}
+    filter: HistoryFilter = HistoryFilter {}
+    review: Option<HistoryReview> = .None
+    choices: Option<ConnectionChoices> = .None
+    return_to_choice: bool = false
+    rows: Option<LibraryRows> = .None
+    scroll_id: u64 = 0
+    turn: Option<MenuKey> = .None
+}
+
+fn Library.reset_list(mut f: Library) {
+    f.scroll_id += 1
+    f.rows = .None
+    f.turn = .None
+}
+
+/// A query association and a History filter both refer to a saved profile
+/// by stable id. Keep the open list independent of edits in other windows.
+struct ConnectionChoices {
+    search: str = ""
+    state: ui.kit.MenuState = ui.kit.MenuState { open: true }
+    entries: Vec<ui.kit.MenuEntry> = []
+    ids: Vec<Option<str>> = []
+}
+
+fn Library.association(f: Library) -> Option<str> {
+    if f.page is .History { f.filter.connection_id.clone() } else { f.associated.clone() }
+}
+
+fn Library.unassigned(f: Library) -> str {
+    if f.page is .History { "All connections" } else { "No association" }
+}
+
+fn Library.choice_name(f: Library) -> str {
+    if f.page is .History { "History connection" } else { "Query association" }
+}
+
+fn connection_caption(p: Profile) -> str {
+    if p.group.is_empty() { p.name.clone() } else { "${p.group} / ${p.name}" }
+}
+
+fn library_caption(s: State,id: str) -> str {
+    if id.is_empty() { return "Offline" }
+    for p in s.connections { if p.id == id { return connection_caption(p) } }
+    "Unavailable · ${short_text(id,48)}"
+}
+
+fn ConnectionChoices.add(mut c: ConnectionChoices,move id: Option<str>,move label: str,current: Option<str>) {
+    if current == id { c.state.highlighted = .Some(c.entries.len().to_u32()) }
+    c.entries.push(.Action { id: std.json.encode(id),label: move label })
+    c.ids.push(move id)
+}
+
+fn Library.connection_choices(f: Library,s: State,move search: str) -> ConnectionChoices {
+    let options = ConnectionChoices { search: move search }
+    let current = f.association()
+    let empty = f.unassigned()
+    if matches_words(empty,options.search) { options.add(.None,move empty,current) }
+    for i in matching_profiles(s,options.search) {
+        let p = s.connections[i]
+        if p.id.is_empty() { continue }
+        options.add(.Some(p.id.clone()),connection_caption(p),current)
+    }
+    if f.page is .History {
+        // Entries outlive their profiles. A missing owner remains a useful
+        // History scope, but is never offered as a new query association.
+        let seen = Set.new<str>()
+        for p in s.connections { if !p.id.is_empty() && (try p.kind()).is_ok() { let _ = seen.insert(p.id.clone()) } }
+        let missing: Vec<str> = []
+        for h in s.history {
+            if seen.insert(h.connection_id.clone()) { missing.push(h.connection_id.clone()) }
+        }
+        if current is .Some(id) && !seen.contains(id) { missing.push(id.clone()) }
+        missing.sort()
+        for id in move missing {
+            let label = library_caption(s,id)
+            if matches_words(label,options.search) { options.add(.Some(move id),move label,current) }
+        }
+    }
+    if options.state.highlighted.is_none() { let _ = options.state.move_first(options.entries.view_of()) }
+    options
+}
+
+fn ConnectionChoices.selected(c: ConnectionChoices) -> Option<Option<str>> {
+    let n = c.state.select_highlighted(c.entries.view_of()) ?? return .None
+    .Some(c.ids[n.to_u64()].clone())
+}
+
+fn Library.set_association(mut f: Library,s: State,move id: Option<str>) fails { Error } {
+    if f.choices is .Some(c) && !c.ids.contains(id) { fail .Conflict("This choice is no longer displayed.") }
+    if id is .Some(key) {
+        let live = for p in s.connections { if p.id == key && (try p.kind()).is_ok() { break true } } else { false }
+        let retained = f.page is .History && (for h in s.history { if h.connection_id == key { break true } } else { false })
+        if !live && !retained { fail .Conflict("This connection was removed. Choose another connection.") }
+    }
+    if f.page is .History { f.filter.connection_id = move id }
+    else if f.page is .Name || f.page is .Rename { f.associated = move id }
+    else { fail .Conflict("Open a query or history form first.") }
+    f.review = .None
+    f.choices = .None
+    f.return_to_choice = true
+    f.reset_list()
+}
+
+fn Library.choice(mut f: Library,s: State,move msg: LibraryMsg) fails { Error } {
+    match move msg {
+        .PickConnection => {
+            if f.choices.is_some() { f.choices = .None; f.return_to_choice = true }
+            else { f.review = .None; f.choices = .Some(f.connection_choices(s,"")) }
+        }
+        .FilterConnections(query) => if f.choices.is_some() { f.choices = .Some(f.connection_choices(s,move query)) }
+        .MoveConnection(key) => if std.mem.replace(mut f.choices,.None) is .Some(c) {
+            let _ = menu_step(mut c.state,c.entries.view_of(),key)
+            f.choices = .Some(move c)
+        }
+        .ChooseConnection => if f.choices is .Some(c) {
+            let id = c.selected() ?? return
+            f.set_association(s,move id)?
+        }
+        .ConfirmConnection(id) => if f.choices is .Some(c) && c.selected() == .Some(id.clone()) {
+            f.set_association(s,move id)?
+        }
+        .Associate(id) => f.set_association(s,move id)?
+        _ => ()
+    }
+}
+
+fn Workbench.publish(mut s: Workbench, store: Store, move next: State) needs { StatePublication } fails { Error } {
+    if !s.writable || s.headless { fail .Storage("App data is not writable. No changes were saved.") }
+    let previous = std.mem.replace(mut s.saving,0)
+    try { StatePublication.replace(store,previous,next)? } catch { e => {
+        // The previous result was consumed. Retry the live state if either
+        // publication may be missing, never the rejected candidate.
+        if previous != 0 { s.dirty = true }
+        if s.dirty { s.state_error = e.message() }
+        fail e
+    } }
+    // A queued permission toggle must keep its original meaning when
+    // another window changes the global provider or a connection policy.
+    if next.preferences.ai != s.state.preferences.ai {
+        for d in mut s.spaces { if d.assistant.open { d.assistant.surface += 1 } }
+    }
+    if s.profiles.is_some() && next.connections != s.state.connections { s.profiles = .None }
+    s.state = move next
+    s.dirty = false
+    s.state_error = ""
+    s.refresh_libraries()
+}
+
+fn Desk.library_form(mut d: Desk, page: LibraryPage,state: State,search: str = "") fails { Error } {
+    let reason = d.library_reason()
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    let tab = d.tabs[d.active]
+    let saving = page is .Name || page is .SaveFile
+    if !(tab.mode is .SQL) && saving { fail .Input("Select a SQL tab to save") }
+    if saving && tab.editor.composing() { fail .Conflict("Finish composing text first") }
+    let form = Library { page,tab: tab.id,revision: tab.editor.document.rev(),generation: d.generation,owner: d.owner() }
+    if saving {
+        form.source = .Some(tab.editor.text.clone())
+        form.binding = tab.binding.clone()
+    }
+    if page is .History { form.filter.connection_id = d.owner() }
+    if page is .Queries { form.search = search.clone() }
+    if page is .Name {
+        form.associated = d.owner()
+        if tab.binding is .Some(.Saved { baseline }) {
+            form.name = "${baseline.snippet.name} copy"
+            form.folder = baseline.metadata.folder.clone()
+            form.associated = baseline.metadata.connection_id.clone()
+        } else if tab.binding.is_some() { form.name = tab.title.clone() }
+    }
+    d.library_serial += 1
+    form.project(state)
+    d.dismiss_suggestions()
+    d.panel = .Library(move form)
+    d.notice("")
+}
+
+fn Desk.open_copy(mut d: Desk, move q: LibraryCopy) {
+    d.panel = .None
+    d.new_tab(q.snippet.sql)
+    d.tabs[d.active].bind(.Saved { baseline: move q })
+    d.notice("Opened saved SQL for review")
+}
+
+fn Workbench.save_document(mut s: Workbench, store: Store,pool: Workers) needs { StatePublication,std.sys.Clock } fails { Error } {
+    let i = s.active
+    if !(s.spaces[i].panel is .None) { return }
+    let reason = s.spaces[i].library_reason()
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    let j = s.spaces[i].active
+    let tab = s.spaces[i].tabs[j]
+    if !(tab.mode is .SQL) { fail .Input("Save applies to SQL tabs. Review staged data separately.") }
+    if tab.editor.composing() { fail .Conflict("Finish composing text first") }
+    let .Some(doc) = tab.binding else { s.spaces[i].library_form(.Name,s.state)?; return }
+    let saved: SqlDocument = match doc {
+        .File { .. } => {
+            let task = DocumentTask.Save(doc.clone(),tab.editor.text.clone())
+            s.spaces[i].start_file(pool,.Document(move task))?
+            return
+        }
+        .Saved { baseline } => {
+            let q = baseline.clone()
+            q.snippet.sql = tab.editor.text.clone()
+            let state = s.state.clone()
+            state.save_query(q,.Some(baseline.clone()))?
+            s.publish(store,move state)?
+            .Saved { baseline: move q }
+        }
+    }
+    s.spaces[i].tabs[j].bind(move saved)
+    s.spaces[i].notice("Saved ${s.spaces[i].tabs[j].title}")
+}
+
+fn Workbench.open_history(mut s: Workbench, id: str) fails { Error } {
+    let origin = s.active
+    for entry in s.state.history {
+        if entry.id != id { continue }
+        let sql = entry.sql.clone()
+        let owner = entry.connection_id.clone()
+        let target = s.spaces.len()
+        for i in 0..s.spaces.len() {
+            if s.spaces[i].profile.id == owner { target = i; break }
+        }
+        if target == s.spaces.len() {
+            let p = if owner.is_empty() { Profile.offline() } else {
+                select_profile(s.state.connections,owner,true) ?? Profile.offline("Unavailable connection",owner)
+            }
+            target = s.space(p)
+        }
+        if target != origin && (!(s.spaces[target].panel is .None) || !s.spaces[target].library_reason().is_empty() ||
+            s.spaces[target].actions.is_some() || s.spaces[target].popup.is_some()) {
+            fail .Conflict("Finish the active operation or dialog in the original workspace first")
+        }
+        s.spaces[origin].panel = .None
+        s.activate_space(target)
+        s.spaces[target].new_tab(sql)
+        s.spaces[target].tabs[s.spaces[target].active].title = "History query"
+        s.spaces[target].notice("Opened history in its original workspace for review")
+        return
+    }
+    fail .Conflict("The selected history entry is no longer available")
+}
+
+fn Library.current(f: Library,d: Desk) -> bool {
+    let tab = d.tabs[d.active]
+    if f.tab != tab.id || f.generation != d.generation || f.owner != d.owner() { return false }
+    if f.page is .Name || f.page is .SaveFile {
+        return f.revision == tab.editor.document.rev() && f.source is .Some(sql) && sql == tab.editor.text &&
+            f.binding == tab.binding && tab.mode is .SQL && !tab.editor.composing()
+    }
+    true
+}
+
+fn Workbench.submit_library(mut s: Workbench, f: Library, store: Store,pool: Workers)
+    needs { StatePublication,std.sys.Random,std.sys.Clock } fails { Error } {
+    let i = s.active
+    let j = s.spaces[i].active
+    if !f.current(s.spaces[i]) {
+        fail .Conflict("The SQL document changed. Review the current tab again.")
+    }
+    let message = ""
+    match f.page {
+        .OpenFile => {
+            check_text(f.path,"SQL file path")?
+            s.spaces[i].start_file(pool,.Document(.Open(f.path.clone())))?
+            return
+        }
+        .SaveFile => {
+            check_text(f.path,"SQL file path")?
+            let task = DocumentTask.Create(f.path.clone(),s.spaces[i].tabs[j].editor.text.clone())
+            s.spaces[i].start_file(pool,.Document(move task))?
+            return
+        }
+        .Name | .Rename => {
+            let name = trim_space(f.name)
+            let folder = trim_space(f.folder)
+            check_text(name,"Query name")?
+            check_text(folder,"Folder",false)?
+            let copy = if f.page is .Rename { f.original.clone() ?? fail .Conflict("Reopen the saved query") }
+                else { LibraryCopy { snippet: SavedQuery { id: fresh_id()?,sql: s.spaces[i].tabs[j].editor.text.clone() },
+                    metadata: QueryMetadata {} } }
+            copy.snippet.name = move name
+            copy.metadata = QueryMetadata { folder,connection_id: f.associated.clone() }
+            let state = s.state.clone()
+            state.save_query(copy,f.original)?
+            s.publish(store,move state)?
+            if f.page is .Name { s.spaces[i].tabs[j].bind(.Saved { baseline: move copy }) }
+            else {
+                for k in 0..s.spaces[i].tabs.len() {
+                    if s.spaces[i].tabs[k].binding is .Some(.Saved { baseline }) && f.original == .Some(baseline.clone()) {
+                        s.spaces[i].tabs[k].binding = .Some(.Saved { baseline: copy.clone() })
+                        s.spaces[i].tabs[k].title = copy.snippet.name.clone()
+                    }
+                }
+                s.spaces[i].library_form(.Queries,s.state,f.search)?
+                return
+            }
+            message = "Saved a named query"
+        }
+        .Delete => {
+            let original = f.original.clone() ?? fail .Conflict("Choose a saved query first")
+            let state = s.state.clone()
+            state.remove_query(original)?
+            s.publish(store,move state)?
+            s.spaces[i].library_form(.Queries,s.state,f.search)?
+            return
+        }
+        .History => {
+            let review = f.review.clone() ?? fail .Conflict("Review matching history first")
+            let state = s.state.clone()
+            state.remove_history(f.filter,review)?
+            s.publish(store,move state)?
+            let next = f.clone()
+            next.review = .None
+            next.reset_list()
+            next.project(s.state)
+            s.spaces[i].library_serial += 1
+            s.spaces[i].panel = .Library(move next)
+            s.spaces[i].notice("Matching history entries deleted")
+            return
+        }
+        .Template => {
+            let id = if f.template is .Some(t) { t.id.clone() } else { fresh_id()? }
+            let t = Snippet { id,name: f.name.clone(),trigger: f.trigger.clone(),body: f.editor.text.clone() }
+            let state = s.state.clone()
+            state.save_template(t,f.template)?
+            s.publish(store,move state)?
+            s.spaces[i].library_form(.Templates,s.state)?
+            return
+        }
+        _ => fail .Input("Choose an action first")
+    }
+    s.spaces[i].panel = .None
+    s.spaces[i].notice(move message)
+}
+
+fn Workbench.library(mut s: Workbench, move msg: LibraryMsg, store: Store, host: u64,pool: Workers)
+    needs { StatePublication,std.sys.Random,std.sys.Clock,ui.WindowHost } fails { Error } {
+    let i = s.active
+    let reason = s.spaces[i].library_reason()
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    if s.pending != 0 && s.target == s.spaces[i].id { fail .Conflict("Finish connecting first") }
+    s.spaces[i].problem = false
+    if msg is .Show(page) {
+        if s.spaces[i].panel is .Library(f) && (f.choices.is_some() || f.review.is_some() ||
+            !(f.page is .Queries && (page is .OpenFile || page is .Name || page is .History) ||
+              f.page is .History && page is .Queries || f.page is .Templates && page is .Template)) { return }
+        s.spaces[i].library_form(page,s.state)?
+        return
+    }
+    if msg is .Save { s.save_document(store,pool)?; return }
+    let .Library(prior) = s.spaces[i].panel else { return }
+    if !prior.current(s.spaces[i]) { fail .Conflict("The SQL document changed. Reopen this form.") }
+    let .Library(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { return }
+    // Move forms through edits, including large SQL snapshots. The original
+    // form stays available on rejection or while the file worker is busy.
+    let keep = true
+    let before = f.page
+    let reviewed = f.review.is_some()
+    let picking = f.choices.is_some()
+    defer {
+        if keep {
+            if f.page != before || reviewed != f.review.is_some() || picking != f.choices.is_some() { s.spaces[i].library_serial += 1 }
+            f.project(s.state)
+            s.spaces[i].panel = .Library(move f)
+        }
+    }
+    if f.choices.is_some() || msg is .PickConnection || msg is .Associate(_) {
+        f.choice(s.state,move msg)?
+        return
+    }
+    if msg is .Open(id) && !f.includes(s.state,id) || msg is .Edit(id) && !f.includes(s.state,id) ||
+        msg is .Delete(id) && !f.includes(s.state,id) {
+        fail .Conflict("The library changed. Choose a displayed entry.")
+    }
+    match move msg {
+        .ChooseFile => if f.page is .OpenFile || f.page is .SaveFile {
+            s.spaces[i].start_file(pool,.ChooseFile(f.page is .SaveFile))?
+        }
+        .Field(field,text) => {
+            f.review = .None
+            f.reset_list()
+            match field {
+                .Search => { f.filter.text = text.clone(); f.search = move text }
+                .Name => f.name = move text
+                .Path => f.path = move text
+                .Folder => f.folder = move text
+                .Start => f.filter.start = move text
+                .Through => f.filter.through = move text
+                .Trigger => f.trigger = move text
+            }
+        }
+        .Open(id) => {
+            if f.page is .History { s.open_history(id)? }
+            else if f.page is .Templates { s.spaces[i].use_template(s.state,id)? }
+            else if f.page is .Queries { s.spaces[i].open_copy(s.state.saved_copy(id) ?? fail .Conflict("This saved query was removed")) }
+            else { return }
+            keep = false
+            return
+        }
+        .Edit(id) => {
+            if f.page is .Templates {
+                f.page = .Template
+                for t in s.state.snippet_templates {
+                    if t.id != id { continue }
+                    f.name = t.name.clone()
+                    f.trigger = t.trigger.clone()
+                    f.editor = Editor.new(t.body,s.spaces[i].engine)
+                    f.template = .Some(t.clone())
+                    break
+                }
+                if f.template.is_none() { fail .Conflict("The saved template is no longer available") }
+            } else if f.page is .Queries {
+                let q = s.state.saved_copy(id) ?? fail .Conflict("This saved query was removed")
+                f.page = .Rename
+                f.name = q.snippet.name.clone()
+                f.folder = q.metadata.folder.clone()
+                f.associated = q.metadata.connection_id.clone()
+                f.original = .Some(move q)
+            }
+        }
+        .Delete(id) => {
+            if !(f.page is .Queries) { return }
+            f.original = .Some(s.state.saved_copy(id) ?? fail .Conflict("This saved query was removed"))
+            f.page = .Delete
+        }
+        .Body(e,w,h) => if f.page is .Template { f.editor.handle(false,e,w,h,s.spaces[i].engine,host)? }
+        .Back => {
+            if f.review.is_some() { f.review = .None }
+            else if f.page is .Template { s.spaces[i].library_form(.Templates,s.state)?; keep = false }
+            else if f.page is .Rename || f.page is .Delete { f.page = .Queries; f.original = .None }
+        }
+        .Status(status) => { f.review = .None; f.filter.status = status; f.reset_list() }
+        .Page(key) => if f.list_visible() { f.turn = .Some(key) }
+        .Review => if f.page is .History {
+            f.review = .Some(s.state.review_history(f.filter)?)
+            f.reset_list()
+        }
+        .Confirm => {
+            try { s.submit_library(f,store,pool)? } catch { e => {
+                if f.page is .History { f.review = .None }
+                fail e
+            } }
+            keep = f.page is .OpenFile || f.page is .SaveFile
+        }
+        _ => return
+    }
+}
+
+fn Desk.use_template(mut d: Desk, state: State, id: str) fails { Error } {
+    for t in state.snippet_templates {
+        if t.id == id {
+            if !(d.tabs[d.active].mode is .SQL) { d.new_tab("") }
+            d.tabs[d.active].editor.insert_template(t,d.engine)?
+            d.panel = .None
+            d.notice("Inserted snippet  ·  Tab / Shift+Tab to navigate, Esc to finish")
+            return
+        }
+    }
+    fail .Conflict("This template is no longer available")
+}

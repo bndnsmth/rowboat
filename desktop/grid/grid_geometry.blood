@@ -1,0 +1,495 @@
+namespace rowboat
+
+@derive(Copy)
+enum GridDrag {
+    None
+    Select(SelectionDrag)
+    Resize { column: u64, start: f32, width: f32 }
+    Scroll { horizontal: bool, start: f32, offset: f32, ratio: f32 }
+}
+
+/// Pointer capture belongs to the sheet. Selection advances on the clock,
+/// even when the platform coalesces motion or the pointer stops at an edge.
+@derive(Copy)
+struct SelectionDrag {
+    start_x: f32
+    start_y: f32
+    x: f32
+    y: f32
+    next: u64 = 0
+}
+
+fn SelectionDrag.moved(d: SelectionDrag) -> bool {
+    d.x >= d.start_x+4.0 || d.x <= d.start_x-4.0 || d.y >= d.start_y+4.0 || d.y <= d.start_y-4.0
+}
+
+priv fn Sheet.extend_drag(mut sh: Sheet,d: SelectionDrag) {
+    if !sh.selected || !d.moved() { return }
+    let a = sh.area()
+    let x = clamp(d.x,0.0,a.right-1.0)
+    let y = clamp(d.y-sh.header_h,0.0,a.bottom-sh.header_h-1.0)
+    let pos = Point { row: positive((y+sh.scroll_y)/sh.row_h),col: sh.column_at(x,a) }
+    sh.mark(pos,true,if sh.whole_rows { .Row } else { .Cell })
+}
+
+priv fn Sheet.edge_step(sh: Sheet,d: SelectionDrag) -> (f32,f32) {
+    if !sh.selected || !d.moved() { return (0.0,0.0) }
+    let a = sh.area()
+    let dx: f32 = if sh.whole_rows { 0.0 } else if d.x < 12.0 && sh.scroll_x > 0.0 { -18.0 }
+        else if d.x > a.right-12.0 && sh.scroll_x < a.x.maximum { 18.0 } else { 0.0 }
+    let dy: f32 = if d.y < sh.header_h+12.0 && sh.scroll_y > 0.0 { -0.65*sh.row_h }
+        else if d.y > a.bottom-12.0 && sh.scroll_y < a.y.maximum { 0.65*sh.row_h } else { 0.0 }
+    (dx,dy)
+}
+
+fn Sheet.autoscroll(mut sh: Sheet,now: u64) -> bool {
+    let .Select(held) = sh.drag else { return false }
+    let d = held
+    if now < d.next { return false }
+    let (dx,dy) = sh.edge_step(d)
+    if dx == 0.0 && dy == 0.0 { return false }
+    sh.scroll(dx,dy)
+    sh.extend_drag(d)
+    d.next = now+16000000
+    sh.drag = .Select(d)
+    true
+}
+
+fn Sheet.scrolling(sh: Sheet) -> bool {
+    let .Select(d) = sh.drag else { return false }
+    let (dx,dy) = sh.edge_step(d)
+    dx != 0.0 || dy != 0.0
+}
+
+fn Desk.scrolling(d: Desk) -> bool {
+    if d.panel is .Snapshots && d.pins.page is .Grid && d.pins.index(d.pins.active) is .Some(i) {
+        return d.pins.items[i].sheet.scrolling()
+    }
+    if d.panel is .Catalog(f) && f.active < f.pages.len() { return f.pages[f.active].scrolling() }
+    let tab = d.tabs[d.active]
+    d.panel is .None && tab.has_grid() && tab.results[tab.index].scrolling()
+}
+
+@derive(Copy)
+enum GridTurn { Covered, Presented, Timer }
+
+/// Release a gesture on every surface covered since the last presentation.
+/// Reopening a pin, tab or menu must never resume an old drag.
+fn Desk.tick_grid(mut d: Desk,now: u64,turn: GridTurn) -> bool {
+    let changed = !(turn is .Timer)
+    let open = !(turn is .Covered) && d.approval.is_none() && d.actions.is_none() && d.popup.is_none() && d.tab_close.is_none()
+    let document = open && d.panel is .None && !d.show_find && !d.explorer_focus && !d.assistant.focus && d.grid_focus &&
+        d.tabs[d.active].has_grid()
+    let pins = open && d.panel is .Snapshots && d.pins.page is .Grid && d.pins.running == 0
+    if changed {
+        for i in 0..d.tabs.len() {
+            for j in 0..d.tabs[i].results.len() {
+                if document && i == d.active && j == d.tabs[i].index { continue }
+                if !(d.tabs[i].results[j].drag is .None) { d.tabs[i].results[j].drag = .None }
+            }
+        }
+        for pin in mut d.pins.items { if !pins || pin.id != d.pins.active { pin.sheet.drag = .None } }
+    }
+    if document {
+        let i = d.active
+        let j = d.tabs[i].index
+        return d.tabs[i].results[j].autoscroll(now)
+    }
+    if pins && d.pins.index(d.pins.active) is .Some(i) { return d.pins.items[i].sheet.autoscroll(now) }
+    if d.panel is .Catalog(_) && (changed || d.scrolling()) {
+        let .Catalog(f) = std.mem.replace(mut d.panel,.None) else { return false }
+        let active = open && f.value.is_none() && f.active < f.pages.len()
+        for i in 0..f.pages.len() { if !active || i != f.active { f.pages[i].drag = .None } }
+        let redraw = active && f.pages[f.active].autoscroll(now)
+        d.panel = .Catalog(move f)
+        return redraw
+    }
+    false
+}
+
+@derive(Copy)
+struct Track {
+    start: f32
+    length: f32
+    thumb: f32
+    size: f32
+    maximum: f32
+}
+
+fn Track.new(start: f32,viewport: f32,extent: f32,offset: f32) -> Track {
+    let length = std.num.max(0.0,viewport)
+    let maximum = std.num.max(0.0,extent-length)
+    let size = std.num.min(length,std.num.max(26.0,length*length/std.num.max(1.0,extent)))
+    let thumb = start+(length-size)*clamp(offset,0.0,maximum)/std.num.max(1.0,maximum)
+    Track { start,length,thumb,size,maximum }
+}
+
+struct GridArea {
+    frozen: u64
+    left: f32
+    right: f32
+    bottom: f32
+    last_width: Option<f32> = .None
+    x: Track
+    y: Track
+}
+
+const TRACK_SIZE: f32 = 12.0
+const LINK_WIDTH: f32 = 24.0
+
+fn Sheet.foreign(sh: Sheet,c: u64) -> bool {
+    c < sh.source.references.len() && sh.source.references[c]
+}
+
+fn Sheet.display_width(sh: Sheet,c: u64,a: GridArea) -> f32 {
+    if c+1 == sh.widths.len() && a.last_width is .Some(w) { w } else { sh.widths[c] }
+}
+
+fn Sheet.auto_last(sh: Sheet) -> bool {
+    !sh.widths.is_empty() && !sh.sized.contains(sh.widths.len()-1)
+}
+
+fn Sheet.column_x(sh: Sheet,k: u64,a: GridArea) -> f32 {
+    let x = sh.gutter
+    for i in 0..std.num.min(k,sh.columns.len()) { x += sh.display_width(sh.columns[i],a) }
+    if k < a.frozen { x } else { x-sh.scroll_x }
+}
+
+/// Paint omits the text and number of a clipped row. Its remaining stripe
+/// must not accept a press, even when the layout itself is current.
+fn Sheet.shows_row(sh: Sheet,top: f32,bottom: f32) -> bool {
+    top >= sh.header_h-1.0 && top+sh.row_h-2.0 <= bottom
+}
+
+fn Sheet.link_at(sh: Sheet,x: f32,y: f32) -> Option<Point> {
+    if sh.source.references.is_empty() { return .None }
+    let a = sh.area()
+    if x < sh.gutter || x >= a.right || y < sh.header_h || y >= a.bottom { return .None }
+    let col = sh.column_at(x,a)
+    if col >= sh.columns.len() || !sh.foreign(sh.columns[col]) { return .None }
+    let row = positive((y-sh.header_h+sh.scroll_y)/sh.row_h)
+    if row >= sh.visible.len() { return .None }
+    let top = sh.header_h+row.to_f32()*sh.row_h-sh.scroll_y
+    let start = sh.column_x(col,a)
+    if !sh.shows_row(top,a.bottom) || start < (if col < a.frozen { sh.gutter } else { a.left }) ||
+        x >= start+LINK_WIDTH || start+LINK_WIDTH > a.right { return .None }
+    .Some(Point { row,col })
+}
+
+fn Sheet.key_column(sh: Sheet,c: u64) -> bool {
+    sh.source.columns[c].primary_key ||
+        sh.source.edits is .Some(e) && c < e.spec.columns.len() && e.spec.columns[c].primary_key
+}
+
+/// Paint, selection, wheel input and both drag axes use the same layout.
+/// If the key prefix would hide the remaining cells it scrolls with them.
+fn Sheet.area(sh: Sheet) -> GridArea {
+    let total = sh.content_width()
+    let height = sh.visible.len().to_f32()*sh.row_h
+    let right = sh.width
+    let bottom = sh.height
+    // Only the automatic, trailing physical column can give up space.
+    // Measure without the horizontal track: fitting can remove both tracks.
+    let last_width: Option<f32> = .None
+    if sh.reviewing && sh.auto_last() && !sh.columns.is_empty() && sh.columns[sh.columns.len()-1]+1 == sh.widths.len() {
+        let available = if height+sh.header_h > bottom { right-TRACK_SIZE } else { right }
+        let room = available-(total-sh.widths[sh.widths.len()-1])
+        if total > available && room >= 104.0 { last_width = .Some(room); total = available }
+    }
+    if total > right { bottom -= TRACK_SIZE }
+    if height+sh.header_h > bottom {
+        right -= TRACK_SIZE
+        if total > right { bottom = sh.height-TRACK_SIZE }
+    }
+    let left = sh.gutter
+    let frozen = 0u64
+    if sh.freeze {
+        for c in sh.columns {
+            if !sh.key_column(c) { break }
+            left += if c+1 == sh.widths.len() { last_width ?? sh.widths[c] } else { sh.widths[c] }
+            frozen += 1
+        }
+        if left+120.0 > right { frozen = 0; left = sh.gutter }
+    }
+    GridArea { frozen,left,right,bottom,last_width,
+        x: Track.new(left,right-left,total-left,sh.scroll_x),
+        y: Track.new(sh.header_h,bottom-sh.header_h,height,sh.scroll_y) }
+}
+
+fn Sheet.resize_view(mut sh: Sheet,w: f32,h: f32,reviewing: Option<bool> = .None) -> bool {
+    let dock = reviewing ?? sh.reviewing
+    if w <= 0.0 || h <= 0.0 || w == sh.width && h == sh.height && dock == sh.reviewing { return false }
+    sh.width = w
+    sh.height = h
+    sh.reviewing = dock
+    sh.scroll(0.0,0.0)
+    if sh.inspect { sh.reveal_focus() }
+    true
+}
+
+fn Sheet.grid_id(sh: Sheet,parent: ui.Id) -> ui.Id {
+    parent.child("sheet").index(sh.projection).child("grid")
+}
+
+/// A press addresses the virtual cells painted in one frame. Keep this
+/// separate from the control ID: wheel bursts, focus and captured motion
+/// must survive scrolling, column resizing and streaming width estimates.
+@budget(max_heap_allocs: 0)
+fn Sheet.press_layout(sh: Sheet,a: GridArea) -> u64 {
+    let key = ui.key("cells").index(sh.projection).index(sh.visible.len()).index(a.frozen)
+    key = key.index(sh.scroll_x.to_bits().to_u64()).index(sh.scroll_y.to_bits().to_u64())
+    key = key.index(sh.gutter.to_bits().to_u64()).index(sh.header_h.to_bits().to_u64()).index(sh.row_h.to_bits().to_u64())
+    key = key.index(a.right.to_bits().to_u64()).index(a.bottom.to_bits().to_u64())
+    for c in sh.columns { key = key.index(c).index(sh.display_width(c,a).to_bits().to_u64()) }
+    key.hash()
+}
+
+/// Never reinterpret a press in a layout that has not been presented. Drop
+/// the previous selection too, so a following Delete or Paste has no target.
+fn Sheet.reject_press(mut sh: Sheet,e: ui.InputEvent) -> bool {
+    let .Down { layout,.. } = e.kind else { return false }
+    let a = sh.area()
+    if layout == sh.press_layout(a) {
+        if e.y < sh.header_h || e.y >= a.bottom || e.x >= a.right { return false }
+        let row = positive((e.y-sh.header_h+sh.scroll_y)/sh.row_h)
+        if row < sh.visible.len() && sh.shows_row(sh.header_h+row.to_f32()*sh.row_h-sh.scroll_y,a.bottom) { return false }
+    }
+    sh.drag = .None
+    sh.selected = false
+    sh.whole_rows = false
+    sh.anchor = Point {}
+    sh.focus = Point {}
+    true
+}
+
+/// Raw input can still hit the previous frame after a page switch or refresh.
+fn Desk.readonly_index(d: Desk) -> u64 {
+    let key = ui.key("readonly").index(d.id).index(d.generation)
+    if d.panel is .Catalog(f) { return key.index(d.tool_serial).index(f.active).hash() }
+    key.index(d.pins.serial).index(d.pins.active).hash()
+}
+
+/// An output keeps its identity while filtering or sorting replaces the
+/// input surface. Only the surface key can receive pointer or keyboard input.
+@derive(Copy)
+struct GridAddress { output: ui.Id = ui.Id.none(), key: ui.Id = ui.Id.none() }
+
+fn Sheet.address(sh: Sheet,output: ui.Id) -> GridAddress {
+    GridAddress { output,key: sh.grid_id(output) }
+}
+
+fn Desk.grid_address(d: Desk) -> GridAddress {
+    if d.panel is .Snapshots {
+        let i = d.pins.index(d.pins.active) ?? return GridAddress {}
+        return d.pins.items[i].sheet.address(field_target("pins").child("output").index(d.readonly_index()))
+    }
+    if d.panel is .Catalog(f) {
+        if f.active >= f.pages.len() { return GridAddress {} }
+        return f.pages[f.active].address(field_target("catalog").child("output").index(d.readonly_index()))
+    }
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() { return GridAddress {} }
+    tab.results[tab.index].address(d.result_target().output_id())
+}
+
+fn Desk.grid_id(d: Desk) -> ui.Id { d.grid_address().key }
+
+/// Read presented geometry once per visible window, after the native flex
+/// layout has resolved the split panes, toolbars and inspector.
+fn Workbench.surface_sizes(mut s: Workbench,mut runner: ui.app.Runner<u64,WindowMessage>) -> bool needs { ui.WindowHost } {
+    let resized = false
+    if s.browser && s.options.is_none() && (s.profiles.is_some() || s.manager.incoming.is_some()) {
+        resized = runner.with_slot(0) { mut slots,slot =>
+            let profiles = s.measure_profiles(mut slots[slot].session.scene)
+            s.manager.measure_preview(mut slots[slot].session.scene) || profiles
+        }
+    }
+    if s.browser && s.options is .Some(options) && !(options.list is .None) {
+        resized = runner.with_slot(0) { mut slots,slot =>
+            let changed = false
+            if std.mem.replace(mut s.options,.None) is .Some(f) {
+                changed = f.measure_choices(mut slots[slot].session.scene)
+                s.options = .Some(move f)
+            }
+            changed
+        }
+    }
+    for i in 0..s.spaces.len() {
+        let d = s.spaces[i]
+        if !d.separate && (s.browser || s.active != i) { continue }
+        let win = if d.separate { d.id } else { 0u64 }
+        let changed = runner.with_slot(win) { mut slots,slot => s.measure_workspace(i,mut slots[slot]) }
+        if changed { resized = true }
+    }
+    resized
+}
+
+priv fn Workbench.measure_workspace(mut s: Workbench,i: u64,mut window: ui.app.WindowSlot<u64,WindowMessage>) -> bool needs { ui.WindowHost } {
+    let resized = false
+    let d = s.spaces[i]
+    let pinned = d.panel is .Snapshots && d.pins.page is .Grid && d.pins.running == 0
+    let differences = d.panel is .Snapshots && d.pins.page is .Differences && d.pins.running == 0
+    let catalog = d.panel is .Catalog(f) && f.active < f.pages.len() && f.value.is_none()
+    let reveal = d.sidebar.reveal && d.panel is .None
+    let menu = d.actions is .Some(f) && f.reveal
+    let editor = d.tabs[d.active].mode is .SQL && d.panel is .None && d.approval.is_none()
+    let draft = d.panel is .Fill(f) && !f.expanded
+    let library = d.panel is .Library(f) && f.list_visible()
+    let picker = d.panel is .Picker(_)
+    let settings = d.panel is .Settings(f) && !(f.list is .None)
+    let links = d.panel is .Links(f) && f.loaded
+    if !settings && !links && !picker && !library && !draft && !editor && !reveal && !menu && !pinned && !differences && !catalog && (!(d.panel is .None) || !d.tabs[d.active].has_grid()) { return resized }
+    if settings {
+        let .Settings(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { return resized }
+        if f.measure_choices(mut window.session.scene) { resized = true }
+        s.spaces[i].panel = .Settings(move f)
+        return resized
+    }
+    if links { return s.spaces[i].measure_links(mut window.session.scene) }
+    if differences { return s.spaces[i].pins.measure_differences(mut window.session.scene) }
+    if library { return s.spaces[i].measure_library(mut window.session.scene) }
+    if picker { return s.spaces[i].measure_picker(mut window.session.scene) }
+    if menu && s.spaces[i].actions is .Some(f) {
+        if reveal_action(mut window.session.scene,f) { resized = true }
+        let .Some(current) = std.mem.replace(mut s.spaces[i].actions,.None) else { return resized }
+        current.reveal = false
+        s.spaces[i].actions = .Some(move current)
+    }
+    let d = s.spaces[i]
+    if editor {
+        let pt = clamp(s.state.preferences.editor_font_size,10.0,32.0)
+        let line = pt+8.0
+        let metric = window.sh.measure_bytes("0000000000",pt,s.palette.mono,"")
+        let advance = if metric > 0.0 { metric/10.0 } else { pt*0.6 }
+        let active = d.active
+        let other = d.tab_for(d.other_sql ?? 0)
+        let mirror = other.is_none() && d.tabs[active].editor.split
+        for right in [false,true] {
+            if right && !mirror && other.is_none() { break }
+            let n = if right { other ?? active } else { active }
+            let second = mirror && right
+            let target = s.spaces[i].editor_id(s.spaces[i].tabs[n],second)
+            let rect = window.session.scene.rect_of(target) ?? continue
+            if s.spaces[i].tabs[n].editor.resize_pane(second,rect,line,advance) { resized = true }
+            if n == active && (!mirror || s.spaces[i].tabs[n].editor.second == second) && s.spaces[i].editor_rect != rect {
+                if s.spaces[i].tabs[active].editor.completion.is_some() { resized = true }
+                s.spaces[i].editor_rect = rect
+            }
+        }
+    }
+    if reveal && s.spaces[i].reveal_tree(mut window.session.scene) { resized = true }
+    let d = s.spaces[i]
+    if !pinned && !catalog && !d.tabs[d.active].has_grid() { return resized }
+    let rect = window.session.scene.rect_of(d.grid_id()) ?? return resized
+    if catalog {
+        let .Catalog(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { return resized }
+        if f.pages[f.active].resize_view(rect.w,rect.h) { resized = true }
+        s.spaces[i].panel = .Catalog(move f)
+        return resized
+    }
+    if pinned {
+        let index = d.pins.index(d.pins.active) ?? return resized
+        if s.spaces[i].pins.items[index].sheet.resize_view(rect.w,rect.h) { resized = true }
+        return resized
+    }
+    let tab = d.active
+    let result = d.tabs[tab].index
+    let dock = d.staged.is_some() && window.session.scene.rect_of(desk_root().child("work").child("review")).is_some()
+    if d.grid_rect != rect {
+        s.spaces[i].grid_rect = rect
+        if draft { resized = true }
+    }
+    if s.spaces[i].tabs[tab].results[result].resize_view(rect.w,rect.h,.Some(dock)) {
+        if draft || s.spaces[i].staged.is_some() { s.spaces[i].tabs[tab].results[result].reveal_focus() }
+        resized = true
+    }
+    resized
+}
+
+fn Sheet.column_at(sh: Sheet,x: f32,a: GridArea) -> u64 {
+    let pos = sh.gutter
+    if x < pos { return 0 }
+    let adjusted = if x < a.left { x } else { x+sh.scroll_x }
+    for i in 0..sh.columns.len() {
+        pos += sh.display_width(sh.columns[i],a)
+        if adjusted < pos { return i }
+    }
+    sh.columns.len()
+}
+
+fn Sheet.grip_at(sh: Sheet,x: f32,a: GridArea) -> Option<u64> {
+    let edge = sh.gutter
+    for i in 0..sh.columns.len() {
+        if i == a.frozen { edge -= sh.scroll_x }
+        let c = sh.columns[i]
+        edge += sh.display_width(c,a)
+        if i >= a.frozen && edge <= a.left+2.0 { continue }
+        if x < edge-5.0 { break }
+        if x <= edge+5.0 { return .Some(c) }
+    }
+    .None
+}
+
+priv fn Sheet.set_width(mut sh: Sheet,c: u64,w: f32) {
+    let _ = sh.sized.insert(c)
+    sh.widths[c] = clamp(w,64.0,800.0)
+}
+
+fn Sheet.fit(mut sh: Sheet,c: u64) {
+    if c >= sh.source.columns.len() { return }
+    let col = sh.source.columns[c]
+    let len = std.num.max(col.name.str_width()+3,col.data_type.str_width()+if sh.key_column(c) { 6u64 } else { 0u64 })
+    for i in 0..std.num.min(2048u64,sh.visible.len()) {
+        let r = sh.visible.at(i)
+        let key = sh.cell_index(r,c)
+        if sh.assigned.get_view(key) is .Some(v) { len = std.num.max(len,cell_preview(v,128).str_width()) }
+        else { len = std.num.max(len,cell_preview(sh.source.rows[r][c],128).str_width()) }
+        if len > 120 { break }
+    }
+    sh.set_width(c,len.to_f32()*sh.advance+29.0+if sh.foreign(c) { LINK_WIDTH } else { 0.0 })
+    sh.scroll(0.0,0.0)
+}
+
+fn Sheet.track_down(mut sh: Sheet,t: Track,horizontal: bool,at: f32) {
+    if t.length <= t.size || t.maximum <= 0.0 { return }
+    let ratio = t.maximum/(t.length-t.size)
+    let offset = if horizontal { sh.scroll_x } else { sh.scroll_y }
+    if at < t.thumb || at >= t.thumb+t.size {
+        offset = clamp((at-t.start-t.size/2.0)*ratio,0.0,t.maximum)
+        if horizontal { sh.scroll_x = offset } else { sh.scroll_y = offset }
+    }
+    sh.drag = .Scroll { horizontal,start: at,offset,ratio }
+}
+
+fn Sheet.drag_grid(mut sh: Sheet,x: f32,y: f32) {
+    match sh.drag {
+        .Select(held) => {
+            let d = held
+            d.x = x
+            d.y = y
+            sh.drag = .Select(d)
+            sh.extend_drag(d)
+            return
+        }
+        .Resize { column,start,width } => if column < sh.widths.len() { sh.set_width(column,width+x-start) }
+        .Scroll { horizontal,start,offset,ratio } => {
+            if horizontal { sh.scroll_x = offset+(x-start)*ratio }
+            else { sh.scroll_y = offset+(y-start)*ratio }
+        }
+        .None => return
+    }
+    sh.scroll(0.0,0.0)
+}
+
+fn grid_tracks(mut v: ui.View<Msg>,sh: Sheet,a: GridArea,p: Palette) {
+    if a.right < sh.width {
+        ink(mut v,a.right,0.0,TRACK_SIZE,sh.height,p.panel)
+        let color = if sh.drag is .Scroll { horizontal: false,.. } { p.accent } else { p.muted }
+        ink(mut v,a.right+3.0,a.y.thumb,6.0,a.y.size,color,3.0)
+    }
+    if a.bottom < sh.height {
+        ink(mut v,0.0,a.bottom,sh.width,TRACK_SIZE,p.panel)
+        let color = if sh.drag is .Scroll { horizontal: true,.. } { p.accent } else { p.muted }
+        ink(mut v,a.x.thumb,a.bottom+3.0,a.x.size,6.0,color,3.0)
+    }
+}

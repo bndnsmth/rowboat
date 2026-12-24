@@ -1,0 +1,93 @@
+namespace rowboat
+
+/// Monotonic milestones belong to this request, never to a saved profile,
+/// a row proof or a serialized query response. Queue time includes admission.
+@derive(Copy,Eq,Show)
+enum Submission { Waiting, ProofRejected, Submitted }
+
+struct QueryTiming {
+    started: u64 = 0
+    submission: Submission = .Waiting
+    queue_ms: u64 = 0
+    proof_ms: u64 = 0
+    execution_ms: u64 = 0
+    cleanup_ms: u64 = 0
+    core_ms: u64 = 0
+    transaction_ms: u64 = 0
+    context_ms: u64 = 0
+    worker_ms: u64 = 0
+}
+
+/// All frames share the job's ordered reply channel. A terminal reply cannot
+/// overtake a row batch, and a stalled window cannot retain unbounded batches.
+enum QueryFrame {
+    Schema(u64,Vec<Column>)
+    Rows(u64,Vec<Vec<Cell>>)
+    End(u64,u64,u64,bool,u64)
+    Verifying
+}
+
+priv fn deliver_frame(out: std.sync.Channel<Finished>,key: TaskKey,move frame: QueryFrame,t: Ticket,start: u64)
+    needs { Native,std.sys.Clock } fails { Error } {
+    let next = Finished { key,answer: .Frame(move frame),elapsed_ms: elapsed(start) }
+    let queued = std.sys.Clock.now()
+    loop {
+        t.check()?
+        match out.try_send(move next) {
+            .Ok(_) => return
+            .Err(.Closed { .. }) => fail .Cancelled(2)
+            .Err(.Full { item }) => {
+                // Bound each blocked send independently of query execution.
+                // Unwind the statement and any owned transaction if the
+                // window has stopped consuming results.
+                if elapsed(queued) >= 30000 { fail .Output("Query result delivery stalled for 30 seconds") }
+                next = move item
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+}
+
+layer Progressive(out: std.sync.Channel<Finished>,key: TaskKey,t: Ticket,start: u64): Events
+    needs { Native,std.sys.Clock } {
+    fn schema(index: u64,columns: Vec<Column>,_metadata: Metadata) fails { Error } {
+        deliver_frame(out,key,.Schema(index,columns.clone()),t,start)?
+    }
+    fn rows(index: u64,_columns: Vec<Column>,move values: Vec<Vec<Cell>>) fails { Error } {
+        deliver_frame(out,key,.Rows(index,move values),t,start)?
+    }
+    fn end(index: u64,g: Grid) fails { Error } {
+        deliver_frame(out,key,.End(index,g.seen,g.affected,g.truncated,g.elapsed_ms),t,start)?
+    }
+}
+
+/// Include spare vector capacity, source metadata and the visible-row index.
+/// Rows are charged once as ownership moves between the worker and the grid.
+fn row_cost(row: Vec<Cell>) -> u64 {
+    let bytes = 64u64 + 64 * row.len()
+    for cell in row { bytes += cell.bytes() }
+    bytes
+}
+fn schema_cost(columns: Vec<Column>) -> u64 {
+    let bytes = 512u64
+    for c in columns {
+        bytes += 240 + c.name.len() + c.data_type.len()
+        if c.default_value is .Some(s) { bytes += s.len() }
+    }
+    bytes
+}
+fn origin_cost(origins: Vec<Origin>) -> u64 {
+    let bytes = 0u64
+    for o in origins { bytes += 112 + o.schema.len()+o.table.len()+o.column.len() }
+    bytes
+}
+fn Grid.retained(g: Grid) -> u64 {
+    let bytes = schema_cost(g.columns)+origin_cost(g.origins)+g.references.len()
+    for row in g.rows { bytes += row_cost(row) }
+    for types in g.storage { bytes += 48+32*types.len() }
+    if g.edits is .Some(capture) { bytes += capture.retained }
+    bytes
+}
+fn Preferences.result_budget(p: Preferences) -> u64 {
+    std.num.min(512u64,std.num.max(16u64,p.query_result_limit_mib))*MIB
+}

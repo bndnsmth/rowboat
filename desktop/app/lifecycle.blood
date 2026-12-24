@@ -1,0 +1,571 @@
+namespace rowboat
+
+/// Each binding owns the snapshot from its draw, even after a later draw
+/// replaces the controls. The manager and a document never share an owner.
+enum WindowView { None, Manager(ManagerView), Document(DocumentView) }
+
+fn Workbench.window_view(s: Workbench,workspace: u64) -> WindowView {
+    if s.manager_view(workspace) is .Some(manager) { return .Manager(manager) }
+    if s.document_view(workspace) is .Some(document) { return .Document(move document) }
+    .None
+}
+
+struct WindowMessage {
+    window: u64
+    workspace: u64
+    host_epoch: u64 = 0
+    close_epoch: u64 = 0
+    source: WindowView = .None
+    action: Msg
+}
+
+fn Workbench.host_epoch(s: Workbench,owner: u64) -> u64 {
+    if s.index(owner) is .Some(i) { s.spaces[i].host_epoch } else { 0 }
+}
+
+fn Workbench.message(s: Workbench,window: u64,workspace: u64,move action: Msg) -> WindowMessage {
+    WindowMessage { window,workspace,host_epoch: s.host_epoch(workspace),close_epoch: s.close_epoch,
+        source: s.window_view(workspace),action: move action }
+}
+
+/// Keyboard commands run in order, so movement followed by Copy in the same
+/// frame uses the new selection. They cannot cross into another result.
+fn Msg.targets_grid(action: Msg) -> bool {
+    match action {
+        .Desk(.Copy(_)) | .Desk(.CopyRow) | .Desk(.SelectRow) | .Desk(.Inspect) | .Record(.Inspect) |
+        .Desk(.ToggleFocus) | .Desk(.FocusGrid) | .Desk(.OpenFind) | .Rows(_) | .Range(_) | .Filter(_) |
+        .Desk(.Resume(_)) | .Desk(.Data) | .Desk(.Structure) | .Desk(.RefreshPage) | .Desk(.Page(_,_)) | .Desk(.KeepPreview) |
+        .Actions(.Show(.Table)) | .Actions(.Show(.Clipboard)) |
+        .Transfer(.Show(_)) | .Transfer(.Preset(_,_)) | .Transfer(.Start) | .Transfer(.Apply) => true
+        _ => false
+    }
+}
+
+fn Msg.targets_tool(action: Msg) -> bool {
+    match action {
+        .Param(_) | .Filter(_) | .Transfer(_) | .Metrics(_) | .Design(_) | .Live(_) | .Object(_) |
+        .Role(_) | .Catalog(_) | .Approval(_) | .Desk(.DefinitionSource(_)) |
+        .Desk(.DefinitionSearch(_)) | .Desk(.CopyDefinition) | .Desk(.Details(_,_)) | .Desk(.CopyDetails) => true
+        _ => false
+    }
+}
+
+fn Msg.targets_execution(action: Msg) -> bool {
+    match action {
+        .Desk(.Run(_)) | .Desk(.RunKey { .. }) | .Desk(.Scope(_)) | .Desk(.Capture(_)) | .Desk(.Plan(_)) |
+        .Desk(.SelectStatement) | .Desk(.GoError) | .Desk(.Definition) | .Desk(.Format) |
+        .Desk(.Begin) | .Desk(.Finish(_)) | .Desk(.Disconnect) | .Desk(.Refresh(_)) => true
+        _ => false
+    }
+}
+
+/// A foreground read finishing may coincide with typing in an open dialog.
+/// Keep that local input; commands and cancellation still need the operation
+/// that was on screen, and every input still needs the same dialog instance.
+fn Workbench.same_document(s: Workbench,m: WindowMessage) -> bool {
+    let .Document(before) = m.source.clone() else { return false }
+    let now = s.document_view(m.workspace) ?? return false
+    // A rejected Apply, followed by Verify context, may leave exactly the
+    // same staged values on screen. Only a new click may retry that batch.
+    if m.action is .Rows(.Dock(_,_)) && before.execution.activity != now.execution.activity { return false }
+    if !m.action.targets_execution() { before.execution = now.execution }
+    else if m.action is .Desk(.RunKey { .. }) {
+        // Process keystrokes in order, including text and cursor movement
+        // immediately preceding Enter. The focused pane and session must
+        // still match; clicks execute only the selection that was displayed.
+        before.execution.revision = now.execution.revision
+        before.execution.selection = now.execution.selection
+        before.execution.caret = now.execution.caret
+    }
+    if !m.action.targets_grid() && !m.action.targets_execution() {
+        before.result.index = now.result.index
+        before.result.execution = now.result.execution
+    }
+    if !(m.action is .Assistant(_)) { before.assistant = now.assistant }
+    if !(m.action is .Assistant(.Open(.Plan)) || m.action is .Assistant(.Open(.Performance)) || m.action is .Explain(_,_)) {
+        before.plan = now.plan
+    }
+    // The agent and foreground database have independent lifetimes.
+    if m.action is .Assistant(a) && !(a is .Open(_) || a is .Estimate(_,_) || a is .Suggestion(_,_) || a is .Send(_)) {
+        before.running = now.running
+    }
+    if before.panel is .Settings(_) && (m.action is .Settings(_) || m.action is .CheckAgent(_)) { before.running = now.running }
+    if now.running == 0 {
+        match m.action {
+            .Dismiss | .Desk(.DefinitionSearch(_)) | .Record(.Input(_,_,_)) | .Record(.Pane(_,.Search(_))) |
+            .Picker(.Text(_)) | .Picker(.Step(_)) | .Picker(.Page(_,_)) |
+            .Library(.Field(_,_)) | .Library(.FilterConnections(_)) | .Library(.MoveConnection(_)) |
+            .Library(.Body(_,_,_)) | .Library(.Page(_)) | .Diagram(.Search(_)) | .Diagram(.Select(_)) |
+            .Diagram(.Input(_)) | .Diagram(.Reset) | .Diagram(.Zoom(_)) | .Explain(_,.Input(_,_,_)) => before.running = 0
+            _ => ()
+        }
+    }
+    before == now
+}
+
+fn Workbench.current_message(s: Workbench,m: WindowMessage) -> bool {
+    if m.close_epoch != s.close_epoch { return false }
+    if m.action is .Stop(serial) && (serial == 0 || serial != s.pending || m.workspace != 0 && m.workspace != s.target) { return false }
+    if m.workspace == 0 {
+        return m.window == 0 && (m.action is .Quit || s.closing.is_some() ||
+            s.browser && m.source is .Manager(manager) && s.manager_view(0) == .Some(manager))
+    }
+    let i = s.index(m.workspace) ?? return false
+    let d = s.spaces[i]
+    if m.host_epoch != d.host_epoch { return false }
+    if m.source is .Document(view) {
+        if view.result.generation != d.generation { return false }
+        if (m.action is .Desk(.Grid(_,_)) || m.action is .Desk(.Result(_,_))) &&
+            view.mode != d.tabs[d.active].mode { return false }
+        // A control that was covered or dismissed between drawing and
+        // dispatch cannot address a newly visible parent (or its successor).
+        if view.panel != d.document_panel() && !(m.action is .CloseWorkspace || m.action is .CloseAnswer(_) ||
+            m.action is .Desk(.Edit(_,_,e,_,_)) && e.kind is .Blur) { return false }
+        let connecting = if m.workspace == s.target { s.pending } else { 0u64 }
+        // Text and grid surfaces can consume Escape before the window chord.
+        // Bind their raw key events to the same operation as the Stop button.
+        if m.action is .Desk(a) && a.cancels_job() {
+            if view.connecting != connecting || view.running != d.running { return false }
+        }
+        // An unsuccessful reconnect leaves the old generation live. A Run
+        // queued while the session was changing must still be discarded.
+        if view.connecting != connecting && !(m.action is .Desk(.Edit(_,_,_,_,_))) { return false }
+    }
+    if (m.action is .Library(_) || m.action is .Picker(_) || m.action is .Login(_) || m.action is .Links(_) || m.action is .Diagram(_) ||
+        m.action is .Desk(.Close) || m.action is .Desk(.Reopen) || m.action is .Record(_) || m.action.targets_grid() || m.action.targets_execution() ||
+        m.action is .Desk(.Tab(_)) || m.action is .Desk(.ScrollTabs(_)) ||
+        m.action is .Pins(_) || m.action is .Assistant(_) || m.action is .Explain(_,_) || m.action is .Desk(.Answer(_,_)) ||
+        m.action is .Settings(_) || m.action is .CheckAgent(_) || m.action.targets_tool() ||
+        m.action is .Dismiss && (!(d.document_panel() is .None) || m.source is .Document(view) && !(view.panel is .None))) &&
+        !s.same_document(m) { return false }
+    if d.separate { m.window == m.workspace } else { m.window == 0 && !s.browser && i == s.active }
+}
+struct StartupRun { workspace: u64, tab: u64, text: str, revision: u64 }
+@derive(Copy)
+enum StartupAction { Open, Help, Version, Preview }
+struct StartupFile { title: str, sql: str }
+struct Startup {
+    action: StartupAction = .Open
+    connection: Option<str> = .None
+    query: Option<StartupFile> = .None
+}
+
+/// Process options in order before opening or locking the workspace. A value
+/// named `--help` is still a value. Capture the SQL file once so autorun sees
+/// precisely the text used to initialize the editor.
+fn Startup.parse(args: Vec<str>) -> Startup needs { std.sys.Fs } fails { Error } {
+    let s = Startup {}
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i]
+        if key == "--help" || key == "-h" { return Startup { action: .Help } }
+        if key == "--version" || key == "-V" { return Startup { action: .Version } }
+        if i == 0 && key == "--headless-render" && args.len() > 1 { return Startup { action: .Preview } }
+        if key != "--connection" && key != "--query" { fail .Input("Unknown argument: $key. Use --help.") }
+        i += 1
+        if i == args.len() || args[i].is_empty() {
+            fail .Input(if key == "--connection" { "--connection requires a saved profile name or ID" } else { "--query requires a SQL file" })
+        }
+        if key == "--connection" { s.connection = .Some(args[i].clone()) }
+        else {
+            let title = std.path.file_name(args[i]) ?? "Startup"
+            s.query = .Some(StartupFile { title,sql: read_text(args[i],DOCUMENT_LIMIT)? })
+        }
+        i += 1
+    }
+    s
+}
+
+fn StartupRun.current(a: StartupRun, d: Desk) -> bool {
+    let tab = d.tabs[d.active]
+    d.id == a.workspace && tab.id == a.tab && tab.mode is .SQL && tab.editor.text == a.text &&
+        tab.editor.document.rev() == a.revision
+}
+
+fn Startup.profile(flags: Startup,state: State) -> Profile fails { Error } {
+    let name = flags.connection.clone() ?? return Profile.offline()
+    let saved = existing_profile(select_profile(state.connections,name)?)
+    saved.validate()?
+    saved
+}
+
+/// State and the recovery archive are independent inputs. Recovery requires
+/// the lock; writing either file requires both inputs to have loaded safely.
+fn Workbench.restrict_storage(mut s: Workbench,reason: str) {
+    s.writable = false
+    if !s.storage_error.is_empty() { s.storage_error.push(" · ") }
+    s.storage_error.push(reason)
+    s.notice("Local saves disabled. ${s.storage_error}",true)
+}
+
+fn Workbench.load_storage(mut s: Workbench,store: Store,lock_error: Option<Error> = .None,flags: Startup = Startup {})
+    needs { std.sys.Fs } fails { Error } {
+    try { s.state = store.load()? } catch { e => {
+        if s.headless { fail e }
+        s.restrict_storage("Application state unavailable: ${e.message()}")
+    } }
+    if lock_error is .Some(e) { s.restrict_storage(e.message()); return }
+    if !s.headless || s.preview_session {
+        let reopen: Option<str> = if flags.connection.is_some() || flags.query.is_some() {
+            .Some((flags.profile(s.state) ?? Profile.offline()).id)
+        } else { .None }
+        try { s.recover(store,reopen)? } catch { e => {
+            if s.headless { fail e }
+            s.restrict_storage(e.message())
+        } }
+    }
+}
+
+fn Workbench.startup(mut s: Workbench, pool: Workers, move flags: Startup) needs { std.sys.Env } fails { Error } {
+    if flags.connection.is_none() && flags.query.is_none() { return }
+    // Keep the requested SQL available for recovery even when its named
+    // connection is missing, ambiguous or unsupported. No fallback profile
+    // can inherit the request's password or permission to execute.
+    let problem = ""
+    let p = try { flags.profile(s.state)? } catch { e => { problem = e.message(); Profile.offline() } }
+    let retained = s.retained_space(p.id)
+    let i = retained ?? s.new_space(p)
+    if move flags.query is .Some(file) {
+        let sql = move file.sql
+        // Only the placeholder just created for a new owner can be reused.
+        // An empty recovered editor still owns its title, caret and layout.
+        if retained.is_some() {
+            s.spaces[i].other_sql = .None
+            s.spaces[i].right_pane = false
+            s.spaces[i].new_tab(sql)
+        } else { s.spaces[i].tabs[0].editor = Editor.new(sql,s.spaces[i].engine) }
+        let j = s.spaces[i].active
+        s.spaces[i].tabs[j].title = move file.title
+        if flags.connection.is_some() && problem.is_empty() {
+            s.autorun = .Some(StartupRun { workspace: s.spaces[i].id,tab: s.spaces[i].tabs[j].id,
+                revision: s.spaces[i].tabs[j].editor.document.rev(),text: move sql })
+        }
+    }
+    if !problem.is_empty() {
+        s.spaces[i].notice("$problem · No SQL was submitted.",true)
+        return
+    }
+    if flags.connection.is_some() {
+        let password: Option<str> = if p.kind()?.supports(.Credentials) { environment("PASSWORD")? } else { .None }
+        s.spaces[i].session_secret = password.clone()
+        s.connect(pool,Request { profile: p,password })?
+    }
+}
+
+fn Workbench.index(s: Workbench, id: u64) -> Option<u64> {
+    for i in 0..s.spaces.len() { if s.spaces[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Workbench.home(mut s: Workbench) {
+    for i in 0..s.spaces.len() {
+        if !s.spaces[i].separate { s.active = i; s.browser = false; return }
+    }
+    s.active = 0
+    s.browser = true
+}
+
+fn Workbench.move_workspace(mut s: Workbench,i: u64,pool: Workers) needs { Native } fails { Error } {
+    if i >= s.spaces.len() { return }
+    let d = s.spaces[i]
+    if !(d.panel is .None) || d.approval.is_some() || d.tab_close.is_some() || d.file.is_some() {
+        fail .Conflict("Close the workspace dialog before moving its session.")
+    }
+    if s.pending != 0 && s.target == d.id { fail .Conflict("Finish the connection first.") }
+    if d.running != 0 && d.jobs.kind is .Connect {
+        if !request_stop(pool.gate,d.running) { fail .Conflict("Wait for the database switch to finish.") }
+        s.spaces[i].jobs.cancelling = true
+        s.spaces[i].notice("Moving workspace · cancelling database switch…")
+    }
+    s.toggle_window(i)
+}
+
+fn Workbench.toggle_window(mut s: Workbench, i: u64) {
+    if i >= s.spaces.len() { return }
+    s.spaces[i].dismiss_suggestions()
+    s.spaces[i].tabs[s.spaces[i].active].editor.preedit = .None
+    s.spaces[i].actions = .None
+    s.spaces[i].popup = .None
+    s.spaces[i].host_epoch += 1
+    s.spaces[i].separate = !s.spaces[i].separate
+    if !s.spaces[i].separate { s.active = i; s.browser = false }
+    else if s.active == i { s.home() }
+}
+
+fn Workbench.connect_workspace(mut s: Workbench, pool: Workers, review: bool) fails { Error } {
+    if s.active >= s.spaces.len() { fail .Input("Choose a workspace first") }
+    let d = s.spaces[s.active]
+    let reason = CommandAction.Reconnect.reason(d)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let p = if d.online { existing_profile(d.profile) } else {
+        if d.profile.id.is_empty() {
+            s.form_serial += 1
+            s.manager = Manager {}
+            s.draft = ConnectForm {}
+            s.assign = .Some(d.session_owner())
+            s.browser = true
+            return
+        }
+        existing_profile(select_profile(s.state.connections,d.profile.id,true)?)
+    }
+    let password: Option<str> = if p.kind()?.supports(.Credentials) && p.same_login(d.profile) { d.session_secret.clone() } else { .None }
+    if review || d.online {
+        s.form_serial += 1
+        s.draft = ConnectForm.from(p)?
+        s.draft.net.password.fill(move password)
+        s.manager = Manager { page: .Edit,session_only: true }
+        s.notice("")
+        s.reconnect = .Some(d.session_owner())
+        s.browser = true
+    } else { s.connect(pool,Request { profile: p,password })? }
+}
+
+/// Replacing the session or restoring its database retires all execution
+/// identities. Draft text, selections and named-query/file bindings survive.
+fn Tab.clear_session_results(mut tab: Tab) {
+    tab.results.clear()
+    tab.index = 0
+    tab.trail = Trail {}
+    tab.structure = .None
+    tab.resume_issue = .None
+    tab.fresh = false
+    tab.source = .None
+    tab.progress = QueryProgress {}
+    tab.prior = .None
+    tab.clear_plan()
+    tab.editor.dismiss_suggestions()
+    tab.problem = ""
+    tab.position = .None
+    tab.result_started = ""
+    tab.pending_start = ""
+    tab.execution += 1
+}
+
+fn Desk.renew(mut d: Desk, move profile: Profile, move info: Explorer, state: State, move secret: Option<str>) {
+    if d.tabs[d.active].mode is .SQL { d.query_inspector = d.sql_inspector(d.tabs[d.active]) }
+    d.approval = .None
+    d.pins = Snapshots {}
+    d.monitor = Monitor {}
+    d.panel = .None
+    let engine = profile.kind() ?? d.engine
+    for tab in mut d.tabs {
+        if tab.table.is_some() {
+            tab.restore = tab.table_view(d.explorer,d.profile.id,state)
+            tab.layout = .None
+            tab.parked = .None
+            tab.page = Page { limit: page_limit(state.preferences.page_size) }
+            tab.filter_id = .None
+            tab.pending_filter = .None
+        } else if d.engine != engine { tab.editor.index(engine) }
+        tab.clear_session_results()
+    }
+    d.generation += 1
+    d.focus_request += 1
+    d.discovery = .Settled
+    d.resuming = .None
+    d.unverified = ""
+    d.databases.clear()
+    d.suggesting = 0
+    d.suggest_at = 0
+    d.suggestion_note = ""
+    d.clear_relations()
+    d.recent_tables.clear()
+    d.engine = engine
+    d.profile = move profile
+    d.session_secret = if d.profile.engine.supports(.Credentials) { move secret } else { .None }
+    d.connection_issue = .None
+    d.explorer = move info
+    d.transaction = .Idle
+    d.online = true
+    d.running = 0
+    d.page = 0
+    d.search = ""
+    d.actions = .None
+    d.popup = .None
+    d.grid_focus = false
+    d.show_find = false
+    if !d.explorer.warning.is_empty() { d.notice(d.explorer.warning.clone(),true) }
+    else { d.notice("Connected to ${d.profile.name}") }
+}
+
+/// Only a cancelled or revoked close may have a second checkpoint queued.
+/// Its unfiltered replacement must follow the old write in the same FIFO.
+@derive(Copy)
+enum ArchivePurpose { Recovery, Close }
+struct ArchiveWrite { serial: u64, archive: SessionArchive, purpose: ArchivePurpose }
+struct ArchiveReceipt { serial: u64, result: Result<Option<SessionArchive>,Error> }
+struct ArchiveWriter {
+    incoming: std.sync.Channel<ArchiveWrite>
+    replies: std.sync.Channel<ArchiveReceipt>
+    states: StateWriter
+}
+
+fn ArchiveWriter.new() -> ArchiveWriter {
+    ArchiveWriter { incoming: std.sync.Channel.new<ArchiveWrite>(2),replies: std.sync.Channel.new<ArchiveReceipt>(2),states: StateWriter.new() }
+}
+
+fn ArchiveWriter.can_checkpoint(w: ArchiveWriter) -> bool {
+    !w.incoming.is_closed() && !w.replies.is_closed()
+}
+
+fn ArchiveWriter.ready(w: ArchiveWriter) -> bool { w.can_checkpoint() && w.states.ready() }
+
+fn ArchiveWrite.save(move next: ArchiveWrite,store: Store) -> ArchiveReceipt needs { std.sys.Fs } {
+    let result: Result<Option<SessionArchive>,Error> = try {
+        store.checkpoint(next.archive)?
+        // Only a close decision compares the exact image after publication.
+        match next.purpose {
+            .Close => .Ok(.Some(move next.archive))
+            .Recovery => .Ok(.None)
+        }
+    } catch { e => .Err(move e) }
+    ArchiveReceipt { serial: next.serial,result: move result }
+}
+
+fn ArchiveWriter.start(w: ArchiveWriter, store: Store) needs { std.sys.Fs } {
+    defer w.replies.close()
+    loop {
+        let next = w.incoming.recv() ?? break
+        // A departing window can drop its reply channel while a cancelled
+        // Discard and its compensating write are both still in the FIFO.
+        let _ = w.replies.send(next.save(store))
+    }
+}
+
+fn ArchiveWriter.stop(w: ArchiveWriter) {
+    w.incoming.close()
+    w.replies.close()
+    w.states.stop()
+}
+
+fn ArchiveWriter.close(move w: ArchiveWriter) {
+    let ArchiveWriter { incoming,replies,states } = move w
+    incoming.release()
+    replies.release()
+    states.close()
+}
+
+const RECOVERY_DELAY_MS: u64 = 400
+
+fn Workbench.changed(mut s: Workbench) needs { std.sys.Clock } {
+    if !s.headless && s.writable && !s.recovery_pending {
+        s.recovery_pending = true
+        s.recovery_since = std.sys.Clock.now()
+    }
+}
+
+fn Workbench.queue_archive(mut s: Workbench,w: ArchiveWriter,move archive: SessionArchive,purpose: ArchivePurpose = .Recovery) -> u64 fails { Error } {
+    // A failed History writer must never prevent the independent recovery
+    // worker from restoring drafts after a close decision is revoked.
+    if !s.writable || !w.can_checkpoint() { fail .Storage("Recovery writer is unavailable.") }
+    s.write_serial += 1
+    if w.incoming.try_send(ArchiveWrite { serial: s.write_serial,archive: move archive,purpose }) is .Err(_) {
+        fail .Storage("Could not queue SQL recovery.")
+    }
+    s.writing = s.write_serial
+    s.recovery_pending = false
+    s.writing
+}
+
+fn Workbench.receipt(mut s: Workbench,w: ArchiveWriter) -> Option<ArchiveReceipt> {
+    while s.writing != 0 {
+        let message = w.replies.try_recv()
+        if message is .Err(.Empty) { return .None }
+        let .Ok(reply) = move message else {
+            let serial = s.writing
+            s.writing = 0
+            return .Some(ArchiveReceipt { serial,result: .Err(.Storage("Recovery writer stopped.")) })
+        }
+        if reply.serial != s.writing { continue }
+        s.writing = 0
+        return .Some(move reply)
+    }
+    .None
+}
+
+fn Workbench.storage_failure(mut s: Workbench,e: Error) {
+    s.storage_error = e.message()
+    // Checkpoints cover all windows. Their receipts may arrive during an
+    // unrelated dialog, or between a failed Apply and its return from the
+    // palette. The storage indicator and close guard own these failures.
+}
+
+fn Workbench.autosave(mut s: Workbench,w: ArchiveWriter,store: Store,pool: Workers,changed: bool) -> bool
+    needs { std.sys.Clock,Native } {
+    let repaint = s.state_receipt(w.states,false)
+    if repaint && !s.state_error.is_empty() && s.closing.is_some() {
+        s.pause_close(w,s.state_error.clone())
+        return true
+    }
+    if s.dirty && s.saving == 0 && !s.headless && s.writable && s.closing.is_none() &&
+        (changed || repaint && s.state_error.is_empty()) {
+        try { s.queue_state(w.states,store)? } catch { e => { s.state_error = e.message(); repaint = true } }
+    }
+    let saved: Option<SessionArchive> = .None
+    let receipt = s.receipt(w)
+    if move receipt is .Some(reply) {
+        if s.closing.is_some() || !s.storage_error.is_empty() { repaint = true }
+        let closing = s.closing is .Some(req) && req.serial == reply.serial
+        match move reply.result {
+            .Err(e) => {
+                repaint = true
+                s.storage_failure(e)
+                if s.closing.is_some() { s.pause_close(w,e.message()); return true }
+            }
+            .Ok(archive) => {
+                s.storage_error = ""
+                if closing { saved = move archive }
+            }
+        }
+    }
+    if s.closing.is_some() && (changed || repaint || !w.ready() ||
+        s.closing is .Some(req) && req.choice.is_some() && s.writing == 0 && s.saving == 0) {
+        if s.advance_close(w,store,pool,move saved) { return true }
+    }
+    if s.recovery_pending && s.writing == 0 && elapsed(s.recovery_since) >= RECOVERY_DELAY_MS &&
+        !(s.closing is .Some(req) && (req.choice.is_some() || !req.failure.is_empty())) {
+        let next = s.snapshot()
+        try { let _ = s.queue_archive(w,move next)? } catch { e => {
+            s.recovery_pending = false
+            s.storage_failure(e)
+            return true
+        } }
+    }
+    repaint
+}
+
+/// Apply and replacement of an unknown session require durable evidence.
+/// Drain older writes, including any compensation, before publishing it.
+fn Workbench.persist(mut s: Workbench, w: ArchiveWriter, store: Store) needs { std.sys.Fs } fails { Error } {
+    if s.headless { return }
+    if !s.writable { fail .Storage("Recovery is unavailable. The original file is preserved.") }
+    if s.closing.is_some() { fail .Storage("Finish the close decision before saving.") }
+    if !w.can_checkpoint() {
+        s.storage_error = "Recovery writer is unavailable."
+        fail .Storage(s.storage_error.clone())
+    }
+    if !w.states.ready() {
+        s.state_error = "Application state writer is unavailable."
+        fail .Storage(s.state_error.clone())
+    }
+    while s.writing != 0 {
+        let reply = w.replies.recv() ?? {
+            s.writing = 0
+            s.storage_error = "Recovery writer stopped."
+            fail .Storage(s.storage_error.clone())
+        }
+        if reply.serial != s.writing { continue }
+        s.writing = 0
+        if reply.result is .Err(e) { s.storage_failure(e) }
+        else { s.storage_error = "" }
+    }
+    let _ = s.state_receipt(w.states,true)
+    if s.dirty {
+        try { store.save(s.state)? } catch { e => { s.state_error = e.message(); fail e } }
+        s.dirty = false
+        s.state_error = ""
+    }
+    try { store.checkpoint(s.snapshot())? } catch { e => { s.storage_failure(e); fail e } }
+    s.recovery_pending = false
+    s.storage_error = ""
+}

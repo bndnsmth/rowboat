@@ -1,0 +1,246 @@
+namespace rowboat
+
+priv fn saved_deletes(p: Profile,table: Table) -> Checkpoint needs { Database } fails { Error } {
+    let g = browse_editable(table,Page {})?
+    let .Some(c) = g.edits else { fail .Conflict("Missing capture: ${g.edit_reason}") }
+    let b = c.batch()
+    for i in 0..c.rows.len() { b.stage(c,.Delete,.Some(i),[])? }
+    let checkpoint = b.checkpoint(p,"saved")?
+    let copy = decode_document<Checkpoint>(std.json.encode(checkpoint)) ?? fail .Storage("Invalid checkpoint")
+    if copy != checkpoint { fail .Conflict("Checkpoint changed on disk") }
+    copy
+}
+
+test "detached SQLite recovery refuses replaced attachments and temporary namespaces for staged batches" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-recovery-attachment")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(10000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(21)?
+        provide { Connected(db,t) } {
+            let target = identify_target(p)?.target
+            let _ = select_sql("ATTACH ? AS aux",[.Text(dir.join("first")?)])?
+            for schema in ["aux","temp"] {
+                let table = Table { schema: schema.clone(),name: "records" }
+                let _ = select_sql("CREATE TABLE $schema.records(id INTEGER PRIMARY KEY,v TEXT)")?
+                let _ = select_sql("INSERT INTO $schema.records VALUES(1,'same')")?
+                let saved = saved_deletes(p,table)?
+                assert saved.phase is .Stale && saved.records()?.len() == 1
+                if schema == "aux" {
+                    let _ = select_sql("DETACH aux")?
+                    let _ = select_sql("ATTACH ? AS aux",[.Text(dir.join("second")?)])?
+                } else { let _ = select_sql("DROP TABLE temp.records")? }
+                let _ = select_sql("CREATE TABLE $schema.records(id INTEGER PRIMARY KEY,v TEXT)")?
+                let _ = select_sql("INSERT INTO $schema.records VALUES(1,'same')")?
+                let staged = Checkpoint { phase: .Staged,..saved.clone() }
+                assert (try staged.lookups(p)).is_err()
+                assert (try compare_row(staged,p,target,0)) is .Err(.Conflict(_))
+                assert (try validate_edits(staged,p,target)) is .Err(.Conflict(_))
+                assert Database.transaction() is .Idle && scalar("SELECT v FROM $schema.records")? == "same"
+            }
+        }
+    }
+}
+
+test "SQLite recovery verifies native originals across integer text real and invalid UTF-8 blob text drift" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-recovery-storage")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(10000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(22)?
+        provide { Connected(db,t) } {
+            let target = identify_target(p)?.target
+            let table = Table { schema: "main",name: "items" }
+            let _ = select_sql("CREATE TABLE items(id INTEGER PRIMARY KEY,v)")?
+            let _ = select_sql("INSERT INTO items VALUES(1,NULL),(2,1),(3,X'FF'),(4,1.0),(5,CAST(X'FF' AS TEXT)),(6,'1')")?
+            let saved = saved_deletes(p,table)?
+            let proof = saved.fingerprint()?
+            assert proof.storage.len() == 6 && proof.storage[1][1] == .Integer(1) && proof.storage[2][1] == .Blob
+            assert proof.storage[3][1] == .Real(1.0f64.to_bits()) && proof.storage[4][1] == .Text && proof.storage[5][1] == .Text
+            let verified = validate_edits(saved,p,target)?
+            assert verified.batch.checkpoint(p,"saved")? == saved
+            let ambiguous = Checkpoint { columns: std.json.encode(proof.columns),..saved.clone() }
+            assert (try validate_edits(ambiguous,p,target)).is_err()
+            let _ = proof.storage.pop()?
+            assert (try validate_edits(Checkpoint { columns: std.json.encode(proof),..saved.clone() },p,target)).is_err()
+            for change in ["v='1' WHERE id=2","v=CAST(X'FF' AS TEXT) WHERE id=3","v=1 WHERE id=4",
+                           "v=X'FF' WHERE id=5","v=1 WHERE id=6"] {
+                let _ = select_sql("UPDATE items SET $change")?
+                let before = scalar("SELECT total_changes()")?
+                assert (try validate_edits(saved,p,target)) is .Err(.Conflict(_))
+                assert Database.transaction() is .Idle && scalar("SELECT total_changes()")? == before
+                let _ = select_sql("UPDATE items SET v=CASE id WHEN 2 THEN 1 WHEN 3 THEN X'FF' WHEN 4 THEN 1.0 WHEN 5 THEN CAST(X'FF' AS TEXT) WHEN 6 THEN '1' END")?
+            }
+            assert validate_edits(saved,p,target)?.batch.checkpoint(p,"saved")? == saved
+            assert scalar("SELECT count(*) FROM items")? == "6"
+            let _ = select_sql("DELETE FROM items WHERE id<>3")?
+            let blob = saved_deletes(p,table)?
+            let missing = Checkpoint { columns: std.json.encode(proof.columns),..blob.clone() }
+            assert (try validate_edits(missing,p,target)).is_err()
+            assert compare_row(missing,p,target,0)?.grid.rows.len() == 1
+            let _ = select_sql("UPDATE items SET v=X'4142'")?
+            let safe = saved_deletes(p,table)?
+            assert safe.columns == missing.columns && validate_edits(safe,p,target)?.batch.json() == safe.changes
+            let _ = select_sql("CREATE TABLE keys(k PRIMARY KEY NOT NULL,v TEXT)")?
+            let _ = select_sql("INSERT INTO keys VALUES(1,'unchanged')")?
+            let key = saved_deletes(p,Table { schema: "main",name: "keys" })?
+            let _ = select_sql("UPDATE keys SET k='1'")?
+            assert (try compare_row(key,p,target,0)) is .Err(.Conflict(_))
+            assert (try validate_edits(key,p,target)) is .Err(.Conflict(_))
+            assert scalar("SELECT typeof(k) FROM keys")? == "text" && Database.transaction() is .Idle
+        }
+    }
+}
+
+test "SQLite integer counters retain their exact column fingerprint through recovery" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-recovery-v6")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(10000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(23)?
+        provide { Connected(db,t) } {
+            let target = identify_target(p)?.target
+            let table = Table { schema: "main",name: "witness" }
+            let _ = select_sql("CREATE TABLE witness(id integer PRIMARY KEY,supplied integer NOT NULL,drafts integer NOT NULL)")?
+            let _ = select_sql("INSERT INTO witness VALUES(1,0,0)")?
+            let g = browse_editable(table,Page {})?
+            let .Some(c) = g.edits else { fail Error.Conflict("Missing capture") }
+            let b = c.batch()
+            b.stage(c,.Update,.Some(0),[NamedCell { name: "drafts",value: .Text("999") }])?
+            let saved = b.checkpoint(p,"v6")?
+            assert saved.columns == std.json.encode(g.columns)
+            assert validate_edits(saved,p,target)?.batch.checkpoint(p,"v6")? == saved
+            assert scalar("SELECT drafts FROM witness")? == "0" && Database.transaction() is .Idle
+            let _ = select_sql("ALTER TABLE witness ADD COLUMN amount REAL")?
+            let _ = select_sql("UPDATE witness SET amount=0.125")?
+            let decimal = saved_deletes(p,table)?
+            assert decimal.columns.starts_with("[")
+            assert validate_edits(decimal,p,target)?.batch.json() == decimal.changes
+        }
+    }
+}
+
+priv fn recovery_sample(p: Profile) -> Checkpoint fails { Error } {
+    let columns: Vec<Column> = [Column { name: "id",data_type: "INTEGER",primary_key: true,nullable: false },
+        Column { name: "v",data_type: "TEXT" }]
+    Checkpoint { id: "saved",owner: p.id.clone(),table: Table { schema: "main",name: "t" },
+        profile: edit_binding(p)?,columns: std.json.encode(columns),keys: ["id"],phase: .Staged,
+        changes: r#"[{"Update":{"original":[["id",{"Text":"1"}],["v","Null"]],"values":[["v",{"Text":"雪"}]]}}]"# }
+}
+
+test "recovery matches exact profile identities and rejects a new destination or access policy" {
+    let saved = Profile { file: .Some(FileOptions { path: "/shop" }),..Profile.offline("Orders","a") }
+    let live = Explorer { database: "/shop" }.live_profile(saved)
+    let c = recovery_sample(live)?
+    assert saved.database.is_empty() && live.database == "/shop"
+    assert c.matches_profile(Profile { name: "New",group: "2025",color: "red",..live.clone() })?
+    assert !c.matches_profile(saved)? && !c.matches_profile(Profile { id: "b",..live.clone() })?
+    let alias = Profile { file: .Some(FileOptions { path: "./shop" }),..live.clone() }
+    assert !c.matches_profile(alias)?
+    c.profile = r#"{"database":"","engine":"Sqlite","file":{"mode":"OpenExisting","path":"/shop"},"host":"","id":"a","port":0,"read_only":false,"ssh":null,"ssl_ca":null,"ssl_cert":null,"ssl_key":null,"ssl_mode":"disable","username":""}"#
+    assert c.matches_profile(live)? && c.matches_profile(saved)?
+    assert !c.matches_profile(Profile { database: "/other",..live.clone() })?
+    assert !c.matches_profile(Profile { read_only: true,..live.clone() })?
+    c.profile = c.profile.replace("/shop","./shop")
+    assert !c.matches_profile(alias)?
+    let pg = Profile { engine: .Postgres,host: "host",port: 5432,database: "orders",username: "reader",
+        ssh: .Some(Tunnel { host: "jump",port: 22,username: "team" }),..Profile.offline("Warehouse","a") }
+    let remote = recovery_sample(pg)?
+    assert remote.matches_profile(pg)? && !remote.matches_profile(Profile { ssh: .None,..pg.clone() })?
+    assert !remote.matches_profile(Profile { ssl_mode: "require",..pg.clone() })?
+    assert !remote.matches_profile(Profile { database: "backup",..pg.clone() })?
+    assert !remote.matches_profile(Profile { username: "other",..pg.clone() })?
+}
+
+test "the entire recovery plan is checked without a Database effect, including its last row" {
+    let p = Profile { file: .Some(FileOptions { path: "/shop" }),..Profile.offline("Orders","a") }
+    let c = recovery_sample(p)?
+    assert c.lookups(p)?.len() == 1
+    let first = c.changes[1..c.changes.len()-1].clone()
+    for bad in [first.clone(),
+        r#"{"Delete":{"original":[["id",{"Text":"2"}]]}}"#,
+        r#"{"Delete":{"original":[["id","Null"],["v","Null"]]}}"#,
+        r#"{"Delete":{"original":[["id",{"Text":"2"}],["id",{"Text":"2"}]]}}"#,
+        r#"{"Delete":{"original":[["id",{"Text":"2"}],["unknown","Null"]]}}"#,
+        r#"{"Insert":{"values":[["v",{"Text":"no key"}]]}}"#,
+        r#"{"Insert":{"values":[["id",{"Text":"2"}],["v","Null"],["v","Null"]]}}"#,
+        r#"{"Update":{"original":[["id",{"Text":"2"}],["v","Null"]],"values":[]}}"#,
+        r#"{"Update":{"original":[["id",{"Text":"2"}],["v","Null"]],"values":[["extra","Null"]]}}"#] {
+        let broken = Checkpoint { changes: "[$first,$bad]",..c.clone() }
+        assert broken.records()?.len() == 2 && (try broken.lookups(p)).is_err()
+    }
+    for phase in [RecoveryPhase.ApplyStarted,.RolledBack,.Stale,.InTransaction] {
+        assert (try Checkpoint { phase,..c.clone() }.lookups(p)).is_err()
+    }
+    let invalid: Vec<Vec<str>> = [["id","id"],["other"],[""],["id","v"]]
+    for keys in invalid {
+        let broken = Checkpoint { keys: keys.clone(),..c.clone() }
+        broken.validate()?
+        assert (try broken.lookups(p)).is_err()
+    }
+    let reader = Profile { read_only: true,..p.clone() }
+    assert (try recovery_sample(reader)?.lookups(reader)).is_err()
+    let unknown = Checkpoint { id: "",..c.clone() }
+    unknown.validate()?
+    assert !unknown.identified() && (try unknown.lookups(p)).is_err()
+}
+
+test "the live SQLite name follows the main file and detects a changed alias without changing the saved profile" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-alias")?
+        defer dir.close_quiet()
+        let file = dir.join("original.db")?
+        let alias = dir.join("alias.db")?
+        let other = dir.join("other.db")?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        for path in [file.clone(),other.clone()] {
+            let db = Session.open(file_profile(path,.CreateIfMissing)?,"",t)?
+            db.close()
+        }
+        std.sys.Fs.symlink(file,alias)?
+        let p = file_profile(alias,.Existing)?
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(17)?
+        provide { Connected(db,t) } {
+            let info = identify_target(p)?
+            let live = info.live_profile(p)
+            assert info.database == std.sys.Fs.resolve(file)? && live.database == info.database
+            assert live.file is .Some(f) && f.path == alias && p.database.is_empty()
+            assert info.target == target_digest(live,info.file)?
+            let old = target_digest(p,info.file)?
+            assert old != info.target && info.matches_file_layout(live,old)
+            assert !info.matches_file_layout(Profile { read_only: true,..live.clone() },old)
+            let second = Explorer { file: .Some(std.sys.Fs.stat(other)?),..info.clone() }
+            assert !second.matches_file_layout(live,old)
+            let _ = select_sql("CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT)")?
+            let _ = select_sql("INSERT INTO t VALUES(1,'original')")?
+            let page = browse_editable(Table { schema: "main",name: "t" },Page {})?
+            let .Some(capture) = page.edits else { fail Error.Conflict("Missing editing evidence") }
+            let edits = capture.batch()
+            edits.stage(capture,.Delete,.Some(0),[])?
+            let saved = edits.checkpoint(live,"alias")?
+            assert compare_row(saved,live,info.target,0)?.grid.value(0,1) == "original"
+            assert validate_edits(saved,live,info.target)?.batch.json() == saved.changes
+            std.sys.Fs.remove(alias)?
+            std.sys.Fs.symlink(other,alias)?
+            assert (try verify_target(live)) is .Err(.Conflict(_)) && Database.transaction() is .Idle
+            assert (try compare_row(saved,live,info.target,0)) is .Err(.Conflict(_))
+            assert (try validate_edits(saved,live,info.target)) is .Err(.Conflict(_))
+            assert Database.transaction() is .Idle && scalar("SELECT v FROM t")? == "original"
+        }
+    }
+}

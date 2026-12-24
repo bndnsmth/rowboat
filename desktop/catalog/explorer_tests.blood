@@ -1,0 +1,63 @@
+namespace rowboat
+
+test "Explorer filters whole qualified labels across case mappings and separators" {
+    provide { std.sys.Host } {
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let d = Desk.new(1,p,Explorer { selected: "public" },true)
+        d.explorer.tables.push(Relation { kind: "TABLE",table: Table { schema: "A",name: "Σ" } })
+        d.explorer.tables.push(Relation { kind: "VIEW",table: Table { schema: "public",name: "İstanbul" } })
+        d.sidebar.groups[3] = ObjectGroup { expanded: true,loaded: true,names: [
+            ObjectIdentity { engine: d.engine.wire(),kind: .Function,schema: "public",name: "Compute",signature: .Some("arg BIGINT") }
+        ] }
+        d.sidebar.groups[4] = ObjectGroup { expanded: true,loaded: true,names: [
+            ObjectIdentity { engine: d.engine.wire(),kind: .Trigger,schema: "public",name: "Stamp",parent: .Some("Café") }
+        ] }
+        for term in ["a.ς","a.σ","LIC.i\u{307}s","lic.CompUTE(ARG","INT)","P · ON CAFÉ","PUBLIC.",""] {
+            d.filter_explorer(term.clone())
+            let expected: Vec<TreeRow> = []
+            let labels = ["A.Σ","public.İstanbul","public.Compute(arg BIGINT)","public.Stamp · on Café"]
+            let groups = [0u64,1,3,4]
+            for i in 0..labels.len() {
+                if search_key(labels[i]).contains(search_key(term)) {
+                    expected.push(TreeRow { group: groups[i],index: if i == 1 { 1 } else { 0 } })
+                }
+            }
+            assert d.tree(0).items == expected
+        }
+    }
+}
+
+test "Explorer ASCII filtering keeps allocations bounded across grouped pages" {
+    provide { std.sys.Host } {
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let d = Desk.new(1,p,Explorer { selected: "public" },true)
+        d.explorer.tables.push(Relation { kind: "MATERIALIZED VIEW",table: Table { schema: "public",name: "InvoiceTotals" } })
+        let g = ObjectGroup { expanded: true,loaded: true }
+        for i in 0..EXPLORER_PAGE {
+            d.explorer.tables.push(Relation { kind: "TABLE",table: Table { schema: "public",name: "Customer_invoice_line_items_$i" } })
+            g.names.push(ObjectIdentity { engine: d.engine.wire(),kind: .Function,schema: "public",
+                name: "compute_invoice_$i",signature: .Some("customer_id bigint, ts timestamp with time zone") })
+        }
+        d.sidebar.groups[3] = move g
+        d.filter_explorer("iNVOice")
+        d.tree_move(.PageDown)
+        let before = std.perf.heap_allocs()
+        let rows = d.tree(d.page)
+        assert std.perf.heap_allocs()-before < 32
+        assert rows.total == 2*EXPLORER_PAGE+1 && rows.items.len() == EXPLORER_PAGE
+        assert rows.items[0] == (TreeRow { group: 1,index: 0 })
+        assert rows.items[1] == (TreeRow { group: 3,index: 0 })
+        d.tree_move(.End)
+        assert d.tree(d.page).items == [TreeRow { group: 3,index: EXPLORER_PAGE-1 }]
+        d.filter_explorer("")
+        assert d.tree(1).items == rows.items
+        assert d.tree(2).items == [TreeRow { group: 3,index: EXPLORER_PAGE-1 }]
+        assert d.tree(3).items.is_empty()
+        d.sidebar.groups[0].expanded = false
+        let collapsed = d.tree(0)
+        assert collapsed.counts[0] == EXPLORER_PAGE && collapsed.total == EXPLORER_PAGE+1
+        d.sidebar.groups[3].expanded = false
+        let hidden = d.tree(0)
+        assert hidden.counts[3] == EXPLORER_PAGE && hidden.total == 1
+    }
+}

@@ -15,99 +15,182 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: 2
   MISE_YES: '1'
+  ROWBOAT_BUILD_JOBS: '3'
+  ROWBOAT_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
 
 jobs:
+  source:
+    name: Distribution checks and source archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      MISE_ENABLE_TOOLS: actionlint,shellcheck
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+        with:
+          cache: false
+      - run: mise run lint:distribution
+      - name: Package the source and check that it reproduces
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          make package-source
+          cp dist/source/*.sha256 "$RUNNER_TEMP/source.sha256"
+          make package-source
+          (cd dist/source && sha256sum -c "$RUNNER_TEMP/source.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rowboat-source
+          path: dist/source/*.tar.gz*
+          if-no-files-found: error
+
   linux:
-    name: Linux / ${{ matrix.runner }} / glibc 2.35
+    name: Linux / ${{ matrix.cpu }} / glibc 2.35
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            cpu: x86_64
           - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            cpu: aarch64
     runs-on: ${{ matrix.runner }}
-    # Same baseline for both architectures, not the rolling runner's libc.
-    container: ubuntu:22.04
     timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
-    env:
-      DEBIAN_FRONTEND: noninteractive
-      # The fresh container has no keyring or Rowboat profiles. Unit tests that
-      # exercise credentials use their own disposable helper/session fixtures.
-      DBUS_SESSION_BUS_ADDRESS: unix:path=/nonexistent/rowboat-ci
     steps:
-      - name: Install native build and desktop dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            build-essential ca-certificates clang cmake curl git pkg-config xz-utils \
-            libfontconfig1-dev libfreetype6-dev libglib2.0-dev \
-            libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxkbcommon-dev \
-            libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
-            dbus-x11 desktop-file-utils fonts-dejavu-core mesa-vulkan-drivers xauth xvfb
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/build
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
         with:
-          target: ${{ matrix.target }}
+          cache: false
+      - name: Build and test in Ubuntu 22.04
+        env:
+          ROWBOAT_CONTAINER_ENGINE: docker
+          ROWBOAT_INTEL_OBJECTS: ${{ matrix.cpu == 'x86_64' && '1' || '0' }}
+        run: |
+          test "$(uname -m)" = "${{ matrix.cpu }}"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          make package-linux
+      - name: Verify native installation, startup query and mise asset selection
+        env:
+          ROWBOAT_TEST_STARTUP: '1'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libwayland-client0 libxkbcommon0 \
+            libxcb1 libxcb-randr0 libfontconfig1 libfreetype6 libharfbuzz0b libatk-bridge2.0-0t64 \
+            libatk1.0-0t64 libglib2.0-0t64 fonts-dejavu-core desktop-file-utils \
+            libvulkan1 mesa-vulkan-drivers xauth xvfb
+          archive=(dist/*-${{ matrix.cpu }}-unknown-linux-gnu.tar.gz)
+          [[ ${#archive[@]} == 1 ]]
+          xvfb-run -a -s '-screen 0 1280x800x24' bash scripts/test-package.sh "${archive[0]}"
+          python3 scripts/test-mise.py "${archive[0]}"
+      - name: Transfer Blood objects to the Intel Mac
+        if: matrix.cpu == 'x86_64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: intel-macho
+          path: .deps/macos-x64/
+          include-hidden-files: true
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rowboat-linux-${{ matrix.cpu }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
 
   macos:
-    name: macOS / ${{ matrix.runner }}
+    name: macOS / ${{ matrix.cpu }}
+    needs: linux
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
           - runner: macos-15
+            cpu: arm64
             target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            cpu: x86_64
+            target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/build
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
         with:
-          target: ${{ matrix.target }}
+          cache: false
+          install: ${{ matrix.cpu == 'arm64' }}
+      - if: matrix.cpu == 'x86_64'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: intel-macho
+          path: .deps/macos-x64
+      - name: Build the native host, database drivers and application bundle
+        run: |
+          test "$(uname -m)" = "${{ matrix.cpu }}"
+          brew install bison flex make
+          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export PATH SOURCE_DATE_EPOCH
+          if [[ $(uname -m) == arm64 ]]; then
+            make package
+          else
+            bash scripts/macos-intel.sh
+          fi
+      - name: Verify ad hoc signature, installation, startup query and mise selection
+        env:
+          ROWBOAT_TEST_STARTUP: '1'
+        run: |
+          archive=(dist/*-${{ matrix.target }}.tar.gz)
+          [[ ${#archive[@]} == 1 ]]
+          bash scripts/test-package.sh "${archive[0]}"
+          python3 scripts/test-mise.py "${archive[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rowboat-macos-${{ matrix.cpu }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
 
   draft-release:
-    name: Assemble reviewed release draft
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos]
+    name: Assemble release draft
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [source, linux, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: rowboat-*
           merge-multiple: true
           path: artifacts
-      - name: Verify all four archives before attaching
-        shell: bash
+      - name: Check four binaries and source, then create a draft
         working-directory: artifacts
-        run: |
-          archives=(*.tar.gz)
-          checksums=(*.sha256)
-          [[ ${#archives[@]} == 4 && ${#checksums[@]} == 4 ]]
-          sha256sum --check -- *.sha256
-      - name: Create draft, never automatically publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
-        shell: bash
         run: |
-          gh release create "$RELEASE_TAG" artifacts/* \
-            --draft --verify-tag --title "Rowboat $RELEASE_TAG" --generate-notes
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          notes="../docs/releases/$RELEASE_TAG.md"
+          test -s "$notes"
+          assets=()
+          for target in {x86_64,aarch64}-{apple-darwin,unknown-linux-gnu} source; do
+            archive="rowboat-${RELEASE_TAG#v}-$target.tar.gz"
+            sha256sum "$archive" | cmp - "$archive.sha256"
+            assets+=("$archive" "$archive.sha256")
+          done
+          gh release create "$RELEASE_TAG" "${assets[@]}" \
+            --draft --verify-tag --title "Rowboat $RELEASE_TAG" --notes-file "$notes"

@@ -1,0 +1,274 @@
+namespace rowboat
+
+const ROLE_PAGE: u64 = 100
+
+/// Account inspection normally opens from the directory. Keep it reachable
+/// on adapters that can inspect a known account but cannot enumerate roles.
+fn role_shortcut(d: EngineDescriptor,op: RoleTool) -> bool {
+    d.has_role(op) && (op is .Directory || op is .Matrix || op is .Inspect && !d.has_role(.Directory))
+}
+
+fn Desk.role_reason(d: Desk,tool: RoleTool) -> str {
+    if !d.engine.descriptor().has_role(tool) { return "Unsupported by ${d.engine.label()}" }
+    d.database_reason(.Roles,tool.write())
+}
+
+@derive(Copy,Eq,ui.Choice)
+enum RoleField { Name,Other,Schema,Relation,Column,Limit,Expiry,Search }
+@derive(Copy,Eq,ui.Choice)
+enum GrantScope { Table,Schema,Database,Sequence }
+@derive(Copy,Eq,Show)
+enum MatrixPage { Privileges,Roles,Warnings,Evidence(u64) }
+
+struct RolePanel {
+    target: ManagementTarget
+    op: RoleTool
+    name: str = ""
+    other: str = ""
+    schema: str = ""
+    relation: str = ""
+    column: str = ""
+    limit: str = ""
+    expiry: str = ""
+    password: PrivateField = PrivateField {}
+    reenter: bool = false
+    attributes: RoleAttributes = RoleAttributes {}
+    scope: GrantScope = .Table
+    privileges: Vec<Privilege> = []
+    option: bool = false
+    search: str = ""
+    offset: u64 = 0
+    names: PrincipalPage = PrincipalPage {}
+    context: AccessContext = .DefaultRoles
+    matrix: Option<AccessSnapshot> = .None
+    page: MatrixPage = .Privileges
+    reading: bool = false
+}
+
+fn RolePanel.new(d: Desk,op: RoleTool,name: str = "") -> RolePanel fails { Error } {
+    let reason = d.role_reason(op)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    let f = RolePanel { target: d.management_target(),op,name: name.clone(),schema: d.explorer.selected.clone() }
+    if op is .Create {
+        f.name = ""
+        if d.engine.descriptor().has_role(.Limits) { f.limit = "-1" }
+    }
+    if f.target.table is .Some(t) && t.schema == f.schema { f.relation = t.name.clone() }
+    f
+}
+
+fn RolePanel.field(mut f: RolePanel,key: RoleField,move value: str) {
+    f.matrix = .None
+    f.page = .Privileges
+    match key {
+        .Name => f.name = move value
+        .Other => f.other = move value
+        .Schema => f.schema = move value
+        .Relation => f.relation = move value
+        .Column => f.column = move value
+        .Limit => f.limit = move value
+        .Expiry => f.expiry = move value
+        .Search => f.search = move value
+    }
+}
+
+fn RolePanel.grant_target(f: RolePanel) -> GrantTarget {
+    let t = Table { schema: f.schema.clone(),name: f.relation.clone() }
+    match f.scope {
+        .Table => .Access(.Relation(move t))
+        .Schema => .Access(.Namespace(f.schema.clone()))
+        .Database => .Database(f.schema.clone())
+        .Sequence => .Sequence(move t)
+    }
+}
+
+fn RolePanel.toggle(mut f: RolePanel,p: Privilege) fails { Error } {
+    if !(p is .All) && !f.grant_target().allowed().contains(p.word()) { fail .Input("Choose a privilege for this scope") }
+    if f.privileges.contains(p) { f.privileges.retain { item => item != p }; return }
+    if p is .All || f.privileges.contains(.All) { f.privileges.clear() }
+    f.privileges.push(p)
+}
+
+fn RolePanel.settings(f: RolePanel) -> RoleAttributes fails { Error } {
+    let a = if f.op is .Limits { RoleAttributes {} } else { f.attributes.clone() }
+    let limit = trim_space(f.limit)
+    if !limit.is_empty() {
+        let n = std.num.parse_i64(limit) ?? fail .Input("Enter a whole number for the connection limit")
+        if n < -1 || n > 2147483647 { fail .Input("Connection limit must be -1 to 2147483647") }
+        a.limit = .Some(n.to_i32())
+    }
+    if !f.expiry.is_empty() { a.until = .Some(f.expiry.clone()) }
+    a
+}
+
+fn RolePanel.request(f: RolePanel) -> RoleRequest fails { Error } {
+    if f.reenter { fail .Input("Re-enter the password before preparing another review") }
+    let action: RoleOp = match f.op {
+        .Create => .Create(f.settings()?)
+        .Attributes | .Limits => .Patch(f.settings()?)
+        .SetPassword => .SetPassword
+        .ClearPassword => .ClearPassword
+        .Rename => .Rename(f.other.clone())
+        .Drop => .Drop
+        .GrantMembership | .RevokeMembership => .Membership { member: f.other.clone(),revoke: f.op is .RevokeMembership,admin: f.option }
+        .Grant | .Revoke => .Privileges(PrivilegeGrant { target: f.grant_target(),privileges: f.privileges.clone(),
+            revoke: f.op is .Revoke,grant_option: f.option })
+        _ => fail .Input("Select a role change")
+    }
+    let password = f.password.read()
+    if f.op is .Create && password == .Some("") { password = .None }
+    let req = RoleRequest { change: RoleChange { name: f.name.clone(),action },password }
+    let _ = req.preview(f.target.engine.role_provider()?)?
+    req
+}
+
+fn RolePanel.selection(f: RolePanel) -> AccessArgs fails { Error } {
+    if !(f.op is .Matrix) { fail .Input("Open effective access first") }
+    let args = AccessArgs { account: f.name.clone(),schema: .Some(f.schema.clone()),context: f.context,
+        table: if f.relation.is_empty() { .None } else { .Some(f.relation.clone()) },
+        column: if f.column.is_empty() { .None } else { .Some(f.column.clone()) } }
+    let _ = args.objects(f.target.engine)?
+    args
+}
+
+fn RolePanel.accept(mut f: RolePanel,move data: AccessSnapshot) fails { Error } {
+    if data.args != f.selection()? { fail .Conflict("Selection changed. Inspect again.") }
+    f.matrix = .Some(move data)
+    f.page = .Privileges
+    f.option = false
+}
+
+enum RoleMsg {
+    Open(RoleTool,str)
+    Page(u64)
+    Choose(u64)
+    Field(RoleField,str)
+    Secret(ui.FieldChange)
+    Flag(RoleFlag,Option<bool>)
+    Option
+    Scope(GrantScope)
+    Toggle(Privilege)
+    Context(AccessContext)
+    View(MatrixPage)
+    Change(u64,bool)
+    Submit
+    Copy
+}
+
+fn Desk.roles_page(mut d: Desk,pool: Workers,offset: u64) needs { std.sys.Clock } fails { Error } {
+    let f = RolePanel.new(d,.Directory)?
+    f.offset = offset
+    f.reading = true
+    d.read_tool(pool,.Principals(offset,ROLE_PAGE),"Listing ${d.engine.label()} roles",.Role(move f))?
+}
+
+fn Desk.role_action(mut d: Desk,move msg: RoleMsg,pool: Workers,host: u64)
+    needs { std.sys.Clock,ui.WindowHost } fails { Error } {
+    if d.running != 0 || d.approval.is_some() { return }
+    if d.panel is .Role(current) {
+        if current.reading || !current.accepts(msg) { return }
+        if current.target != d.management_target() { fail .Conflict("Reopen roles for the active workspace") }
+    }
+    if msg is .Open(op,name) {
+        if op is .Directory { d.roles_page(pool,0)?; return }
+        if op is .Inspect && !name.is_empty() { d.inspect_catalog(.Account(name.clone()),pool)?; return }
+        let form = RolePanel.new(d,op,name)?
+        d.open_tool(.Role(move form))
+        d.focus_request += 1
+        d.notice("")
+        return
+    }
+    if !(d.panel is .Role(_)) { return }
+    if msg is .Choose(_) || msg is .Scope(_) || msg is .Context(_) || msg is .View(_) || msg is .Option ||
+        msg is .Submit || msg is .Change(_,_) { d.tool_serial += 1 }
+    let .Role(f) = std.mem.replace(mut d.panel,.None) else { return }
+    errdefer d.panel = .Role(move f)
+    let reason = d.role_reason(f.op)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    d.notice("")
+    match move msg {
+        .Open(_,_) => ()
+        .Page(n) => if f.op is .Directory && (n == f.offset || n == std.u64.saturating_sub(f.offset,ROLE_PAGE) ||
+            f.names.next_offset == .Some(n)) { d.roles_page(pool,n)?; return }
+        .Choose(i) => if f.op is .Directory && i < f.names.principals.len() { f.name = f.names.principals[i].role.clone() }
+        .Field(key,value) => f.field(key,move value)
+        .Secret(edit) => if f.op is .SetPassword || f.op is .Create {
+            if f.password.change(move edit,8191)? { f.reenter = false }
+        }
+        .Flag(flag,v) => if f.op is .Create || f.op is .Attributes { f.attributes.set(flag,v) }
+        .Option => f.option = !f.option
+        .Scope(scope) => if scope != f.scope {
+            if scope is .Database { f.schema = f.target.database.clone() }
+            else if f.scope is .Database { f.schema = f.target.schema.clone() }
+            f.privileges.clear()
+            f.scope = scope
+        }
+        .Toggle(p) => f.toggle(p)?
+        .Context(ctx) => if f.context != ctx { f.context = ctx; f.matrix = .None; f.page = .Privileges }
+        .View(page) => f.page = page
+        .Copy => if f.matrix is .Some(s) {
+            if s.args != f.selection()? { fail .Conflict("Inspect this selection again") }
+            clip_write(host,std.json.encode_pretty(s.report))?
+            d.notice("Copied access report")
+        }
+        .Submit => {
+            if f.op is .Inspect {
+                f.target.engine.role_for(.Inspect)?.validate_identifier(f.name)?
+                d.inspect_catalog(.Account(f.name.clone()),pool)?
+                return
+            }
+            if f.op is .Matrix {
+                let args = f.selection()?
+                d.queue(pool,.InspectAccess(move args),"Inspecting effective access")?
+                f.reading = true
+                f.matrix = .None
+            } else {
+                let req = f.request()?
+                let secret = req.password.is_some()
+                d.review_change(.Role(move req),"${f.op.label()}  ·  ${quote(f.name)}",pool)?
+                if secret {
+                    f.password = PrivateField {}
+                    f.reenter = true
+                }
+            }
+        }
+        .Change(i,revoke) => {
+            let why = d.role_reason(privilege_tool(revoke))
+            if !why.is_empty() { fail .Conflict(move why) }
+            let .Some(snapshot) = f.matrix else { fail .Conflict("Inspect effective access first") }
+            if snapshot.args != f.selection()? { fail .Conflict("Selection changed. Inspect again.") }
+            let decision = snapshot.choose(i,if revoke { .Revoke } else if f.option { .GrantWithOption } else { .Grant })?
+            let label = if revoke { "Revoke" } else { "Grant" }
+            d.review_change(.Access(move decision),"$label  ·  ${quote(f.name)}",pool)?
+        }
+    }
+    let reading = f.reading
+    d.panel = .Role(move f)
+    if reading { d.expect_tool() }
+}
+
+fn Desk.receive_roles(mut d: Desk,move answer: Answer) {
+    if !(d.panel is .Role(f) && f.reading) { return }
+    let .Role(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if f.target != d.management_target() || !f.reading { d.notice("Discarded an outdated role inspection",true); return }
+    f.reading = false
+    d.notice("")
+    match move answer {
+        .Principals(offset,names) => {
+            if !(f.op is .Directory) || offset != f.offset { d.notice("Role page changed",true); return }
+            f.names = move names
+        }
+        .InspectedAccess(snapshot) => try { f.accept(move snapshot)? } catch { e => d.notice(e.message(),true) }
+        .Failed(e) => d.notice(e.message(),true)
+        _ => return
+    }
+    d.open_tool(.Role(move f))
+}
+
+fn Desk.refresh_access(mut d: Desk,move snapshot: AccessSnapshot) fails { Error } {
+    if !(d.panel is .Role(f) && f.op is .Matrix) { fail .Conflict("Access inspection closed") }
+    let .Role(f) = std.mem.replace(mut d.panel,.None) else { fail .Conflict("Access inspection closed") }
+    if f.target != d.management_target() { fail .Conflict("Access target changed. Inspect again.") }
+    f.accept(move snapshot)?
+    d.panel = .Role(move f)
+}

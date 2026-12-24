@@ -1,0 +1,274 @@
+namespace rowboat
+
+service Credentials {
+    fn get(id: str) -> Option<str> fails { Error }
+    fn remember(id: str, password: str) fails { Error }
+    fn forget(id: str) fails { Error }
+}
+
+priv fn helper_stream(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, stdout: bool, ns: u64) -> bool fails { Error } {
+    try {
+        let n = if stdout { child.read_stdout_within(mut bytes, ns)? }
+            else { child.read_stderr_within(mut bytes, ns)? }
+        n == 0
+    } catch {
+        e => if e.kind is .TimedOut { false } else { fail .Connect("Could not read helper response") }
+    }
+}
+
+/// Own the process group through the last read and wait. On any failed path,
+/// including user cancellation, abort also waits for the helper to be reaped.
+fn helper(command: std.sys.Command, input: Option<str>, t: Ticket, max_output: u64 = 65536) -> std.sys.Output
+    needs { std.sys.Process,std.sys.Env,std.sys.Clock,Native } fails { Error } {
+    t.check()?
+    let how = std.sys.SpawnOptions.piped()
+    if input.is_none() { how.stdin = .Null }
+    let cmd = command.clone()
+    // Keychain, chooser and appearance helpers have no reason to inherit
+    // database passwords, URLs or another connection's client options.
+    if cmd.env.is_none() { cmd.env = .Some(child_environment()) }
+    let child = std.sys.spawn_io(cmd, how) ?? fail .Connect("Cannot start ${command.program}")
+    defer child.abort()
+    let sent: u64 = 0
+    let closed = input.is_none()
+    let out = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    let eof = false
+    let err_eof = false
+    while !eof || !err_eof || !closed {
+        t.check()?
+        if !closed && input is .Some(data) {
+            let bytes: [u8] = data
+            if sent < bytes.len {
+                sent += write_child(mut child,bytes[sent..bytes.len]) ?? fail .Connect("Cannot send input to helper")
+            }
+            if sent == bytes.len { child.close_stdin(); closed = true }
+        }
+        if !eof { eof = helper_stream(mut child, mut out, true, if closed { 10000000 } else { 2000000 })? }
+        if !err_eof { err_eof = helper_stream(mut child, mut errors, false, if eof { 10000000 } else { 0 })? }
+        if !closed && eof && err_eof { std.sys.Clock.sleep(std.time.millis(2)) }
+        if out.len() > max_output || errors.len() > max_output { fail .Limit("Helper output exceeds its size limit") }
+    }
+    while true {
+        t.check()?
+        let result = child.wait_within(10000000) ?? fail .Connect("Cannot wait for helper")
+        if result is .Some(exit) {
+            return std.sys.Output { status: exit, stdout: out.into_str() ?? fail .Connect("Helper returned invalid UTF-8"),
+                stderr: errors.into_str_lossy() }
+        }
+    }
+    fail .Connect("Helper terminated unexpectedly")
+}
+
+@derive(Eq,Copy)
+enum KeyringAction { Lookup, Store, Clear }
+
+fn KeyringAction.name(op: KeyringAction) -> str {
+    match op { .Lookup => "lookup", .Store => "store", .Clear => "clear" }
+}
+
+fn check_credential(password: str) fails { Error } {
+    if password.contains("\0") || password.len() >= 8192 { fail .Input("Invalid keyring password") }
+}
+
+priv fn keyring_command(operation: KeyringAction, id: str, secret: Option<str>, t: Ticket) -> Option<str>
+    needs { std.sys.Process,std.sys.Env,std.sys.Clock,Native } fails { Error } {
+    check_text(id, "Connection ID")?
+    if secret is .Some(s) { check_credential(s)? }
+    if std.os.target() is .MacOs { return keychain_command(operation,id,secret,t)? }
+    let cmd = std.sys.command("secret-tool")
+    cmd.args.push(operation.name())
+    if operation is .Store { cmd.args.push("--label=Rowboat database connection") }
+    for arg in ["--", "application", "keel", "connection-id", id.clone()] { cmd.args.push(arg.clone()) }
+    let result = helper(cmd, secret, t, 8192)?
+    if result.status is .Code { code } {
+        if code == 0 {
+            if !(operation is .Lookup) { return .None }
+            if (try check_credential(result.stdout)).is_err() { fail .Connect("Invalid keyring credential") }
+            return .Some(move result.stdout)
+        }
+        if code == 1 && !(operation is .Store) && result.stdout.is_empty() && result.stderr.is_empty() { return .None }
+    }
+    fail .Connect("Keyring operation failed; check that the Secret Service keyring is running and unlocked")
+}
+
+layer Keyring(t: Ticket): Credentials needs { std.sys.Process,std.sys.Env,std.sys.Clock,Native } {
+    fn get(id: str) -> Option<str> fails { Error } { keyring_command(.Lookup, id, .None, t)? }
+    fn remember(id: str, password: str) fails { Error } { let _ = keyring_command(.Store, id, .Some(password.clone()), t)? }
+    fn forget(id: str) fails { Error } { let _ = keyring_command(.Clear, id, .None, t)? }
+}
+
+fn Target.resolve(target: Target, exact: bool = false) -> Request
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let r = if target.database_file is .Some(path) {
+        let mode = if target.create { FileMode.CreateIfMissing } else { FileMode.OpenExisting }
+        Request { profile: FILE_ENGINE.file_argument(path,mode,target.read_only)? }
+    } else if target.url is .Some(url) {
+        parse_url(url)?
+    } else if target.connection is .Some(key) {
+        let state = saved_state()?
+        Request { profile: select_profile(state.connections, key, exact)? }
+    } else { fail .Input("Provide --connection, --url (or ROWBOAT_URL), or --database-file") }
+    r.profile.read_only = r.profile.read_only || target.read_only || exact
+    r.known_hosts = target.ssh_known_hosts.clone()
+    let engine = r.profile.kind()?
+    if exact && engine.supports(.DatabaseFile) {
+        r.profile.existing_only()
+        r.known_hosts = .None
+    }
+    if !engine.supports(.Ssh) && r.known_hosts.is_some() { fail .Input("${engine.label()} does not support --ssh-known-hosts") }
+    if !engine.supports(.Credentials) || target.connection.is_none() && r.password.is_none() {
+        r.password = .Some("")
+    }
+    r.profile.validate()?
+    r
+}
+
+@derive(Copy)
+enum PasswordScope { Command, ComparisonSource, Workspace }
+
+fn Request.secret(r: Request, scope: PasswordScope = .Command) -> str needs { std.sys.Env, Credentials } fails { Error } {
+    if !r.profile.kind()?.supports(.Credentials) { return "" }
+    if !(scope is .Workspace) {
+        let key = if scope is .ComparisonSource { "SOURCE_PASSWORD" } else { "PASSWORD" }
+        if environment(key)? is .Some(value) { return value.clone() }
+    }
+    if r.password is .Some(secret) { return secret.clone() }
+    Credentials.get(r.profile.id)? ?? ""
+}
+
+@derive(Copy)
+enum ForwardUse { Session, BackupClient }
+enum Endpoint { Private(str), Client(u16) }
+
+struct Forward {
+    child: std.sys.IoChild
+    dir: std.r#test.TempDir
+    endpoint: Endpoint
+}
+
+priv fn loopback_port() -> u16 needs { std.sys.Net } fails { Error } {
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 }) ?? fail .Connect("Cannot allocate a loopback port")
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.local_port(socket) ?? fail .Connect("Cannot determine loopback port")
+}
+
+priv fn ssh_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let absolute = std.sys.Fs.resolve(path) ?? fail .Connect("Configured SSH file is unavailable")
+    check_text(absolute, "SSH path")?
+    let st = std.sys.Fs.stat(absolute) ?? fail .Connect("Cannot inspect configured SSH file")
+    if !(st.kind is .File) { fail .Connect("Configured SSH path must be a regular file") }
+    absolute
+}
+
+/// Keep the control socket and session forward inside the same 0700 directory.
+/// Only the external Podman client needs a temporary TCP forward.
+fn Forward.start(r: Request, t: Ticket, use_for: ForwardUse) -> Option<Forward>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, Native } fails { Error } {
+    let .Some(ssh) = r.profile.ssh else { return .None }
+    r.profile.validate()?
+    // The default macOS $TMPDIR can exceed sockaddr_un after ssh appends
+    // its own temporary suffix to the control path.
+    let dir = if std.os.macos() {
+        std.r#test.TempDir.new_in("/tmp","rb") ?? fail .Storage("Cannot create private SSH directory")
+    } else { std.r#test.TempDir.with_prefix("rb") ?? fail .Storage("Cannot create private SSH directory") }
+    errdefer dir.close_quiet()
+    let control = dir.join("c") ?? fail .Storage("Cannot allocate SSH socket")
+    if control.len()+17 > std.os.UNIX_PATH_MAX || control.contains("%") || control.contains("$") ||
+        control.contains(":") || control.contains("\\") || control.contains(",") {
+        fail .Input("Choose a short temporary directory without SSH expansion characters")
+    }
+    let (host,socket) = r.profile.forward_target()?
+    if host.contains(":") { host = "[$host]" }
+    let endpoint = match use_for {
+        .Session => Endpoint.Private(dir.join(socket) ?? fail .Storage("Cannot allocate SSH socket"))
+        .BackupClient => Endpoint.Client(loopback_port()?)
+    }
+    let local = match endpoint { .Private(path) => path.clone(), .Client(port) => "127.0.0.1:$port" }
+    let dest = "$local:$host:${r.profile.port}"
+    let cmd = std.sys.command("ssh")
+    cmd.args = ["-F","/dev/null","-M","-N","-T","-S",control.clone(),
+        "-o","StrictHostKeyChecking=yes","-o","UpdateHostKeys=no","-o","BatchMode=yes",
+        "-o","ExitOnForwardFailure=yes","-o","ForwardAgent=no","-o","PermitLocalCommand=no",
+        "-o","StreamLocalBindUnlink=no","-o","StreamLocalBindMask=0177",
+        "-o","ControlPersist=no","-o","ConnectTimeout=10","-o","ServerAliveInterval=15",
+        "-o","ServerAliveCountMax=3","-p","${ssh.port}","-l",ssh.username.clone(),"-L",dest]
+    if r.known_hosts is .Some(file) {
+        let path = ssh_file(resolve_existing(file)?.to_str() ?? fail .Connect("SSH known-hosts path must be UTF-8"))?
+        if path.contains("%") || path.contains("$") { fail .Input("Unsupported expansion in SSH trust file path") }
+        let escaped = path.replace("\\","\\\\").replace("\"","\\\"")
+        cmd.args.push("-o")
+        cmd.args.push("UserKnownHostsFile=\"$escaped\"")
+        cmd.args.push("-o")
+        cmd.args.push("GlobalKnownHostsFile=/dev/null")
+    }
+    if ssh.identity_file is .Some(file) {
+        cmd.args.push("-i")
+        cmd.args.push(ssh_file(file)?)
+        cmd.args.push("-o")
+        cmd.args.push("IdentitiesOnly=yes")
+    }
+    let jump = canonical_host(ssh.host)?
+    cmd.args.push(jump.clone())
+    cmd.env = .Some(child_environment())
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, how) ?? fail .Connect("Cannot start OpenSSH")
+    errdefer child.abort()
+    let start = std.sys.Clock.now()
+    while elapsed(start) < 15000 {
+        t.check()?
+        let status = child.wait_within(10000000) ?? fail .Connect("Cannot inspect SSH master")
+        if status.is_some() { fail .Connect("SSH exited; verify host trust, username, agent and identity") }
+        if std.sys.Fs.exists(control) ?? false {
+            let probe = std.sys.command("ssh")
+            probe.args = ["-F","/dev/null","-S",control.clone(),"-O","check",jump.clone()]
+            probe.env = .Some(child_environment())
+            let out = helper(probe, .None, t)?
+            if out.status is .Code { code } && code == 0 {
+                return .Some(Forward { child: move child, dir: move dir, endpoint: move endpoint })
+            }
+        }
+    }
+    fail .Connect("SSH connection timed out")
+}
+
+fn Forward.close(move f: Forward) needs { std.sys.Fs, std.sys.Process } {
+    let Forward { child, dir, .. } = move f
+    child.abort()
+    dir.close_quiet()
+}
+
+fn close_forward(move forward: Option<Forward>) needs { std.sys.Fs, std.sys.Process } {
+    match move forward { .Some(f) => f.close(), .None => () }
+}
+
+struct Connection {
+    session: Session
+    forward: Option<Forward>
+}
+
+fn Connection.open(r: Request, secret: str, t: Ticket) -> Connection
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, Drivers } fails { Error } {
+    r.profile.validate()?
+    let forward = Forward.start(r, t,.Session)?
+    errdefer close_forward(move forward)
+    let socket = if forward is .Some(f) {
+        let .Private(path) = f.endpoint else { fail .Connect("Expected a private SSH socket") }
+        path.clone()
+    } else { "" }
+    let db = Session.open(r.profile,secret,t,socket)?
+    Connection { session: move db, forward: move forward }
+}
+
+fn Connection.close(move c: Connection) needs { std.sys.Fs, std.sys.Process, Drivers } {
+    let Connection { session, forward } = move c
+    session.close()
+    close_forward(move forward)
+}
+
+/// Keep the retired lease for the reconnect acknowledgment, but release
+/// every transport resource as soon as the operation returns to the owner.
+fn Connection.disconnect(mut c: Connection) needs { std.sys.Fs, std.sys.Process, Drivers } {
+    c.session.disconnect()
+    close_forward(std.mem.replace(mut c.forward,.None))
+}

@@ -1,0 +1,91 @@
+namespace rowboat
+
+@derive(Copy,Eq)
+enum Direction { Parent, Children }
+
+fn Grid.mark_references(mut g: Grid,t: Table) needs { Database } fails { Error } {
+    read_references(mut g,t,Database.engine().descriptor().transactions)?
+}
+
+priv fn read_references(mut g: Grid,t: Table,policy: TransactionPolicy) needs { Database } fails { Error } {
+    let scope = try { policy.read_scope(Database.transaction(),.LinkHints)? } catch {
+        e => if e is .Unsupported(_) { return } else { fail e }
+    }
+    // Only the query is optional. A failed savepoint or rollback must escape
+    // even when the driver reports it using the same error as a denied read.
+    scope.begin(.LinkHints)?
+    let names = try outgoing_columns(t)
+    scope.rollback(.LinkHints)?
+    match move names {
+        .Ok(fields) => if !fields.is_empty() {
+            for c in g.columns { g.references.push(fields.contains(c.name)) }
+        }
+        .Err(.Query(_)) => if Database.transaction() is .Unknown { fail .Conflict("Session lost while reading foreign keys") }
+        .Err(e) => fail e
+    }
+}
+
+/// A link always uses the original row, all key components, and the actual
+/// column names. A NULL link is different from a search for rows with NULL.
+fn Relationship.destination(link: Relationship,from: Table,direction: Direction,cols: Vec<Column>,row: Vec<Cell>)
+    -> (Table,Predicate) fails { Error } {
+    let parent = direction is .Parent
+    if parent && from != link.source || !parent && from != link.referenced {
+        fail .Conflict("The relationship does not start at this table")
+    }
+    if link.columns.is_empty() || row.len() != cols.len() { fail .Conflict("Missing row or relationship columns") }
+    if link.columns.len() > 255 { fail .Limit("More than 255 foreign key columns") }
+    let names = Map.new<str,u64>()
+    for i in 0..cols.len() {
+        if names.lookup(cols[i].name).is_some() { fail .Conflict("Duplicate row column: ${cols[i].name}") }
+        let _ = names.put(cols[i].name.clone(),i)
+    }
+    let used = Set.new<str>()
+    let leaves = Vec.new<Predicate>()
+    let bytes = 0u64
+    let missing = false
+    for pair in link.columns {
+        let source = if parent { pair.source.clone() } else { pair.referenced.clone() }
+        let target = if parent { pair.referenced.clone() } else { pair.source.clone() }
+        if source.is_empty() || target.is_empty() || !used.insert(source.clone()) { fail .Conflict("Invalid or duplicate relationship key: $source") }
+        let i = names.lookup(source) ?? fail .Conflict("The source row has no column named $source")
+        if row[i] is .Null { missing = true }
+        bytes += row[i].bytes()+target.len()
+        if bytes > MIB { fail .Limit("The foreign key exceeds the filter size limit") }
+        leaves.push(.Leaf(Condition { column: move target,op: .Eq,value: row[i].clone() }))
+    }
+    if missing { fail .Input("A key component is SQL NULL. This row has no target for that relationship.") }
+    let table = if parent { link.referenced.clone() } else { link.source.clone() }
+    table.check()?
+    (move table,Predicate.Group { all: true,children: move leaves })
+}
+
+struct Neighborhood {
+    table: Table
+    columns: Vec<Column> = []
+    edges: Vec<Relationship> = []
+    warnings: Vec<str> = []
+}
+
+/// Columns and keys must describe the same catalog snapshot. A caller's
+/// transaction can include uncommitted DDL. Keep it alive if PostgreSQL
+/// rejects an inspection or the user dismisses a slow diagram.
+fn neighborhood(t: Table,limited: bool = true) -> Neighborhood needs { Database } fails { Error } {
+    t.check()?
+    with_catalog_read(.Relationships) { read_neighborhood(t,limited)? }?
+}
+
+/// No table data is read. Outgoing keys are collected even when the table
+/// sorts beyond the bounded incoming scan used by the diagram.
+priv fn read_neighborhood(t: Table,limited: bool) -> Neighborhood needs { Database } fails { Error } {
+    let result = catalog_neighborhood(t,limited)?
+    if limited && result.columns.len() > 256 {
+        result.warnings.push("Showing 256 of ${result.columns.len()} columns")
+        result.columns.truncate(256)
+    }
+    if limited && result.edges.len() > 128 {
+        result.warnings.push("Partial neighborhood: showing the first 128 relationships")
+        result.edges.truncate(128)
+    }
+    result
+}

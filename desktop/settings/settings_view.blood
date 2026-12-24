@@ -1,0 +1,245 @@
+namespace rowboat
+
+fn Settings.focus_key(f: Settings) -> ui.Id {
+    let root = field_target("settings")
+    if f.page is .Shortcuts || !(f.list is .None) { return root.child("search") }
+    let body = root.child("preferences")
+    if f.consent.is_some() { return body.child("back") }
+    match f.return_to {
+        .Themes => body.child("theme").child("choose")
+        .Sans => body.child("family").child("ui")
+        .Mono => body.child("family").child("code")
+        .None => ui.Id.none()
+    }
+}
+fn settings_panel(mut v: ui.View<Msg>,s: Workbench,f: Settings,problem: str,frame: DialogFrame) {
+    let p = s.palette
+    if !(f.list is .None) { v.key(.Escape,ui.Mods {},.Settings(.List(.None))) }
+    else if f.consent.is_some() { v.key(.Escape,ui.Mods {},.Settings(.Page(.Assistant))) }
+    let current = s.appearance.resolve(s.state.preferences.theme)
+    let detail = if s.state.preferences.theme == current.id || s.state.preferences.theme == "system" { current.name.clone() }
+        else { "${s.state.preferences.theme} unavailable · ${current.name}" }
+    panel(mut v,frame,"Preferences","Currently: $detail   ·   Changes apply to all windows when saved.",p,problem) { mut v,footer =>
+        if footer {
+            chip(mut v,"cancel","Cancel",.Dismiss,p)
+            v.space()
+            if !s.writable { p.label(mut v,"locked","Preferences are read-only",p.amber) }
+            else if f.consent.is_none() && f.list is .None { action(mut v,"save","Save changes",.Settings(.Save),p,true) }
+        } else { settings_contents(mut v,s,f,p,frame.content.w) }
+    }
+}
+fn settings_contents(mut v: ui.View<Msg>,s: Workbench,f: Settings,p: Palette,width: f32) {
+    ui.kit.segments(mut v,"sections",["Appearance","Results","Shortcuts","AI assistant"],ui.Choice.index(f.page),
+        width-40.0,p.theme()) { n => .Settings(.Page(ui.Choice.from_index<SettingsPage>(n) ?? .Appearance)) }
+    if !(f.list is .None) { setting_choices(mut v,s.appearance,f,p); return }
+    if f.page is .Shortcuts {
+        light_field(mut v,"search","Search action or shortcut…",f.search,p,.Fill) { move t => .Settings(.Search(move t)) }
+        v.field_name("Search action or shortcut")
+    }
+    v.scroll("preferences",ui.Box { h: .Fill,gap: 15.0,pad: ui.Insets.xy(1.0,3.0) }) { mut v =>
+        match f.page {
+            .Appearance => appearance_settings(mut v,s.appearance,f,p)
+            .Results => result_settings(mut v,f,p,width)
+            .Shortcuts => shortcut_settings(mut v,f,p,width)
+            .Assistant => ai_settings(mut v,s.state,f,p,width)
+        }
+    }
+}
+fn setting_choices(mut v: ui.View<Msg>,a: Appearance,f: Settings,p: Palette) {
+    let themes = f.list is .Themes
+    light_field(mut v,"search",if themes { "Find palette…" } else { "Find installed family…" },f.search,p,.Fill) { move t => .Settings(.Search(move t)) }
+    v.field_name(if themes { "Find palette" } else { "Find installed family" })
+    v.on_key(.Escape,ui.Mods {},.Settings(.List(.None)))
+    v.on_key(.Down,ui.Mods {},.Settings(.Step(.Next)))
+    v.on_key(.Up,ui.Mods {},.Settings(.Step(.Previous)))
+    v.on_key(.Home,ui.Mods {},.Settings(.Step(.First)))
+    v.on_key(.End,ui.Mods {},.Settings(.Step(.Last)))
+    v.on_key(.PageDown,ui.Mods {},.Settings(.Jump(true)))
+    v.on_key(.PageUp,ui.Mods {},.Settings(.Jump(false)))
+    v.on_key(.Enter,ui.Mods {},.Settings(.Choose(.None)))
+    let current = f.current_choice()
+    let count = f.choices.entries.len()
+    let view = f.choices.view
+    let selected = f.choices.selected()
+    v.scroll(f.choice_key(),ui.Box { h: .Fill }) { mut v =>
+        if count == 0 { p.label(mut v,"empty","No matches",p.muted,14.0); return }
+        let at = view.shown(count)
+        v.list("list",ui.Box { h: .Fixed(count.to_f32()*view.stride) },at) { mut v =>
+            for i in at.first..at.end {
+                let .Action { id,label,.. } = f.choices.entries[i] else { continue }
+                let chosen = selected == .Some(i)
+                let palette = if themes { a.resolve(id).palette } else { p.clone() }
+                let bg = if themes { palette.bg } else if chosen { p.active } else { p.side }
+                let style = v.style(ui.Style { bg: .Some(rgb(bg)),hover_bg: .Some(rgb(palette.hover)),
+                    border: .Some(rgb(if chosen { p.accent } else { p.side })),border_w: 1.0,radius: 6.0 })
+                v.row("item$i",ui.Box { h: .Fixed(view.stride),style,align: .Center,gap: 9.0,pad: ui.Insets.xy(11.0,0.0) }) { mut v =>
+                    v.on_click(.Settings(.Choose(.Some(id.clone()))))
+                    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },
+                        if current == id { "$label · Current" } else { label.clone() })
+                    let title = short_text(label,54)
+                    palette.label(mut v,"name",title,palette.text,14.0,ui.FACE_MEDIUM)
+                    v.space()
+                    if current == id { palette.label(mut v,"saved","Current",palette.accent,12.0) }
+                    if themes { swatches(mut v,palette) }
+                }
+            }
+        }
+    }
+    v.row("actions",ui.Box.row(12.0)) { mut v =>
+        chip(mut v,"back","‹   Back",.Settings(.List(.None)),p)
+        p.label(mut v,"hint","↑ ↓  Navigate    Enter  Choose    Esc  Back",p.muted,12.0)
+        v.space()
+        if selected is .Some(i) { p.label(mut v,"count","${i+1} of $count",p.body,12.0) }
+    }
+}
+
+fn swatches(mut v: ui.View<Msg>,p: Palette) {
+    let colors = [p.accent,p.purple,p.amber,p.green,p.error]
+    for i in 0..colors.len() {
+        let style = v.style(ui.Style { bg: .Some(rgb(colors[i])),radius: 5.0 })
+        v.rect("color$i",ui.Box { w: .Fixed(18.0),h: .Fixed(18.0),style })
+    }
+}
+
+fn size_field(mut v: ui.View<Msg>,f: Settings,p: Palette,id: SizeKey,title: str) {
+    panel_field(mut v,"size${ui.Choice.index(id)}",FieldLabel { title: title.clone() },f.number(id),p) { move text => .Settings(.Number(id,move text)) }
+}
+
+fn appearance_settings(mut v: ui.View<Msg>,a: Appearance,f: Settings,p: Palette) {
+    let selected = f.draft.theme
+    v.row("theme",ui.Box.row(8.0)) { mut v =>
+        for id in ["system","light","dark","omarchy"] {
+            let name = match id { "system" => "System","light" => "Light","dark" => "Dark",_ => "Omarchy" }
+            chip(mut v,id,name,.Settings(.Theme(id.clone())),p,selected == id)
+        }
+        v.space()
+        action(mut v,"choose","Browse palettes…",.Settings(.List(.Themes)),p)
+    }
+    let preview = a.resolve(selected)
+    let sample = preview.palette
+    sample.base_size = clamp(std.num.parse_f32(f.number(.Interface)) ?? 13.0,11.0,16.0)
+    sample.sans = f.preview.sans
+    sample.mono = f.preview.mono
+    let bg = box_style(mut v,sample.bg,sample.line)
+    v.col("preview",ui.Box { style: bg,pad: ui.Insets.all(16.0),gap: 9.0 }) { mut v =>
+        v.row("head",ui.Box.row(8.0)) { mut v =>
+            sample.label(mut v,"name","${preview.name}   ·   Preview",sample.text,14.0,ui.FACE_SEMIBOLD)
+            v.space()
+            swatches(mut v,sample)
+        }
+        let pt = clamp(std.num.parse_f32(f.number(.Editor)) ?? 15.0,10.0,32.0)
+        v.row("sql",ui.Box.row(7.0)) { mut v =>
+            sample.label(mut v,"select","SELECT",sample.accent,pt,ui.FACE_MONO)
+            sample.label(mut v,"col","id, name",sample.text,pt,ui.FACE_MONO)
+            sample.label(mut v,"from","FROM",sample.accent,pt,ui.FACE_MONO)
+            sample.label(mut v,"table","orders;",sample.text,pt,ui.FACE_MONO)
+        }
+        rule(mut v,"line",sample)
+        sample.label(mut v,"row","104    Northwind    49.95",sample.body,clamp(std.num.parse_f32(f.number(.Grid)) ?? 13.0,10.0,32.0),ui.FACE_MONO)
+    }
+    v.row("typography",ui.Box.row(8.0)) { mut v =>
+        p.label(mut v,"heading","Typography",p.text,15.0,ui.FACE_SEMIBOLD)
+        v.space()
+        chip(mut v,"reset","Reset",.Settings(.ResetFonts),p)
+    }
+    v.row("family",ui.Box.row(13.0)) { mut v =>
+        let mono = if !f.draft.mono_font.is_empty() { f.draft.mono_font.clone() } else if !a.bundled.is_empty() { "JetBrains Mono" } else { "Default monospace" }
+        let sans = if f.draft.interface_font == SYSTEM_INTERFACE { "System interface" }
+            else if !f.draft.interface_font.is_empty() { f.draft.interface_font.clone() } else if !a.bundled.is_empty() { "Inter" } else { "Default interface" }
+        action(mut v,"ui","Interface  ·  ${short_text(sans,26)}…",.Settings(.List(.Sans)),p,false,.Fill)
+        action(mut v,"code","SQL & grid  ·  ${short_text(mono,26)}…",.Settings(.List(.Mono)),p,false,.Fill)
+    }
+    v.row("sizes",ui.Box.row(13.0)) { mut v =>
+        size_field(mut v,f,p,.Interface,"Interface · 11–16")
+        size_field(mut v,f,p,.Editor,"SQL · 10–32")
+        size_field(mut v,f,p,.Grid,"Grid · 10–32")
+        size_field(mut v,f,p,.Height,"Row height · 20–64")
+    }
+    if !f.preview.fixed { p.label(mut v,"hint","Choose a fixed-width font for SQL and grid values.",p.amber,13.0) }
+    else { p.label(mut v,"hint","Missing local fonts use the default family. Your saved names are kept.",p.muted,12.0) }
+}
+fn result_settings(mut v: ui.View<Msg>,f: Settings,p: Palette,width: f32) {
+    p.label(mut v,"title","Table browsing",p.text,16.0,ui.FACE_SEMIBOLD)
+    size_field(mut v,f,p,.Page,"Rows per page · 1–10,000")
+    rule(mut v,"line",p)
+    p.label(mut v,"title2","Query results",p.text,16.0,ui.FACE_SEMIBOLD)
+    size_field(mut v,f,p,.Rows,"Rows retained per result · 1–100,000")
+    size_field(mut v,f,p,.Budget,"Retained result data · 16–512 MiB")
+    let hint = "Tabs, table results, pins and comparisons share this budget within a workspace. Streaming queries can use up to half the available budget. Total memory use can be higher. Limits apply on the next query or page refresh. Use a streaming export for larger results."
+    let lines = label_lines(mut v,hint,width-68.0,p.font(12.0),64)
+    v.col("hint",ui.Box { gap: 3.0 }) { mut v =>
+        v.describe(ui.READ_ONLY,hint)
+        for i in 0..lines.len() { p.label(mut v,"line$i",lines[i],p.muted,12.0) }
+    }
+}
+fn shortcut_settings(mut v: ui.View<Msg>,f: Settings,p: Palette,width: f32) {
+    let compact = width < 700.0 || p.base_size > 14.0
+    v.row("hint",ui.Box.row(6.0)) { mut v =>
+        let hint = if compact && std.os.macos() { "ctrl = Command · alt = Option" }
+            else if compact { "Clear to reset · e.g. ctrl-alt-r" }
+            else if std.os.macos() { "Use ctrl for Command and alt for Option. Clear to reset." }
+            else { "Clear an override to restore its default. Example: ctrl-alt-r" }
+        p.label(mut v,"hint",hint,p.muted,12.0)
+        v.space()
+        chip(mut v,"reset","Reset shortcuts",.Settings(.ResetKeys),p)
+    }
+    for b in bindings() {
+        let text = f.draft.shortcuts.get(b.id) ?? ""
+        if !search_key("${b.label} ${b.default} $text").contains(search_key(trim_space(f.search))) { continue }
+        v.row(b.id,ui.Box.row(8.0)) { mut v =>
+            let label = if compact && b.action is .Run { "Run selection or statement" } else { b.label.clone() }
+            p.label(mut v,"name",label,p.body)
+            v.space()
+            p.label(mut v,"default",b.default,p.muted,12.0,ui.FACE_MONO)
+            light_field(mut v,"override","Use default",text,p,.Fixed(if compact { 155.0 } else { 189.0 })) { move value => .Settings(.Shortcut(b.action,move value)) }
+            v.field_name("Shortcut · ${b.label}")
+        }
+    }
+}
+fn ai_settings(mut v: ui.View<Msg>,state: State,f: Settings,p: Palette,width: f32) {
+    let ai = f.draft.ai
+    if f.consent is .Some(owner) {
+        p.label(mut v,"title","Allow ${ai.provider.label()} to investigate ${short_text(owner.name,26)}?",p.text,17.0,ui.FACE_SEMIBOLD)
+        p.label(mut v,"owner",short_text(connection_caption(owner),52),p.accent)
+        chat_paragraph(mut v,"warning","Trusted agents can use your local shell, read files and access network services.",p,p.amber,width)
+        chat_paragraph(mut v,"notice","Read-only database instructions do not sandbox other tools. Only allow an agent you trust. This connection permission takes effect when you save.",p,p.body,width)
+        action(mut v,"allow","Allow investigation",.Settings(.Approve),p,true)
+        chip(mut v,"back","Back",.Settings(.Page(.Assistant)),p)
+        return
+    }
+    ui.kit.switch_compact(mut v,"enable","Enable AI assistance",ai.enabled,.Settings(.Enable),p.theme())
+    p.label(mut v,"intro","You review context before sending. Suggestions always open for review.",p.muted)
+    ui.kit.segments(mut v,"agent",["Codex","Claude Code","OpenCode V2"],match ai.provider { .Codex => 0,.Claude => 1,.Opencode => 2 },
+        std.num.min(480.0,width-44.0),p.theme()) { n => .Settings(.Provider(if n == 0 { .Codex } else if n == 1 { .Claude } else { .Opencode })) }
+    panel_field(mut v,"program",FieldLabel { title: "Executable",hint: ai.program() },ai.executable,p) { move value => .Settings(.Program(move value)) }
+    v.row("model",ui.Box.row(12.0)) { mut v =>
+        panel_field(mut v,"name",FieldLabel { title: "Model ID",hint: "Provider default" },ai.model,p) { move value => .Settings(.Model(move value)) }
+        size_field(mut v,f,p,.Timeout,"Timeout · 15–600 seconds")
+    }
+    v.row("check",ui.Box.row(12.0)) { mut v =>
+        chip(mut v,"probe",if f.check == 0 { "Check agent" } else { "Cancel check" },.CheckAgent(f.check_action()),p,true)
+        if f.check != 0 { activity_signal(mut v,p) }
+        let status = if f.check != 0 { "Checking local CLI controls…" } else if !f.checked.is_empty() { f.checked.clone() }
+            else { "Checks the local program without sharing context." }
+        p.label(mut v,"status",short_text(status,80),p.muted,12.0)
+        v.describe(0,status)
+    }
+    ui.kit.switch_compact(mut v,"schema","Include schema by default",ai.include_schema,.Settings(.Schema),p.theme())
+    ui.kit.switch_compact(mut v,"metrics","Include metrics by default",ai.include_metrics,.Settings(.Metrics),p.theme())
+    let first = true
+    for c in state.connections {
+        if c.engine is .Unsupported { continue }
+        if first { p.label(mut v,"policies","Connection permissions",p.text,15.0,ui.FACE_SEMIBOLD); first = false }
+        v.row(c.id,ui.Box.row(8.0)) { mut v =>
+            p.label(mut v,"connection",short_text(c.name,30),p.body)
+            v.space()
+            let blocked = ai.disabled_connections.contains(c.id)
+            chip(mut v,"on",if blocked { "Disabled" } else { "Allowed" },.Settings(SettingsMsg.access_for(c,.Advice(blocked))),p,!blocked)
+            if ai.allowed(c.id) {
+                let allowed = ai.investigation_allowed(c.id)
+                chip(mut v,"trusted",if allowed { "Revoke investigation" } else { "Allow investigation…" },
+                    .Settings(SettingsMsg.access_for(c,.Investigation(!allowed))),p,allowed)
+            }
+        }
+    }
+}

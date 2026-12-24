@@ -1,0 +1,32 @@
+namespace ui
+
+/// A raw on_input editor paints its own text. Feed the existing WindowHost
+/// the caret relative to that editor, resolved against the frame it shows.
+pub fn View.input_cursor<Msg>(mut v: ui.View<Msg>,cursor: ui.ImeCursor,document: u64) {
+    if v.open.is_empty() { return }
+    let node = v.open[v.open.len()-1]
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    v.decl.input_cursors.push((node,document,cursor))
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+fn input_chrome(decl: Decl,mut shown: Shown,focus: ui.Id) {
+    shown.input_owner = ui.Id.none()
+    if focus.is_none() { return }
+    for item in decl.input_cursors {
+        let (node,document,cursor) = item
+        let i = node.to_u64()
+        if i >= decl.len() || i >= shown.presented.len() || decl.id[i] != focus { continue }
+        let r = shown.presented[i]
+        if r.w <= 0.0 || r.h <= 0.0 || shown.alpha[i] <= 0.0 { return }
+        shown.input_owner = focus.index(document)
+        shown.ime_cursor = ui.ImeCursor {
+            x: r.x+std.num.max(0.0,std.num.min(cursor.x,r.w-cursor.w)),
+            y: r.y+std.num.max(0.0,std.num.min(cursor.y,r.h-cursor.h)),..cursor
+        }
+        return
+    }
+}

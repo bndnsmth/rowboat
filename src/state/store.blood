@@ -1,0 +1,288 @@
+namespace rowboat
+
+const HISTORY_LIMIT: u64 = 1000
+
+@derive(std.Json, Eq)
+struct HistoryEntry {
+    id: str = ""
+    connection_id: str = ""
+    sql: str = ""
+    executed_at: str = ""
+    elapsed_ms: u64 = 0
+    row_count: u64 = 0
+    error: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+struct SavedQuery { id: str = "", name: str = "", sql: str = "" }
+
+@derive(Eq)
+struct QueryMetadata { folder: str = "", connection_id: Option<str> = .None }
+
+/// The original metadata record has field defaults and also accepts the
+/// positional form [], [folder] or [folder, connection_id]. Write named
+/// fields in both state and document baselines.
+@derive(std.Json)
+priv struct MetadataFields { folder: str = "", connection_id: Option<str> = .None }
+
+impl std.Json for QueryMetadata {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) {
+        std.json.put(mut out,mut at,"{\"folder\":")
+        std.json.put_str(mut out,mut at,x.folder)
+        std.json.put(mut out,mut at,",\"connection_id\":")
+        std.Json.to_json(x.connection_id,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes: [u8],mut at: u64) -> QueryMetadata fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> QueryMetadata fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes,at)
+        if start < bytes.len && bytes[start] == '[' {
+            let items: Vec<Option<str>> = std.Json.from_json_at(bytes,mut at,depth)?
+            if items.len() > 2 || !items.is_empty() && items[0].is_none() { fail bad_field(start,"query metadata") }
+            let meta = QueryMetadata {}
+            if !items.is_empty() { meta.folder = items[0].clone() ?? "" }
+            if items.len() == 2 { meta.connection_id = items[1].clone() }
+            return meta
+        }
+        let fields: MetadataFields = std.Json.from_json_at(bytes,mut at,depth)?
+        QueryMetadata { folder: move fields.folder,connection_id: move fields.connection_id }
+    }
+    fn absent() -> QueryMetadata fails { std.json.Bad } { fail bad_field(0,"query metadata") }
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+struct Snippet { id: str, name: str, trigger: str, body: str }
+
+@derive(std.Json,Eq)
+@std.Json(deny_unknown_fields: true)
+struct AiPreferences {
+    enabled: bool = false
+    provider: AgentProvider = .Codex
+    executable: str = ""
+    model: str = ""
+    timeout_secs: u64 = 180
+    include_schema: bool = false
+    include_metrics: bool = false
+    disabled_connections: ConnectionIds = ConnectionIds {}
+    investigation_connections: ConnectionIds = ConnectionIds {}
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+struct Preferences {
+    theme: str = "system"
+    interface_font: str = ""
+    mono_font: str = ""
+    interface_font_size: f32 = 13.0
+    editor_font_size: f32 = 15.0
+    grid_font_size: f32 = 13.0
+    grid_row_height: f32 = 27.0
+    page_size: u64 = 100
+    query_row_limit: u64 = 10000
+    query_result_limit_mib: u64 = 256
+    shortcuts: Map<str, str> = Map.new<str, str>()
+    ai: AiPreferences = AiPreferences {}
+}
+
+@derive(std.Json)
+struct State {
+    connections: Vec<Profile> = []
+    history: Vec<HistoryEntry> = []
+    snippets: Vec<SavedQuery> = []
+    query_metadata: Map<str, QueryMetadata> = Map.new<str, QueryMetadata>()
+    snippet_templates: Vec<Snippet> = []
+    last_connection_id: Option<str> = .None
+    preferences: Preferences = Preferences {}
+    saved_filters: Vec<SavedFilter> = []
+    dashboards: Vec<Dashboard> = []
+    custom_metrics: Vec<CustomMetric> = []
+}
+
+/// Only the persisted suffix crosses the writer channel. Destructure every
+/// field so additions to State require a decision here as well.
+fn State.persistence_snapshot(state: State) -> State {
+    let State { connections,history,snippets,query_metadata,snippet_templates,
+        last_connection_id,preferences,saved_filters,dashboards,custom_metrics } = state
+    let end = history.len()
+    State {
+        connections: connections.clone(),history: history.slice(end-std.num.min(end,HISTORY_LIMIT),end),
+        snippets: snippets.clone(),query_metadata: query_metadata.clone(),snippet_templates: snippet_templates.clone(),
+        last_connection_id: last_connection_id.clone(),preferences: preferences.clone(),
+        saved_filters: saved_filters.clone(),dashboards: dashboards.clone(),custom_metrics: custom_metrics.clone()
+    }
+}
+
+fn State.profile_name(state: State, id: str) -> str {
+    if id.is_empty() { return "Offline" }
+    for p in state.connections { if p.id == id { return p.name.clone() } }
+    "Unavailable connection"
+}
+
+fn env_text(name: str) -> Option<str> needs { std.sys.Env } fails { Error } {
+    let raw = std.sys.Env.var_bytes(name) ?? return .None
+    let text = raw.into_str() ?? fail .Input("$name must contain valid Unicode")
+    .Some(move text)
+}
+
+fn environment(suffix: str) -> Option<str> needs { std.sys.Env } fails { Error } {
+    let current = env_text("ROWBOAT_$suffix")?
+    if current.is_some() { return current }
+    env_text("KEEL_$suffix")?
+}
+
+fn present(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    present_os(std.path.OsPath.from_str(path))?
+}
+
+fn present_os(path: std.path.OsPath) -> bool needs { std.sys.Fs } fails { Error } {
+    try { let _ = std.sys.Fs.stat_os(path)?; true }
+    catch { e => if e.kind is .NotFound { false } else { fail .Storage("Cannot inspect path") } }
+}
+
+fn state_directory() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let current = env_text("ROWBOAT_DATA_DIR")?
+    let legacy = env_text("KEEL_DATA_DIR")?
+    if current.is_some() && legacy.is_some() && current != legacy {
+        fail .Storage("ROWBOAT_DATA_DIR conflicts with KEEL_DATA_DIR; select one directory override")
+    }
+    if current.is_some() || legacy.is_some() {
+        let path = current ?? (legacy ?? "")
+        if path.is_empty() { fail .Storage("ROWBOAT_DATA_DIR must not be empty") }
+        return path
+    }
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !base.starts_with("/") || std.os.target() is .MacOs {
+        let home = std.sys.home_dir() ?? fail .Storage("Cannot determine home directory; set ROWBOAT_DATA_DIR")
+        base = if std.os.target() is .MacOs { "$home/Library/Application Support" } else { "$home/.local/share" }
+    }
+    let next = std.path.join(base, "rowboat")
+    let old = std.path.join(base, "keel")
+    if present(next)? || !present(old)? { next } else { old }
+}
+
+fn private_directory(path: str) needs { std.sys.Fs } fails { Error } {
+    if !present(path)? {
+        if parent_directory(path) is .Some(parent) {
+            std.sys.Fs.make_dir_all(parent) ?? fail .Storage("Cannot create the parent directory")
+        }
+        try { std.sys.Fs.create_dir_mode(path, 448)? } catch {
+            e => if !(e.kind is .Exists) { fail .Storage("Cannot create private Rowboat directory") }
+        }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .Storage("Rowboat requires a real directory, not a symlink")
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .Storage("Cannot inspect Rowboat data directory")
+    if !(st.kind is .Dir) { fail .Storage("Rowboat requires a real directory, not a symlink") }
+    if (st.mode & 511) != 448 && std.sys.Fs.native_fd(fd).is_some() {
+        std.sys.set_file_mode(fd, 448) ?? fail .Storage("Cannot protect Rowboat data directory")
+    }
+}
+
+priv fn parent_directory(path: str) -> Option<str> {
+    let base = std.path.parent(path) ?? return .None
+    if base.is_empty() { .None } else { .Some(base) }
+}
+
+fn read_text(path: str, limit: u64 = 67108864) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, limit) ?? fail .Input("Cannot read file; expected a regular file of at most $limit bytes")
+    bytes.into_str() ?? fail .Input("File is not UTF-8")
+}
+
+/// The contents are UTF-8, but POSIX file names may be arbitrary bytes.
+/// Keep the regular-file and size guarantees of Fs.read_regular_bounded
+/// for names that cannot be passed to its text-only interface.
+fn read_document(path: std.path.OsPath, limit: u64 = 67108864) -> str needs { std.sys.Fs } fails { Error } {
+    if (try path.to_str()) is .Ok(name) { return read_text(name,limit)? }
+    let fd = std.sys.Fs.open_os(path,.ReadNonBlock) ?? fail .Input("Cannot open input file")
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .Input("Cannot inspect input file")
+    if !(st.kind is .File) || st.len > limit { fail .Input("Expected a regular file of at most $limit bytes") }
+    let bytes = std.bytes.Bytes.with_capacity(st.len)
+    while bytes.len() <= limit {
+        let step = std.num.min(65535u64,limit-bytes.len())+1
+        let n = std.sys.Fs.read_some_max(fd,mut bytes,step) ?? fail .Input("Reading input file failed")
+        if n == 0 { return bytes.into_str() ?? fail .Input("File is not UTF-8") }
+    }
+    fail .Limit("Input exceeds $limit bytes")
+}
+
+fn stdin_text(limit: u64) -> str needs { std.sys.Stdio } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= limit {
+        let n = std.sys.Stdio.read_in_max(mut bytes, limit + 1 - bytes.len()) ?? fail .Input("Could not read stdin")
+        if n == 0 { return bytes.into_str() ?? fail .Input("Input is not UTF-8") }
+    }
+    fail .Limit("Input exceeds $limit bytes")
+}
+
+fn save_private(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.AtomicFile.create(path, 384) ?? fail .Storage("Cannot create private temporary file")
+    try { file.write_all(text)? } catch {
+        _ => { file.abort(); fail .Storage("Write failed; original file was preserved") }
+    }
+    file.commit_durable(.Stable) ?? fail .Storage("Failed to durably publish the new file")
+}
+
+struct Store { path: str }
+
+fn Store.open() -> Store needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = state_directory()?
+    private_directory(path)?
+    Store { path }
+}
+
+fn Store.lock(s: Store) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(std.path.join(s.path, "session.lock"), .ReadWriteCreateNoFollow) ?? fail .Storage("Cannot open the Rowboat session lock")
+    errdefer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .Storage("Cannot inspect session lock")
+    if !(st.kind is .File) { fail .Storage("Profile lock must be a regular file") }
+    if std.sys.Fs.native_fd(fd).is_some() {
+        std.sys.set_file_mode(fd, 384) ?? fail .Storage("Cannot secure session lock")
+    }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail .Conflict("This data directory is open in Rowboat. Import through its connection manager or close that window first")
+    move fd
+}
+
+fn Store.load(s: Store) -> State needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(s.path, "state.json")
+    if !present(path)? { return State {} }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .Storage("Cannot open Rowboat state")
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .Storage("Cannot inspect state")
+    if !(stat.kind is .File) || stat.len > 128 * MIB { fail .Storage("Rowboat state must be a regular file of at most 128 MiB") }
+    if (stat.mode & 511) != 384 && std.sys.Fs.native_fd(fd).is_some() {
+        std.sys.set_file_mode(fd, 384) ?? fail .Storage("Cannot protect Rowboat state")
+    }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, stat.len) ?? fail .Storage("Cannot read state")
+    let state = decode_document<State>(bytes) ?? fail .Storage("Rowboat state is invalid JSON; original file was preserved")
+    let end = state.history.len()
+    if end > HISTORY_LIMIT { state.history = state.history.slice(end-HISTORY_LIMIT,end) }
+    state.validate() ?? fail .Storage("Invalid persisted preferences or saved metadata; original file was preserved")
+    state
+}
+
+fn Store.save(s: Store, state: State) needs { std.sys.Fs } fails { Error } {
+    state.validate()?
+    let text = if state.history.len() > HISTORY_LIMIT {
+        std.json.encode_pretty(state.persistence_snapshot())
+    } else { std.json.encode_pretty(state) }
+    text.push("\n")
+    if text.len() > 128*MIB { fail .Limit("State exceeds 128 MiB. Original file was preserved.") }
+    save_private(std.path.join(s.path, "state.json"), text)?
+}
+
+fn saved_state() -> State needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let store = Store.open()?
+    store.load()?
+}
+
+fn supported(profiles: Vec<Profile>) -> Vec<Profile> {
+    let out: Vec<Profile> = []
+    for p in profiles {
+        if !(p.engine is .Unsupported) { out.push(p.clone()) }
+    }
+    out
+}

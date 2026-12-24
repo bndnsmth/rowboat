@@ -1,0 +1,61 @@
+namespace rowboat
+
+/// JSON import, plans, samples and assistant evidence use the same wire
+/// spelling. Keep all significand and exponent digits, including negative
+/// zero and trailing zeros. Only normalize the exponent marker and sign.
+fn decimal_text(text: str) -> str {
+    let i = text.find("e") ?? (text.find("E") ?? return text.clone())
+    let exponent = text[i+1..text.len()]
+    let sign = if exponent.starts_with("-") || exponent.starts_with("+") { "" } else { "+" }
+    "${text[0..i]}e$sign$exponent"
+}
+
+fn exact_json_number(number: std.json.Number) -> str { decimal_text(number.text) }
+
+/// SQLite REAL cells and binary PostgreSQL floats use plain decimals.
+/// Expand only the exponent returned by the standard library, preserving
+/// the shortest round-tripping digits at the source precision and signed zero.
+fn plain_f64(x: f64) -> str {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text,x)
+    display_tie(expand_float(move text),x)
+}
+
+fn plain_f32(x: f32) -> str {
+    let text = ""
+    std.text.push_f32_shortest(mut text,x)
+    if text.ends_with(".0") { return text[0..text.len()-2].clone() }
+    display_tie(expand_float(move text),x.to_f64())
+}
+
+/// The public display format breaks ties between two shortest round-trip
+/// decimals away from zero. The standard shortest codec uses even. For
+/// abs(x) = odd * 2^k, a tie at s fractional places requires k+s = -1.
+/// Multiplying by 5^s preserves odd modulo 4; a remainder of 1 means the
+/// lower candidate is even. No decimal reparsing or double rounding.
+priv fn display_tie(move text: str,x: f64) -> str {
+    let last = text.len()-1
+    if (text.byte(last) & 1) != 0 { return text }
+    let point = text.find(".") ?? return text
+    let bits = x.to_bits()
+    let bias = (bits >> 52) & 2047
+    if bias == 0 { return text }
+    let m = (bits & 0x000fffffffffffffu64) | 0x0010000000000000u64
+    let zeros = m.trailing_zeros()
+    if bias+zeros+(last-point) != 1074 || ((m >> zeros) & 3) != 1 { return text }
+    let result = text[0..last].clone()
+    result.push_char(std.text.Char(text.byte(last).to_u32()+1))
+    result
+}
+
+priv fn expand_float(move text: str) -> str {
+    let at = text.find("e") ?? return text
+    let exponent = std.num.parse_i64(text[at+1..text.len()]) ?? return text
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let digits = text[sign.len()..at].clone().replace(".","")
+    let point = exponent + 1
+    if point <= 0 { return "${sign}0.${"0".repeat((-point).to_u64())}$digits" }
+    let n = point.to_u64()
+    if n >= digits.len() { return "$sign$digits${"0".repeat(n-digits.len())}" }
+    "$sign${digits[0..n]}.${digits[n..digits.len()]}"
+}

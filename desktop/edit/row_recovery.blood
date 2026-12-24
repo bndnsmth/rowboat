@@ -1,0 +1,233 @@
+namespace rowboat
+
+fn Desk.saved_batch(d: Desk,id: str) -> u64 fails { Error } {
+    for i in 0..d.detached.len() { if d.detached[i].id == id { return i } }
+    fail .Conflict("This batch is no longer available")
+}
+
+priv fn Desk.current_batch(d: Desk,expected: Checkpoint) -> u64 fails { Error } {
+    let i = d.saved_batch(expected.id)?
+    if d.detached[i] != expected { fail .Conflict("The saved batch changed. Inspect it again.") }
+    i
+}
+
+fn Desk.recovery_form(mut d: Desk,selected: Option<str> = .None,index: u64 = 0) fails { Error } {
+    if d.running != 0 || d.staged.is_some() { fail .Conflict("Finish the current batch first") }
+    let f = RecoveryForm {}
+    if selected is .Some(id) {
+        let i = d.saved_batch(id)?
+        f.changes = read_changes(d.detached[i].changes)?
+        if index >= f.changes.len() { fail .Input("No such saved change") }
+        f.index = index
+        f.selected = .Some(d.detached[i].clone())
+    }
+    d.actions = .None
+    d.row_serial += 1
+    d.panel = .Recovery(move f)
+    d.notice("")
+}
+
+fn Desk.check_saved_row(mut d: Desk,action: CheckAction,pool: Workers) needs { std.sys.Clock } fails { Error } {
+    if d.running != 0 { fail .Conflict("Wait for this check to finish") }
+    if !(d.transaction is .Idle) || !d.unverified.is_empty() { fail .Conflict("Verify the session and end the transaction first") }
+    let .Recovery(f) = d.panel else { return }
+    let .Some(expected) = f.selected else { return }
+    let i = d.current_batch(expected)?
+    if !d.detached[i].identified() { fail .Conflict("Incomplete identity. This batch can only be inspected or discarded.") }
+    if !d.detached[i].matches_profile(d.profile)? { fail .Conflict("Reconnect the original profile and database first") }
+    if !(action is .Compare) && !(f.checked is .Some(row) && row.grid.rows.len() == 1) {
+        fail .Conflict("Compare the current row before opening it")
+    }
+    if action is .Edit && (!(d.detached[i].phase is .RolledBack) || d.profile.read_only || !d.base_table(d.detached[i].table)) {
+        fail .Conflict("A new edit requires a confirmed rollback and a writable table in the active catalog")
+    }
+    let n = f.index
+    d.queue(pool,.CheckRow(d.detached[i].clone(),n),"Checking current row")?
+    let .Recovery(next) = std.mem.replace(mut d.panel,.None) else { return }
+    next.action = action
+    next.validating = .None
+    next.discard = false
+    if action is .Compare { next.checked = .None }
+    d.row_serial += 1
+    d.panel = .Recovery(move next)
+    d.expect_tool()
+}
+
+/// A named tab restored from disk grants no access. The same connection
+/// must already have loaded this table and its column definition, even if
+/// the user opened the recovery dialog while a SQL editor had focus.
+priv fn Desk.validation_target(d: Desk,c: Checkpoint) -> ResultTarget fails { Error } {
+    if !c.identified() || !(c.phase is .Staged) { fail .Conflict("This batch is evidence only") }
+    if !d.online || d.profile.read_only || !(d.transaction is .Idle) || !d.unverified.is_empty() ||
+        d.staged.is_some() || !c.matches_profile(d.profile)? {
+        fail .Conflict("Reconnect the original writable profile and end the transaction first")
+    }
+    let i = d.table_slot() ?? fail .Conflict("Reopen the original table before validation")
+    let tab = d.tabs[i]
+    if !(tab.table is .Some(t) && t == c.table) || !d.base_table(c.table) || !tab.fresh || tab.restore.is_some() {
+        fail .Conflict("Reopen the original table before validation")
+    }
+    let columns = if tab.retained_data() { std.json.encode(tab.results[tab.index].source.columns) }
+        else if tab.structure is .Some(info) { std.json.encode(info.columns) }
+        else { fail .Conflict("Load the original table definition before validation") }
+    if columns != std.json.encode(c.fingerprint()?.columns) { fail .Conflict("The open table columns differ from the saved batch") }
+    ResultTarget { workspace: d.id,generation: d.generation,tab: tab.id,execution: tab.execution,index: tab.index }
+}
+
+fn Desk.recovery_input(mut d: Desk,msg: RowMsg,pool: Workers,host: u64)
+    needs { std.sys.Clock,ui.WindowHost } fails { Error } {
+    if d.running != 0 { fail .Conflict("Wait for this check to finish") }
+    if msg is .Select(id,index) {
+        let .Recovery(old) = d.panel else { return }
+        if old.selected is .Some(previous) {
+            if previous.id != id || old.discard { return }
+            let _ = d.current_batch(previous)?
+        }
+        let comparing = old.checked.is_some()
+        d.recovery_form(.Some(id.clone()),index)?
+        if comparing { d.check_saved_row(.Compare,pool)? }
+        return
+    }
+    let .Recovery(f) = d.panel else { return }
+    let .Some(record) = f.selected else { return }
+    let i = d.current_batch(record)?
+    match msg {
+        .Compare(action) => d.check_saved_row(action,pool)?
+        .Validate => {
+            let expected = d.validation_target(d.detached[i])?
+            d.queue(pool,.ValidateRows(d.detached[i].clone()),"Validating saved edits")?
+            let .Recovery(next) = std.mem.replace(mut d.panel,.None) else { return }
+            next.validating = .Some(expected)
+            next.checked = .None
+            d.row_serial += 1
+            d.panel = .Recovery(move next)
+            d.expect_tool()
+        }
+        .Forget(yes) => {
+            if yes && !f.discard { return }
+            if yes && f.discard {
+                let _ = d.detached.remove(i) ?? return
+                d.recovery_form()?
+                return
+            }
+            let .Recovery(next) = std.mem.replace(mut d.panel,.None) else { return }
+            next.discard = !next.discard
+            d.row_serial += 1
+            d.focus_request += 1
+            d.panel = .Recovery(move next)
+        }
+        .CopyChange => clip_write(host,d.detached[i].changes)?
+        _ => ()
+    }
+}
+
+fn Desk.recovery_table(mut d: Desk,t: Table,move page: Page,move grid: Grid,state: State,jump: bool = false) fails { Error } {
+    if !jump && !d.base_table(t) { fail .Conflict("Select the base table in its catalog before resuming edits") }
+    let i = d.tabs.len()
+    let count = 0u64
+    for j in 0..d.tabs.len() {
+        if d.tabs[j].table.is_some() { count += 1 }
+        if d.tabs[j].table == .Some(t.clone()) { i = j }
+    }
+    let replace: Option<u64> = if i < d.tabs.len() { .Some(d.tabs[i].id) } else { .None }
+    if grid.retained() > d.available(state.preferences,replace) { fail .Limit(SHARED_LIMIT) }
+    if i == d.tabs.len() {
+        if count >= 24 { fail .Limit("Close another table before recovering these edits") }
+        d.last += 1
+        d.tabs.push(Tab { id: d.last,title: t.name.clone(),table: .Some(t.clone()) })
+    }
+    if i == d.active && (try d.location(state)) is .Ok(here) { d.tabs[i].trail.push(move here,.Follow) }
+    d.active = i
+    d.park_others(state)
+    if d.preview_tab == .Some(d.tabs[i].id) { d.preview_tab = .None }
+    d.tabs[i].structure = .None
+    d.tabs[i].layout = .None
+    d.tabs[i].parked = .None
+    d.tabs[i].mode = .Data
+    d.tabs[i].filter_id = .None
+    d.tabs[i].restore = .None
+    d.tabs[i].resume_issue = .None
+    d.tabs[i].page = move page
+    d.tabs[i].store(Report { results: [move grid] })
+    d.size_rows(state.preferences)
+    d.tabs[i].results[0].select(Point {},false)
+    d.grid_focus = true
+    d.show_find = false
+    d.explorer_focus = false
+    d.focus_request += 1
+    d.panel = .None
+}
+
+fn Desk.receive_checked(mut d: Desk,move checked: CheckedRow,state: State) fails { Error } {
+    let .Recovery(f) = d.panel else { return }
+    let .Some(record) = f.selected else { return }
+    if checked.source.id != record.id || checked.index != f.index { return }
+    let n = d.current_batch(record)?
+    if checked.source != record || !checked.source.matches_profile(d.profile)? ||
+        !d.online || d.staged.is_some() || !d.unverified.is_empty() || !(d.transaction is .Idle) {
+        fail .Conflict("This batch changed during comparison")
+    }
+    if f.action is .Compare {
+        if checked.grid.retained() > d.available(state.preferences) { fail .Limit(SHARED_LIMIT) }
+        let .Recovery(next) = std.mem.replace(mut d.panel,.None) else { return }
+        next.checked = .Some(move checked)
+        d.row_serial += 1
+        d.panel = .Recovery(move next)
+        return
+    }
+    let edit = f.action is .Edit
+    if edit && !(d.detached[n].phase is .RolledBack) { fail .Conflict("Only a confirmed rollback can start a new edit") }
+    let .Some(old) = f.checked else { fail .Conflict("Compare the current row again") }
+    if checked.source != old.source || checked.grid.columns != old.grid.columns || checked.grid.rows != old.grid.rows || checked.grid.rows.len() != 1 ||
+        !(old.grid.edits is .Some(a) && checked.grid.edits is .Some(b) && a.same_source(b)) {
+        fail .Conflict("The row or table changed during review. Compare it again.")
+    }
+    let t = d.detached[n].table.clone()
+    d.recovery_table(t,move checked.page,move checked.grid,state,!edit)?
+    if edit { d.row_form(.Update)? }
+}
+
+fn Desk.receive_validated(mut d: Desk,move result: ValidatedEdits,state: State) fails { Error } {
+    let .Recovery(f) = d.panel else { return }
+    let .Some(c) = f.selected else { return }
+    if c.id != result.source.id { return }
+    let n = d.current_batch(c)?
+    if c != result.source || f.validating != .Some(d.validation_target(c)?) {
+        fail .Conflict("This batch changed during validation")
+    }
+    let i = d.table_slot() ?? fail .Conflict("The reviewed table was closed")
+    let marker = result.batch.checkpoint(d.profile,c.id)?
+    let preview = result.batch.preview()?
+    let j = d.tabs[i].index
+    let review = if d.tabs[i].retained_data() {
+        ValidatedEdits.review(move result,d.tabs[i].results[j].source.edits)?
+    } else { ValidatedEdits.review(move result,.None)? }
+    let batch = match move review {
+        .Page(edits) => move edits
+        .Checked(edits,grid) => {
+            // A different page may be open, or only Structure may be loaded.
+            // Keep its sort, filter and layout for the next ordinary refresh.
+            let tab = d.tabs[i]
+            let bytes = grid.retained()+if tab.structure is .Some(info) { info.retained() } else { 0 }
+            if bytes > d.available(state.preferences,.Some(tab.id)) { fail .Limit(SHARED_LIMIT) }
+            let layout = tab.table_view(d.explorer,d.profile.id,state)
+            d.tabs[i].store(Report { results: [move grid] })
+            d.tabs[i].results[0].checked_only = true
+            d.tabs[i].result_started = d.tabs[d.active].pending_start.clone()
+            if layout is .Some(view) { d.tabs[i].results[0].restore_layout(view) }
+            d.tabs[i].results[0].select(Point {},false)
+            move edits
+        }
+    }
+    d.active = i
+    d.tabs[i].mode = .Data
+    d.request_grid_focus()
+    d.size_rows(state.preferences)
+    let _ = d.detached.remove(n) ?? return
+    let tab = d.tabs[d.active].id
+    d.tabs[i].results[d.tabs[i].index].overlay(batch)
+    d.dock = ReviewDock {}
+    d.staged = .Some(StagedEdits { target: d.result_target(),batch: move batch,marker,preview })
+    if d.preview_tab == .Some(tab) { d.preview_tab = .None }
+    d.review(0)?
+}

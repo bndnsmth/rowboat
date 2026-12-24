@@ -1,0 +1,85 @@
+namespace rowboat
+
+priv layer FixtureKeychain(expected: Option<str>): Credentials {
+    fn get(id: str) -> Option<str> fails { Error } {
+        if id != "fixture" { fail .Connect("Wrong key") }
+        expected.clone()
+    }
+    fn remember(id: str,password: str) fails { Error } {
+        if id != "fixture" || expected != .Some(password.clone()) { fail .Connect("Unexpected keychain input") }
+    }
+    fn forget(id: str) fails { Error } {
+        if id != "fixture" { fail .Connect("Wrong key") }
+    }
+}
+
+test "invalid macOS helper inputs fail before a lookup and retain the public diagnostic" {
+    let cases: Vec<(Option<str>,bool)> = [(.None,false),(.Some(""),false),(.Some("fixture"),true)]
+    for (id,extra) in cases {
+        provide { FixtureKeychain(.Some("private")),std.sys.Stdio.Capture } {
+            assert keychain_invocation("--rowboat-keychain-lookup",id,extra) == .Some(1)
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            let msg = std.sys.Stdio.Capture.stderr_text()?
+            assert msg.contains("Keychain lookup failed") && !msg.contains("private")
+        }
+    }
+    provide { FixtureKeychain(.None),std.sys.Stdio.Capture } {
+        assert keychain_invocation("--help",.None,false).is_none()
+        assert keychain_invocation("--rowboat-keychain-lookup",.Some("fixture"),false) == .Some(0)
+        assert std.sys.Stdio.Capture.stdout_text()? == "null"
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "the owned keychain helper distinguishes missing from empty and preserves exact UTF-8 over pipes" {
+    let secrets: Vec<Option<str>> = [.None,.Some(""),.Some("日本語🦀\n\n"),.Some("\u{1}".repeat(8191))]
+    for secret in secrets {
+        provide { FixtureKeychain(secret),std.sys.Stdio.Capture } {
+            if secret is .Some(s) {
+                std.sys.Stdio.Capture.feed_text(s)
+                keychain_reply(.Store,"fixture")?
+                assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+                assert std.sys.Stdio.Capture.stdin_left() == 0
+            }
+            keychain_reply(.Lookup,"fixture")?
+            let out = std.sys.Output { status: .Code { code: 0 },stdout: std.sys.Stdio.Capture.stdout_text()?,stderr: "" }
+            assert keychain_response(.Lookup,out)? == secret
+            std.sys.Stdio.Capture.clear_stdout()
+            keychain_reply(.Clear,"fixture")?
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}
+
+test "malformed or failed keychain requests and responses are rejected without reflecting bytes" {
+    for raw in ["private-input","{}", "false","\"a\\u0000b\"",r#""\ud800""#,r#""\udfff""#,std.json.encode("x".repeat(8192))] {
+        let out = std.sys.Output { status: .Code { code: 0 },stdout: raw.clone(),stderr: "private-error" }
+        assert (try keychain_response(.Lookup,out)) is .Err(e) && !e.message().contains("private")
+    }
+    let failed = std.sys.Output { status: .Code { code: 1 },stdout: "\"private\"",stderr: "private-error" }
+    assert (try keychain_response(.Lookup,failed)) is .Err(e) && !e.message().contains("private")
+    for secret in ["private\0password","é".repeat(4096)] {
+        provide { FixtureKeychain(.Some(secret.clone())),std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(secret)
+            assert (try keychain_reply(.Store,"fixture")).is_err()
+            assert (try keychain_reply(.Lookup,"")).is_err()
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}
+
+test "owned helper tolerates blocked stdin and releases a stalled child on deadline" {
+    provide { std.sys.Host,Native } {
+        let t = Ticket.new(120)?
+        defer t.close()
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c","exec sleep 30"]
+        let start = std.sys.Clock.now()
+        assert (try helper(cmd,.Some("x".repeat(2*MIB)),t)) is .Err(.Deadline)
+        assert elapsed(start) < 3000
+        t.restart(3000)
+        cmd.args = ["-c","exec cat"]
+        let payload = "été\n".repeat(50000)
+        assert helper(cmd,.Some(payload.clone()),t,MIB)?.stdout == payload
+    }
+}

@@ -1,0 +1,297 @@
+namespace rowboat
+
+test "transaction scopes require independent read isolation and batch rollback support" {
+    for failure in [TransactionFailure.Statement,.Transaction] {
+        for savepoints in [SavepointSupport.Unsupported,.Supported] {
+            let p = TransactionPolicy { failure,savepoints }
+            let d = URL_ENGINE.descriptor()
+            d.transactions = p
+            assert d.supports(.ManualTransactions) == (failure is .Statement || savepoints is .Supported)
+            assert d.supports(.ManualTransactions) == (try p.read_scope(.Active,.Context)).is_ok()
+            for purpose in [CatalogRead.Page,.Structure,.Relationships,.Context,.LinkHints] {
+                let direct = purpose is .Context || purpose is .LinkHints
+                assert p.read_scope(.Idle,purpose)? == (if direct { ReadScope.Direct } else { .Snapshot })
+                let active = try p.read_scope(.Active,purpose)
+                if failure is .Statement { assert active is .Ok(.Direct) }
+                else if savepoints is .Supported { assert active is .Ok(.Savepoint) }
+                else { assert active is .Err(.Unsupported(_)) }
+                for tx in [Transaction.Failed,.Unknown] {
+                    assert (try p.read_scope(tx,purpose)) is .Err(.Conflict(_))
+                }
+            }
+            for query in [false,true] {
+                assert p.edit_scope(.Idle,query)? is .Owned
+                let nested = try p.edit_scope(.Active,query)
+                if !query && savepoints is .Supported { assert nested is .Ok(.Savepoint) }
+                else { assert nested is .Err(.Conflict(_)) }
+                for tx in [Transaction.Failed,.Unknown] {
+                    assert (try p.edit_scope(tx,query)) is .Err(.Conflict(_))
+                }
+            }
+        }
+    }
+}
+
+/// Replay every edge, including rejected operations and other self-loops,
+/// from a fresh fixture reached by a shortest prefix. Never clone a handle.
+priv fn session_traces<M: verify.Model<S,A> + std.Clone,S: std.Clone + std.Eq + std.Hash,A: std.Clone>(
+    model: M,name: str,expected: u64) -> Vec<Vec<A>> needs { std.test.Asserts } {
+    let graph = verify.spec<M,S,A>(model.clone()).explore(.{ name: name.clone(),max_states: .Some(64) })
+    assert graph.states_len() == expected
+    let traces: Vec<Vec<A>> = []
+    for i in 0..graph.states_len() {
+        let .Some(state) = graph.get_cloned(i) else { assert false; continue }
+        let actions: Vec<A> = []
+        verify.Model.actions(model,state,mut actions)
+        for action in actions {
+            let path = graph.trace(std.arena.Ordinal.of(i))
+            path.push(action.clone())
+            traces.push(move path)
+        }
+    }
+    assert traces.len() == graph.generated_edges()
+    move traces
+}
+
+/// A job has exactly one winner: Stop or publication. Shutdown also
+/// cancels unrelated running jobs. Queued tickets see Stop at registration.
+@derive(Copy,Eq,Hash,Show)
+priv enum DeliveryPhase { Queued, StoppedEarly, Running, Cancelled, Published, Retired }
+@derive(Copy,Eq,Hash,Show)
+priv struct DeliveryState { phase: DeliveryPhase = .Queued, shutdown: bool = false }
+@derive(Copy,Show)
+priv enum DeliveryAction { Register, Stop, Publish, Retire, Shutdown }
+@derive(Copy)
+priv struct DeliveryModel {}
+
+priv fn delivery_after(s: DeliveryState,a: DeliveryAction) -> Option<DeliveryState> {
+    let next = s
+    match a {
+        .Register => {
+            if !(s.phase is .Queued || s.phase is .StoppedEarly) { return .None }
+            next.phase = if s.shutdown || s.phase is .StoppedEarly { .Cancelled } else { .Running }
+        }
+        .Stop => match s.phase {
+            .Queued => next.phase = .StoppedEarly
+            .Running => next.phase = .Cancelled
+            _ => ()
+        }
+        .Publish => if s.phase is .Running { next.phase = .Published }
+        .Retire => next.phase = .Retired
+        .Shutdown => {
+            next.shutdown = true
+            if s.phase is .Running { next.phase = .Cancelled }
+        }
+    }
+    .Some(next)
+}
+
+impl verify.Model<DeliveryState,DeliveryAction> for DeliveryModel {
+    fn init(_m: Self,mut out: Vec<DeliveryState>) { out.push(DeliveryState {}) }
+    fn actions(_m: Self,s: DeliveryState,mut out: Vec<DeliveryAction>) {
+        for a in [DeliveryAction.Register,.Stop,.Publish,.Retire,.Shutdown] {
+            if delivery_after(s,a).is_some() { out.push(a) }
+        }
+    }
+    fn step(_m: Self,s: DeliveryState,a: DeliveryAction) -> Option<DeliveryState> { delivery_after(s,a) }
+}
+
+test "session model: Stop and publication are exclusive across registration, shutdown and retirement" {
+    let traces = session_traces<DeliveryModel,DeliveryState,DeliveryAction>(DeliveryModel {},"delivery",11)
+    provide { std.sys.Host,Native } {
+        for path in traces {
+            let pool = Workers.new()
+            defer pool.close()
+            let id = pool.reserve(1,1).serial
+            let other = pool.reserve(2,1).serial
+            let t = Ticket.new(0)?
+            defer t.close()
+            let peer = Ticket.new(0)?
+            defer peer.close()
+            peer.register(other,pool.gate)
+            defer { retire(id,pool.gate); retire(other,pool.gate) }
+            let s = DeliveryState {}
+            for a in path {
+                match a {
+                    .Register => t.register(id,pool.gate)
+                    .Stop => assert request_stop(pool.gate,id) == !(s.phase is .Published || s.phase is .Retired)
+                    .Publish => assert claim_delivery(pool.gate,id) == (s.phase is .Running)
+                    .Retire => {
+                        retire(id,pool.gate)
+                        assert pool.gate.with { mut g =>
+                            !g.waiting.contains(id) && !g.current.contains(id) && !g.stopped.contains(id)
+                        }
+                    }
+                    .Shutdown => interrupt_all(pool.gate)
+                }
+                let .Some(next) = delivery_after(s,a) else { assert false; break }
+                s = next
+                if s.phase is .Cancelled { assert (try t.check()) is .Err(.Cancelled(_)) }
+                else if !(s.phase is .Retired) { t.check()? }
+                if s.shutdown { assert (try peer.check()) is .Err(.Cancelled(_)) }
+                else { peer.check()? }
+            }
+        }
+    }
+}
+
+/// A second session can see only the durable bit. The owner can also
+/// see its pending write. Losing the handle discards any private change.
+@derive(Copy,Eq,Hash,Show)
+priv enum BitOwner { Idle, Editing(bool), Lost }
+@derive(Copy,Eq,Hash,Show)
+priv struct BitState { durable: bool = false, owner: BitOwner = .Idle }
+@derive(Copy,Show)
+priv enum BitAction {
+    Begin, Flip, Commit, Rollback, StopBegin, StopFlip, StopCommit, StopRollback,
+    StopFileRead, StopServerRead, Disconnect
+}
+@derive(Copy)
+priv struct BitModel {}
+
+priv fn bit_after(s: BitState,a: BitAction) -> BitState {
+    let n = s
+    match a {
+        .Begin => if s.owner is .Idle { n.owner = .Editing(s.durable) }
+        .Flip => match s.owner {
+            .Idle => n.durable = !s.durable
+            .Editing(value) => n.owner = .Editing(!value)
+            .Lost => ()
+        }
+        .Commit => if s.owner is .Editing(value) { n.durable = value; n.owner = .Idle }
+        .Rollback | .StopRollback => if s.owner is .Editing(_) { n.owner = .Idle }
+        // Only the file policy borrows an open transaction without a savepoint.
+        .StopFileRead => if s.owner is .Editing(value) { n.owner = .Editing(!value) }
+        .StopServerRead => ()
+        .Disconnect => n.owner = .Lost
+        .StopBegin | .StopFlip | .StopCommit => ()
+    }
+    n
+}
+
+impl verify.Model<BitState,BitAction> for BitModel {
+    fn init(_m: Self,mut out: Vec<BitState>) { out.push(BitState {}) }
+    fn actions(_m: Self,_s: BitState,mut out: Vec<BitAction>) {
+        for a in [BitAction.Begin,.Flip,.Commit,.Rollback,.StopBegin,.StopFlip,.StopCommit,.StopRollback,
+            .StopFileRead,.StopServerRead,.Disconnect] {
+            out.push(a)
+        }
+    }
+    fn step(_m: Self,s: BitState,a: BitAction) -> Option<BitState> { .Some(bit_after(s,a)) }
+}
+
+/// Select the production catalog policy while keeping real SQLite transaction
+/// controls underneath it. The write is a test marker for the scope that
+/// gets unwound, even when a caller already owns a same-named savepoint.
+priv layer ModelEngine(engine_kind: Engine): Database needs { Database } {
+    fn engine() -> Engine { engine_kind }
+    ..
+}
+
+priv fn stop_catalog_read(db: Session,engine: Engine,s: BitState)
+    needs { Drivers,Events,std.sys.Clock,std.test.Asserts } fails { Error } {
+    let ticket = Ticket.new(0)?
+    defer ticket.close()
+    provide { Connected(db,ticket),ModelEngine(engine) } {
+        let result = try {
+            with_catalog_read(.Page) {
+                let _ = select_sql("UPDATE flag SET v = 1-v")?
+                Native.cancel(ticket.token)
+                ticket.check()?
+            }?
+        }
+        if s.owner is .Lost { assert result is .Err(.Conflict(_)) }
+        else { assert result is .Err(.Cancelled(_)) }
+    }
+}
+
+priv fn check_bit_action(s: BitState,a: BitAction,p: Profile) needs { Database,std.sys.Fs,std.test.Asserts } {
+    let editing = s.owner is .Editing(_)
+    match a {
+        .Begin | .StopBegin => {
+            let result = try session_work(.Begin,p)
+            if !(s.owner is .Idle) { assert result is .Err(.Conflict(_)) }
+            else if a is .StopBegin { assert result is .Err(.Cancelled(_)) }
+            else { assert result is .Ok(.Changed(.Begun)) }
+        }
+        .Commit | .StopCommit => {
+            let result = try session_work(.Finish(true),p)
+            if !editing { assert result is .Err(.Conflict(_)) }
+            else if a is .StopCommit { assert result is .Err(.Cancelled(_)) }
+            else { assert result is .Ok(.Changed(.Committed)) }
+        }
+        .Rollback | .StopRollback => {
+            let result = try session_work(.Finish(false),p)
+            if editing { assert result is .Ok(.Changed(.RolledBack)) }
+            else { assert result is .Err(.Conflict(_)) }
+        }
+        .Flip | .StopFlip => {
+            let result = try select_sql("UPDATE flag SET v = 1-v")
+            if a is .StopFlip { assert result is .Err(.Cancelled(_)) }
+            else if s.owner is .Lost { assert result is .Err(.Conflict(_)) }
+            else { assert result.is_ok() }
+        }
+        .StopFileRead | .StopServerRead | .Disconnect => assert false
+    }
+}
+
+test "session model: SQLite Stop preserves caller work, rollback survives Stop and replacement requires a safe boundary" {
+    let traces = session_traces<BitModel,BitState,BitAction>(BitModel {},"transaction",8)
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-session-model")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(0)?
+        defer t.close()
+        let stopped = Ticket.new(0)?
+        defer stopped.close()
+        Native.cancel(stopped.token)
+        let observer = Session.open(p,"",t)?
+        defer observer.close()
+        provide { Connected(observer,t) } {
+            let _ = select_sql("CREATE TABLE flag(v INTEGER)")?
+            let _ = select_sql("INSERT INTO flag VALUES(0)")?
+        }
+        for path in traces {
+            provide { Connected(observer,t) } { let _ = select_sql("UPDATE flag SET v=0")? }
+            let db = Session.open(p,"",t)?
+            defer db.close()
+            db.identify(1)?
+            let s = BitState {}
+            for a in path {
+                match a {
+                    .Disconnect => db.disconnect()
+                    .StopFileRead | .StopServerRead => provide { Connected(db,t) } {
+                        if s.owner is .Editing(_) { Database.savepoint("rowboat_page")? }
+                        stop_catalog_read(db,if a is .StopFileRead { .SQLite } else { .PostgreSQL },s)?
+                        if s.owner is .Editing(_) { Database.finish_savepoint("rowboat_page",true)? }
+                    }
+                    .StopBegin | .StopCommit | .StopRollback | .StopFlip =>
+                        provide { Connected(db,stopped) } { check_bit_action(s,a,p) }
+                    _ => provide { Connected(db,t) } { check_bit_action(s,a,p) }
+                }
+                s = bit_after(s,a)
+                let tx = db.transaction()
+                assert (try replaceable(tx,false)).is_ok() == (s.owner is .Idle)
+                assert (try replaceable(tx,true)).is_ok() == !(s.owner is .Editing(_))
+                provide { Connected(db,t) } {
+                    assert Database.session_id() == 1
+                    match s.owner {
+                        .Lost => assert tx is .Unknown
+                        .Idle => {
+                            assert tx is .Idle
+                            assert scalar("SELECT v FROM flag")? == (if s.durable { "1" } else { "0" })
+                        }
+                        .Editing(value) => {
+                            assert tx is .Active
+                            assert scalar("SELECT v FROM flag")? == (if value { "1" } else { "0" })
+                        }
+                    }
+                }
+                provide { Connected(observer,t) } {
+                    assert scalar("SELECT v FROM flag")? == (if s.durable { "1" } else { "0" })
+                }
+            }
+        }
+    }
+}

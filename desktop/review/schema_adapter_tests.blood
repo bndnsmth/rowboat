@@ -1,0 +1,56 @@
+namespace rowboat
+
+test "a server without origin proof can plan SQL offline but offers no live schema changes" {
+    let server = URL_ENGINE.descriptor()
+    server.origin = .None
+    assert server.plans_schema(.CreateTable) && server.plans_schema(.SetType)
+    assert !server.supports(.SchemaReview)
+    assert !CommandAction.Schema(.Menu).offered(server)
+    for (_,items) in schema_sections() {
+        for op in items { assert !CommandAction.Schema(op).offered(server) }
+    }
+    let file = FILE_ENGINE.descriptor()
+    assert file.origin.is_none() && file.supports(.SchemaReview)
+    assert CommandAction.Schema(.CreateTable).offered(file)
+    assert !CommandAction.Schema(.SetType).offered(file)
+}
+
+test "schema menu, form admission and typed DDL agree on every action" {
+    for engine in engines() {
+        let p = Profile { engine: engine.descriptor().profile, ..Profile.offline("Schema") }
+        let t = Table { schema: engine.schema(),name: "items" }
+        let d = Desk.new(1,p,Explorer { database: "work",selected: engine.schema(),schema: engine.schema(),
+            namespaces: [engine.schema()],tables: [Relation { table: t.clone(),kind: "TABLE" }] },true)
+        d.tabs[0].table = .Some(t)
+        d.tabs[0].mode = .Structure
+        let visible: Vec<SchemaTool> = []
+        for (_,items) in schema_groups(engine) {
+            assert !items.is_empty()
+            for op in items {
+                assert !visible.contains(op)
+                visible.push(op)
+            }
+        }
+        for (_,items) in schema_sections() {
+            for op in items {
+                let allowed = visible.contains(op)
+                assert allowed == op.supported(engine)
+                assert allowed == op.reason(d).is_empty()
+                assert allowed == (try SchemaForm.new(d,op,"item")).is_ok()
+                let f = SchemaForm { target: d.management_target(),op,name: "item",next: "renamed",schema: engine.schema(),
+                    declaration: "integer",columns: "[\"id\"]",expression: "id > 0",
+                    remote: Table { schema: engine.schema(),name: "parent" },referenced: "[\"id\"]",
+                    design: [DesignColumn { name: "id" }] }
+                assert f.accepts(.Cascade) == (allowed && engine.supports(.Cascade) && (op is .DropSchema || op is .DropTable))
+                if op.bound() || op is .CreateTable {
+                    let change = f.table_change()?
+                    assert change.tool() == op
+                    let preview = (try preview_ddl(engine,[move change])).is_ok()
+                    assert preview == engine.descriptor().plans_schema(op)
+                    assert allowed == (preview && engine.supports(.SchemaReview))
+                }
+                assert allowed == (try f.request(d)).is_ok()
+            }
+        }
+    }
+}

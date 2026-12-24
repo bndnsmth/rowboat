@@ -1,0 +1,58 @@
+--- a/linux/wgpu_linux.c
++++ b/linux/wgpu_linux.c
+@@ -468,6 +468,8 @@
+     if (last) wgpuInstanceRelease(instance);
+ }
+ 
++static void *prepare_text(void *arg);
++
+ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
+     UiGpu *g = calloc(1, sizeof(UiGpu));
+     if (!g) return NULL;
+@@ -487,8 +489,17 @@
+         .flags = WGPUInstanceFlag_Default,
+     };
+     idesc.nextInChain = &extras.chain;
++    // Fontconfig discovery is independent of Vulkan driver loading. The
++    // worker only reads scale and writes text; join before any failure path.
++    pthread_t fonts;
++    bool preparing = pthread_create(&fonts, NULL, prepare_text, g) == 0;
+     g->instance = acquire_instance(&idesc);
+-    if (!g->instance) { free(g); return NULL; }
++    if (preparing) pthread_join(fonts, NULL);
++    if (!g->instance) {
++        ui_text_destroy(g->text);
++        free(g);
++        return NULL;
++    }
+     if (!g->headless) {
+         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+         WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
+@@ -567,7 +578,7 @@
+     g->queue = wgpuDeviceGetQueue(g->device);
+ 
+     if (!g->headless) choose_surface_format(g);
+-    g->text = ui_text_create(g->scale);
++    if (!preparing) g->text = ui_text_create(g->scale);
+     if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || !configure_targets(g)) {
+         fprintf(stderr, "ui wgpu: could not build the renderer\n");
+         ui_gpu_destroy(g);
+@@ -2194,5 +2205,18 @@
+ }
+ #endif
++
++#if UI_LINUX_HAS_WGPU
++static void *prepare_text(void *arg) {
++    UiGpu *g = arg;
++    g->text = ui_text_create(g->scale);
++#if UI_LINUX_MEASURE_DIRECT_HB
++    pthread_mutex_lock(&g_measure_mu);
++    (void)ui_measure_ensure_init_locked();
++    pthread_mutex_unlock(&g_measure_mu);
++#endif
++    return NULL;
++}
++#endif
+ 
+ uint64_t ui_gpu_render(
+     UiGpu *g,

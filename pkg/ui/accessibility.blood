@@ -1,0 +1,118 @@
+namespace ui
+
+/// The two remaining bits on Blood's native accessibility wire. Other
+/// platforms still receive the ordinary label, value and expanded state.
+pub const ALERT: u8 = 64u8
+pub const EXPANDABLE: u8 = 128u8
+
+/// Give a field a persistent spoken name independent of its empty-state hint.
+/// Leave its value under the same control as View.field / View.text_field,
+/// including fields that only ever receive a masked projection.
+pub fn View.field_name<Msg>(mut v: ui.View<Msg>,label: str) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    let at = v.decl.bytes.len().to_u32()
+    std.buf.push_str(mut v.decl.bytes.items,label)
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+    // A built-in field uses its mark for both accessibility and cursor
+    // movement. Preserve the value span; an empty second mark resets it.
+    let i = v.decl.marks.len()
+    while i > 0 {
+        i -= 1
+        if v.decl.marks[i].node != node { break }
+        if v.decl.marks[i].field_label.is_some() {
+            v.decl.marks[i].field_label = .Some((at,label.len().to_u32()))
+            return
+        }
+    }
+    // A custom EditorSession surface supplies its text with View.describe.
+    v.decl.marks.push(ui.engine.Mark {
+        node,field_label: .Some((at,label.len().to_u32())),flags: 0u8,value_at: 0u32,value_len: 0u32
+    })
+}
+
+/// The desktop host retains wheel positions across rebuilds. A resized
+/// viewport or shorter list can leave an offset the wheel can no longer
+/// reach. Use the ranges of the actual presented frame, including a range
+/// of zero, and leave valid wheel positions and trackpad springs alone.
+@budget(max_heap_allocs: 0)
+pub fn Scene.constrain_scrolls<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    let changed = false
+    for range in w.routing.displayed.scrolls {
+        let id = ui.Id { bits: range.key }
+        if w.scroll_of(id) > range.most && w.eph.scroll_by(id,0.0,range.most,w.now_ns) { changed = true }
+    }
+    if changed { w.scroll_moved = true }
+    changed
+}
+
+/// Tab and programmatic focus can land on a live but clipped control.
+/// Reveal it inside each enclosing scroll view, from the inside out. Doing
+/// this only on focus changes leaves subsequent wheel scrolling alone.
+pub fn Scene.reveal_control<Msg>(mut w: ui.Scene<Msg>,id: ui.Id) -> bool {
+    if id.is_none() { return false }
+    let at = w.slab.v.decl.find(id) ?? return false
+    let target = w.rect_of(id) ?? return false
+    let changed = false
+    let parent = w.slab.v.decl.parent[at.to_u64()]
+    while parent != ui.NO_NODE {
+        let i = parent.to_u64()
+        parent = w.slab.v.decl.parent[i]
+        if !(w.slab.v.decl.kind[i] is .Scroll) { continue }
+        let key = w.slab.v.decl.id[i]
+        let range = w.scroll_range_for(key.bits) ?? continue
+        if range.most <= 0.0 { continue }
+        let box = w.rect_of(key) ?? continue
+        let margin = std.num.min(8.0,std.num.max(0.0,(box.h-target.h)/2.0))
+        let top = target.y-box.y-margin
+        let bottom = target.y+target.h-box.y-box.h+margin
+        let dy = if top < 0.0 || target.h > box.h { top } else { std.num.max(0.0,bottom) }
+        if dy == 0.0 { continue }
+        let before = w.scroll_of(key)
+        let time = w.now_ns
+        if w.eph.scroll_by(key,dy,range.most,time) {
+            target.y += before-w.scroll_of(key)
+            changed = true
+        }
+    }
+    if changed { w.scroll_moved = true }
+    changed
+}
+
+/// A field outside a viewport has no hit target in the displayed frame.
+/// Scroll first; keep the original authority token for the normal focus
+/// admission after presentation. Never synthesize a click or bypass a modal.
+fn Scene.focus_clipped<Msg>(mut w: ui.Scene<Msg>,id: ui.Id) -> bool {
+    let right = w.authority.right(id.bits) ?? return false
+    let target = right.target
+    if !right.enabled || target.window != w.routing.window ||
+        (target.action != ui.engine.Action.Press.to_u32() && target.action != ui.engine.Action.Field.to_u32()) ||
+        !w.reveal_control(id) { return false }
+    clear_pending_focus(mut w)
+    let _ = focus_button(mut w.eph,ui.Id.none())
+    w.pending_focus = .Some(target)
+    true
+}
+
+namespace ui.kit
+
+/// A segmented choice can move keyboard focus without changing the selected
+/// value. Reuse the kit's native selection plate and individual hit targets.
+pub fn choice_segments<Msg>(mut v: ui.View<Msg>,key: str,name: str,labels: [str],choice: u64,width: f32,
+    theme: ui.tokens.Theme,after: ui.Id,focus: |ui.Id| -> Msg,pick: |u64| -> Msg) {
+    segments_shell(mut v,key,labels.len(),choice,width,theme) { mut v,item_w =>
+        let parent = v.scope_id()
+        for i in 0..labels.len() {
+            let left = if i == 0 { labels.len()-1 } else { i-1 }
+            let right = if i+1 == labels.len() { 0u64 } else { i+1 }
+            let label = labels[i]
+            segment_item(mut v,label,item_w,i == choice,theme,pick(i))
+            v.describe_switch(i == choice)
+            v.describe(0,"$label · $name")
+            v.on_key(.Left,ui.Mods {},focus(parent.child(labels[left])))
+            v.on_key(.Right,ui.Mods {},focus(parent.child(labels[right])))
+            v.on_key(.Home,ui.Mods {},focus(parent.child(labels[0])))
+            v.on_key(.End,ui.Mods {},focus(parent.child(labels[labels.len()-1])))
+            if !after.is_none() { v.on_key(.Tab,ui.Mods {},focus(after)) }
+        }
+    }
+}

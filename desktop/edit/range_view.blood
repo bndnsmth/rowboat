@@ -1,0 +1,159 @@
+namespace rowboat
+
+fn FillForm.input_key(f: FillForm) -> ui.Id {
+    if f.expanded { return field_target("cell").child("value${f.serial}") }
+    desk_layers().child("draft").child("anchor").child("edit").child("value${f.serial}")
+}
+
+fn FillForm.title(f: FillForm) -> str {
+    let r = f.target.selection
+    let count = r.height()*r.width()
+    if count == 1 { "Edit ${short_text(f.name,24)}  ·  Row ${r.first.row+1}" }
+    else { "Fill $count cells  ·  ${grid_size(r.height(),r.width())}" }
+}
+
+priv fn cell_editor(mut v: ui.View<Msg>,f: FillForm,p: Palette,height: f32) {
+    let serial = f.serial
+    panel_editor(mut v,"value$serial",f.value,p,height,"Cell value · ${f.name}") { move e,w,h =>
+        .Range(.Draft(serial,.Write(move e,w,h)))
+    }
+    if f.value.composing() { return }
+    v.on_key(.Enter,ui.Mods { cmd: true },.Range(.Draft(serial,.Stage(.Grid))))
+    v.on_key(.Tab,ui.Mods {},.Range(.Draft(serial,.Stage(.Next))))
+    v.on_key(.Tab,ui.Mods { shift: true },.Range(.Draft(serial,.Stage(.Previous))))
+    v.on_key(.Escape,ui.Mods {},.Range(.Draft(serial,.Cancel)))
+}
+
+priv fn cell_kind(mut v: ui.View<Msg>,f: FillForm,p: Palette) {
+    let serial = f.serial
+    ui.kit.segments(mut v,"kind",["Text","SQL NULL","Hex"],ui.Choice.index(f.kind)-1,249.0,p.theme()) { i =>
+        .Range(.Draft(serial,.Kind(ui.Choice.from_index<ValueKind>(i+1) ?? .Text)))
+    }
+}
+
+priv fn cell_buttons(mut v: ui.View<Msg>,f: FillForm,p: Palette) {
+    let label = if f.kind is .Null { "Stage NULL" } else if f.target.selection.first == f.target.selection.last {
+        "Stage change"
+    } else { "Stage fill" }
+    chip(mut v,"cancel","Cancel",.Range(.Draft(f.serial,.Cancel)),p)
+    action(mut v,"stage",label,.Range(.Draft(f.serial,.Stage(.Grid))),p,true,.Hug,30.0)
+}
+
+fn fill_panel(mut v: ui.View<Msg>,d: Desk,f: FillForm,p: Palette,frame: DialogFrame) {
+    let h = frame.content.h-282.0-if d.problem { 36.0 } else { 0.0 }
+    panel(mut v,frame,f.title(),"Tab stages and advances. Shift+Tab moves back. Escape discards this draft.",p,panel_problem(d)) { mut v,footer =>
+        if footer {
+            chip(mut v,"small","Return to grid editor",.Range(.Draft(f.serial,.Expand)),p)
+            v.space()
+            cell_buttons(mut v,f,p)
+        } else {
+            cell_kind(mut v,f,p)
+            cell_editor(mut v,f,p,std.num.max(60.0,h))
+            p.label(mut v,"review",host_hint("Ctrl+Enter stages locally. Only Apply writes the changes."),p.muted,12.5)
+        }
+    }
+}
+
+/// The input is anchored to the same projected column and visible row as
+/// the grid. Keep the original cell visible on either side of the editor.
+fn inline_cell(mut v: ui.View<Msg>,d: Desk,f: FillForm,p: Palette) {
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() { return }
+    let sh = tab.results[tab.index]
+    let pos = f.target.selection.first
+    let area = sh.area()
+    let width = std.num.min(v.width()-20.0,std.num.max(482.0,37.0*p.base_size))
+    let lines = clamp(f.value.lines.len().to_f32(),3.0,7.0)
+    let h = 20.0+22.0*lines
+    let height = h+121.0
+    let cell_x = d.grid_rect.x+sh.column_x(pos.col,area)
+    let cell_y = d.grid_rect.y+sh.header_h+pos.row.to_f32()*sh.row_h-sh.scroll_y
+    let x = clamp(cell_x-3.0,10.0,v.width()-width-10.0)
+    let below = cell_y+sh.row_h+4.0
+    let y = if below+height < v.height()-8.0 { below } else { clamp(cell_y-height-4.0,8.0,v.height()-height-8.0) }
+    let card = v.style(ui.Style { bg: .Some(rgb(p.panel)),overlay: true,blocks_input: true,
+        border_w: 1.0,border: .Some(rgb(p.accent)),radius: 9.0,shadow_blur: 16.0,shadow_dy: 6.0,shadow_alpha: 0.32 })
+    v.stack("draft",ui.Box { w: .Fill,h: .Fill,style: v.style(ui.Style { overlay: true,blocks_input: true }) }) { mut v =>
+        if !f.value.composing() { v.key(.Escape,ui.Mods {},.Range(.Draft(f.serial,.Cancel))) }
+        v.col("anchor",ui.Box { h: .Fill,pad: ui.Insets { left: x,top: y,right: 0.0,bottom: 0.0 } }) { mut v =>
+            v.col("edit",ui.Box { w: .Fixed(width),h: .Fixed(height),pad: ui.Insets.xy(12.0,9.0),gap: 8.0,style: card }) { mut v =>
+                v.describe_dialog()
+                v.describe(0,f.title())
+                v.row("heading",ui.Box { gap: 4.0,align: .Center,h: .Fixed(28.0) }) { mut v =>
+                    p.label(mut v,"title",f.title(),p.text,14.0,ui.FACE_SEMIBOLD)
+                    v.space()
+                    chip(mut v,"expand","Expand",.Range(.Draft(f.serial,.Expand)),p)
+                }
+                cell_editor(mut v,f,p,h)
+                v.row("tools",ui.Box { gap: 4.0,align: .Center,h: .Fixed(32.0) }) { mut v =>
+                    cell_kind(mut v,f,p)
+                    v.space()
+                    cell_buttons(mut v,f,p)
+                }
+                if d.problem {
+                    p.label(mut v,"error",short_text(d.status,positive((width-36.0)/(p.base_size*0.58))),p.error,12.0)
+                    v.describe(ui.ALERT,d.status)
+                } else {
+                    let tip = if f.kind is .Hex { "Hex bytes · Optional 0x prefix" }
+                        else if f.kind is .Null { "SQL NULL · Type for text" } else { "Enter adds a line" }
+                    p.label(mut v,"keys",host_hint("$tip    ·    Ctrl+Enter stages    ·    Tab advances"),p.muted,12.0)
+                }
+            }
+        }
+    }
+}
+
+fn paste_panel(mut v: ui.View<Msg>,d: Desk,f: PasteForm,p: Palette,frame: DialogFrame) {
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() { return }
+    let sh = tab.results[tab.index]
+    let first = f.target.selection.first
+    let sub = "${grid_size(f.target.rows.len(),f.target.columns.len())}  ·  Start at row ${first.row+1}, column ${first.col+1}"
+    panel(mut v,frame,"Preview paste",sub,p,panel_problem(d)) { mut v,footer =>
+        if footer {
+            chip(mut v,"cancel","Cancel",.Dismiss,p)
+            v.space()
+            p.label(mut v,"hint","Apply is a separate step.",p.muted,12.5)
+            action(mut v,"stage","Stage paste",.Range(.Confirm),p,true)
+        } else { paste_body(mut v,sh,f,p,frame.content.w) }
+    }
+}
+
+fn paste_body(mut v: ui.View<Msg>,sh: Sheet,f: PasteForm,p: Palette,width: f32) {
+    let n = f.target.rows.len()
+    let m = f.target.columns.len()
+    let first = if f.skip { 1u64 } else { 0u64 }
+    let kind = if f.lossless { "Lossless TSV  ·  \\N is SQL NULL, \\x introduces binary hex." } else { "Plain TSV  ·  All fields are text, including empty fields and NULL." }
+    p.label(mut v,"format",kind,p.body)
+    if f.header {
+        v.row("header",ui.Box.row(8.0)) { mut v =>
+            p.label(mut v,"info",if f.skip { "Matching header skipped" } else { "First row included as data" },p.accent)
+            v.space()
+            chip(mut v,"toggle",if f.skip { "Include first row" } else { "Skip header" },.Range(.ToggleHeader),p,true)
+        }
+    }
+    let w = (width-158.0)/3.0
+    let style = v.style(ui.Style { color: .Some(rgb(p.muted)),font: p.font(12.0,ui.FACE_SEMIBOLD) })
+    v.row("head",ui.Box.row(9.0)) { mut v =>
+        v.text_box("number","ROW",.Fixed(62.0),.Fixed(20.0),style)
+        v.text_box("field","COLUMN",.Fixed(w),.Fixed(20.0),style)
+        v.text_box("old","CURRENT",.Fixed(w),.Fixed(20.0),style)
+        v.text_box("new","PASTED",.Fixed(w),.Fixed(20.0),style)
+    }
+    v.scroll("data",ui.Box { h: .Fill,gap: 7.0 }) { mut v =>
+        for k in 0..std.num.min(128u64,n*m) {
+            let j = k%m
+            let i = k/m
+            let c = f.target.columns[j]
+            let r = f.target.rows[i]
+            rule(mut v,"rule$k",p)
+            v.row("cell$k",ui.Box.row(9.0)) { mut v =>
+                v.text_box("n","${f.target.selection.first.row+i+1}",.Fixed(62.0),.Fixed(22.0),style)
+                change_value(mut v,"name",.Some(.Text(sh.source.columns[c].name.clone())),"",p,w,p.text)
+                change_value(mut v,"now",.Some(sh.display_cell(r,c)),"",p,w,p.body)
+                change_value(mut v,"after",.Some(f.values[i+first][j].clone()),"",p,w,p.green)
+            }
+        }
+    }
+    if n*m > 128 { p.label(mut v,"more","Previewing the first 128 cells of ${n*m}.",p.amber) }
+}

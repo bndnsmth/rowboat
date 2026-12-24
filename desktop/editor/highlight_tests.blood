@@ -1,0 +1,230 @@
+namespace rowboat
+
+priv fn highlighted(text: str,engine: Engine,tone: SqlTone) -> Vec<str> {
+    let runs: Vec<SyntaxRun> = []
+    highlight_sql(text,engine,mut runs)
+    let out: Vec<str> = []
+    for run in runs {
+        if run.tone == tone { out.push(text[run.start..run.stop].clone()) }
+    }
+    out
+}
+
+test "SQL colors distinguish Unicode words, qualified names, parameters and incomplete exponents" {
+    let sql = "sElEcT café, selecté, 中文, \"名\", '🙂' FROM /* tables */ shop.表 WHERE id = $12"
+    assert highlighted(sql,.PostgreSQL,.Keyword) == ["sElEcT","FROM","WHERE"]
+    assert highlighted(sql,.PostgreSQL,.Identifier) == ["\"名\"","shop","表"]
+    assert highlighted(sql,.PostgreSQL,.Parameter) == [r"$12"]
+    let named = "SELECT :name, :_id2::text, ':quoted' /* :comment */ WHERE id > ? -- :more"
+    assert highlighted(named,.SQLite,.Parameter) == [":name",":_id2","?"]
+    assert highlighted(named,.PostgreSQL,.Parameter) == [":name",":_id2","?"]
+    assert highlighted(named,.PostgreSQL,.Keyword) == ["SELECT","text","WHERE"]
+    assert highlighted("42 .5 1. 2.3e-4 1E+2 0xCA_FE 0b101 0o77 1_000 1+2 3e+",.PostgreSQL,.Number) ==
+        ["42",".5","1.","2.3e-4","1E+2","0xCA_FE","0b101","0o77","1_000","1","2","3"]
+    assert highlighted("SELECT\u{2003}NULL, CAST(1 AS bigint), CURRENT_TIMESTAMP",.PostgreSQL,.Keyword) ==
+        ["SELECT","NULL","CAST","AS","bigint","CURRENT_TIMESTAMP"]
+    let prefix = r#"E'quoted\' SELECT' U&"名" N'你好' B'0101' X'0f' U&'\0061'"#
+    assert highlighted(prefix,.PostgreSQL,.Identifier) == ["U&\"名\""]
+    assert highlighted(prefix,.PostgreSQL,.Literal) == [r"E'quoted\' SELECT'","N'你好'","B'0101'","X'0f'",r"U&'\0061'"]
+    let pg = "SELECT E'first' -- :ignored\n'second\\';:hidden', :seen, $名2$:inside$名2$ /*a /*b*/ c*/"
+    assert highlighted(pg,.PostgreSQL,.Parameter) == [":seen"]
+    assert highlighted(pg,.PostgreSQL,.Comment) == ["-- :ignored","/*a /*b*/ c*/"]
+    assert highlighted("SELECT `a``b`, [:hidden], :seen",.SQLite,.Identifier) == ["`a``b`","[:hidden]"]
+    assert highlighted("-- α\rSELECT 3",.SQLite,.Comment) == ["-- α\rSELECT 3"]
+    assert highlighted("-- α\rSELECT 3",.PostgreSQL,.Comment) == ["-- α"]
+    assert highlighted("-- α\r\nSELECT 3",.SQLite,.Comment) == ["-- α"]
+    assert highlighted("/* outer /* inner */ SELECT 3",.SQLite,.Keyword) == ["SELECT"]
+    assert highlighted("/* outer /* inner */ SELECT 3",.PostgreSQL,.Keyword).is_empty()
+}
+
+test "color windows cover exactly the requested UTF-8 range for every typed prefix" {
+    let text = "   SELECT é, U&\"名\", E'🙂\\'a', $名$雪$名$, 1e-3 /* 中 /* -- */ */\r\nFROM café"
+    let runs: Vec<SyntaxRun> = []
+    for end in 0..text.len()+1 {
+        if !text.is_char_boundary(end) { continue }
+        highlight_sql(text[0..end],.PostgreSQL,mut runs)
+        let last = 0u64
+        for t in runs {
+            assert last <= t.start && t.start < t.stop && t.stop <= end
+            assert text.is_char_boundary(t.start) && text.is_char_boundary(t.stop)
+            last = t.stop
+        }
+        for start in 0..end+1 {
+            if !text.is_char_boundary(start) { continue }
+            let w = SyntaxWindow.new(runs,Span { start,end })
+            let pos = start
+            while w.next(runs) is .Some(t) {
+                assert t.start == pos && t.start < t.stop && t.stop <= end
+                pos = t.stop
+            }
+            assert pos == end
+        }
+    }
+    for sql in ["'你好","\"名","E'escaped\\",r"$tag$body","/* nested /* x */"] {
+        highlight_sql(sql,.PostgreSQL,mut runs)
+        assert runs.len() == 1 && runs[0].start == 0 && runs[0].stop == sql.len()
+    }
+    let same = Editor.new(text,.PostgreSQL)
+    assert same.tokens == approval_text(text.clone(),.PostgreSQL).tokens
+    assert Palette {}.syntax(.Keyword) != Palette { accent: 123 }.syntax(.Keyword)
+}
+
+test "a styling limit leaves later SQL visible and executable with independently checked boundaries" {
+    let gap = "+".repeat(262145)
+    gap.push(";")
+    let rest = "SELECT :n, '東京';"
+    let ed = Editor.new("$gap$rest",.SQLite)
+    assert ed.tokens.len() == 262144
+    ed.select(gap.len(),gap.len())
+    let range = ed.run_span(.Current)?
+    assert range.start == gap.len() && range.end == ed.text.len()
+    let w = SyntaxWindow.new(ed.tokens,range)
+    assert w.next(ed.tokens) == .Some(SyntaxRun { start: gap.len(),stop: ed.text.len(),tone: .Plain })
+    assert w.next(ed.tokens).is_none()
+    ed.select(0,ed.text.len())
+    ed.replace("SELECT 1; SELECT (",.SQLite)
+    assert ed.statements.is_err() && (try ed.run_span(.Current)).is_err()
+    ed.replace("2)",.SQLite)
+    assert ed.statements is .Ok(ranges) && ranges.len() == 2
+    assert ed.tokens.len() < 10 && ed.tokens.cap() < 64
+}
+
+test "replacing many statements with a single literal frees excess index capacity" {
+    let text = "SELECT 1;\r".repeat(20000)
+    let ed = Editor.new(text,.PostgreSQL)
+    assert ed.lines.len() == 20001 && ed.positions.len() < 64 && ed.tokens.len() == 40000
+    assert ed.statements is .Ok(segments) && segments.len() == 20000
+    ed.select(0,text.len())
+    let large = "t".repeat(text.len()-9)
+    ed.replace("SELECT '$large'",.PostgreSQL)
+    assert ed.text.len() == text.len() && ed.lines.len() == 1 && ed.positions.len() < 64
+    assert ed.lines.cap() < 64 && ed.tokens.cap() < 64
+    assert ed.statements is .Ok(only) && only.len() == 1 && only.cap() < 64
+    ed.splice(.Undo,.PostgreSQL)
+    assert ed.text == text && ed.selected_text() == text && ed.lines.len() == 20001
+    ed.splice(.Redo,.PostgreSQL)
+    assert ed.lines.len() == 1 && ed.tokens.len() == 2 && ed.tokens.cap() < 64
+}
+
+test "wide SQL and plain text share grapheme positions at both edges of a horizontal viewport" {
+    let unit = "a\t雪é🧑‍💻"
+    let prefix = unit.repeat(2048)
+    let line = "SELECT '$prefix' AS city;"
+    let ed = Editor.new("$line\r\nshort\n$line",.SQLite)
+    assert ed.widest == cells(line) && ed.marks.len() > 50
+    let width = cells(unit)
+    assert width == 10 && cells(prefix) == width*2048
+    for row in [0u64,2u64] {
+        for i in [0u64,1u64,32u64,64u64,511u64,1800u64,2047u64] {
+            let byte = ed.lines[row]+8+unit.len()*i
+            let col = 8+width*i
+            assert ed.column(byte) == col && ed.offset(row,col) == byte
+            let view = ed.visible_line(row,col,width)
+            assert view.start == byte && ed.text[view.start..view.end] == unit
+            assert ed.offset(row,col+3) == byte+1 && ed.offset(row,col+6) == byte+2
+            let clipped = ed.visible_line(row,col+6,4)
+            assert ed.text[clipped.start..clipped.end] == "é🧑‍💻"
+        }
+        assert ed.offset(row,ed.widest+100) == ed.line_end(row)
+    }
+    let plain = readonly_text(line.clone())
+    assert plain.widest == ed.widest && plain.visible_line(0,8000,120) == ed.visible_line(0,8000,120)
+    assert ed.offset(1,1000) == ed.line_end(1)
+    ed.select(0,ed.text.len())
+    ed.replace("42",.SQLite)
+    assert ed.widest == 2 && ed.marks.is_empty() && ed.offset(0,4000) == 2
+    assert ed.positions.is_empty()
+}
+
+test "display lines count CRLF once and follow the dialect for bare CR" {
+    let text = "\r\r\nλ\n\r"
+    let ed = Editor.new(text,.PostgreSQL)
+    assert ed.lines == [0,1,3,6,7]
+    assert ed.line_end(1) == 1 && ed.line_end(2) == 5
+    ed.index(.SQLite)
+    assert ed.lines == [0,3,6]
+    assert ed.line_end(0) == 1 && ed.line_end(2) == 7
+    assert Editor.plain(text,100).lines == ed.lines
+}
+
+test "SQL ranges and native UTF-16 offsets agree with full scans across checkpoints and bare CRs" {
+    let first = "a".repeat(4095)
+    let second = "中🧑‍💻é\t\r".repeat(2000)
+    let tail = "🦆".repeat(1024)
+    let text = "${first}🦆\n${second}\r\n$tail"
+    let ed = Editor.new(text,.PostgreSQL)
+    ed.index_positions(true)
+    let check: Vec<u64> = [0,1,4095,4099,4100,text.len()-tail.len()-2,text.len()-tail.len(),text.len()]
+    for i in 1..ed.positions.len()+1 {
+        let at = text.floor_char_boundary(4096*i)
+        check.push(at)
+        check.push(text.floor_char_boundary(std.num.min(text.len(),at+4)))
+    }
+    for at in check {
+        let p = text[0..at]
+        let lines = std.bytes.count_byte(p,'\n')+1
+        let last = if std.bytes.rfind_byte(p,'\n') is .Some(end) { end+1 } else { 0u64 }
+        let column = p[last..at].char_count()+1
+        assert ed.range_label(Span { end: at }) == "L1:1–L$lines:$column"
+        assert ed.utf16_offset(at) == ui.edit_utf16(text,0,text.len(),at)
+    }
+    let exact = Editor.new(tail,.SQLite)
+    exact.index_positions(true)
+    assert exact.utf16_offset(4096) == 2048 && exact.range_label(Span { end: 4096 }) == "L1:1–L1:1025"
+}
+
+test "a changed fixed-pitch advance reveals the caret once and respects subsequent manual scroll" {
+    let ed = Editor.new("a".repeat(5000),.SQLite)
+    let rect = ui.Rect.new(0.0,0.0,501.0,140.0)
+    ed.select(42,ed.text.len())
+    for pt in [9.0f32,14.0,6.5] {
+        assert ed.resize_pane(false,rect,26.0,pt)
+        let pos = ed.ime_cursor(ed.left,pt,26.0)
+        assert pos.x >= 58.0 && pos.x < rect.w && ed.left.session.selection.anchor == 42
+        let old = ed.left.scroll_x
+        ed.left.scroll_x -= 50.0
+        assert !ed.resize_pane(false,rect,26.0,pt) && ed.left.scroll_x == old-50.0
+        assert ed.right.scroll_x == 0.0
+    }
+}
+
+test "a mixed text run keeps combining marks and joined emoji together at measured cell boundaries" {
+    let text = "Café\t雪🧑‍💻-東京🛶"
+    let fragments = ["Café","\t","雪","🧑‍💻","-","東","京","🛶"]
+    let at = 0u64
+    let columns = 0u64
+    for i in 0..fragments.len() {
+        let piece = mono_piece(text,at,text.len())
+        assert text[at..piece.end] == fragments[i]
+        assert piece.space == (i == 1) && piece.emoji == (i == 3 || i == 7)
+        assert piece.columns == cells(fragments[i])
+        at = piece.end
+        columns += piece.columns
+    }
+    assert at == text.len() && columns == cells(text)
+}
+
+test "a wide marked replacement follows the candidate caret without moving either underlying viewport" {
+    let prefix = "👩‍🔬\t雪".repeat(600)
+    let ed = Editor.new("${prefix}replace\nsecond",.SQLite)
+    let rect = ui.Rect.new(0.0,0.0,491.0,68.0)
+    let _ = ed.resize_pane(false,rect,23.0)
+    ed.select(prefix.len(),prefix.len()+7)
+    let before = ed.left.scroll_x
+    let phrase = "今日の京都駅"
+    ed.input(false,input_at(.Composing { text: phrase.clone(),caret: phrase.len() },0.0,0.0),9.0,23.0,.SQLite)
+    let shown = ed.display_pane(ed.left,9.0,23.0)
+    assert ed.left.scroll_x == before && shown.scroll_x > before
+    let pos = ed.ime_cursor(shown,9.0,23.0)
+    assert pos.x <= shown.width-24.0 && pos.x-9.0*cells(phrase).to_f32() > 48.0
+    assert ed.display_pane(ed.right,9.0,23.0).scroll_x == ed.right.scroll_x
+    let long = phrase.repeat(40)
+    for caret in [0u64,long.len()/2,long.len()] {
+        ed.input(false,input_at(.Composing { text: long.clone(),caret },0.0,0.0),9.0,23.0,.SQLite)
+        let visible = ed.display_pane(ed.left,9.0,23.0)
+        let x = ed.ime_cursor(visible,9.0,23.0).x
+        assert x >= 58.0 && x <= visible.width-24.0 && ed.left.scroll_x == before
+    }
+    ed.input(false,input_at(.Cancel,0.0,0.0),9.0,23.0,.SQLite)
+    assert ed.display_pane(ed.left,9.0,23.0).scroll_x == before && ed.selected_text() == "replace"
+}

@@ -1,0 +1,884 @@
+namespace rowboat
+
+fn chip(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg, p: Palette, chosen: bool = false, width: ui.Sizing = .Hug, h: f32 = 29.0, disabled: str = "") {
+    if !disabled.is_empty() { inactive_button(mut v,key,title,disabled,p,width,h,9.0); return }
+    let style = v.style(ui.Style {
+        bg: .Some(if chosen { rgb(p.active) } else { ui.Color.clear() }),hover_bg: .Some(rgb(p.hover)),
+        color: .Some(rgb(if chosen { p.accent } else { p.body })),radius: 5.0,
+        text_align: .Some(.Center),pad: ui.Insets.xy(9.0,3.0),font: p.font(13.0,ui.FACE_MEDIUM)
+    })
+    v.button_box(key,title,width,.Fixed(h),style,move msg)
+}
+
+fn command_chip(mut v: ui.View<Msg>,key: str,title: str,a: CommandAction,d: Desk,p: Palette) {
+    chip(mut v,key,title,a.action(d),p,false,.Hug,29.0,a.reason(d))
+}
+
+fn bar(mut v: ui.View<Msg>, bg: u32, height: f32 = 42.0, gap: f32 = 5.0) -> ui.Box {
+    ui.Box { h: .Fixed(height),gap,align: .Center,pad: ui.Insets.xy(11.0,0.0),style: fill(mut v,bg) }
+}
+
+/// AppKit overlays its three buttons on the full-size content view. Keep
+/// their area outside the home button too. The narrower connection rail
+/// places its title below the controls instead of squeezing the wordmark.
+fn titlebar_clearance(mac: bool) -> ui.Size {
+    if mac { ui.Size { w: 72.0,h: 18.0 } } else { ui.Size { w: 0.0,h: 0.0 } }
+}
+
+priv fn workspace_header(mut v: ui.View<Msg>,p: Palette,gap: f32) -> ui.Box {
+    let top = bar(mut v,p.side,48.0,gap)
+    top.pad.left += titlebar_clearance(std.os.macos()).w
+    top
+}
+
+fn light_field(mut v: ui.View<Msg>, key: str, title: str, text: str, p: Palette, width: ui.Sizing,
+    send: |move str| -> Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(p.field)),color: .Some(rgb(p.text)),border: .Some(rgb(p.line)),
+        hover_border: .Some(rgb(p.muted)),radius: 6.0,border_w: 1.0,pad: ui.Insets.xy(10.0,5.0),font: p.font(13.0)
+    })
+    v.field(key,title,text,ui.FieldSpec { w: width,h: .Fixed(31.0),style }) { move value => send(move value) }
+}
+
+fn grip(mut v: ui.View<Msg>, p: Palette, divider: Divider) {
+    let side = divider is .Explorer(_)
+    let style = v.style(ui.Style { bg: .Some(rgb(p.line)),hover_bg: .Some(rgb(p.accent)),pressed_bg: .Some(rgb(p.primary)) })
+    v.rect("grip",ui.Box { w: if side { .Fixed(3.0) } else { .Fill },h: if side { .Fill } else { .Fixed(3.0) },style })
+    v.on_drag { e => .Some(.Desk(.Resize(e,divider))) }
+}
+
+fn table_icon(mut v: ui.View<Msg>, key: str, color: u32) {
+    v.col(key,ui.Box.fixed(16.0,16.0)) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0,1.0,14.0,14.0),fill: ui.Color.clear(),radius: 2.0,border_w: 1.25,border_color: rgb(color) })
+        ink(mut v,1.0,5.5,14.0,1.0,color)
+        ink(mut v,1.0,10.0,14.0,1.0,color)
+        ink(mut v,6.0,2.0,1.0,12.0,color)
+    }
+}
+
+fn offline_storage(mut v: ui.View<Msg>,s: Workbench,d: Desk,width: f32) {
+    let p = s.palette
+    let title = if s.writable { "Original profile unavailable" } else { "Local saves disabled" }
+    let reason = if s.writable { "These drafts still belong to the original connection." }
+        else if s.storage_error.is_empty() { "Storage is read-only." } else { s.storage_error.clone() }
+    let size = positive((width-28.0)/std.num.max(6.0,p.base_size*0.53))
+    v.scroll("storage",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+        rule(mut v,"line",p)
+        p.label(mut v,"title",title,p.amber,13.0,ui.FACE_MEDIUM)
+        let lines = wrap_source(diagnostic_line(reason,320),size)
+        v.col("reason",ui.Box { gap: 3.0 }) { mut v =>
+            v.describe(ui.ALERT,reason)
+            for i in 0..lines.len() { p.label(mut v,"line$i",lines[i],p.body,12.5) }
+        }
+        if d.tabs[d.active].mode is .SQL && d.library_reason().is_empty() {
+            action(mut v,"copy","Save SQL to file…",.Library(.Show(.SaveFile)),p,false,.Fill)
+        }
+    }
+}
+
+/// Retain both context selectors on short displays. Only Explorer scope
+/// changes when choosing a schema, so keep it distinct from the database.
+priv fn explorer_selector(mut v: ui.View<Msg>,d: Desk,p: Palette,card: ui.StyleId,width: f32,short: bool,scope: ExplorerScope) {
+    let database = scope is .Connection
+    let value = if database { d.explorer.database.clone() } else { d.explorer.selected.clone() }
+    let SelectorLabels { title,kind,tag } = scope.labels()
+    let label = if database { "Switch database · $value" } else { "Choose Explorer namespace · $value" }
+    let tint = if database { p.accent } else { p.muted }
+    let font = p.font(14.0,ui.FACE_MEDIUM)
+    let pad = if short { 8.0 } else { 11.0 }
+    let room = width-24.0-2.0*pad
+    v.col(if database { "database" } else { "schema" },ui.Box { style: card,pad: ui.Insets.xy(pad,if short { 6.0 } else { 8.0 }),gap: 3.0 }) { mut v =>
+        v.on_click(.Picker(.Show(if database { .Databases } else { .Namespaces })))
+        v.describe(ui.EXPANDABLE,label)
+        let small = p.font(11.0)
+        if !short {
+            let heading = if v.measure_text(title,small) > room { kind } else { title }
+            p.label(mut v,"label",heading,p.muted,11.0)
+        }
+        v.row("name",ui.Box.row(6.0)) { mut v =>
+            let space = room-19.0
+            if short {
+                space -= v.measure_text(tag,small)+6.0
+                p.label(mut v,"label",tag,p.muted,11.0)
+            }
+            let shown = fitted_label(mut v,value,space,font)
+            p.label(mut v,"value",shown,p.text,14.0,ui.FACE_MEDIUM)
+            v.space()
+            v.col(if database { "switch" } else { "open" },ui.Box.fixed(12.0,12.0)) { mut v =>
+                for i in 0..5 {
+                    ink(mut v,1.0+i.to_f32(),3.0+i.to_f32(),2.0,1.7,tint)
+                    ink(mut v,9.0-i.to_f32(),3.0+i.to_f32(),2.0,1.7,tint)
+                }
+            }
+        }
+    }
+}
+
+fn draw_explorer(mut v: ui.View<Msg>, d: Desk, s: Workbench, width: f32) {
+    let p = s.palette
+    let side = fill(mut v,p.side)
+    let small = positive((width-61.0)/7.3)
+    let short = v.height() < 590.0 || d.tab_close.is_some() && v.height() < 640.0
+    let font = p.font(13.0,ui.FACE_MEDIUM)
+    v.col("explorer",ui.Box { w: .Fixed(width),h: .Fill,style: side,gap: if short { 6.0 } else { 11.0 },
+        pad: ui.Insets.xy(12.0,if short { 7.0 } else { 13.0 }) }) { mut v =>
+        v.row("section",ui.Box.row(6.0)) { mut v =>
+            p.label(mut v,"title","Explorer",p.text,15.0,ui.FACE_SEMIBOLD)
+            v.space()
+            if d.can_browse_session() && !(d.discovery is .Reading(_)) {
+                let refresh = if d.explorer.warning.is_empty() { "Refresh" } else { "Retry" }
+                let narrow = v.measure_text(refresh,font)+v.measure_text("Explorer",p.font(15.0,ui.FACE_SEMIBOLD))+55.0 > width
+                chip(mut v,"refresh",if narrow { "↻" } else { refresh },.Desk(.Refresh(d.explorer.selected.clone())),p)
+                if narrow { v.describe(0,refresh) }
+            }
+        }
+        if d.can_browse_session() {
+            let card = box_style(mut v,p.panel,p.line)
+            let adapter = d.engine.descriptor()
+            if adapter.supports(.SwitchDatabase) { explorer_selector(mut v,d,p,card,width,short,.Connection) }
+            explorer_selector(mut v,d,p,card,width,short,ExplorerScope.for_adapter(adapter))
+            explorer_tree(mut v,d,p,small)
+        } else if d.online {
+            let lost = d.transaction is .Unknown
+            let hint = if lost { "Check the outcome before reconnecting. Rowboat will keep your drafts." }
+                else if d.transaction is .Failed { "Roll back the failed transaction to continue." }
+                else if d.transaction is .Active { "Verify the database context or roll back the open transaction." }
+                else { "Verify the database context to resume browsing." }
+            let status = d.session_status()
+            let lines = label_lines(mut v,hint,width-28.0,p.font(12.0),10)
+            v.scroll("unavailable",ui.Box { h: .Fill,gap: 5.0 }) { mut v =>
+                p.label(mut v,"state",status.label(),status.color(p),14.0,ui.FACE_MEDIUM)
+                if !lost { p.label(mut v,"transaction",transaction_label(d.transaction),p.body,12.0) }
+                for i in 0..lines.len() { p.label(mut v,"line$i",lines[i],p.muted,12.0) }
+            }
+        } else {
+            if d.connection_issue is .Some(issue) {
+                p.label(mut v,"hint","Connection needs attention",p.error,13.0,ui.FACE_MEDIUM)
+                p.label(mut v,"reason",issue.message(),p.body,12.5)
+                action(mut v,"remedy",remedy(issue).label(),.Manage(.Recover),p,true,.Fill)
+                if !(remedy(issue) is .Settings(_)) { chip(mut v,"settings","Connection settings…",.Manage(.Settings),p,false,.Fill,29.0,s.profile_reason()) }
+            } else if !d.missing_owner() {
+                p.label(mut v,"hint","No active connection",p.muted,13.0)
+                action(mut v,"connect","Connect workspace",.ConnectWorkspace(false),p,true,.Fill)
+            }
+            if !s.headless && (!s.writable || d.missing_owner()) { offline_storage(mut v,s,d,width) }
+            else { v.space() }
+        }
+        rule(mut v,"above",p)
+        v.row("utilities",ui.Box.row(3.0)) { mut v =>
+            let room = (width-27.0)/2.0-19.0
+            let settings = if v.measure_text("Preferences",font) <= room { "Preferences" }
+                else if v.measure_text("Settings",font) <= room { "Settings" } else { "Prefs" }
+            let commands = if v.measure_text("Commands",font) <= room { "Commands" } else { "Actions" }
+            chip(mut v,"settings",settings,.Settings(.Open(.Appearance)),p,false,.Fill)
+            if settings != "Preferences" { v.describe(0,"Preferences") }
+            chip(mut v,"commands",commands,.Picker(.Show(.Commands)),p,false,.Fill)
+            if commands != "Commands" { v.describe(0,"Commands") }
+        }
+        v.row("library",ui.Box.row(5.0)) { mut v =>
+            let compact = v.measure_text("Saved queries",font)+v.measure_text("History",font)+67.0 > width
+            chip(mut v,"saved",if compact { "Saved" } else { "Saved queries" },.Library(.Show(.Queries)),p,false,.Fill)
+            if compact { v.describe(0,"Saved queries") }
+            chip(mut v,"history","History",.Library(.Show(.History)),p)
+        }
+        action(mut v,"new","+  New SQL tab",.Desk(.New),p,false,.Fill,33.0)
+    }
+}
+
+priv fn editor_column(mut v: ui.View<Msg>, tab: Tab, width: ui.Sizing, second: bool, active: bool, p: Palette, pt: f32, h: f32,keys: Vec<Chord>) {
+    let style = fill(mut v,if active { p.active } else { p.field })
+    let side = if second { "mirror" } else { "document" }
+    v.col_at(side,tab.id,ui.Box { w: width,h: .Fill }) { mut v =>
+        v.row("tab",ui.Box { h: .Fixed(27.0),style,pad: ui.Insets.xy(12.0,0.0),align: .Center }) { mut v =>
+            v.on_click(.Desk(.Tab(tab.target())))
+            p.single(mut v,"name",short_text(tab.title,96),if active { p.accent } else { p.muted },.Fill,12.0,ui.FACE_MEDIUM)
+        }
+        code_surface(mut v,tab.id,tab.editor,second,p,pt,h-27.0)
+        bind_editor(mut v,keys,tab.id,second)
+    }
+}
+
+fn draw_editors(mut v: ui.View<Msg>, d: Desk, tab: Tab, p: Palette, pt: f32, height: f32,keys: Vec<Chord>,room: f32) {
+    let other = d.tab_for(d.other_sql ?? 0) ?? d.active
+    let mirror = other == d.active
+    v.row("editors",ui.Box { h: .Fixed(height) }) { mut v =>
+        if mirror && !tab.editor.split {
+            code_surface(mut v,tab.id,tab.editor,false,p,pt,height)
+            bind_editor(mut v,keys,tab.id,false)
+        } else {
+            let right = if mirror { tab.editor.second } else { d.right_pane }
+            let left_id = if right { other } else { d.active }
+            let right_id = if right { d.active } else { other }
+            let width = std.num.max(480.0,room-8.0)
+            let w = clamp(width*(d.panes.split ?? 500).to_f32()/1000.0,240.0,width-240.0)
+            editor_column(mut v,d.tabs[left_id],.Fixed(w),false,!right,p,pt,height,keys)
+            let style = v.style(ui.Style { bg: .Some(rgb(p.line)),hover_bg: .Some(rgb(p.accent)),pressed_bg: .Some(rgb(p.primary)) })
+            v.rect("split",ui.Box { w: .Fixed(4.0),h: .Fill,style })
+            v.on_drag { e => .Some(.Desk(.SplitResize(e,width))) }
+            editor_column(mut v,d.tabs[right_id],.Fill,mirror,right,p,pt,height,keys)
+        }
+    }
+}
+
+fn Desk.result_note(d: Desk,tab: Tab) -> str {
+    let result = tab.result_notice()
+    if tab.progress.unverified && !d.unverified.is_empty() && !tab.display_plan {
+        let warning = if d.transaction is .Failed { "Transaction failed · Roll back before continuing" }
+            else if d.transaction is .Unknown { "Session check failed · Review the outcome before reconnecting" }
+            else if d.transaction is .Active { "Session check failed · Verify context or roll back" }
+            else { "Session check failed · Verify context before continuing" }
+        if result.is_empty() { return warning }
+        return "$warning  ·  $result"
+    }
+    result
+}
+
+/// The default split leaves four SQL lines visible above a grid. Only a user
+/// drag writes a height into the session; resize and query notices are local.
+fn Desk.editor_height(d: Desk,tab: Tab,window: ui.Size,pt: f32) -> f32 {
+    let available = window.h-350.0
+    let automatic = 247.0f32
+    if tab.has_grid() {
+        let sh = tab.results[tab.index]
+        automatic = 16.0+4.0*(pt+8.0)+clamp((window.h-800.0)*0.2,0.0,128.0)
+        if tab.editor.split || d.other_sql.is_some() { automatic += 27.0 }
+        available = d.output_height(tab,window.h)-sh.grid_height(3.0)
+        if sh.inspect && d.review_width(window.w) == 0.0 && d.record_dock(tab,window).bottom() {
+            available -= RECORD_MIN+RECORD_GRIP
+        }
+    }
+    let desired = if d.panes.editor is .Some(height) { height.to_f32() } else { automatic }
+    clamp(desired,80.0,available)
+}
+
+fn draw_sql(mut v: ui.View<Msg>, d: Desk, tab: Tab, p: Palette, prefs: Preferences,keys: Vec<Chord>) {
+    let wide = d.work_width(v.width()) > 800.0
+    let pt = clamp(prefs.editor_font_size,10.0,32.0)
+    let height = d.editor_height(tab,ui.Size { w: v.width(),h: v.height() },pt)
+    let tools = bar(mut v,p.side,if tab.has_grid() { 40.0 } else { 44.0 },6.0)
+    v.row("sqlbar",tools) { mut v =>
+        if d.verifying() { p.label(mut v,"verifying","Verifying session…",p.accent) }
+        else if d.writing_sql() { p.label(mut v,"saving","Saving SQL file…",p.accent) }
+        else if d.running != 0 && d.jobs.cancelling { p.label(mut v,"cancelling","Waiting for cleanup…",p.amber) }
+        else if d.running != 0 { action(mut v,"stop","Stop",.Desk(.Stop),p,true,.Hug,30.0) }
+        else if d.online && (!(d.session_status() is .Connected) || d.transaction is .Failed) {
+            if d.transaction is .Unknown { action(mut v,"reconnect","Reconnect…",.ConnectWorkspace(true),p,true) }
+            else if d.transaction is .Failed { action(mut v,"rollback","Roll back",.Desk(.Finish(false)),p,true) }
+            else { action(mut v,"verify","Verify context",.Desk(.Refresh(d.explorer.selected.clone())),p,true) }
+        } else if d.online {
+            action(mut v,"run",if tab.editor.scope() is .Selection { "Run selection" } else { "Run current" },.Desk(.Run(true)),p,true,.Hug,30.0)
+            if wide { p.label(mut v,"hint",shortcut_label(keys,.Run),p.muted,11.0) }
+            chip(mut v,"all","Run all",.Desk(.Run(false)),p)
+            if d.problem && !tab.editor.text.is_empty() && !tab.editor.composing() &&
+                tab.error_position(d.generation).is_none() && tab.editor.current_issue().is_some() {
+                chip(mut v,"issue","Locate issue",.Desk(.SelectStatement),p,true)
+            } else { chip(mut v,"explain","Explain",.Desk(.Plan(false)),p) }
+        } else if d.missing_owner() { action(mut v,"start","Open SQL file…",.Library(.Show(.OpenFile)),p,false,.Hug,30.0) }
+        else { action(mut v,"start","Connect workspace",.ConnectWorkspace(false),p,true,.Hug,30.0) }
+        v.space()
+        if wide && d.running == 0 && d.staged.is_none() && !tab.editor.composing() {
+            chip(mut v,"format","Format",.Desk(.Format),p)
+        }
+        if d.work_width(v.width()) > 648.0 { chip(mut v,"split","Split",.Desk(.Split),p,d.other_sql.is_some()) }
+        chip(mut v,"save","Save",.Library(.Save),p)
+        let open = d.menu_open(.Query)
+        chip(mut v,"more",if d.work_width(v.width()) < 660.0 { "Query" } else { "Query …" },.Actions(.Show(.Query)),p,open)
+        v.describe(if open { ui.EXPANDED } else { ui.EXPANDABLE },"Query actions")
+    }
+    rule(mut v,"editorLine",p)
+    draw_editors(mut v,d,tab,p,pt,height,keys,d.work_width(v.width()))
+    grip(mut v,p,.Editor(height))
+}
+
+priv fn query_controls(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette) {
+    let compact = d.work_width(v.width()) < 660.0
+    let copy = if compact { "Copy" } else { "Copy …" }
+    let count = tab.results.len()
+    let title = if count <= 1 || tab.display_plan { "Results" }
+        else if compact { "${tab.index+1}/$count ⌄" } else { "${tab.index+1} / $count  ⌄" }
+    let layout = result_bar(mut v,d,tab,p,title,copy)
+    let bar_box = bar(mut v,p.side,if tab.has_grid() { 37.0 } else { 43.0 },layout.gap)
+    let has_grid = tab.index < tab.results.len()
+    v.row("resultbar",bar_box) { mut v =>
+        if tab.results.len() <= 1 || tab.display_plan {
+            chip(mut v,"rows",title,.Desk(.ShowPlan(false)),p,!tab.display_plan)
+        } else {
+            if d.staged.is_some() { p.label(mut v,"current",title,p.muted) }
+            else {
+                chip(mut v,"switch",title,.Picker(.Show(.Results)),p,true)
+                v.describe(ui.EXPANDABLE,"Choose query result · ${tab.index+1} of $count")
+                if layout.arrows {
+                    let target = d.result_target()
+                    chip(mut v,"prev","‹",.Desk(.Result(target,.Select((tab.index+count-1)%count))),p,false,.Fixed(27.0))
+                    v.describe(0,host_hint("Previous result · Alt+PageUp"))
+                    chip(mut v,"next","›",.Desk(.Result(target,.Select((tab.index+1)%count))),p,false,.Fixed(27.0))
+                    v.describe(0,host_hint("Next result · Alt+PageDown"))
+                }
+            }
+        }
+        if tab.plan.is_some() { chip(mut v,"plan","Plan",.Desk(.ShowPlan(true)),p,tab.display_plan) }
+        if tab.display_plan && tab.plan.is_some() {
+            if !tab.outline.references.is_empty() {
+                chip(mut v,"definition","Structure…",.Explain(tab.outline.serial,.Sources),p)
+            }
+            chip(mut v,"ask","Ask AI…",.Assistant(.Open(.Plan)),p)
+            chip(mut v,"analysis","AI review…",.Assistant(.Open(.Performance)),p)
+        }
+        if has_grid && !tab.display_plan {
+            let sh = tab.results[tab.index]
+            let text = sh.count_label(tab.progress.phase)
+            p.single(mut v,"stats",text,if sh.source.truncated || !sh.source.complete { p.amber } else { p.muted },.Fill)
+            v.on_click(.Desk(.Details(tab.id,tab.execution)))
+            v.describe(0,"${text} · Query details")
+            if !sh.source.columns.is_empty() {
+                if layout.pin { command_chip(mut v,"pin","Pin",.Pin,d,p) }
+                if layout.pins { chip(mut v,"snapshots","Pins ${d.pins.items.len()}",.Pins(.Show),p,true) }
+                if layout.edit { chip(mut v,"edit","Edit row",.Rows(.Open(.Update)),p,true) }
+                result_search(mut v,d,sh,p,layout.find)
+                chip(mut v,"inspect","Inspect",.Desk(.Inspect),p,sh.inspect)
+                if layout.columns { command_chip(mut v,"columns","Columns",.Pick(.Columns),d,p) }
+                let open = d.menu_open(.Clipboard)
+                chip(mut v,"copy",copy,.Actions(.Show(.Clipboard)),p,open)
+                v.describe(if open { ui.EXPANDED } else { ui.EXPANDABLE },"Clipboard actions")
+                if layout.export { command_chip(mut v,"export","Export…",.Transfer(.Loaded),d,p) }
+            }
+        }
+    }
+}
+
+fn draw_results(mut v: ui.View<Msg>, d: Desk, tab: Tab, p: Palette, prefs: Preferences,keys: Vec<Chord>) {
+    let has_grid = tab.index < tab.results.len()
+    if tab.mode is .Data { table_controls(mut v,d,tab,p) }
+    else { query_controls(mut v,d,tab,p) }
+    if !tab.problem.is_empty() && !tab.display_plan {
+        let err = bar(mut v,p.panel,54.0)
+        v.row("error",err) { mut v =>
+            let go = tab.error_position(d.generation).is_some()
+            let reconnect = d.online && d.running == 0 && d.transaction is .Unknown
+            let summary = tab.failure_summary()
+            v.col("issue",ui.Box { w: .Fill,gap: 3.0 }) { mut v =>
+                let warning = tab.progress.phase is .Finished(.Cancelled) || tab.progress.phase is .Finished(.Previous)
+                p.single(mut v,"title",summary,if warning { p.amber } else { p.error },.Fill,13.0,ui.FACE_SEMIBOLD)
+                v.describe(ui.ALERT,"$summary · ${text_prefix(tab.problem,4096)}")
+                p.single(mut v,"message",diagnostic_line(tab.problem,384),p.body,.Fill)
+            }
+            if go { chip(mut v,"locate","Go to error",.Desk(.GoError),p,true) }
+            if reconnect { chip(mut v,"reconnect","Reconnect…",.ConnectWorkspace(true),p,true) }
+            chip(mut v,"details","Details",.Desk(.Details(tab.id,tab.execution)),p)
+        }
+    }
+    let note = d.result_note(tab)
+    if !note.is_empty() {
+        let notice = bar(mut v,p.field,26.0)
+        v.row("resultNote",notice) { mut v =>
+            let status = if tab.streaming() && d.jobs.cancelling { "Cancelling · waiting for cleanup" } else { note.clone() }
+            p.single(mut v,"label",short_text(status,384),p.amber,.Fill)
+            v.describe(0,status)
+        }
+    }
+    rule(mut v,"aboveGrid",p)
+    if tab.display_plan && tab.plan is .Some(plan) {
+        draw_plan(mut v,d,tab,plan,p)
+    } else if has_grid && !tab.results[tab.index].source.columns.is_empty() {
+        draw_grid(mut v,d,tab,p,prefs,keys)
+    } else {
+        v.col("blank",ui.Box { h: .Fill,align: .Center,justify: .Center,gap: 5.0 }) { mut v =>
+            if has_grid && tab.results[tab.index].source.complete { p.label(mut v,"complete","Statement complete  ·  ${result_count(tab.results[tab.index].source)}",p.green) }
+            else if tab.streaming() || d.running != 0 && !(d.jobs.kind is .SQL || d.jobs.kind is .EditCapture) {
+                activity_signal(mut v,p,154.0)
+                p.label(mut v,"busy","${d.operation}…",p.accent)
+                if d.jobs.cancelling { p.label(mut v,"cleanup","Waiting for cleanup",p.muted,12.0) }
+            }
+            else if has_grid { p.label(mut v,"unfinished","Statement incomplete",p.amber) }
+            else if tab.progress.phase is .Finished(.Complete) { p.label(mut v,"noResults","No result sets were returned.",p.muted) }
+            else if tab.problem.is_empty() { p.label(mut v,"empty","Query results will appear here",p.muted,14.0) }
+        }
+    }
+    if tab.has_grid() || tab.mode is .Data { return }
+    rule(mut v,"lower",p)
+    result_summary(mut v,d,tab,p,false)
+}
+
+fn result_summary(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette,compact: bool) {
+    let has_grid = tab.index < tab.results.len()
+    let foot = if compact { ui.Box { w: .Hug,h: .Fill,gap: 12.0,align: .Center } }
+        else { bar(mut v,p.side,34.0,12.0) }
+    v.row("summary",foot) { mut v =>
+        if tab.display_plan && tab.plan_source is .Some(c) {
+            p.label(mut v,"origin","Captured SQL  ·  ${short_text(c.sql_schema,24)}",p.muted,12.0)
+            if c.execution != c.sql { p.label(mut v,"params","Expanded parameters",p.amber,12.0) }
+        } else if !(tab.progress.phase is .Empty) {
+            let width = d.work_width(v.width())
+            let time = tab.time_label()
+            let style = v.style(ui.Style { color: .Some(rgb(p.body)),hover_bg: .Some(rgb(p.hover)),
+                font: p.font(12.0),radius: 4.0,pad: ui.Insets.xy(5.0,3.0) })
+            v.button_box("time",time,.Hug,.Fixed(27.0),style,.Desk(.Details(tab.id,tab.execution)))
+            v.describe(0,"Query timing · $time · Open details")
+            if width > 925.0 && tab.progress.first_batch is .Some(ms) {
+                p.label(mut v,"first","${ms} ms to first row",p.muted,12.0)
+            }
+            if tab.source is .Some(src) {
+                if src.session != d.generation {
+                    let origin = "${src.database} / ${src.schema}"
+                    let text = if width > 880.0 { "Earlier session · ${short_text(origin,28)}" }
+                        else if width > 625.0 { "Earlier session · ${short_text(src.database,16)}" } else { "Earlier session" }
+                    p.label(mut v,"old",text,p.amber,12.0)
+                    v.describe(0,"Earlier session · $origin · Session ${src.session}")
+                }
+                else if !(src.capture is .Linked(_)) { p.label(mut v,"omitted","No editor link",p.muted,12.0) }
+                else if !src.matches_editor(tab) { p.label(mut v,"edited","SQL changed",p.amber,12.0) }
+                else if src.capture is .Linked(link) && link.parameters != tab.parameters { p.label(mut v,"params","Parameters changed",p.amber,12.0) }
+                else if width > 895.0 && ExplorerScope.for_adapter(d.engine.descriptor()).follows_schema() {
+                    p.label(mut v,"source",short_text("${src.database} / ${src.schema}",23),p.muted,12.0)
+                }
+            }
+        }
+        if !compact { v.space() }
+        if has_grid && tab.mode is .SQL && !tab.streaming() && !tab.display_plan && !d.profile.read_only &&
+            !tab.results[tab.index].source.columns.is_empty() && d.work_width(v.width()) > 675.0 {
+            if d.current_edit_source() && d.transaction is .Idle && d.unverified.is_empty() {
+                p.label(mut v,"editing","Editable snapshot",p.green,12.0)
+            }
+            else if d.online && tab.source.is_some() && d.running == 0 {
+                chip(mut v,"editable","Grid: view only",.Actions(.Show(.Query)),p,d.menu_open(.Query))
+                if d.matching_result_scope(true).is_some() && d.transaction is .Idle && d.staged.is_none() {
+                    v.describe(0,"Query actions · Rerun this SELECT for editing")
+                } else { v.describe(0,"Query actions · Editing requires a matching single-table SELECT and an idle session") }
+            }
+        }
+        if tab.mode is .SQL && (!compact || d.work_width(v.width()) > 560.0) {
+            let at = tab.editor.caret()
+            p.label(mut v,"pos","Ln ${tab.editor.line(at)+1}   Col ${tab.editor.column(at)+1}",p.muted,12.0,ui.FACE_MONO)
+        }
+    }
+}
+
+fn document_strip(mut v: ui.View<Msg>, d: Desk, p: Palette,state: State) {
+    let bar_box = bar(mut v,p.field,39.0,4.0)
+    let active = d.tabs[d.active]
+    let compact = active.mode is .SQL && active.has_grid()
+    let width = d.work_width(v.width())
+    let data = active.mode is .Data && active.restore.is_none()
+    let filter = data && active.page.filter.is_some()
+    let summary = if filter { clamp(width-if width < 525.0 { 213.0 } else { 290.0 },130.0,465.0) }
+        else if data && width > 690.0 { 247.0 }
+        else if !compact { 0.0 } else if width > 895.0 { 590.0 } else if width > 675.0 { 410.0 }
+        else if width > 560.0 { 315.0 } else { 209.0 }
+    let room = width-summary-93.0
+    let minimum = p.base_size*7.6
+    let list = d.tabs.len() > 2 || d.tabs.len() > 1 && room < minimum*2.0
+    let arrows = list && room >= minimum+98.0
+    let space = room-if arrows { 93.0 } else if list { 31.0 } else { 0.0 }
+    let strip = d.tab_strip(positive(space/minimum))
+    let limit = std.num.min(170.0,space/strip.slots.to_f32()-4.0)
+    v.row("documents",bar_box) { mut v =>
+        if arrows && d.active > 0 {
+            chip(mut v,"prev","‹",.Desk(.Tab(d.tabs[d.active-1].target())),p,false,.Fixed(27.0))
+            v.describe(0,"Previous document")
+        }
+        for i in strip.first..strip.first+strip.slots {
+            let tab = d.tabs[i]
+            let (caption,label) = tab_caption(mut v,d,tab,p,limit)
+            chip(mut v,"doc${tab.id}",caption,.Desk(.Tab(tab.target())),p,i == d.active)
+            v.describe(if i == d.active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },label)
+            if i == d.active {
+                chip(mut v,"close","×",.Desk(.Close),p,false,.Fixed(27.0))
+                v.describe(0,"Close document · $label")
+            }
+        }
+        if arrows && d.active+1 < d.tabs.len() {
+            chip(mut v,"next","›",.Desk(.Tab(d.tabs[d.active+1].target())),p,false,.Fixed(27.0))
+            v.describe(0,"Next document")
+        }
+        chip(mut v,"new","+",.Desk(.New),p,false,.Fixed(27.0))
+        v.describe(0,"New SQL tab")
+        if list {
+            chip(mut v,"tabs","⌄",.Picker(.Show(.Documents)),p,false,.Fixed(27.0))
+            v.describe(ui.EXPANDABLE,"All documents · ${d.tabs.len()}")
+        }
+        if compact {
+            v.space()
+            result_summary(mut v,d,active,p,true)
+        } else if filter && active.page.filter is .Some(expr) {
+            v.space()
+            predicate_chips(mut v,expr,d,active,p,state,summary)
+        } else if data && width > 690.0 && active.table is .Some(t) {
+            v.space()
+            let title = fitted_label(mut v,t.quoted(),summary-4.0,p.font(12.0,ui.FACE_MONO))
+            p.single(mut v,"name",title,p.muted,.Hug,12.0,ui.FACE_MONO)
+            v.describe(0,t.quoted())
+        }
+    }
+    v.on_input { move e => strip.scroll(e) }
+}
+
+fn draw_saved_table(mut v: ui.View<Msg>, view: TableView, d: Desk, p: Palette,state: State) {
+    let card = box_style(mut v,p.side,p.line,11.0)
+    let width = clamp(d.work_width(v.width())-32.0,266.0,535.0)
+    let compact = width < 458.0 || v.height() < 595.0
+    let pad = if compact { 15.0 } else { 25.0 }
+    let room = width-2.0*pad
+    let tab = d.tabs[d.active]
+    v.col("restore",ui.Box { h: .Fill,align: .Center,justify: .Center }) { mut v =>
+        v.col("card",ui.Box { w: .Fixed(width),style: card,pad: ui.Insets.all(pad),gap: if compact { 9.0 } else { 14.0 } }) { mut v =>
+            p.label(mut v,"heading",if d.online { "TABLE VERIFICATION" } else { "RESTORED OFFLINE" },p.accent,11.0,ui.FACE_SEMIBOLD)
+            let title = fitted_label(mut v,view.table.quoted(),room,p.font(20.0,ui.FACE_SEMIBOLD))
+            p.label(mut v,"relation",title,p.text,20.0,ui.FACE_SEMIBOLD)
+            v.describe(0,view.table.quoted())
+            let kind = if view.structure { "Structure" } else { "Data" }
+            let detail = "$kind  ·  ${quantity(view.column_count,"column")}"
+            if !view.hidden.is_empty() { detail.push("  ·  ${view.hidden.len()} hidden") }
+            if view.freeze { detail.push("  ·  Frozen keys") }
+            let order = view.order
+            if !order.is_empty() {
+                let arrow = if order[0].ascending { "↑" } else { "↓" }
+                detail.push("  ·  ${order[0].column} $arrow")
+                if order.len() > 1 { detail.push(" +${order.len()-1}") }
+            }
+            let summary = fitted_label(mut v,detail,room,p.font(13.0))
+            p.label(mut v,"info",summary,p.body)
+            v.describe(0,detail)
+            let filter = match view.filter {
+                .Saved(id) => if (try state.exact_filter(d.profile.id,view.table,id)) is .Ok(f) { "Saved filter: ${f.name}" }
+                    else { "Saved filter unavailable" }
+                .Omitted => "Temporary filter values were not saved"
+                .None => "No filter"
+            }
+            let shown = fitted_label(mut v,filter,room,p.font(13.0))
+            p.label(mut v,"filter",shown,p.muted,13.0)
+            v.describe(0,filter)
+            rule(mut v,"sep",p)
+            if tab.resume_issue.is_some() || !d.online {
+                let text = if tab.resume_issue is .Some(problem) { problem.message.clone() }
+                    else if d.missing_owner() { "The original saved connection is unavailable." }
+                    else { "Connect to verify the original database and columns." }
+                let font = p.font(13.0)
+                let lines = label_lines(mut v,text,room,font)
+                v.col("notice",ui.Box { gap: 3.0 }) { mut v =>
+                    let alert = tab.resume_issue.is_some() || d.missing_owner()
+                    v.describe(if alert { ui.ALERT } else { 0 },text)
+                    for n in 0..lines.len() {
+                        let line = fitted_label(mut v,lines[n],room,font)
+                        p.label(mut v,"line$n",line,if alert { p.amber } else { p.body })
+                    }
+                }
+            }
+            if d.missing_owner() {
+                return
+            } else if !d.online {
+                action(mut v,"connect","Connect workspace",.ConnectWorkspace(false),p,true,.Hug,34.0)
+            } else if d.running == 0 {
+                let stack = v.measure_text("Verify and loadOpen without filter",p.font(13.0,ui.FACE_MEDIUM))+71.0 > room
+                let disabled = d.session_reason()
+                let group = if stack { v.open_col("buttons",ui.Box { gap: 6.0 }) } else { v.open_row("buttons",ui.Box.row(8.0)) }
+                action(mut v,"retry","Verify and load",.Desk(.Resume(.None)),p,true,.Hug,32.0,disabled)
+                if tab.resume_issue is .Some(issue) && issue.reset.is_some() {
+                    action(mut v,"reset","Open without filter",.Desk(.Resume(.Some(issue.serial))),p,false,.Hug,32.0,disabled)
+                }
+                v.end(move group)
+            } else {
+                v.row("progress",ui.Box.row(8.0)) { mut v =>
+                    let label = if d.jobs.cancelling { "Waiting for cleanup…" } else if d.resuming is .Some(r) && r.stage is .Load(_,_,_) {
+                        "Loading saved table…"
+                    } else { "Checking database and table…" }
+                    let status = fitted_label(mut v,label,room-91.0,p.font(13.0))
+                    p.label(mut v,"checking",status,p.accent)
+                    if d.resuming.is_some() && d.stop_reason().is_empty() {
+                        v.space()
+                        chip(mut v,"stop","Stop",.Desk(.Stop),p)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn desk_layers() -> ui.Id { ui.key("window").child("layers") }
+fn desk_root() -> ui.Id { desk_layers().child("desktop") }
+fn workspace_id(id: u64) -> ui.Id { desk_root().child("work").child("workspace").index(id) }
+
+/// While the worker changes sessions the previous results are still owned
+/// by the old session. Keep their controls out of both input trees. The
+/// draft editors and local search retain their ordinary native focus IDs.
+priv fn connecting_desk(s: Workbench,d: Desk,mut v: ui.View<Msg>) {
+    let p = s.palette
+    let tab = d.tabs[d.active]
+    let width = v.width()
+    let side = clamp(d.sidebar_w,180.0,width-535.0)
+    let height = std.num.max(120.0,v.height()-137.0)
+    let pt = clamp(s.state.preferences.editor_font_size,10.0,32.0)
+    let bg = fill(mut v,p.bg)
+    let pending = s.autorun is .Some(a) && a.current(d)
+    v.col("desktop",ui.Box { h: .Fill,style: bg }) { mut v =>
+        let top = workspace_header(mut v,p,12.0)
+        v.row("top",top) { mut v =>
+            mark(mut v,26.0)
+            p.label(mut v,"name","Rowboat",p.text,16.0,ui.FACE_SEMIBOLD)
+            rule(mut v,"sep",p,true)
+            p.single(mut v,"title",short_text(d.caption(),160),p.body,.Fill,13.0,ui.FACE_MEDIUM)
+            v.describe(0,d.caption())
+            activity_signal(mut v,p,64.0)
+            chip(mut v,"cancel","Connecting…  Cancel",.Stop(s.pending),p,true)
+        }
+        rule(mut v,"barline",p)
+        v.row("work",ui.Box.fill()) { mut v =>
+            let style = fill(mut v,p.side)
+            v.col("explorer",ui.Box { w: .Fixed(side),h: .Fill,style,gap: 14.0,pad: ui.Insets.xy(12.0,14.0) }) { mut v =>
+                p.label(mut v,"title","Explorer",p.text,15.0,ui.FACE_SEMIBOLD)
+                light_field(mut v,"search","Filter objects…",d.search,p,.Fill) { move text => .Desk(.Search(move text)) }
+                p.label(mut v,"hint","Waiting for connection",p.muted,12.0)
+            }
+            rule(mut v,"separator",p,true)
+            v.col_at("workspace",d.id,ui.Box.fill()) { mut v =>
+                let doc = bar(mut v,p.panel,39.0,12.0)
+                v.row("document",doc) { mut v =>
+                    p.single(mut v,"title",short_text(tab.title,96),p.accent,.Hug,13.0,ui.FACE_MEDIUM)
+                    if tab.mode is .SQL { p.label(mut v,"state","SQL draft",p.muted,12.0) }
+                }
+                rule(mut v,"line",p)
+                if tab.mode is .SQL { draw_editors(mut v,d,tab,p,pt,height,s.keys,width-side) }
+                else {
+                    v.col("waiting",ui.Box { h: .Fill,align: .Center,justify: .Center }) { mut v =>
+                        p.label(mut v,"notice","Waiting to verify the database and table…",p.muted)
+                    }
+                }
+            }
+        }
+        rule(mut v,"bottom",p)
+        let status = bar(mut v,p.panel,36.0,11.0)
+        v.row("status",status) { mut v =>
+            let label = if pending { "The startup file will run after connecting. Edit it to prevent execution." }
+                else if tab.mode is .SQL { "You can edit this draft. Run is unavailable while connecting." }
+                else { "Table actions are unavailable while connecting." }
+            p.label(mut v,"notice",label,if pending { p.amber } else { p.body },12.0)
+            v.space()
+            p.label(mut v,"key","Esc   Cancel",p.muted,12.0)
+        }
+    }
+    v.key(.Escape,ui.Mods {},.Stop(s.pending))
+}
+
+/// Keep the profile name legible when its group would consume the whole
+/// workspace button. The accessible name still identifies the full target.
+priv fn workspace_title(mut v: ui.View<Msg>,d: Desk,p: Palette,width: f32,suffix: str) -> str {
+    let font = p.font(13.0,ui.FACE_MEDIUM)
+    let room = width-20.0-v.measure_text(suffix,font)
+    let name = fitted_label(mut v,d.profile.name,room,font)
+    if d.show_group() {
+        let left = room-v.measure_text(" / $name",font)
+        if left >= p.base_size*2.5 {
+            let group = fitted_label(mut v,d.profile.group,left,font)
+            return "$group / $name$suffix"
+        }
+    }
+    "$name$suffix"
+}
+
+fn draw_desk(s: Workbench, d: Desk, mut v: ui.View<Msg>) {
+    if d.approval.is_some() || d.panel.dialog().is_some() {
+        let win = if d.separate { d.id } else { 0u64 }
+        let kind = s.dialog_kind(win,d.id) ?? return
+        let frame = s.dialogs.frame(win,kind,ui.Size { w: v.width(),h: v.height() })
+        if d.approval is .Some(f) { approval_panel(mut v,d,f,s.palette,frame) }
+        else { draw_panel(mut v,s,d,frame) }
+        return
+    }
+    // The layout engine assigns the viewport to one root. All overlays,
+    // including transparent menu backdrops, must be children of that root.
+    let layers = v.open_stack("layers",ui.Box.fill())
+    defer v.end(move layers)
+    if s.pending != 0 && d.id == s.target { connecting_desk(s,d,mut v); return }
+    let p = s.palette
+    let prefs = s.state.preferences
+    let tab = d.tabs[d.active]
+    let side_w = d.explorer_width(v.width())
+    let review_w = d.review_width(v.width())
+    let bg = fill(mut v,p.bg)
+    let wide = v.width() > 980.0
+    let header_width = v.width()-titlebar_clearance(std.os.macos()).w
+    let expanded = header_width > 980.0
+    v.col("desktop",ui.Box { h: .Fill,style: bg }) { mut v =>
+        let top = workspace_header(mut v,p,10.0)
+        v.row("top",top) { mut v =>
+            v.row("home",ui.Box { w: .Hug,h: .Fill,align: .Center,gap: 10.0 }) { mut v =>
+                v.on_click(.Browser)
+                v.describe(0,"Manage connections")
+                mark(mut v,26.0)
+                p.label(mut v,"name","Rowboat",p.text,16.0,ui.FACE_SEMIBOLD)
+            }
+            rule(mut v,"sep",p,true)
+            let active = s.index(d.id) ?? 0
+            let budget = header_width-if expanded { 657.0 } else { 400.0 }
+            let slots = std.num.min(4u64,std.num.max(1u64,positive(budget/(p.base_size*12.0))))
+            let visible = if d.separate { 1u64 } else { std.num.min(slots,s.spaces.len()) }
+            let first = std.num.min(std.u64.saturating_sub(active,visible/2),s.spaces.len()-visible)
+            let show_target = d.online && (expanded && visible <= 2 || visible == 1)
+            let reserve = if !show_target { 0.0 } else if visible == 1 { std.num.min(budget*0.45,205.0) } else { 92.0 }
+            let slot = std.num.min(p.base_size*20.0,(budget-reserve)/visible.to_f32()-10.0)
+            for i in first..first+visible {
+                let other = s.spaces[i]
+                let suffix = if other.separate && other.id != d.id { " ↗" } else if other.attention() && other.id != d.id { " !" } else { "" }
+                let name = workspace_title(mut v,other,p,slot,suffix)
+                chip(mut v,"workspace${other.id}",name,.Activate(other.id),p,i == active,.Hug,31.0)
+                v.describe(if i == active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"${other.caption()} · ${other.workspace_status()}")
+            }
+            if show_target {
+                let endpoint = d.profile.endpoint()
+                p.single(mut v,"target",short_text(endpoint,128),p.muted,.Fixed(reserve))
+                v.on_click(.ConnectWorkspace(true))
+                v.describe(0,endpoint)
+            }
+            v.space()
+            if expanded { chip(mut v,"quick","Quick Open  ${shortcut_label(s.keys,.Quick)}",.Picker(.Show(.Quick)),p) }
+            if expanded && d.online {
+                let status = d.session_status()
+                let dot = v.style(ui.Style { bg: .Some(rgb(status.color(p))),radius: 4.0 })
+                v.rect("status",ui.Box { w: .Fixed(7.0),h: .Fixed(7.0),style: dot })
+                p.label(mut v,"connected",status.label(),p.muted,12.0)
+            }
+            if !d.separate { action(mut v,"connect","Connections",.Browser,p,false,.Hug,31.0) }
+            workspace_trigger(mut v,s,d)
+        }
+        rule(mut v,"barline",p)
+        if d.tab_close is .Some(review) {
+            let prompt = bar(mut v,p.active,45.0)
+            v.row("confirm",prompt) { mut v =>
+                p.label(mut v,"message",review.prompt,p.text)
+                v.space()
+                chip(mut v,"cancel","Cancel",.Desk(.Answer(review.serial,false)),p)
+                action(mut v,"yes","Continue",.Desk(.Answer(review.serial,true)),p,true)
+            }
+        }
+        v.row("work",ui.Box.fill()) { mut v =>
+            if d.assistant.open && v.width() < 940.0 { assistant_panel(mut v,d,prefs.ai,s.writable,p); return }
+            if side_w > 0.0 {
+                draw_explorer(mut v,d,s,side_w)
+                grip(mut v,p,.Explorer(side_w))
+            }
+            v.col_at("workspace",d.id,ui.Box.fill()) { mut v =>
+                document_strip(mut v,d,p,s.state)
+                rule(mut v,"line",p)
+                if review_w == 0.0 && d.staged is .Some(st) {
+                    let edits = bar(mut v,p.active,41.0)
+                    v.row("edits",edits) { mut v =>
+                        p.single(mut v,"count","${st.batch.rows.len()} staged  ·  ${short_text(st.batch.spec.target.table.quoted(),64)}",p.amber,.Fill,13.0,ui.FACE_MEDIUM)
+                        if st.submitting {
+                            if d.stop_reason().is_empty() { action(mut v,"stop","Cancel",.Desk(.Stop),p) }
+                            else { p.label(mut v,"waiting",d.job_label(),p.amber,12.0) }
+                        }
+                        else {
+                            if !d.dock.shown && d.review_target(d.dock.index).is_some() && d.work_width(v.width()) > 690.0 {
+                                chip(mut v,"dock","Show beside grid",.Rows(.ShowDock),p)
+                            }
+                            action(mut v,"review","Review changes",.Rows(.Review(d.dock.index)),p,true)
+                        }
+                    }
+                } else if d.staged.is_none() && !d.detached.is_empty() {
+                    let saved = bar(mut v,p.panel,37.0)
+                    v.row("saved",saved) { mut v =>
+                        p.label(mut v,"count","Saved edit batches: ${d.detached.len()}",p.amber,12.0)
+                        v.space()
+                        chip(mut v,"recover","Recover staged edits…",.Rows(.Recovery),p)
+                    }
+                }
+                if tab.restore is .Some(view) { draw_saved_table(mut v,view,d,p,s.state) }
+                else if tab.mode is .SQL { draw_sql(mut v,d,tab,p,prefs,s.keys) }
+                else if tab.mode is .Structure { table_controls(mut v,d,tab,p) }
+                if tab.restore.is_none() {
+                    if tab.mode is .Structure { draw_structure(mut v,d,tab,p) }
+                    else { draw_results(mut v,d,tab,p,prefs,s.keys) }
+                }
+            }
+            if review_w > 0.0 { review_dock(mut v,d,p,review_w) }
+            if d.assistant.open { assistant_panel(mut v,d,prefs.ai,s.writable,p) }
+        }
+        rule(mut v,"bottom",p)
+        let status = bar(mut v,p.panel,36.0,if wide { 11.0 } else { 6.0 })
+        v.row("status",status) { mut v =>
+            if d.missing_owner() { p.label(mut v,"engine","Offline",p.muted) }
+            else { chip(mut v,"engine",if d.online { d.engine.label() } else { "Offline" },.ConnectWorkspace(d.online),p,true) }
+            if d.online {
+                p.label(mut v,"policy",if d.profile.read_only { "Read only" } else { "Read / write" },p.body,12.0)
+                if wide && d.session_status() is .Connected {
+                    p.single(mut v,"schema","SQL schema: ${short_text(d.explorer.schema,16)}",p.muted)
+                    v.describe(0,"SQL schema: ${d.explorer.schema}")
+                }
+            }
+            if d.running != 0 { activity_signal(mut v,p) }
+            let storage = !s.writable || s.has_storage_error()
+            if storage { storage_warning(mut v,s,p) }
+            if !d.suggestion_note.is_empty() && !d.problem && d.running == 0 && !storage {
+                p.single(mut v,"suggestions",if wide { d.suggestion_note.clone() } else { "Refresh SQL suggestions" },p.amber,.Fill)
+                v.describe(0,d.suggestion_note)
+            }
+            else if !storage || d.problem || d.running != 0 || wide {
+                let message = if d.problem { diagnostic_line(d.status,384) } else { short_text(d.status,384) }
+                p.single(mut v,"job",message,if d.problem { p.error } else { p.muted },.Fill)
+                v.describe(0,text_prefix(d.status,4096))
+            } else { v.space() }
+            if d.assistant.open { chip(mut v,"ai","AI",.Assistant(.Close),p,true) }
+            else { chip(mut v,"ai","AI",.Assistant(.Open(.Workspace)),p) }
+            chip(mut v,"tools","Tools",.Transfer(.Tools),p)
+            if d.running != 0 {
+                if d.stop_reason().is_empty() { chip(mut v,"stop","Cancel",.Desk(.Stop),p) }
+            }
+            else if d.online {
+                if d.transaction is .Idle {
+                    p.label(mut v,"tx","Autocommit",p.muted,12.0)
+                    if !d.unverified.is_empty() { chip(mut v,"verify","Verify context",.Desk(.Refresh(d.explorer.selected.clone())),p,true) }
+                    else if d.engine.supports(.ManualTransactions) { chip(mut v,"begin","Begin",.Desk(.Begin),p) }
+                } else if d.transaction is .Unknown {
+                    chip(mut v,"unknown","Unknown outcome · Reconnect…",.ConnectWorkspace(true),p,true)
+                } else {
+                    if d.transaction is .Active && !d.unverified.is_empty() {
+                        chip(mut v,"verify","Verify context",.Desk(.Refresh(d.explorer.selected.clone())),p,true)
+                    }
+                    else if d.transaction is .Active { chip(mut v,"commit","Commit",.Desk(.Finish(true)),p,true) }
+                    else { p.label(mut v,"state",transaction_label(d.transaction),p.amber,12.0) }
+                    chip(mut v,"rollback","Rollback",.Desk(.Finish(false)),p)
+                }
+            }
+        }
+    }
+    if d.panel is .Fill(f) { inline_cell(mut v,d,f,p); return }
+    if d.tab_close is .Some(review) { v.key(.Escape,ui.Mods {},.Desk(.Answer(review.serial,false))); return }
+    if d.actions is .Some(f) { action_menu_view(mut v,s,d,f); return }
+    if d.popup is .Some(f) { grid_menu_view(mut v,f,p); return }
+    if d.assistant.open { assistant_hint(mut v,d,p,prefs.ai) }
+    if d.assistant.open && (v.width() < 940.0 || d.assistant.focus || d.assistant.confirm) {
+        v.key(.Escape,ui.Mods {},if d.assistant.confirm { .Assistant(.Confirm(false)) }
+            else if d.assistant.pending != 0 { .Assistant(.Stop) } else { .Assistant(.Close) })
+        // Keep non-editing navigation available during long requests. A
+        // hidden editor or a consent prompt must never receive a shortcut.
+        if !d.assistant.confirm && v.width() >= 940.0 {
+            for k in s.keys {
+                if k.action is .Commands || k.action is .Settings || k.action is .Quick {
+                    v.key(k.key,k.mods,shortcut_action(k.action))
+                }
+            }
+        }
+        return
+    }
+    if d.online && v.is_hovered(desk_root().child("top").child("target")) {
+        v.col("endpointHint",ui.Box { h: .Fill,pad: ui.Insets { top: 51.0,left: 134.0,right: 12.0,bottom: 0.0 },
+            style: v.style(ui.Style { overlay: true,blocks_input: false }) }) { mut v =>
+            let text = "${d.profile.name}  ·  ${d.profile.endpoint()}  ·  Reconnect…"
+            let width = v.width()-150.0
+            ui.kit.tooltip_with(mut v,"endpoint",true,text_prefix(text,512),p.theme(),ui.kit.TooltipConfig { max_width: width,side: .Bottom })
+        }
+    } else if tab.editor.completion is .Some(items) && d.suggestions_allowed() {
+        suggestion_menu(mut v,tab.editor,items,d.editor_rect,p,clamp(prefs.editor_font_size,10.0,32.0))
+    } else { query_hover(mut v,d,tab,p) }
+    bind_window(mut v,s.keys)
+    if tab.mode is .SQL && tab.results.len() > 1 && d.staged.is_none() && !tab.editor.composing() {
+        let count = tab.results.len()
+        let target = d.result_target()
+        v.key(.PageUp,ui.Mods { opt: true },.Desk(.Result(target,.Select((tab.index+count-1)%count))))
+        v.key(.PageDown,ui.Mods { opt: true },.Desk(.Result(target,.Select((tab.index+1)%count))))
+    }
+    if tab.table.is_some() {
+        v.key(.Left,ui.Mods { opt: true },.Links(.History(false)))
+        v.key(.Right,ui.Mods { opt: true },.Links(.History(true)))
+    }
+    if d.running != 0 { v.key(.Escape,ui.Mods {},.Desk(.Stop)) }
+}

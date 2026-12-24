@@ -1,0 +1,342 @@
+namespace rowboat
+
+/// Session format 6 is deliberately separate from live workspaces. SQL source
+/// and document bindings are durable; passwords, query parameters, result rows,
+/// temporary predicates and execution capabilities never enter this graph.
+@derive(std.Json,Eq)
+struct SessionArchive {
+    version: u64
+    active_tab: u64
+    tabs: Vec<TabBuffer>
+    workspaces: Vec<WorkspaceBuffer> = []
+}
+
+@derive(std.Json,Eq)
+struct TabBuffer { id: u64, connection_id: Option<str> = .None, title: str, sql: str }
+
+@derive(std.Json,Eq)
+struct WorkspaceBuffer {
+    view: WorkspaceView = WorkspaceView.empty()
+    documents: Map<str,SqlDocument> = Map.new<str,SqlDocument>()
+    staged: Vec<Checkpoint> = []
+    connection_id: Option<str> = .None
+    active_tab: u64
+    split_tab: Option<u64> = .None
+    focused_pane: u64
+    open: bool
+}
+
+@derive(std.Json,Eq)
+struct WorkspaceView {
+    tables: Vec<TableView>
+    selected: u64
+    on_table: bool
+    preview: Option<u64> = .None
+    cursors: Map<str,u64>
+    panes: PaneSizes
+    query_inspector: Option<InspectorLayout> = .None
+    @std.Json(omit_empty: true)
+    mirrored: Vec<u64> = []
+}
+
+/// Older sessions omit the entire view. Inside an existing view, a missing
+/// field is damage, especially when it describes a filter or an open pane.
+fn WorkspaceView.empty() -> WorkspaceView {
+    WorkspaceView { tables: [],selected: 0,on_table: false,cursors: Map.new<str,u64>(),panes: PaneSizes {} }
+}
+
+@derive(std.Json,Eq,Copy)
+struct PaneSizes {
+    sidebar: Option<u16> = .None
+    editor: Option<u16> = .None
+    split: Option<u16> = .None
+    inspector_width: Option<u16> = .None
+    inspector_height: Option<u16> = .None
+}
+
+@derive(std.Json,Eq,Copy)
+struct InspectorLayout { bottom: bool, open: bool }
+
+@derive(std.Json,Eq)
+struct TableView {
+    target: str
+    table: Table
+    kind: Option<str> = .None
+    structure: bool
+    column_count: u64
+    shape: str
+    widths: Vec<u16>
+    auto_last: bool
+    hidden: Vec<u64>
+    freeze: bool
+    order: Vec<Ordering>
+    filter: FilterRef
+    inspector: Option<InspectorLayout> = .None
+}
+
+fn TableView.new(target: str,table: Table,columns: u64,shape: str) -> TableView {
+    TableView { target: target.clone(),table: table.clone(),column_count: columns,shape: shape.clone(),
+        structure: false,widths: [],auto_last: false,hidden: [],freeze: false,order: [],filter: .None }
+}
+
+@derive(std.Name,std.FromName,Eq,Copy,Show)
+enum RecoveryPhase {
+    @std.Name(text: "Staged") Staged
+    @std.Name(text: "Stale") Stale
+    @std.Name(text: "ApplyStarted") ApplyStarted
+    @std.Name(text: "RolledBack") RolledBack
+    @std.Name(text: "InTransaction") InTransaction
+}
+
+@derive(std.Json,Eq)
+struct Checkpoint {
+    id: str
+    owner: str
+    table: Table
+    profile: str
+    columns: str
+    keys: Vec<str>
+    changes: str
+    phase: RecoveryPhase = .ApplyStarted
+}
+
+fn Checkpoint.records(c: Checkpoint) -> Vec<RowChange> fails { Error } {
+    if c.keys.is_empty() || std.json.encode(c).len() > MIB {
+        fail .Storage("Recovery requires primary keys and at most 1 MiB per batch")
+    }
+    read_changes(c.changes)?
+}
+
+fn Checkpoint.validate(c: Checkpoint) fails { Error } { let _ = c.records()? }
+
+fn Checkpoint.identified(c: Checkpoint) -> bool {
+    !c.id.is_empty() && !c.owner.is_empty() && (try c.table.check()).is_ok()
+}
+
+fn target_digest(profile: Profile, file: Option<std.sys.Stat>) -> str fails { Error } {
+    let p = profile.clone()
+    p.name = ""
+    p.color = ""
+    p.group = ""
+    let identity = "null"
+    if p.file is .Some(options) {
+        let .Some(stat) = file else { fail .Storage("Missing SQLite file identity") }
+        p.file = .Some(FileOptions { path: options.path.clone() })
+        identity = "[${stat.dev},${stat.inode}]"
+    }
+    digest_text("[${std.json.encode(p)},$identity]")
+}
+
+/// Match a layout keyed by the file path alone only if the saved settings,
+/// device and inode also match the open database.
+fn Explorer.matches_file_layout(info: Explorer,p: Profile,digest: str) -> bool {
+    if info.file.is_none() || info.database.is_empty() { return false }
+    let saved = p.file_only_profile() ?? return false
+    (try target_digest(saved,info.file)) is .Ok(key) && key == digest
+}
+
+fn column_digest(columns: Vec<Column>) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for c in columns {
+        bytes.push_u64_be(c.name.len())
+        bytes.push_str(c.name)
+        bytes.push_u64_be(c.data_type.len())
+        bytes.push_str(c.data_type)
+        bytes.push_byte(if c.nullable { 1 } else { 0 })
+        bytes.push_byte(if c.primary_key { 1 } else { 0 })
+    }
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+@derive(Eq)
+enum FilterRef { None, Saved(str), Omitted }
+
+fn TableView.validate(view: TableView) fails { Error } {
+    view.table.check()?
+    if !is_digest(view.target) || !is_digest(view.shape) || !view.widths.is_empty() && view.widths.len() != view.column_count {
+        fail .Storage("Invalid recovered table layout")
+    }
+    for w in view.widths { if w < 64 || w > 800 { fail .Storage("Invalid recovered column width") } }
+    for col in view.hidden { if col >= view.column_count { fail .Storage("Invalid hidden column") } }
+}
+
+/// Catalog verification and the first row read are separate requests. The
+/// first can never evaluate a restored view, a saved filter or a SQL draft.
+@derive(Eq)
+struct ResumeTable { target: str,table: Table }
+
+struct CheckedTable { subject: ResumeTable,kind: str,info: Structure,explorer: Explorer }
+
+@derive(Copy,Eq)
+enum ResetCause { Definition, Temporary, Missing }
+
+@derive(Eq)
+struct TableReset { cause: ResetCause,kind: str,shape: str }
+
+enum ResumePlan { Review(TableReset), Ready(TableView,Page) }
+
+fn TableView.subject(v: TableView) -> ResumeTable {
+    ResumeTable { target: v.target.clone(),table: v.table.clone() }
+}
+
+fn Engine.durable_namespace(engine: Engine,t: Table) -> bool {
+    match engine.descriptor().namespaces {
+        .Attached => t.schema == engine.schema()
+        .Schemas => true
+    }
+}
+
+fn ResumeTable.require(r: ResumeTable,target: str,engine: Engine,transaction: Transaction) fails { Error } {
+    if r.target != target { fail .Conflict("The target changed. Reconnect to the original database or close this tab.") }
+    if !(transaction is .Idle) { fail .Conflict("Restoring a table requires a verified idle session") }
+    if !engine.durable_namespace(r.table) {
+        fail .Conflict("Reopen temporary or attached objects from Explorer")
+    }
+}
+
+fn ResumeTable.check(r: ResumeTable,profile: Profile,target: str) -> CheckedTable needs { Database,std.sys.Fs } fails { Error } {
+    r.require(target,Database.engine(),Database.transaction())?
+    let explorer = inspect_session(profile,r.table.schema)?
+    if explorer.target != target { fail .Conflict("Database identity changed. Reconnect and verify the target.") }
+    if !explorer.warning.is_empty() { fail .Conflict("Cannot verify this catalog. Refresh the Explorer and try again.") }
+    let kind = ""
+    for relation in explorer.tables {
+        if relation.table == r.table {
+            if !kind.is_empty() { fail .Conflict("The table identity is ambiguous") }
+            kind = relation.kind.clone()
+        }
+    }
+    if kind.is_empty() || explorer.selected != r.table.schema { fail .Conflict("This table is missing or no longer accessible") }
+    let info = structure(r.table)?
+    if info.columns.is_empty() { fail .Conflict("No accessible columns") }
+    CheckedTable { subject: r.clone(),kind,info,explorer }
+}
+
+/// Resolve the filter only once the catalog is back. A second schema change
+/// or a newly available filter invalidates the earlier reset decision.
+fn TableView.resume_plan(v: TableView,check: CheckedTable,state: State,owner: str,consent: Option<TableReset> = .None)
+    -> ResumePlan fails { Error } {
+    if v.subject() != check.subject { fail .Conflict("The saved table changed. Verify it again.") }
+    let columns = check.info.columns
+    let shape = column_digest(columns)
+    let changed = v.shape != shape || v.column_count != columns.len() || (v.kind is .Some(old) && old != check.kind)
+    for key in v.order { if (try column_position(columns,key.column)).is_err() { changed = true } }
+    let why: Option<ResetCause> = .None
+    let filter: Option<Predicate> = .None
+    if changed { why = .Some(.Definition) }
+    else {
+        match v.filter {
+            .None => ()
+            .Omitted => why = .Some(.Temporary)
+            .Saved(id) => {
+                filter = state.table_filter(owner,v.table,id)
+                if filter.is_none() { why = .Some(.Missing) }
+            }
+        }
+    }
+    let view = v.clone()
+    view.kind = .Some(check.kind.clone())
+    if why is .Some(cause) {
+        let review = TableReset { cause,kind: check.kind.clone(),shape: shape.clone() }
+        if !(consent is .Some(approved) && approved == review) { return .Review(move review) }
+        view.filter = .None
+        if changed {
+            view.widths.clear()
+            view.hidden.clear()
+            view.freeze = false
+            view.auto_last = false
+            view.order.clear()
+            view.column_count = columns.len()
+            view.shape = move shape
+        }
+    } else if consent.is_some() { fail .Conflict("The table or saved filter changed. Verify it again.") }
+    let page = Page { limit: page_limit(state.preferences.page_size),sort: view.order.clone(),filter }
+    .Ready(move view,move page)
+}
+
+/// The first page belongs to the checked object. Recheck its identity and
+/// shape inside the read transaction before touching the table or view.
+fn TableView.load_page(v: TableView,page: Page,target: str) -> Grid needs { Database } fails { Error } {
+    v.subject().require(target,Database.engine(),Database.transaction())?
+    if v.structure { fail .Conflict("Structure verification cannot load data") }
+    Database.begin(.Snapshot)?
+    defer Database.finish(false)?
+    let t = v.table
+    let kind = restore_kind(t)?
+    if kind.is_empty() || v.kind != .Some(kind) || column_digest(transfer_columns(t)?) != v.shape {
+        fail .Conflict("Table definition changed. Verify it again.")
+    }
+    let g = browse_editable(t,page)?
+    if column_digest(g.columns) != v.shape { fail .Conflict("Columns changed during table restoration") }
+    g
+}
+
+fn SessionArchive.validate(archive: SessionArchive) fails { Error } {
+    if archive.version < 1 || archive.version > 6 { fail .Storage("Unsupported recovery format ${archive.version}. The original is preserved.") }
+    if std.json.encode(archive).len() > 48*MIB { fail .Limit("Recovery exceeds the 48 MiB serialized limit") }
+    let owners = Set.new<str>()
+    let batches = Set.new<str>()
+    let ids = Map.new<str,str>()
+    for tab in archive.tabs {
+        let key = "${tab.id}"
+        if ids.contains(key) { fail .Storage("Duplicate recovery tab ID") }
+        let _ = ids.put(key,std.json.encode(tab.connection_id))
+    }
+    if !ids.is_empty() && !ids.contains("${archive.active_tab}") { fail .Storage("Missing active tab") }
+    for layout in archive.workspaces {
+        let owner = std.json.encode(layout.connection_id)
+        if !owners.insert(owner.clone()) { fail .Storage("Duplicate workspace owner") }
+        let expected = Option.Some(owner)
+        if ids.lookup("${layout.active_tab}") != expected || layout.focused_pane > 1 ||
+            layout.focused_pane == 1 && layout.split_tab.is_none() || layout.split_tab == .Some(layout.active_tab) {
+            fail .Storage("Invalid recovered pane")
+        }
+        if layout.split_tab is .Some(split) && ids.lookup("$split") != expected { fail .Storage("Split tab belongs to a different workspace") }
+        let view = layout.view
+        let n = view.tables.len()
+        if n > 24 || view.selected >= std.num.max(1u64,n) || view.on_table && n == 0 ||
+            n != 0 && layout.connection_id.is_none() || (view.preview is .Some(i) && i >= n) {
+            fail .Storage("Invalid recovered table strip")
+        }
+        for table in view.tables { table.validate()? }
+        for key in view.cursors.keys_view() {
+            if ids.lookup(key) != expected { fail .Storage("Cursor belongs to another workspace") }
+        }
+        for key in view.mirrored {
+            if ids.lookup("$key") != expected { fail .Storage("Editor belongs to another workspace") }
+        }
+        for key in layout.documents.keys_view() {
+            if ids.lookup(key) != expected { fail .Storage("SQL document belongs to a missing tab or another workspace") }
+        }
+        for doc in layout.documents.values_view() { doc.validate()? }
+        if layout.staged.len() > 16 { fail .Limit("At most 16 detached batches per workspace") }
+        for batch in layout.staged {
+            if !batches.insert(batch.id.clone()) || layout.connection_id != .Some(batch.owner.clone()) { fail .Storage("Invalid recovery batch identity") }
+            batch.validate()?
+        }
+    }
+}
+
+fn Store.recover(s: Store) -> SessionArchive needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(s.path,"session.json")
+    if !present(path)? { return SessionArchive { version: 6,active_tab: 0,tabs: [] } }
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail .Storage("Cannot open recovery file")
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .Storage("Cannot inspect recovery file")
+    if !(st.kind is .File) || st.len > 64*MIB { fail .Storage("Recovery requires a regular file of at most 64 MiB") }
+    if (st.mode & 511) != 384 && std.sys.Fs.native_fd(fd).is_some() {
+        std.sys.set_file_mode(fd,384) ?? fail .Storage("Cannot protect recovery file")
+    }
+    let bytes = std.sys.Fs.read_exact_at(fd,0,st.len) ?? fail .Storage("Cannot read recovery file")
+    let archive = decode_document<SessionArchive>(bytes) ?? fail .Storage("Invalid SQL recovery file. The original is preserved.")
+    archive.validate()?
+    archive
+}
+
+fn Store.checkpoint(s: Store, archive: SessionArchive) needs { std.sys.Fs } fails { Error } {
+    archive.validate()?
+    let text = std.json.encode_pretty(archive)
+    text.push("\n")
+    if text.len() > 64*MIB { fail .Limit("Recovery file exceeds 64 MiB") }
+    save_private(std.path.join(s.path,"session.json"),text)?
+}

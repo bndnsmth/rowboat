@@ -1,0 +1,95 @@
+namespace rowboat
+
+/// Bind an access row to its full effective privileges, grant provenance,
+/// physical connection and native catalog identities. Keeping the proof
+/// private prevents an edited field from becoming an executable selection.
+struct AccessSnapshot {
+    args: AccessArgs
+    report: AccessReport
+    priv proof: Option<AccessProof> = .None
+}
+
+@derive(Eq)
+priv struct AccessProof {
+    session: u64
+    digest: str
+    catalog: PgEvidence
+}
+
+@derive(Copy)
+enum PrivilegeAction { Grant, GrantWithOption, Revoke }
+
+struct AccessDecision {
+    priv args: AccessArgs
+    priv row: u64
+    priv action: PrivilegeAction
+    priv proof: AccessProof
+}
+
+fn AccessSnapshot.reviewable(s: AccessSnapshot) -> bool { s.proof.is_some() }
+
+/// A displayed report alone never authorizes GRANT or REVOKE. Only the
+/// inspection transaction below can attach catalog and session evidence.
+fn AccessSnapshot.unverified(move args: AccessArgs,move report: AccessReport) -> AccessSnapshot {
+    AccessSnapshot { args,report }
+}
+
+fn AccessSnapshot.choose(s: AccessSnapshot,i: u64,action: PrivilegeAction) -> AccessDecision fails { Error } {
+    if i >= s.report.rows.len() { fail .Input("Select a privilege first") }
+    let row = s.report.rows[i]
+    if row.effective is .Unknown || action is .GrantWithOption && row.grantable is .Unknown {
+        fail .Conflict("Access is unknown. Inspect with sufficient catalog visibility before making changes.")
+    }
+    let proof = s.proof.clone() ?? fail .Conflict("Inspect this selection again")
+    if digest_text(std.json.encode(s.report)) != proof.digest { fail .Conflict("The access report changed. Inspect again.") }
+    AccessDecision { args: s.args.clone(),row: i,action,proof }
+}
+
+priv fn pg_access_snapshot(args: AccessArgs,objects: Vec<AccessObject>) -> AccessSnapshot needs { Database } fails { Error } {
+    let (report,complete) = pg_inspect_access(args,objects)?
+    if std.json.encode(report).len() > 8*MIB { fail .Limit("Access evidence exceeds 8 MiB. Narrow the request.") }
+    let s = AccessSnapshot.unverified(args.clone(),move report)
+    if !complete || !(Database.transaction() is .Active) || Database.session_id() == 0 { return s }
+    for row in s.report.rows { if row.effective is .Unknown { return s } }
+    let records = pg_role_record(args.account)?.rows
+    if records.is_empty() { return s }
+    for obj in objects {
+        let g = pg_grant_record(.Access(obj.clone()))?
+        if g.rows.len() != 1 { return s }
+        records.push(g.rows[0].clone())
+    }
+    let catalog = PgEvidence { origin: connection_origin()?,records }
+    s.proof = .Some(AccessProof { session: Database.session_id(),digest: digest_text(std.json.encode(s.report)),catalog })
+    s
+}
+
+fn read_access(args: AccessArgs) -> AccessSnapshot needs { Database } fails { Error } {
+    let engine = Database.engine()
+    let objects = args.objects(engine)?
+    match engine.role_for(.Matrix)? {
+        .PgCatalog(_) => with_catalog_scope(.Restricted) { pg_access_snapshot(args,objects)? }?
+    }
+}
+
+priv fn access_review_plan(engine: Engine,change: AccessDecision,s: AccessSnapshot) -> DdlPlan fails { Error } {
+    if change.args != s.args || !(s.proof is .Some(current) && current == change.proof) {
+        fail .Conflict("Effective access, role or object identity changed. Inspect again.")
+    }
+    let i = change.row
+    let _ = s.choose(i,change.action)?
+    let row = s.report.rows[i]
+    access_plan(engine,s.args,AccessChange { object: row.object.clone(),privileges: [Privilege.parse(row.privilege)?],
+        revoke: change.action is .Revoke,grant_option: change.action is .GrantWithOption })?
+}
+
+priv fn access_current(engine: Engine,change: AccessDecision,plan: DdlPlan) -> bool needs { Database } fails { Error } {
+    let _ = engine.role_for(privilege_tool(change.action is .Revoke))?
+    let objects = change.args.objects(engine)?
+    let snapshot = match engine.role_for(.Matrix)? {
+        .PgCatalog(_) => {
+            let _ = select_sql("SET LOCAL search_path = pg_catalog")?
+            pg_access_snapshot(change.args,objects)?
+        }
+    }
+    access_review_plan(engine,change,snapshot)? == plan
+}

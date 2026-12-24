@@ -1,0 +1,172 @@
+namespace rowboat
+
+/// The manager owns a projection of saved profile indices. Group labels
+/// belong to the first row in each group, so the native list can jump to
+/// a target without rendering the intervening profiles.
+struct ConnectionRows {
+    serial: u64
+    search: str
+    size: f32
+    height: f32
+    items: Vec<u64>
+    list: ui.VList
+    cursor: Option<u64> = .None
+    reveal: bool = true
+}
+
+@derive(Copy)
+enum ProfileMove { Step(MenuKey), Page(bool) }
+
+fn ConnectionRows.key(f: ConnectionRows) -> str { "saved:${f.serial}" }
+
+fn Workbench.project_profiles(mut s: Workbench) {
+    if !s.browser || s.options.is_some() { return }
+    let size = s.palette.base_size
+    if s.profiles is .Some(f) && f.search == s.manager.search && f.size == size { return }
+    let items = matching_profiles(s.state,s.manager.search)
+    let count = items.len()
+    let heights: Vec<i64> = []
+    let cursor: Option<u64> = .None
+    let height = std.num.max(56.0,size*2.6+22.0)
+    let header = std.num.max(21.0,size+8.0)
+    for n in 0..count {
+        let p = s.state.connections[items[n]]
+        let group = n == 0 || p.group != s.state.connections[items[n-1]].group
+        heights.push(ui.engine.height_units(height+if group { header } else { 0.0 }))
+        if s.draft.original is .Some(original) && original.id == p.id { cursor = .Some(n) }
+    }
+    if count != 0 && cursor.is_none() && !s.manager.search.is_empty() { cursor = .Some(0) }
+    s.profile_serial += 1
+    s.profiles = .Some(ConnectionRows { serial: s.profile_serial,size,height,search: s.manager.search.clone(),
+        items: move items,cursor,list: ui.VList.from(count,0,heights,Vec.filled(count,false),475.0,135.0) })
+}
+
+fn Workbench.browse_profiles(mut s: Workbench,serial: u64,step: ProfileMove) {
+    if !s.browser || !s.manager.browsing() { return }
+    let f = std.mem.replace(mut s.profiles,.None) ?? return
+    defer s.profiles = .Some(move f)
+    if serial != f.serial || f.items.is_empty() { return }
+    let last = f.items.len()-1
+    let n = f.cursor ?? 0
+    let at = match step {
+        .Step(.First) => 0
+        .Step(.Last) => last
+        .Step(.Previous) => if n == 0 { last } else { n-1 }
+        .Step(.Next) => if f.cursor.is_none() || n == last { 0 } else { n+1 }
+        .Page(next) => {
+            let y = f.list.rows.top(n)
+            let distance = std.num.max(f.list.rows.height(n),f.list.view)
+            // seek includes the row ending on a boundary. Advance one
+            // layout unit so a page of exactly one row still makes progress.
+            f.list.rows.seek(if next { y+distance+1 } else { std.num.max(0i64,y-distance)+1 }).row
+        }
+    }
+    f.cursor = .Some(at)
+    f.reveal = true
+}
+
+/// An event from an earlier filter must not replace a form. If a wheel
+/// gesture hid the keyboard choice, the first Enter only reveals it.
+fn Workbench.profile_choice(mut s: Workbench,serial: u64,clicked: Option<u64>) -> Option<u64> {
+    if !s.browser || !s.manager.browsing() || s.options.is_some() { return .None }
+    let f = std.mem.replace(mut s.profiles,.None) ?? return .None
+    defer s.profiles = .Some(move f)
+    if serial != f.serial || f.search != s.manager.search { return .None }
+    let n = clicked ?? f.cursor ?? return .None
+    if n >= f.items.len() || f.items[n] >= s.state.connections.len() { return .None }
+    if clicked.is_none() {
+        let top = f.list.rows.top(n)
+        let end = top+f.list.rows.height(n)
+        // Exclude the gap after the button and tolerate sub-pixel rounding
+        // between the scroll surface's f32 points and the list's 1/64 pt.
+        let tolerance = ui.engine.height_units(0.5)
+        let button_top = end-ui.engine.height_units(f.height)
+        let bottom = end-ui.engine.height_units(5.0)
+        if !f.reveal && (button_top+tolerance < f.list.offset() || bottom > f.list.offset()+f.list.view+tolerance) {
+            f.reveal = true
+            return .None
+        }
+    }
+    f.cursor = .Some(n)
+    f.reveal = true
+    .Some(f.items[n])
+}
+
+fn Workbench.measure_profiles(mut s: Workbench,mut scene: ui.Scene<WindowMessage>) -> bool {
+    let f = std.mem.replace(mut s.profiles,.None) ?? return false
+    defer s.profiles = .Some(move f)
+    let scroll = ui.key("window").child("manager").child("body").child("rail").child(f.key())
+    let rect = scene.rect_of(scroll) ?? return false
+    if rect.h < 1.0 || f.items.is_empty() { return false }
+    let h = ui.engine.height_units(rect.h)
+    let resized = f.list.view != h
+    f.list.view = h
+    let position = scene.scroll_of(scroll)
+    let to = position
+    if (resized || f.reveal) && f.cursor is .Some(n) {
+        let target = ui.engine.height_units(position)
+        let top = f.list.rows.top(n)
+        let end = top+f.list.rows.height(n)
+        if end > target+h { to = ui.engine.points(end-h) }
+        else if top < target { to = ui.engine.points(top) }
+    }
+    f.reveal = false
+    let most = std.num.max(0.0,ui.engine.points(f.list.rows.total())-rect.h)
+    to = std.num.min(most,std.num.max(0.0,to))
+    if to != position {
+        let now = scene.now_ns
+        let _ = scene.eph.scroll_by(scroll,to-position,most,now)
+    }
+    f.list.scroll_to(ui.engine.height_units(scene.scroll_of(scroll))) || resized || to != position
+}
+
+fn connection_list(mut v: ui.View<Msg>,s: Workbench,f: ConnectionRows,p: Palette,width: f32) {
+    let room = width-75.0
+    let enabled = s.browser_reason().is_empty()
+    v.scroll(f.key(),ui.Box { h: .Fill }) { mut v =>
+        if f.items.is_empty() {
+            p.label(mut v,"empty",if s.state.connections.is_empty() { "No saved connections" } else { "No matches" },p.muted)
+            return
+        }
+        let at = f.list.shown()
+        at.top = ui.engine.points(f.list.rows.top(at.anchor))
+        v.list("entries",ui.Box { h: .Fixed(ui.engine.points(f.list.rows.total())) },at) { mut v =>
+            for n in at.first..at.end {
+                let item = s.state.connections[f.items[n]]
+                let row = ui.engine.points(f.list.rows.height(n))
+                v.col("row$n",ui.Box { h: .Fixed(row) }) { mut v =>
+                    if row > f.height+1.0 {
+                        v.row("group",ui.Box { h: .Fixed(row-f.height) }) { mut v =>
+                            let group = if item.group.is_empty() { "Ungrouped" } else { fitted_label(mut v,item.group,width-39.0,p.font(12.0)) }
+                            p.label(mut v,"title",group,p.muted,12.0)
+                        }
+                    }
+                    let active = s.draft.original is .Some(profile) && profile.id == item.id
+                    let marked = if s.manager.browsing() && f.cursor.is_some() {
+                        f.cursor == .Some(n)
+                    } else { active }
+                    let style = v.style(ui.Style { bg: .Some(rgb(if marked { p.active } else { p.side })),
+                        hover_bg: if enabled { .Some(rgb(p.hover)) } else { .None },radius: 7.0 })
+                    v.row("profile",ui.Box { h: .Fixed(f.height-5.0),style,align: .Center,pad: ui.Insets.xy(10.0,6.0),gap: 10.0 }) { mut v =>
+                        if enabled { v.on_click(.Manage(.Select(f.serial,.Some(n)))) }
+                        let kind = item.engine.label()
+                        let target = if item.file is .Some(file) { std.path.file_name(file.path) ?? file.path.clone() }
+                            else { item.database.clone() }
+                        let label = "${connection_caption(item)} · $kind · ${item.endpoint()}"
+                        v.describe(if !enabled { ui.DISABLED } else if marked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },label)
+                        let status = if s.owner(item.id) is .Some(i) { s.spaces[i].session_status() } else { SessionStatus.Offline }
+                        let color = if active && status is .Offline { p.accent } else { status.color(p) }
+                        let dot = v.style(ui.Style { bg: .Some(rgb(color)),radius: 4.0 })
+                        v.rect("dot",ui.Box { w: .Fixed(7.0),h: .Fixed(7.0),style: dot })
+                        v.col("info",ui.Box { gap: 3.0 }) { mut v =>
+                            let name = fitted_label(mut v,item.name,room,p.font(13.0,ui.FACE_MEDIUM))
+                            let detail = fitted_label(mut v,"$kind  ·  $target",room,p.font(11.5))
+                            p.label(mut v,"name",name,if marked { p.accent } else { p.text },13.0,ui.FACE_MEDIUM)
+                            p.label(mut v,"target",detail,p.muted,11.5)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

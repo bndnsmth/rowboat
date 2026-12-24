@@ -1,0 +1,95 @@
+namespace rowboat
+
+/// The session format uses [name,value] for both cell assignments and sort
+/// keys. Read the two typed elements directly and require the closing bracket.
+priv fn write_pair<T: std.Json>(name: str,value: T,mut out: [u8],mut at: u64) {
+    std.json.put(mut out,mut at,"[")
+    std.json.put_str(mut out,mut at,name)
+    std.json.put(mut out,mut at,",")
+    std.Json.to_json(value,mut out,mut at)
+    std.json.put(mut out,mut at,"]")
+}
+
+priv fn read_pair<T: std.Json>(bytes: [u8],mut at: u64,depth: u64) -> (str,T) fails { std.json.Bad } {
+    if depth >= std.json.MAX_DEPTH || !(std.json.lex(bytes,mut at) is .OpenList) { fail bad_field(at,"pair") }
+    let name: str = std.Json.from_json_at(bytes,mut at,depth+1)?
+    if !(std.json.lex(bytes,mut at) is .Comma) { fail bad_field(at,"comma") }
+    let value: T = std.Json.from_json_at(bytes,mut at,depth+1)?
+    if !(std.json.lex(bytes,mut at) is .CloseList) { fail bad_field(at,"end of pair") }
+    (move name,move value)
+}
+
+impl std.Json for Ordering {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) { write_pair(x.column,x.ascending,mut out,mut at) }
+    fn from_json(bytes: [u8],mut at: u64) -> Ordering fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> Ordering fails { std.json.Bad } {
+        let (column,ascending) = read_pair<bool>(bytes,mut at,depth)?
+        Ordering { column,ascending }
+    }
+    fn absent() -> Ordering fails { std.json.Bad } { fail bad_field(0,"order") }
+}
+
+impl std.Json for NamedCell {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) { write_pair(x.name,x.value,mut out,mut at) }
+    fn from_json(bytes: [u8],mut at: u64) -> NamedCell fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> NamedCell fails { std.json.Bad } {
+        let (name,value) = read_pair<Cell>(bytes,mut at,depth)?
+        NamedCell { name,value }
+    }
+    fn absent() -> NamedCell fails { std.json.Bad } { fail bad_field(0,"named cell") }
+}
+
+/// A unit variant on this wire is a string or a single null-valued tag.
+/// In particular, an object payload must never turn into Staged.
+priv fn unit_name(v: std.json.Value) -> Option<str> {
+    if v is .Object { keys,values } && keys.len() == 1 && values[0] is .Null { return .Some(keys[0].clone()) }
+    v.as_str()
+}
+
+impl std.Json for RecoveryPhase {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) { std.json.put_str(mut out,mut at,std.Name.name(x)) }
+    fn from_json(bytes: [u8],mut at: u64) -> RecoveryPhase fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> RecoveryPhase fails { std.json.Bad } {
+        let pos = at
+        let value: std.json.Value = std.Json.from_json_at(bytes,mut at,depth)?
+        let name = unit_name(value) ?? fail bad_field(pos,"recovery phase")
+        std.FromName.from_name<RecoveryPhase>(name) ?? fail bad_field(pos,"recovery phase")
+    }
+    fn absent() -> RecoveryPhase fails { std.json.Bad } { .ApplyStarted }
+}
+
+impl std.Json for FilterRef {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) {
+        match x {
+            .None => std.json.put(mut out,mut at,"\"None\"")
+            .Omitted => std.json.put(mut out,mut at,"\"Omitted\"")
+            .Saved(id) => {
+                std.json.put(mut out,mut at,"{\"Saved\":")
+                std.json.put_str(mut out,mut at,id)
+                std.json.put(mut out,mut at,"}")
+            }
+        }
+    }
+    fn from_json(bytes: [u8],mut at: u64) -> FilterRef fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> FilterRef fails { std.json.Bad } {
+        let pos = at
+        let value: std.json.Value = std.Json.from_json_at(bytes,mut at,depth)?
+        if unit_name(value) is .Some(name) {
+            if name == "None" { return .None }
+            if name == "Omitted" { return .Omitted }
+        }
+        if value is .Object { keys,values } && keys.len() == 1 && keys[0] == "Saved" && values[0] is .Str { value: id } {
+            return .Saved(id.clone())
+        }
+        fail bad_field(pos,"saved filter reference")
+    }
+    fn absent() -> FilterRef fails { std.json.Bad } { fail bad_field(0,"saved filter reference") }
+}

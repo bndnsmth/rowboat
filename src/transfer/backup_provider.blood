@@ -1,0 +1,175 @@
+namespace rowboat
+
+/// CLI restores have no interactive review. Desktop restores carry the
+/// reviewed file identity through to the provider's final check.
+enum BackupOperation { Save, Restore(Option<ImageStamp>) }
+
+/// Environment access belongs to startup. A form only receives defaults
+/// for the selected provider and can edit its own copy without affecting
+/// the next workspace.
+struct BackupDefaults { postgres: str = POSTGRES_CLIENT }
+
+fn BackupDefaults.load() -> BackupDefaults needs { std.sys.Env } fails { Error } {
+    BackupDefaults { postgres: environment("POSTGRES_CLIENT_IMAGE")? ?? POSTGRES_CLIENT }
+}
+
+fn BackupProvider.image(provider: BackupProvider,defaults: BackupDefaults) -> str {
+    match provider {
+        .OnlineSnapshot => ""
+        .PgDump => defaults.postgres.clone()
+    }
+}
+
+fn BackupProvider.uses_client(provider: BackupProvider) -> bool {
+    match provider { .OnlineSnapshot => false, .PgDump => true }
+}
+
+/// With SSH the client must use the forwarded address while retaining the
+/// database DNS name. Only the cached container client supports this route.
+fn BackupProvider.admit(provider: BackupProvider,p: Profile,native: bool) fails { Error } {
+    match provider {
+        .OnlineSnapshot => if !native { fail .Unsupported("File backup/restore does not use a client image") }
+        .PgDump => if p.ssh.is_some() {
+            let host = canonical_host(p.host)?
+            if host.contains(":") || (try std.sys.Ipv4Addr.parse(host)).is_ok() {
+                fail .Unsupported("SSH backup and restore require a DNS hostname instead of an IP address")
+            }
+            if native { fail .Unsupported("SSH backup and restore require a cached Podman client") }
+        }
+    }
+}
+
+fn BackupProvider.aliases(provider: BackupProvider) -> str {
+    match provider {
+        .OnlineSnapshot => "backup|backup database|create snapshot|online backup"
+        .PgDump => "backup|backup database|pg_dump|dump database"
+    }
+}
+
+fn Request.run_backup(r: Request,path: std.path.OsPath,move op: BackupOperation,runtime: ClientRuntime,
+    password: str,t: Ticket,target: Option<std.sys.Stat> = .None)
+    needs { Drivers,std.sys.Clock,std.sys.Process,std.sys.Net,std.sys.Env,std.sys.Random,std.sys.Fs,Progress } fails { Error } {
+    let provider = r.profile.kind()?.descriptor().backup
+    provider.admit(r.profile,runtime is .Native)?
+    let restore = op is .Restore(_)
+    match provider {
+        .OnlineSnapshot => {
+            let stamp: Option<ImageStamp> = if move op is .Restore(input) { move input } else { .None }
+            snapshot_os(r.profile,path,restore,t,stamp,target)?
+        }
+        .PgDump => {
+            let stamp: Option<std.sys.Stat> = if op is .Restore(.Some(input)) { .Some(input.image) } else { .None }
+            postgres_backup(r,password,path,restore,runtime,t,stamp)?
+        }
+    }
+}
+
+/// Handle these commands before opening a regular session. In particular,
+/// a file backup never needs a keyring lookup or a client runtime.
+fn backup_command(command: Command,request: Request,t: Ticket) -> bool
+    needs { Drivers,std.sys.Clock,std.sys.Process,std.sys.Net,std.sys.Env,std.sys.Random,std.sys.Fs,std.sys.Stdio } fails { Error } {
+    match command {
+        .Backup { output: path,image } | .Restore { file: path,image } => {
+            let provider = request.profile.kind()?.descriptor().backup
+            let client = provider.uses_client()
+            if !client && image.is_some() { fail .Unsupported("File backup/restore does not use --image") }
+            provider.admit(request.profile,!client)?
+            let password = if client { provide { Keyring(t) } { request.secret()? } } else { "" }
+            let runtime: ClientRuntime = if client { .Podman(image.clone() ?? provider.image(BackupDefaults {})) } else { .Native }
+            let restore = command is .Restore { .. }
+            let op: BackupOperation = if restore { .Restore(.None) } else { .Save }
+            provide { SilentProgress } { request.run_backup(path,move op,runtime,password,t)? }
+            std.sys.Stdio.eprintln(if restore { "Restore completed from ${path.display_safe()}" } else { "Backup written to ${path.display_safe()}" })
+            true
+        }
+        _ => false
+    }
+}
+
+fn BackupProvider.requires_file(provider: BackupProvider) -> bool {
+    match provider { .OnlineSnapshot => true, .PgDump => false }
+}
+
+fn BackupProvider.description(provider: BackupProvider) -> str {
+    match provider {
+        .OnlineSnapshot => "Consistent snapshot of main, including WAL"
+        .PgDump => "Plain SQL with pg_dump"
+    }
+}
+
+fn BackupProvider.hint(provider: BackupProvider,restore: bool) -> str {
+    match provider {
+        .OnlineSnapshot => if restore { "Replaces the main database in place. Check the backup and the target path carefully." }
+            else { "Creates a consistent SQLite snapshot of main, including committed WAL pages." }
+        .PgDump => if restore { "Trusted plain SQL only. psql executes the file and can run client commands." }
+            else { "Runs pg_dump on a separate connection. The destination must be a new file." }
+    }
+}
+
+fn BackupProvider.restore_warning(provider: BackupProvider) -> str {
+    match provider {
+        .OnlineSnapshot => "Restore replaces the target database contents with the selected SQLite snapshot. Verify the full target path."
+        .PgDump => "Restore executes the selected SQL in this database. Only use trusted backups. psql can run client commands."
+    }
+}
+
+fn BackupProvider.restore_summary(provider: BackupProvider,input: RestoreInput) -> str {
+    match provider {
+        .OnlineSnapshot => "Replaces the main database and clears live results. Editor SQL stays unexecuted."
+        .PgDump => {
+            let prefix = if input.stamp.image.len > input.preview.len() { "First 64 KiB shown  ·  " } else { "" }
+            "${prefix}Trusted SQL only · psql may run client commands"
+        }
+    }
+}
+
+fn BackupProvider.endpoint(provider: BackupProvider,p: Profile) -> str {
+    match provider {
+        .OnlineSnapshot => "Main file  ·  Online backup API"
+        .PgDump => p.endpoint()
+    }
+}
+
+fn BackupProvider.progress_unit(provider: BackupProvider,phase: Phase) -> str {
+    match provider {
+        .OnlineSnapshot => if phase is .Committing { "byte" } else { "page" }
+        .PgDump => "byte"
+    }
+}
+
+fn BackupProvider.progress_detail(provider: BackupProvider,info: ProgressInfo,restore: bool,total: str,phase: str) -> str {
+    if info.phase is .Committing { return "Syncing and publishing the backup…" }
+    match provider {
+        .OnlineSnapshot => {
+            if info.phase is .Checking { return "Checking SQLite snapshot integrity…" }
+            if info.done == 0 && info.total == 0 { return "Copying SQLite snapshot · waiting for the first page…" }
+            "$phase   ·   $total"
+        }
+        .PgDump => {
+            if info.phase is .Checking { return "Checking the PostgreSQL client and destination…" }
+            if restore { "SQL client · $total read from file" } else { "SQL client · $total written to temporary file" }
+        }
+    }
+}
+
+fn BackupProvider.preview_limit(provider: BackupProvider) -> u64 {
+    match provider { .OnlineSnapshot => 100, .PgDump => 65536+3 }
+}
+
+fn BackupProvider.stamp(provider: BackupProvider,path: str,opened: Option<std.sys.Stat> = .None)
+    -> ImageStamp needs { Native,std.sys.Fs } fails { Error } {
+    match provider {
+        .OnlineSnapshot => image_stamp(path)?
+        .PgDump => {
+            let image = opened ?? (std.sys.Fs.lstat(path) ?? fail .Input("Cannot read the reviewed backup"))
+            ImageStamp { image,wal: .None }
+        }
+    }
+}
+
+fn BackupProvider.preview(provider: BackupProvider,stamp: ImageStamp,bytes: [u8]) -> str fails { Error } {
+    match provider {
+        .OnlineSnapshot => snapshot_preview(stamp,bytes)?
+        .PgDump => sql_preview(bytes)?
+    }
+}

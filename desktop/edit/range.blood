@@ -1,0 +1,258 @@
+namespace rowboat
+
+/// The presented coordinates are only good for this exact result. A local
+/// sort can move a visible row without changing anything on the server.
+@derive(Eq)
+struct RangeTarget {
+    result: ResultTarget
+    selection: Region
+    rows: Vec<u64>
+    columns: Vec<u64>
+    before: str
+}
+
+struct FillForm {
+    target: RangeTarget
+    serial: u64
+    name: str
+    kind: ValueKind
+    value: Editor
+    expanded: bool = false
+}
+
+@derive(Copy,Eq)
+enum AfterStage { Grid, Next, Previous }
+
+enum CellInput {
+    Kind(ValueKind)
+    Expand
+    Write(ui.InputEvent,f32,f32)
+    Stage(AfterStage)
+    Cancel
+}
+
+struct PasteForm {
+    target: RangeTarget
+    values: Vec<Vec<Cell>>
+    header: bool
+    skip: bool
+    lossless: bool
+    after: str = ""
+}
+
+enum RangeMsg {
+    Paste
+    ToggleHeader
+    Confirm
+    Lossless
+    Fill
+    Draft(u64,CellInput)
+    Clear
+}
+
+fn Region.height(r: Region) -> u64 { r.last.row+1-r.first.row }
+fn Region.width(r: Region) -> u64 { r.last.col+1-r.first.col }
+
+fn Desk.range_target(d: Desk,height: u64 = 0,width: u64 = 0) -> RangeTarget fails { Error } {
+    let reason = d.row_reason(.Update)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let tab = d.tabs[d.active]
+    let sh = tab.results[tab.index]
+    let r = sh.region()?
+    let h = if height == 0 { r.height() } else { height }
+    let w = if width == 0 { r.width() } else { width }
+    if h > 10000 || w > 1000 || w*h > 1000000 { fail .Limit("Selection exceeds the clipboard limit") }
+    if r.first.row+h > sh.visible.len() || r.first.col+w > sh.columns.len() {
+        fail .Input("The pasted rectangle extends beyond the loaded rows or visible columns")
+    }
+    let rows = Vec.new<u64>()
+    let columns = Vec.new<u64>()
+    for i in 0..std.num.max(w,r.width()) {
+        let c = sh.columns[r.first.col+i]
+        if c != sh.columns[r.first.col]+i { fail .Conflict("Show hidden columns or unfreeze keys before editing across a gap") }
+        if i < w { columns.push(c) }
+    }
+    for i in 0..h { rows.push(sh.visible.at(r.first.row+i)) }
+    let before = if d.staged is .Some(st) { st.marker.changes.clone() } else { "" }
+    RangeTarget { result: d.result_target(),selection: r,rows,columns,before }
+}
+
+/// Construct a replacement batch in isolation. Any malformed cell, deleted
+/// destination or size failure leaves every previously staged row untouched.
+fn Desk.range_plan(d: Desk,target: RangeTarget,values: Vec<Vec<Cell>>,skip: bool,fill: Option<Cell>) -> EditBatch fails { Error } {
+    let h = target.rows.len()
+    let w = target.columns.len()
+    if h == 0 || w == 0 || d.range_target(h,w)? != target { fail .Conflict("The selection or staged changes changed. Recheck the range.") }
+    let tab = d.tabs[d.active]
+    let .Some(capture) = tab.results[tab.index].source.edits else { fail .Conflict("Reload this result") }
+    let first = if skip { 1u64 } else { 0u64 }
+    if fill.is_none() && values.len() != h+first { fail .Input("Paste size does not match its preview") }
+    if fill is .Some(v) && v.bytes()*h*w > CLIPBOARD_BYTES { fail .Limit("Fill exceeds 16 MiB") }
+    let batch = d.candidate()?
+    for i in 0..h {
+        if fill.is_none() && values[i+first].len() != w { fail .Input("Inconsistent clipboard width") }
+        let fields = Vec.new<NamedCell>()
+        for j in 0..w {
+            let value = if fill is .Some(v) { v.clone() } else { values[i+first][j].clone() }
+            fields.push(NamedCell { name: capture.spec.columns[target.columns[j]].name.clone(),value: move value })
+        }
+        batch.stage(capture,.Update,.Some(target.rows[i]),fields)?
+    }
+    if !batch.rows.is_empty() { let _ = batch.checkpoint(d.profile,"00000000-0000-0000-0000-000000000000")? }
+    batch
+}
+
+fn Desk.paste_text(mut d: Desk,text: str) needs { std.sys.Random } fails { Error } {
+    let values = read_tsv(text,d.lossless)?
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() { fail .Conflict("Focus the result grid first") }
+    let sh = tab.results[tab.index]
+    let r = sh.region()?
+    let width = values[0].len()
+    let header = values.len() > 1 && r.first.col+width <= sh.columns.len()
+    if header {
+        for i in 0..width {
+            if !(values[0][i] is .Text(name) && name == sh.source.columns[sh.columns[r.first.col+i]].name) {
+                header = false
+                break
+            }
+        }
+    }
+    let height = if header { values.len()-1 } else { values.len() }
+    let target = d.range_target(height,width)?
+    let plan = d.range_plan(target,values,header,.None)?
+    if !header && width == 1 && height == 1 && r.height() == 1 && r.width() == 1 {
+        d.stage_batch(move plan)?
+        return
+    }
+    d.row_serial += 1
+    d.panel = .Paste(PasteForm { target,values: move values,header,skip: header,lossless: d.lossless,after: plan.json() })
+    d.notice("")
+}
+
+fn Desk.fill_form(mut d: Desk) fails { Error } {
+    let target = d.range_target()?
+    let tab = d.tabs[d.active]
+    let sh = tab.results[tab.index]
+    let .Some(capture) = sh.source.edits else { fail .Conflict("Reload this result") }
+    for c in target.columns {
+        if !capture.spec.writable[c] { fail .Conflict("${capture.spec.columns[c].name} is generated and read-only") }
+    }
+    for i in target.rows {
+        if sh.deleting.contains(i) { fail .Conflict("Undo the staged deletion before editing this range") }
+    }
+    let c = target.columns[0]
+    let value = sh.display_cell(target.rows[0],c)
+    if value.bytes() > MIB { fail .Limit("Cell exceeds the 1 MiB recovery budget") }
+    let cell = DraftCell.new(sh.source.columns[c].name,value)
+    let editor = Editor.plain(cell.text,if cell.kind is .Hex { 2*MIB+2 } else { MIB })
+    editor.select(0,cell.text.len())
+    d.focus_request += 1
+    let f = FillForm { target,serial: d.focus_request,name: move cell.name,kind: cell.kind,value: move editor }
+    d.grid_focus = true
+    d.show_find = false
+    d.explorer_focus = false
+    d.panel = .Fill(move f)
+    d.notice("")
+}
+
+fn Desk.finish_fill(mut d: Desk,next: AfterStage) needs { std.sys.Random } fails { Error } {
+    let .Fill(f) = d.panel else { return }
+    if f.value.composing() { fail .Conflict("Finish composing the value first") }
+    let value = f.kind.parse(f.value.text,f.name)? ?? fail .Input("Choose a value type")
+    let plan = d.range_plan(f.target,[],false,.Some(move value))?
+    let pos = f.target.selection.first
+    d.stage_batch(move plan)?
+    d.focus_request += 1
+    if !(next is .Grid) {
+        let i = d.active
+        let j = d.tabs[i].index
+        let w = d.tabs[i].results[j].columns.len()
+        let count = w*d.tabs[i].results[j].visible.len()
+        let at = pos.row*w+pos.col
+        let dest = if next is .Next { std.num.min(count-1,at+1) } else { std.u64.saturating_sub(at,1) }
+        d.tabs[i].results[j].select(Point { row: dest/w,col: dest%w },false)
+        d.fill_form()?
+    }
+}
+
+/// A queued event from the previous input cannot modify the cell opened
+/// by Tab. Keep the draft intact on validation, clipboard or size failures.
+fn Desk.cell_input(mut d: Desk,serial: u64,move msg: CellInput,host: u64) needs { std.sys.Random,ui.WindowHost } fails { Error } {
+    if !(d.panel is .Fill(draft) && draft.serial == serial) { return }
+    if msg is .Stage(next) {
+        try { d.finish_fill(next)? } catch { e => { d.focus_request += 1; fail e } }
+        return
+    }
+    let .Fill(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if msg is .Cancel {
+        d.focus_request += 1
+        d.grid_focus = true
+        d.notice("Draft cancelled")
+        return
+    }
+    defer d.panel = .Fill(move f)
+    match move msg {
+        .Kind(kind) => {
+            if kind is .Omit || f.value.composing() { return }
+            if kind is .Null && !f.value.text.is_empty() {
+                f.value.select(0,f.value.text.len())
+                f.value.replace("",d.engine)
+            }
+            f.kind = kind
+            f.value.plain_limit = if kind is .Hex { 2*MIB+2 } else { MIB }
+            d.notice("")
+            d.focus_request += 1
+        }
+        .Expand => {
+            if f.value.composing() { return }
+            f.expanded = !f.expanded
+            f.value.reveal()
+            d.focus_request += 1
+        }
+        .Write(e,w,h) => {
+            let before = f.value.document.rev()
+            f.value.handle(false,e,w,h,d.engine,host)?
+            if before != f.value.document.rev() {
+                if f.kind is .Null { f.kind = .Text }
+                d.notice("")
+            }
+        }
+        _ => ()
+    }
+}
+
+fn Desk.range_input(mut d: Desk,move msg: RangeMsg,host: u64) needs { std.sys.Random,ui.WindowHost } fails { Error } {
+    match move msg {
+        .Paste => d.paste_text(clip_read(host)?)?
+        .ToggleHeader => if d.panel is .Paste(p) && p.header {
+            let n = if p.skip { p.values.len() } else { p.values.len()-1 }
+            let target = d.range_target(n,p.values[0].len())?
+            if p.target != d.range_target(p.target.rows.len(),p.target.columns.len())? { fail .Conflict("Paste destination changed") }
+            let plan = d.range_plan(target,p.values,!p.skip,.None)?
+            let .Paste(f) = std.mem.replace(mut d.panel,.None) else { return }
+            f.target = move target
+            f.skip = !f.skip
+            f.after = plan.json()
+            d.row_serial += 1
+            d.panel = .Paste(move f)
+            d.notice("")
+        }
+        .Confirm => if d.panel is .Paste(f) {
+            let plan = d.range_plan(f.target,f.values,f.skip,.None)?
+            if f.after != plan.json() { fail .Conflict("The preview changed. Check the destination and paste again.") }
+            d.stage_batch(move plan)?
+        }
+        .Lossless => {
+            d.lossless = !d.lossless
+            d.notice(if d.lossless { "Rowboat TSV · NULL and binary escapes enabled" } else { "Plain TSV · Paste treats all values as text" })
+        }
+        .Fill => d.fill_form()?
+        .Clear => {
+            let target = d.range_target()?
+            let plan = d.range_plan(target,[],false,.Some(.Null))?
+            d.stage_batch(move plan)?
+        }
+        .Draft(serial,action) => d.cell_input(serial,move action,host)?
+    }
+}

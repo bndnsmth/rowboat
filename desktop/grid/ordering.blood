@@ -1,0 +1,144 @@
+namespace rowboat
+
+/// Local sorting uses the declared type. A text column containing account
+/// numbers still sorts as text, including its leading zeros.
+fn numeric_type(name: str) -> bool {
+    let s = lower(trim_space(name))
+    let end = 0u64
+    while end < s.len() && s.byte(end) != '(' && s.byte(end) != ' ' { end += 1 }
+    match s[0..end] {
+        "int" | "int2" | "int4" | "int8" | "integer" | "smallint" | "bigint" | "tinyint" | "mediumint" |
+        "decimal" | "numeric" | "float" | "float4" | "float8" | "double" | "real" | "serial" |
+        "bigserial" | "smallserial" | "year" => true
+        _ => false
+    }
+}
+
+@derive(Copy,Eq,Ord)
+priv enum NumberRank { NegativeInfinity, Negative, Zero, Positive, PositiveInfinity, NaN, Invalid }
+
+/// A view of the significant digits, with the decimal point moved just
+/// before the first digit. Exponents never require allocating zero padding.
+@derive(Copy)
+priv struct Magnitude {
+    rank: NumberRank
+    power: i64 = 0
+    start: u64 = 0
+    stop: u64 = 0
+}
+
+priv fn magnitude(s: str) -> Magnitude {
+    let bad = Magnitude { rank: .Invalid }
+    let span = trim_space_span(s,0,s.len())
+    let lo = span.start
+    let n = span.end
+    if lo == n { return bad }
+    // BigDecimal removes the first point before reading a signed integer.
+    // For a leading point followed by a sign that sign counts toward scale.
+    let dot = s.byte(lo) == '.' && lo+1 < n && (s.byte(lo+1) == '-' || s.byte(lo+1) == '+')
+    let i = if dot { lo+1 } else { lo }
+    let minus = s.byte(i) == '-'
+    let sign = minus || s.byte(i) == '+'
+    if sign { i += 1 }
+    if i < n && !digit(s.byte(i)) && s.byte(i) != '.' {
+        if dot || n-i > 8 { return bad }
+        let special = s[i..n]
+        if std.text.eq_ignore_ascii_case(special,"inf") || std.text.eq_ignore_ascii_case(special,"infinity") {
+            return Magnitude { rank: if minus { .NegativeInfinity } else { .PositiveInfinity } }
+        }
+        if !sign && std.text.eq_ignore_ascii_case(special,"nan") { return Magnitude { rank: .NaN } }
+        return bad
+    }
+    let power = if dot { -1i64 } else { 0i64 }
+    let first = n
+    let digits = false
+    while i < n {
+        let c = s.byte(i)
+        if c == '.' && !dot { dot = true }
+        else if digit(c) {
+            if first == n && c != '0' { first = i }
+            if !dot && first != n { power += 1 }
+            if dot && first == n { power -= 1 }
+            digits = true
+        } else if c != '_' || !digits { break }
+        i += 1
+    }
+    if !digits { return bad }
+    let stop = i
+    if i < n {
+        if s.byte(i) != 'E' && s.byte(i) != 'e' { return bad }
+        i += 1
+        let negative = i < n && s.byte(i) == '-'
+        if negative || i < n && s.byte(i) == '+' { i += 1 }
+        if i == n { return bad }
+        let exponent = 0i64
+        while i < n {
+            if !digit(s.byte(i)) { return bad }
+            exponent = exponent*10+(s.byte(i)-48u8).to_u64().to_i64()
+            if exponent > 200000 { return bad }
+            i += 1
+        }
+        power += if negative { -exponent } else { exponent }
+    }
+    if first == n { return Magnitude { rank: .Zero } }
+    Magnitude { rank: if minus { .Negative } else { .Positive },power,start: first,stop }
+}
+
+priv fn compare_abs(a: str,x: Magnitude,b: str,y: Magnitude) -> std.Ordering {
+    if x.power != y.power { return x.power.cmp(y.power) }
+    let i = x.start
+    let j = y.start
+    while i < x.stop || j < y.stop {
+        while i < x.stop && !digit(a.byte(i)) { i += 1 }
+        while j < y.stop && !digit(b.byte(j)) { j += 1 }
+        let l = if i < x.stop { a.byte(i) } else { 48u8 }
+        let r = if j < y.stop { b.byte(j) } else { 48u8 }
+        if l != r { return l.cmp(r) }
+        i += 1
+        j += 1
+    }
+    .Equal
+}
+
+fn number_order(a: str,b: str) -> std.Ordering {
+    let x = magnitude(a)
+    let y = magnitude(b)
+    if x.rank != y.rank { return x.rank.cmp(y.rank) }
+    match x.rank {
+        .Negative => compare_abs(b,y,a,x)
+        .Positive => compare_abs(a,x,b,y)
+        .Invalid => a.cmp(b)
+        .NegativeInfinity | .Zero | .PositiveInfinity | .NaN => .Equal
+    }
+}
+
+fn cell_order(a: Cell,b: Cell,numeric: bool) -> std.Ordering {
+    if numeric && a is .Text(x) && b is .Text(y) { return number_order(x,y) }
+    exact_order(a,b)
+}
+
+test "exact local sort compares numeric types with signs, large exponents and no float rounding" {
+    let seq: Vec<Cell> = [.Null,.Text("-Infinity"),.Text("-11"),.Text("-10.001"),.Text("-10"),.Text("-.5"),.Text("0"),
+        .Text("1e-200000"),.Text(".00003"),.Text("0.100000000000000000000000000001"),.Text("0.100000000000000000000000000002"),
+        .Text("2"),.Text("10"),.Text("18446744073709551614"),.Text("18446744073709551615"),.Text("1e200000"),
+        .Text("+inf"),.Text("NaN"),.Text("1e999999999"),.Text("oops"),.Binary([0]),.Binary([0,1]),.Binary([255])]
+    for i in 0..seq.len() {
+        for j in 0..seq.len() { assert cell_order(seq[i],seq[j],true) == i.cmp(j) }
+    }
+    assert number_order("-0.0e78","0") is .Equal && number_order(" 001e2","100.000") is .Equal
+    assert number_order("1e-4",".0001") is .Equal && cell_order(.Text("2"),.Text("10"),false) is .Greater
+    assert numeric_type("NUMERIC(30,6)") && numeric_type("double precision") && !numeric_type("varchar")
+}
+
+test "local sort honors Unicode space and grouped decimals and puts invalid numbers after NaN" {
+    assert numeric_type("\u{2002}NUMERIC(50,2)\u{a0}") && !numeric_type("\0INT8")
+    for s in ["\u{2002}1_000\u{a0}","1__0e2","1_0_.0_0_e2","0_.1_0e4","1000.____"] {
+        assert number_order(s,"1000") is .Equal
+    }
+    for s in ["\0-1","_3","._1","1e1_0","2e-200001","-NaN","", "1.."] {
+        assert number_order(s,"NaN") is .Greater
+    }
+    assert number_order(".-2","-0.02") is .Equal && number_order(".+2e3","20") is .Equal
+    assert number_order("75.0_0_001","75.00002") is .Less
+    assert number_order("0.1___","0.100000001") is .Less
+}

@@ -1,0 +1,163 @@
+--- a/mac/shell_mac.m
++++ b/mac/shell_mac.m
+@@ -143,6 +143,10 @@
+     // CADisplayLink instance on macOS 14.0+ (typed as id for pre-14 deployment-target safety).
+     id                 display_link;
+     bool               link_running;
++    // Main-thread AppKit state. Visibility in the shell core still means
++    // the window was ordered in, even when completely covered.
++    bool               occluded;
++    bool               deferred_frame;
+     bool               in_live_resize;
+     bool               in_set_frame_size;
+     atomic_bool        sync_next_present;
+@@ -890,8 +894,7 @@
+     if (s->is_panel || ap_changed) [s->window invalidateShadow];
+ }
+ 
+-static void on_icon_ready(void *ctx) {
+-    MacShell *s = (MacShell *)ctx;
++static void request_repaint(MacShell *s) {
+     if (!s || s->headless) return;
+     bool wake = false;
+     pthread_mutex_lock(&s->mu);
+@@ -905,6 +908,20 @@
+     }
+     pthread_mutex_unlock(&s->mu);
+     if (wake && !tl_live_poll.in_appkit_send) post_wakeup_event();
++}
++
++static void on_icon_ready(void *ctx) {
++    request_repaint((MacShell *)ctx);
++}
++
++static void update_occlusion(MacShell *s, NSWindowOcclusionState state) {
++    s->occluded = !(state & NSWindowOcclusionStateVisible);
++    if (!s->occluded && s->deferred_frame) {
++        // Rebuild from the current scene. Never retain or replay lent frame
++        // slices; an already queued real resize takes priority.
++        s->deferred_frame = false;
++        request_repaint(s);
++    }
+ }
+ 
+ static void on_shader_ready(void *ctx) {
+@@ -1949,6 +1966,10 @@
+ @end
+ 
+ @implementation UiWinDelegate
++- (void)windowDidChangeOcclusionState:(NSNotification *)notice {
++    BORROW_SHELL(s, self.shellHandle);
++    if (s && s->window && s->window == notice.object) update_occlusion(s, s->window.occlusionState);
++}
+ - (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
+     notify_fullscreen_transition_failed(
+         self.shellHandle, window, @UI_MAC_WINDOW_DID_FAIL_TO_ENTER_FULLSCREEN_NOTIFICATION
+@@ -2538,6 +2559,9 @@
+             [NSApp activateIgnoringOtherApps:YES];
+         }
+         if (visible && !s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
++        // A window ordered in behind another window need not receive a
++        // change notification until it actually becomes exposed.
++        if (visible) update_occlusion(s, s->window.occlusionState);
+     }
+     return 1;
+ }
+@@ -3444,6 +3468,13 @@
+         // suppress cold-glyph deferral without forcing a sync CATransaction.
+         modal_cb = tl_live_poll.in_appkit_send && tl_live_poll.in_callback;
+         bool want_sync = next_sync || pre_show_sync || caller_sync_tx || ov_toggled;
++        // Timers, backdrop/overlay state and logical layout have advanced.
++        // Avoid acquiring a drawable for a covered window. Explicit presents,
++        // pre-show, resize, modal callbacks and offscreen captures still run.
++        if (s->occluded && !s->headless && !want_sync && !appkit_resize_tx && !modal_cb) {
++            s->deferred_frame = true;
++            return 0;
++        }
+         programmatic_sync = !appkit_resize_tx && want_sync;
+         sync_tx = appkit_resize_tx || want_sync;
+         if (trace_on && sync_tx) {
+@@ -4909,6 +4940,7 @@
+     s->ime_had_preedit = false;
+     s->ime_key_repeat = false;
+     inbox_drop_non_quit_locked(s);
++    s->deferred_frame = false;
+     if (s->headless) s->custom_headless = true;
+     if (s->headless || s->is_panel || s->ev_w_16 <= 0 || s->ev_h_16 <= 0) {
+         s->ev_w_16 = (int32_t)(s->w_pt * 16u);
+@@ -4964,6 +4996,7 @@
+ bool ui_shell_test_icon_ready_wake(void);
+ bool ui_shell_test_ime_repeat(void);
+ bool ui_shell_test_modal_present_no_glyph_budget(void);
++bool ui_shell_test_occlusion(void);
+ uint32_t ui_shell_test_hotkey_sig(uint64_t host);
+ bool ui_metal_test_budget_active_for_live(UiMetal *m);
+ void ui_metal_test_set_glyph_budget(UiMetal *m, uint32_t min_per_frame, uint64_t budget_ns, bool force);
+@@ -6248,6 +6281,54 @@
+     }
+ }
+ 
++static bool test_did_present(uint64_t h, uint64_t flags) {
++    uint32_t seq = tl_test_present_seq;
++    blood_ui_present_frame(h, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
++                           NULL, 0, NULL, 0, NULL, 0, flags, 0);
++    return tl_test_present_seq == seq + 1;
++}
++
++bool ui_shell_test_occlusion(void) {
++    if (![NSThread isMainThread]) return false;
++    @autoreleasepool {
++        const char title[] = "occlusion";
++        uint64_t h = blood_ui_open(320, 200, (const uint8_t *)title, sizeof(title) - 1,
++            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
++        if (!h) return false;
++        bool ok = async_wake_clear_inbox(h);
++        {
++            BORROW_SHELL(s, h);
++            if (!s || !s->window || !s->metal) ok = false;
++            if (ok) {
++                update_occlusion(s, 0);
++                ok = test_did_present(h, 0) && tl_test_last_present_sync_tx;
++                ui_shell_core_set_visible(&s->core, true);
++                ok = ok && !test_did_present(h, 1) && s->deferred_frame &&
++                     (!s->display_link || s->link_running) && !test_did_present(h, 0) && !s->link_running;
++                ok = ok && test_did_present(h, UI_PRESENT_OFFSCREEN) && s->deferred_frame &&
++                     (tl_test_last_present_flags & UI_METAL_FRAME_OFFSCREEN);
++                ok = ok && test_did_present(h, UI_PRESENT_SYNC_TX) && tl_test_last_present_sync_tx;
++                s->in_live_resize = true;
++                ok = ok && test_did_present(h, 0) && tl_test_last_present_sync_tx;
++                s->in_live_resize = false;
++                ok = ok && !test_did_present(h, 0) && !test_did_present(h, 0);
++                update_occlusion(s, NSWindowOcclusionStateVisible);
++                update_occlusion(s, NSWindowOcclusionStateVisible);
++                HostEvent ev[2] = { 0 };
++                pthread_mutex_lock(&s->mu);
++                uint64_t n = inbox_drain_locked(s, ev, 2);
++                pthread_mutex_unlock(&s->mu);
++                ok = ok && !s->deferred_frame && n == 1 && ev[0].kind == UI_INBOX_EV_RESIZE &&
++                     ev[0].a == s->ev_w_16 && ev[0].b == s->ev_h_16 && test_did_present(h, 0);
++                ui_shell_core_set_visible(&s->core, false);
++            }
++        }
++        if (!async_wake_clear_inbox(h)) ok = false;
++        blood_ui_close(h);
++        return ok;
++    }
++}
++
+ bool ui_shell_test_modal_present_no_glyph_budget(void) {
+     if (![NSThread isMainThread]) {
+         fprintf(stderr, "modal_budget failed: not on main thread\n");
+--- a/mac/smoke_mac.m
++++ b/mac/smoke_mac.m
+@@ -4159,6 +4159,10 @@
+     }
+     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
+         @autoreleasepool {
++            extern bool ui_shell_test_occlusion(void);
++            bool occlusion = ui_shell_test_occlusion();
++            printf("occlusion=%s\n", occlusion ? "ok" : "FAILED");
++            if (!occlusion) return 1;
+             bool shaders = verify_shader_startup() && verify_shader_fixes();
+             bool growth = verify_instance_growth();
+             printf("metallib_reload=%s instance_growth=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED");

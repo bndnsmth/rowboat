@@ -1,0 +1,222 @@
+namespace rowboat
+
+enum Panel {
+    None
+    Parameters(ParamDraft)
+    Library(Library)
+    Settings(Settings)
+    Picker(Picker)
+    Login(LoginReview)
+    Definition(DefinitionView)
+    Row(RowForm)
+    Review(ReviewForm)
+    Recovery(RecoveryForm)
+    Paste(PasteForm)
+    Fill(FillForm)
+    Filters(FilterForm)
+    Value(ValueView)
+    Snapshots
+    Links(Links)
+    Diagram(Diagram)
+    Tools
+    Jobs
+    Execution
+    Metrics(MetricPanel)
+    Object(ObjectPanel)
+    Catalog(CatalogPanel)
+    Design(SchemaForm)
+    Role(RolePanel)
+    Live(LiveForm)
+    Share(ShareForm)
+    Plan(PlanPanel)
+    Transfer(TransferForm)
+}
+
+/// A compact window-local page with fixed actions and a scrollable body.
+/// Keeping the editor out of the input tree while a page is open also keeps
+/// editor shortcuts from firing in a search or parameter field.
+fn panel(mut v: ui.View<Msg>, frame: DialogFrame, title: str, subtitle: str, p: Palette, problem: str,
+    draw: |mut ui.View<Msg>,bool| -> ()) {
+    let bg = fill(mut v,p.bg)
+    let card = box_style(mut v,p.side,p.line,12.0)
+    let (key,_,_) = frame.kind.spec()
+    let w = frame.size.w
+    let h = frame.size.h
+    let narrow = w < frame.content.w
+    let text_width = w-if narrow { 207.0 } else { 137.0 }
+    let body_h = frame.content.h-141.0-if problem.is_empty() { 0.0 } else { 36.0 }
+    let closing = frame.kind is .Close
+    v.col(key,ui.Box { h: .Fill,align: .Center,justify: .Center,style: bg }) { mut v =>
+        v.col("panel",ui.Box { w: .Fixed(w),h: .Fixed(h),style: card }) { mut v =>
+            v.describe_dialog()
+            v.describe(0,title)
+            v.row("heading",ui.Box { h: .Fixed(77.0),pad: ui.Insets.xy(20.0,12.0),align: .Center,gap: 8.0 }) { mut v =>
+                v.col("text",ui.Box { gap: 5.0 }) { mut v =>
+                    p.label(mut v,"title",short_text(title,positive(text_width/11.0)),p.text,21.0,ui.FACE_SEMIBOLD)
+                    let hint = if narrow { "Pan with ‹ ›  ·  Scroll for more" } else { subtitle.clone() }
+                    if !hint.is_empty() { p.label(mut v,"subtitle",short_text(hint,positive(text_width/6.8)),p.muted,12.0) }
+                }
+                if narrow {
+                    chip(mut v,"left","‹",.Dialog(frame,.Pan(false)),p,frame.pan > 0.0,.Fixed(28.0))
+                    v.describe(0,"Scroll form left")
+                    chip(mut v,"right","›",.Dialog(frame,.Pan(true)),p,frame.pan < frame.content.w-w,.Fixed(28.0))
+                    v.describe(0,"Scroll form right")
+                }
+                dialog_zoom(mut v,frame,p)
+                chip(mut v,"close","×",if closing { .CloseAnswer(.Cancel) } else { .Dismiss },p,false,.Fixed(31.0))
+                v.describe(0,"Close dialog")
+            }
+            rule(mut v,"top",p)
+            // The outer viewport scrolls vertically. End alignment on the
+            // narrower span shifts its child left by the selected pan amount.
+            v.scroll("viewport",ui.Box { h: .Fill }) { mut v =>
+                v.col("span",ui.Box { w: .Fixed(frame.content.w-frame.pan),align: .End }) { mut v =>
+                    v.col("contents",ui.Box { w: .Fixed(frame.content.w),h: .Fixed(body_h),pad: ui.Insets.all(20.0),gap: 13.0 }) { mut v =>
+                        draw(mut v,false)
+                    }
+                }
+            }
+            if !problem.is_empty() {
+                let line = bar(mut v,p.panel,36.0)
+                v.row("notice",line) { mut v =>
+                    p.single(mut v,"error",diagnostic_line(problem,384),p.amber,.Fill,13.0)
+                    v.describe(ui.ALERT,problem)
+                }
+            }
+            rule(mut v,"bottom",p)
+            v.stack("foot",ui.Box { h: .Fixed(62.0) }) { mut v =>
+                v.row("actions",ui.Box { h: .Fill,pad: ui.Insets.xy(20.0,0.0),align: .Center,gap: 9.0 }) { mut v => draw(mut v,true) }
+                dialog_grip(mut v,frame,p)
+            }
+        }
+    }
+    v.key(.Escape,ui.Mods {},if closing { .CloseAnswer(.Cancel) } else { .Dismiss })
+}
+
+fn panel_problem(d: Desk) -> str { if d.problem { d.status.clone() } else { "" } }
+
+fn storage_warning(mut v: ui.View<Msg>,s: Workbench,p: Palette) {
+    let label = if !s.state_error.is_empty() || !s.writable && s.dirty { "State not saved" } else { "Recovery unavailable" }
+    p.label(mut v,"storage",label,p.error,12.0)
+    let reason = if !s.state_error.is_empty() { diagnostic_line(s.state_error,240) }
+        else if s.storage_error.is_empty() { "Storage is read-only" } else { diagnostic_line(s.storage_error,240) }
+    v.describe(ui.ALERT,"$label · $reason")
+}
+
+/// Confirm the stored definition, even if the editor holds unsaved changes.
+fn removal_body(mut v: ui.View<Msg>,message: str,name: str,detail: str,p: Palette,width: f32) {
+    p.label(mut v,"confirm",message,p.amber,15.0,ui.FACE_MEDIUM)
+    v.scroll("saved",ui.Box { h: .Fill,gap: 12.0 }) { mut v =>
+        source_block(mut v,"name",name,p,width-40.0)
+        if !detail.is_empty() { source_block(mut v,"detail",detail,p,width-40.0) }
+    }
+}
+
+fn excerpt_height(text: str) -> f32 {
+    let lines: u64 = 1
+    for i in 0..std.num.min(text.len(),960u64) {
+        if text.byte(i) != '\n' { continue }
+        lines += 1
+        if lines == 3 { break }
+    }
+    lines.to_f32()*18.0+16.0
+}
+
+fn excerpt(mut v: ui.View<Msg>, key: str, text: str, engine: Engine, p: Palette, cols: u64 = 86) {
+    let at = std.num.min(text.len(),960u64)
+    while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+    let lines = std.text.split(text[0..at].clone(),"\n")
+    let count = std.num.min(lines.len(),3u64)
+    let style = box_style(mut v,p.field,p.line,6.0)
+    let font = p.font(12.5,ui.FACE_MONO)
+    let advance = v.measure_text("0000000000",font)/10.0
+    v.col(key,ui.Box { h: .Fixed(excerpt_height(text)),style }) { mut v =>
+        v.describe(ui.READ_ONLY,text_prefix(text[0..at],960))
+        let budget: u64 = 240
+        let preview = ""
+        let spans: Vec<Span> = []
+        for i in 0..count {
+            let line = short_text(lines[i].replace("\t","    "),std.num.min(budget,cols))
+            budget = std.u64.saturating_sub(budget,line.str_width())
+            let start = preview.len()
+            preview.push(line)
+            spans.push(Span { start,end: preview.len() })
+            preview.push("\n")
+            if budget == 0 { break }
+        }
+        let tokens: Vec<SyntaxRun> = []
+        highlight_sql(preview,engine,mut tokens)
+        for i in 0..spans.len() {
+            paint_sql(mut v,preview,tokens,spans[i],p,font,12.0,7.0+i.to_f32()*18.0,advance,18.0)
+        }
+    }
+}
+
+struct FieldLabel { title: str,hint: str = "",spoken: str = "" }
+
+fn panel_field(mut v: ui.View<Msg>,key: str,label: FieldLabel,value: str,p: Palette,send: |move str| -> Msg) {
+    v.col(key,ui.Box { gap: 6.0 }) { mut v =>
+        p.label(mut v,"label",label.title,p.body,13.0,ui.FACE_MEDIUM)
+        light_field(mut v,"input",label.hint,value,p,.Fill) { move text => send(move text) }
+        v.field_name(if label.spoken.is_empty() { label.title.clone() } else { label.spoken.clone() })
+    }
+}
+
+fn panel_editor(mut v: ui.View<Msg>, key: str, editor: Editor, p: Palette, height: f32,
+    label: str = "Multiline text editor",send: |move ui.InputEvent,f32,f32| -> Msg) {
+    let style = v.style(ui.Style { bg: .Some(rgb(p.bg)),border: .Some(rgb(p.line)),border_w: 1.0,radius: 7.0,clip_children: true })
+    let width = v.width()
+    let composing = editor.composing()
+    let advance = std.num.max(1.0,v.measure_text("0000000000",p.font(14.0,ui.FACE_MONO))/10.0)
+    v.col(key,ui.Box { h: .Fixed(height),style }) { mut v =>
+        editor.describe(mut v,label)
+        code_lines(mut v,editor,editor.left,p,14.0,advance,22.0,width,height)
+    }
+    v.on_input { move e =>
+        if composing && e.kind is .Key { .. } { .Send(send(move e,advance,22.0)) }
+        else if e.kind is .Key { key: k,.. } && (k is .Escape || k is .F { .. } ||
+            e.mods.cmd && (k is .Enter || ui.edit_key(k,e.mods) is .Pass)) { .Pass }
+        else { .Send(send(move e,advance,22.0)) }
+    }
+}
+
+fn draw_panel(mut v: ui.View<Msg>, s: Workbench, d: Desk,frame: DialogFrame) {
+    match d.panel {
+        .None => ()
+        .Parameters(form) => parameter_panel(mut v,form,d,s.palette,frame)
+        .Library(f) => library_panel(mut v,f,s,d,frame)
+        .Settings(f) => settings_panel(mut v,s,f,panel_problem(d),frame)
+        .Picker(f) => picker_panel(mut v,d,f,s.palette,frame)
+        .Login(f) => login_panel(mut v,d,f,s,frame)
+        .Definition(f) => definition_panel(mut v,d,f,s.palette,frame)
+        .Row(f) => row_panel(mut v,d,f,s.palette,frame)
+        .Review(f) => {
+            review_panel(mut v,d,f,s.palette,frame)
+            if d.review_return().is_some() {
+                for k in s.keys {
+                    if k.action is .Commands { v.key(k.key,k.mods,shortcut_action(k.action)) }
+                }
+            }
+        }
+        .Recovery(f) => recovery_panel(mut v,d,f,s.palette,frame)
+        .Paste(f) => paste_panel(mut v,d,f,s.palette,frame)
+        .Fill(f) => fill_panel(mut v,d,f,s.palette,frame)
+        .Filters(f) => filter_panel(mut v,d,f,s.state,s.palette,frame)
+        .Value(view) => value_panel(mut v,d,view,s.palette,frame)
+        .Snapshots => snapshot_panel(mut v,d,s.state.preferences,s.palette,frame)
+        .Links(f) => links_panel(mut v,d,f,s.palette,frame)
+        .Diagram(f) => diagram_panel(mut v,d,f,s.palette,frame)
+        .Tools => tools_panel(mut v,d,s.palette,frame)
+        .Jobs => jobs_panel(mut v,d,s.palette,frame)
+        .Execution => execution_panel(mut v,d,s.palette,frame)
+        .Metrics(f) => metrics_panel(mut v,d,f,s.state,s.palette,frame)
+        .Object(f) => object_panel(mut v,d,f,s.palette,frame)
+        .Catalog(f) => catalog_panel(mut v,d,f,s.palette,s.state.preferences,frame)
+        .Design(f) => design_panel(mut v,d,f,s.palette,frame)
+        .Role(f) => role_panel(mut v,d,f,s.palette,frame)
+        .Live(f) => live_panel(mut v,s,d,f,s.palette,frame)
+        .Share(f) => share_panel(mut v,d,f,s.state.preferences.ai,s.palette,frame)
+        .Plan(f) => plan_panel(mut v,d,f,s.palette,frame)
+        .Transfer(f) => transfer_panel(mut v,d,f,s.palette,frame)
+    }
+}

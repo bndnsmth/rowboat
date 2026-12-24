@@ -1,0 +1,66 @@
+namespace rowboat
+
+/// Agents have a bounded queue separate from database workers. They receive
+/// reviewed text and, only for an explicitly trusted request, a profile.
+/// Session passwords and database leases never enter this queue.
+enum AgentTask { Check,Request(str,AdviceMode) }
+struct AgentJob { key: TaskKey,settings: AiPreferences,task: AgentTask }
+enum AgentEvent { Text(str),Activity,Checked(Result<str,Error>),Finished(Result<str,Error>) }
+
+priv fn send_advice(out: std.sync.Channel<Finished>,key: TaskKey,t: Ticket,move event: AgentEvent)
+    needs { Native,std.sys.Clock } {
+    let reply = Finished { key,answer: .Agent(move event) }
+    loop {
+        if (try t.check()).is_err() { return }
+        match out.try_send(move reply) {
+            .Ok(_) | .Err(.Closed { .. }) => return
+            .Err(.Full { item }) => { reply = move item; std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+    }
+}
+
+layer StreamingAdvice(out: std.sync.Channel<Finished>,key: TaskKey,t: Ticket): Advice needs { Native,std.sys.Clock } {
+    fn text(value: str) { send_advice(out,key,t,.Text(value.clone())) }
+    fn activity() { send_advice(out,key,t,.Activity) }
+}
+
+fn Workers.agent(pool: Workers,workspace: u64,move settings: AiPreferences,move task: AgentTask)
+    -> u64 fails { Error } {
+    settings.validate()?
+    if task is .Request(text,mode) {
+        validate_context(text)?
+        if !settings.enabled { fail .Conflict("AI is disabled") }
+        if mode is .Investigation(p) && (!settings.investigation_allowed(p.id) || p.id.is_empty()) {
+            fail .Conflict("Investigation permission required for this connection")
+        }
+    }
+    let key = pool.reserve(workspace,0)
+    if pool.agents.try_send(AgentJob { key,settings,task }) is .Err(_) {
+        retire(key.serial,pool.gate)
+        fail .Limit("The agent queue is busy. Try again when a request finishes.")
+    }
+    key.serial
+}
+
+fn Workers.start_agents(pool: Workers)
+    needs { Native,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Random } {
+    loop {
+        let job = pool.agents.recv() ?? break
+        let key = job.key
+        let result = try {
+            let t = try { Ticket.new(0)? } catch { e => { retire(key.serial,pool.gate); fail e } }
+            defer t.close()
+            t.register(key.serial,pool.gate)
+            defer retire(key.serial,pool.gate)
+            t.check()?
+            provide { StreamingAdvice(pool.output,key,t) } {
+                match job.task {
+                    .Check => check_agent(job.settings,t)?
+                    .Request(input,mode) => request_advice(job.settings,input,mode,t)?
+                }
+            }
+        }
+        let event = if job.task is .Check { AgentEvent.Checked(move result) } else { AgentEvent.Finished(move result) }
+        if pool.output.send(Finished { key,answer: .Agent(move event) }) is .Err(_) { break }
+    }
+}

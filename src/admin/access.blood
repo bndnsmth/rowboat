@@ -1,0 +1,431 @@
+namespace rowboat
+
+@derive(std.Json,Eq,Show)
+struct Principal { @std.Json(rename: "Postgres") role: str }
+@derive(std.Json)
+struct PrincipalPage {
+    principals: Vec<Principal> = []
+    next_offset: Option<u64> = .None
+    warnings: Vec<str> = ["Catalog pages are not a snapshot; concurrent account changes can shift offsets."]
+}
+
+fn principals(offset: u64,limit: u64) -> PrincipalPage needs { Database } fails { Error } {
+    let provider = Database.engine().role_for(.Directory)?
+    if limit == 0 || limit > 500 || offset > 4294967295 { fail .Input("Expected limit 1–500 and a 32-bit offset") }
+    let more = limit+1
+    let g = match provider {
+        .PgCatalog(_) => metadata(sql"SELECT rolname FROM pg_catalog.pg_roles ORDER BY rolname LIMIT $more OFFSET $offset",more)?
+    }
+    let page = PrincipalPage {}
+    for i in 0..std.num.min(g.rows.len(),limit) { page.principals.push(Principal { role: g.value(i,0) }) }
+    if g.rows.len() > limit {
+        if offset + limit > 4294967295 { fail .Limit("Page offset overflow") }
+        page.next_offset = .Some(offset+limit)
+    }
+    page
+}
+
+@derive(std.Json,cli.Value,Copy,Eq,Show)
+enum AccessContext { Principal,DefaultRoles,CurrentSession }
+@derive(std.Json,Copy,Eq,Show)
+enum AccessState { Granted,Denied,Unknown }
+@derive(std.Json,Copy,Eq,Show)
+enum GrantSource { Direct,Inherited,Public,Owner,Superuser }
+@derive(std.Json,Copy,Eq,Show)
+enum Privilege { All,Select,Insert,Update,Delete,Truncate,Maintain,References,Trigger,Usage,Create,Connect,Temporary,Execute }
+
+@derive(Eq,Show)
+enum AccessObject { Namespace(str),Relation(Table),Column { table: Table,column: str } }
+
+@derive(std.Json)
+priv struct AclColumn { table: Table,column: str }
+
+/// The public Namespace and Table tags wrap a single JSON value directly.
+/// Keep that distinction at the wire boundary; review and display share the
+/// same typed selection and cannot disagree about its target.
+impl std.Json for AccessObject {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) {
+        match x {
+            .Namespace(n) => {
+                std.json.put(mut out,mut at,"{\"Namespace\":")
+                std.json.put_str(mut out,mut at,n)
+            }
+            .Relation(t) => {
+                std.json.put(mut out,mut at,"{\"Table\":")
+                std.Json.to_json(t,mut out,mut at)
+            }
+            .Column { table,column } => {
+                std.json.put(mut out,mut at,"{\"Column\":{\"table\":")
+                std.Json.to_json(table,mut out,mut at)
+                std.json.put(mut out,mut at,",\"column\":")
+                std.json.put_str(mut out,mut at,column)
+                std.json.put(mut out,mut at,"}")
+            }
+        }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes: [u8],mut at: u64) -> AccessObject fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> AccessObject fails { std.json.Bad } {
+        let pos = at
+        let value: std.json.Value = std.Json.from_json_at(bytes,mut at,depth)?
+        let (tag,data) = tagged_value(value) ?? fail bad_field(pos,"access object")
+        match tag {
+            "Namespace" => .Namespace(data.as_str() ?? fail bad_field(pos,"schema"))
+            "Table" => .Relation(decode_value<Table>(data) ?? fail bad_field(pos,"table"))
+            "Column" => {
+                let sel = decode_value<AclColumn>(data) ?? fail bad_field(pos,"column")
+                .Column { table: move sel.table,column: move sel.column }
+            }
+            _ => fail bad_field(pos,"access object")
+        }
+    }
+    fn absent() -> AccessObject fails { std.json.Bad } { fail bad_field(0,"access object") }
+}
+
+@derive(std.Json)
+priv struct AclRecord {
+    principal: Option<str>
+    @std.Json(rename: "public") is_public: bool
+    direct: bool
+    owner: bool
+    grantable: bool
+    scope: str
+    active: bool
+}
+@derive(std.Json)
+struct GrantEvidence {
+    kind: GrantSource
+    principal: Option<Principal> = .None
+    scope: str
+    grantable: bool
+    active: bool
+}
+@derive(std.Json)
+struct AccessRow {
+    object: AccessObject
+    privilege: str
+    effective: AccessState = .Unknown
+    grantable: AccessState = .Unknown
+    provenance: Vec<GrantEvidence> = []
+}
+@derive(std.Json)
+struct RoleAccess {
+    principal: Principal
+    inherited: AccessState
+    can_set_role: AccessState
+    default_role: AccessState = .Unknown
+    active: AccessState
+}
+@derive(std.Json)
+struct AccessReport {
+    principal: Principal
+    context: AccessContext
+    rows: Vec<AccessRow> = []
+    roles: Vec<RoleAccess> = []
+    warnings: Vec<str> = []
+}
+@derive(std.Json)
+struct AccessChange { object: AccessObject,privileges: Vec<Privilege>,revoke: bool,grant_option: bool }
+
+/// Resolve every selector before asking for credentials. Bind the exact same
+/// names again when constructing the live object list for the review.
+fn AccessArgs.admit(args: AccessArgs,engine: Engine) -> str fails { Error } {
+    let provider = engine.role_for(.Matrix)?
+    provider.validate_identifier(args.account)?
+    let ns = args.schema.clone() ?? engine.schema()
+    provider.validate_identifier(ns)?
+    if args.table is .Some(name) {
+        provider.validate_identifier(name)?
+        if args.column is .Some(column) { provider.validate_identifier(column)? }
+    } else if args.column.is_some() { fail .Input("A column needs a table") }
+    ns
+}
+
+fn AccessArgs.objects(args: AccessArgs,engine: Engine) -> Vec<AccessObject> fails { Error } {
+    let ns = args.admit(engine)?
+    let objects: Vec<AccessObject> = [.Namespace(ns.clone())]
+    if args.table is .Some(name) {
+        let table = Table { schema: ns,name: name.clone() }
+        if args.column is .Some(column) {
+            objects.push(.Relation(table.clone()))
+            objects.push(.Column { table,column: column.clone() })
+        } else { objects.push(.Relation(move table)) }
+    }
+    objects
+}
+
+fn AccessObject.privileges(obj: AccessObject, version: u64) -> Vec<str> {
+    match obj {
+        .Namespace(_) => ["USAGE","CREATE"]
+        .Column { .. } => ["SELECT","INSERT","UPDATE","REFERENCES"]
+        .Relation(_) => {
+            let list: Vec<str> = ["SELECT","INSERT","UPDATE","DELETE","TRUNCATE","REFERENCES","TRIGGER"]
+            if version >= 170000 { list.push("MAINTAIN") }
+            list
+        }
+    }
+}
+
+priv fn known(g: Grid, i: u64, j: u64) -> AccessState fails { Error } {
+    match g.value(i,j) {
+        "t" | "true" | "1" => .Granted
+        "f" | "false" | "0" => .Denied
+        _ => fail .Query("Unexpected privilege state")
+    }
+}
+
+@derive(Copy)
+priv struct RoleProof { oid: u64, superuser: bool, version: u64, complete: bool = true }
+priv fn role_proof(mut report: AccessReport) -> RoleProof needs { Database } fails { Error } {
+    let name = report.principal.role
+    let g = metadata(sql"""
+        SELECT oid::text,rolsuper,current_setting('server_version_num'),current_user,
+            (SELECT oid::text FROM pg_catalog.pg_roles WHERE rolname=session_user)
+        FROM pg_catalog.pg_roles WHERE rolname=$name
+    """,1)?
+    let oid = g.number(0,0)
+    let version = g.number(0,2)
+    if g.rows.is_empty() { fail .Query("Selected PostgreSQL role does not exist") }
+    if oid == 0 || version == 0 { fail .Query("Invalid PostgreSQL role identity or version") }
+    let authority = oid
+    if report.context is .CurrentSession {
+        if g.value(0,3) != name { fail .Input("CurrentSession requires selected principal to equal current_user") }
+        authority = g.number(0,4)
+        if authority == 0 { fail .Query("Invalid session user identity") }
+    }
+    let mode = if version >= 160000 { "SET" } else { "MEMBER" }
+    let complete = true
+    try {
+        let roles = metadata(sql"""
+            SELECT rolname,pg_catalog.pg_has_role($oid::oid,oid,'USAGE'),
+              pg_catalog.pg_has_role($authority::oid,oid,$mode)
+            FROM pg_catalog.pg_roles
+            WHERE oid<>$oid::oid AND (pg_catalog.pg_has_role($oid::oid,oid,'MEMBER')
+              OR pg_catalog.pg_has_role($authority::oid,oid,$mode))
+            ORDER BY rolname LIMIT 257
+        """,256)?
+        for i in 0..roles.rows.len() {
+            let inherited = known(roles,i,1)?
+            report.roles.push(RoleAccess { principal: Principal { role: roles.value(i,0) },inherited,active: inherited,can_set_role: known(roles,i,2)? })
+        }
+    } catch { e => {
+        if e is .Cancelled(_) || e is .Deadline { fail e }
+        complete = false
+        let detail = if e is .Limit(_) { "Access catalog exceeded bounded inspection (256 rows); narrow the selection" } else { e.message() }
+        report.warnings.push("Role provenance list incomplete: $detail; native effective privilege checks remain authoritative.")
+    } }
+    report.warnings.push("PostgreSQL inheritance uses pg_has_role(USAGE); SET ROLE availability is separate and respects membership SET options on PostgreSQL 16+. Ownership always supplies grant options, but owners can revoke their own ordinary ACL privileges. PUBLIC means the special ACL grantee, not a role named PUBLIC.")
+    if report.context is .CurrentSession {
+        report.warnings.push("CurrentSession SET ROLE availability uses session_user authority; effective/inherited object privileges use the selected current_user.")
+    }
+    RoleProof { oid,version,superuser: known(g,0,1)? is .Granted,complete }
+}
+
+/// Use native effective privilege checks alongside the explicit ACL evidence.
+/// A column can inherit table grants; a role may be settable but inactive.
+priv fn privilege_evidence(obj: AccessObject, role: RoleProof) -> Grid needs { Database } fails { Error } {
+    let oid = role.oid
+    let privileges = obj.privileges(role.version)
+    let choices: Vec<str> = ["('${privileges[i]}',$i)" for i in 0..privileges.len()]
+    let values = sql.frag(std.text.join(choices,","))
+    let source = match obj {
+        .Namespace(n) => sql"""
+            SELECT oid,nspowner AS owner,COALESCE(nspacl,pg_catalog.acldefault('n',nspowner)) AS acl
+            FROM pg_catalog.pg_namespace WHERE nspname=$n
+        """
+        .Relation(t) => sql"""
+            SELECT c.oid,c.relowner AS owner,COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner)) AS acl
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname=${t.schema} AND c.relname=${t.name} AND c.relkind IN ('r','p','v','m','f')
+        """
+        .Column { table,column } => sql"""
+            SELECT c.oid,c.relowner AS owner,COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner)) AS acl,att.attnum,att.attacl
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            JOIN pg_catalog.pg_attribute att ON att.attrelid=c.oid AND att.attnum>0 AND NOT att.attisdropped
+            WHERE n.nspname=${table.schema} AND c.relname=${table.name} AND att.attname=$column AND c.relkind IN ('r','p','v','m','f')
+        """
+    }
+    let predicate = match obj {
+        .Namespace(_) => sql"pg_catalog.has_schema_privilege($oid::oid,o.oid,p.privilege)"
+        .Relation(_) => sql"pg_catalog.has_table_privilege($oid::oid,o.oid,p.privilege)"
+        .Column { .. } => sql"pg_catalog.has_column_privilege($oid::oid,o.oid,o.attnum,p.privilege)"
+    }
+    let grants = match obj {
+        .Namespace(_) => sql"pg_catalog.has_schema_privilege($oid::oid,o.oid,p.privilege||' WITH GRANT OPTION')"
+        .Relation(_) => sql"pg_catalog.has_table_privilege($oid::oid,o.oid,p.privilege||' WITH GRANT OPTION')"
+        .Column { .. } => sql"pg_catalog.has_column_privilege($oid::oid,o.oid,o.attnum,p.privilege||' WITH GRANT OPTION')"
+    }
+    let acl = match obj {
+        .Namespace(_) => sql"SELECT a.*,'SCHEMA'::text AS scope FROM pg_catalog.aclexplode(o.acl) a"
+        .Relation(_) => sql"SELECT a.*,'TABLE'::text AS scope FROM pg_catalog.aclexplode(o.acl) a"
+        .Column { .. } => sql"""
+            SELECT a.*,'TABLE'::text AS scope FROM pg_catalog.aclexplode(o.acl) a
+            UNION ALL SELECT a.*,'COLUMN' FROM pg_catalog.aclexplode(o.attacl) a
+        """
+    }
+    metadata(sql"""
+        WITH o AS ($source),p(privilege,position) AS (VALUES $values)
+        SELECT p.privilege,$predicate,$grants,pg_catalog.pg_get_userbyid(o.owner),
+          pg_catalog.pg_has_role($oid::oid,o.owner,'USAGE'),
+          COALESCE((SELECT json_agg(x)::text FROM (
+             SELECT CASE WHEN a.grantee=0 THEN NULL ELSE pg_catalog.pg_get_userbyid(a.grantee) END AS principal,
+                a.grantee=0 AS public,a.grantee=$oid::oid AS direct,a.grantee=o.owner AS owner,
+                a.is_grantable AS grantable,a.scope,
+                CASE WHEN a.grantee=0 THEN true ELSE pg_catalog.pg_has_role($oid::oid,a.grantee,'USAGE') END AS active
+             FROM ($acl) a WHERE a.privilege_type=p.privilege AND
+                (a.grantee=0 OR a.grantee=$oid::oid OR pg_catalog.pg_has_role($oid::oid,a.grantee,'MEMBER'))
+             LIMIT 4097) x),'[]') FROM o CROSS JOIN p ORDER BY p.position
+    """,32)?
+}
+
+priv fn add_access(mut report: AccessReport, obj: AccessObject, mut role: RoleProof) needs { Database } fails { Error } {
+    let g = privilege_evidence(obj,role)?
+    if g.rows.is_empty() { fail .Query("Selected object does not exist in the current database") }
+    for i in 0..g.rows.len() {
+        let row = AccessRow { object: obj.clone(),privilege: g.value(i,0),effective: known(g,i,1)?,grantable: known(g,i,2)? }
+        let evidence = std.json.decode<Vec<AclRecord>>(g.value(i,5)) ?? fail .Query("Invalid grant evidence")
+        if evidence.len() > 4096 {
+            role.complete = false
+            report.warnings.push("ACL provenance exceeded 4096 entries; native effective/grantable checks remain authoritative.")
+            evidence.truncate(4096)
+        }
+        for e in move evidence {
+            let kind: GrantSource = if e.is_public { .Public } else if e.owner { .Owner }
+                else if e.direct { .Direct } else { .Inherited }
+            let principal: Option<Principal> = if e.is_public { .None } else {
+                .Some(Principal { role: (move e.principal) ?? fail .Query("Missing ACL principal") })
+            }
+            row.provenance.push(GrantEvidence { kind,principal,scope: move e.scope,grantable: e.grantable,active: e.active })
+        }
+        if known(g,i,4)? is .Granted {
+            row.provenance.push(GrantEvidence { kind: .Owner,principal: .Some(Principal { role: g.value(i,3) }),
+                scope: "OWNER: implicit grant option, not an ordinary privilege grant",grantable: true,active: true })
+        }
+        if role.superuser {
+            row.provenance.push(GrantEvidence { kind: .Superuser,principal: .Some(report.principal.clone()),scope: "SUPERUSER",grantable: true,active: true })
+        }
+        report.rows.push(move row)
+    }
+}
+
+fn inspect_access(args: AccessArgs) -> AccessReport needs { Database } fails { Error } {
+    let engine = Database.engine()
+    let objects = args.objects(engine)?
+    let (report,_) = match engine.role_for(.Matrix)? {
+        .PgCatalog(_) => pg_inspect_access(args,objects)?
+    }
+    report
+}
+
+priv fn pg_inspect_access(args: AccessArgs,objects: Vec<AccessObject>) -> (AccessReport,bool) needs { Database } fails { Error } {
+    let report = AccessReport { principal: Principal { role: args.account.clone() },context: args.context,
+        warnings: ["Object privileges do not prove successful SQL execution: namespace prerequisites, RLS, security-definer behavior, login restrictions and runtime conditions are separate. Collection is not an atomic catalog snapshot; do not interleave role changes."] }
+    let complete = false
+    try {
+        let role = role_proof(mut report)?
+        for obj in objects { add_access(mut report,obj,mut role)? }
+        complete = role.complete
+    } catch {
+        e => {
+            if e is .Cancelled(_) || e is .Deadline { fail e }
+            report.warnings.push("Inspection could not prove access: ${e.message()}. Unknown is not denied.")
+            report.rows.clear()
+            for obj in objects {
+                for privilege in obj.privileges(0) { report.rows.push(AccessRow { object: obj.clone(),privilege: privilege.clone() }) }
+            }
+        }
+    }
+    (move report,complete)
+}
+
+fn access_plan(engine: Engine,args: AccessArgs,change: AccessChange) -> DdlPlan fails { Error } {
+    let objects = args.objects(engine)?
+    if !objects.contains(change.object) { fail .Input("The change must target an object from the selected access request") }
+    let grant = PrivilegeGrant { target: .Access(change.object.clone()),privileges: change.privileges.clone(),
+        revoke: change.revoke,grant_option: change.grant_option }
+    match engine.role_for(privilege_tool(change.revoke))? { .PgCatalog(_) => grant.pg_render(args.account)? }
+}
+
+@derive(Eq,Show)
+enum GrantTarget { Access(AccessObject),Database(str),Sequence(Table) }
+
+@derive(Eq,Show)
+struct PrivilegeGrant {
+    target: GrantTarget
+    privileges: Vec<Privilege>
+    revoke: bool = false
+    grant_option: bool = false
+}
+
+fn Privilege.word(p: Privilege) -> str { upper(std.json.encode(p).trim_matches("\"")) }
+
+fn Privilege.parse(word: str) -> Privilege fails { Error } {
+    match upper(trim_space(word)) {
+        "ALL" | "ALL PRIVILEGES" => .All, "SELECT" => .Select, "INSERT" => .Insert, "UPDATE" => .Update,
+        "DELETE" => .Delete, "TRUNCATE" => .Truncate, "MAINTAIN" => .Maintain, "REFERENCES" => .References,
+        "TRIGGER" => .Trigger, "USAGE" => .Usage, "CREATE" => .Create, "CONNECT" => .Connect,
+        "TEMPORARY" => .Temporary, "EXECUTE" => .Execute
+        _ => fail .Input("Choose a supported PostgreSQL privilege")
+    }
+}
+
+fn GrantTarget.allowed(obj: GrantTarget) -> Vec<str> {
+    match obj {
+        .Access(o) => o.privileges(170000)
+        .Database(_) => ["CREATE","CONNECT","TEMPORARY"]
+        .Sequence(_) => ["USAGE","SELECT","UPDATE"]
+    }
+}
+
+fn GrantTarget.sql(obj: GrantTarget) -> str fails { Error } {
+    match obj {
+        .Database(n) => "DATABASE ${pg_identifier(n)?}"
+        .Access(.Namespace(n)) => "SCHEMA ${pg_identifier(n)?}"
+        .Access(.Relation(t)) | .Access(.Column { table: t,.. }) | .Sequence(t) => {
+            let scope = if obj is .Sequence(_) { "SEQUENCE" } else { "TABLE" }
+            "$scope ${pg_identifier(t.schema)?}.${pg_identifier(t.name)?}"
+        }
+    }
+}
+
+priv fn pg_grant_plan(change: PrivilegeGrant,account: str) -> DdlPlan fails { Error } {
+    // Executable role forms use a set. The review CLI preserves the order
+    // and multiplicity of the submitted list; a matrix decision has one item.
+    let seen: Vec<Privilege> = []
+    for p in change.privileges {
+        if seen.contains(p) { fail .Input("Duplicate privilege") }
+        seen.push(p)
+    }
+    change.pg_render(account)?
+}
+
+priv fn PrivilegeGrant.pg_render(change: PrivilegeGrant,account: str) -> DdlPlan fails { Error } {
+    if change.privileges.is_empty() { fail .Input("Choose at least one privilege") }
+    if change.revoke && change.grant_option { fail .Input("Grant option is valid only for GRANT") }
+    let allowed = change.target.allowed()
+    let names: Vec<str> = []
+    for p in change.privileges {
+        let word = p.word()
+        if p is .All {
+            if change.target is .Access(.Column { .. }) || change.privileges.len() != 1 { fail .Input("ALL must stand alone and cannot be applied to columns") }
+            word = "ALL PRIVILEGES"
+        } else if !allowed.contains(word) { fail .Input("Invalid privilege for selected object: $word") }
+        if change.target is .Access(.Column { column,.. }) { word.push(" (${pg_identifier(column)?})") }
+        names.push(move word)
+    }
+    let scope = change.target.sql()?
+    let plan = DdlPlan {}
+    let clause = std.text.join(names,", ")
+    let role = pg_identifier(account)?
+    if change.revoke {
+        plan.push("REVOKE $clause ON $scope FROM $role",true,"Change object privileges")
+        plan.warnings.push("Revoking a direct grant may not remove effective access supplied by inherited/active roles, PUBLIC, ownership/superuser, or broader schema/global grants. Re-inspect after applying; this preview does not simulate the resulting ACL.")
+    } else {
+        let option = if change.grant_option { " WITH GRANT OPTION" } else { "" }
+        plan.push("GRANT $clause ON $scope TO $role$option",false,"Change object privileges")
+    }
+    plan.warnings.push("Exact selected principal/object only. Grant authority and concurrent ACL changes are checked by the server at explicit execution; no automatic apply or atomic freshness guarantee.")
+    plan
+}

@@ -1,209 +1,191 @@
-# Linux and macOS distribution
+# Distribution and builds
 
-One product/version, two executables: `rowboat` is the native GUI and
-`rowboatctl` is the independent CLI. Neither requires the other to be running.
-Omarchy, Rust, Cargo and mise are **not runtime requirements**. Windows is not a
-launch target.
+## Using an archive
 
-## Release artifacts
+Choose a build from [published releases](https://github.com/bndnsmth/rowboat/releases).
+The examples use **0.6.0**. To run the code in this checkout,
+[build from source](#source-build).
 
-`.github/workflows/distribution.yml` targets four native builds:
-
-| Target | Build environment | Archive |
-| --- | --- | --- |
-| Linux x86-64 | Ubuntu 22.04 container on x86-64 runner | `rowboat-VERSION-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 | Ubuntu 22.04 container on ARM64 runner | `rowboat-VERSION-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS Intel | macOS 15 Intel runner | `rowboat-VERSION-x86_64-apple-darwin.tar.gz` |
-| macOS Apple Silicon | macOS 15 ARM64 runner | `rowboat-VERSION-aarch64-apple-darwin.tar.gz` |
-
-Each archive has a SHA-256 sidecar and a single enclosing directory containing:
-
-```text
-bin/rowboat
-bin/rowboatctl
-install.sh
-docs/
-LICENSE
-README.md
-share/...         # Linux desktop launcher and icon
-Rowboat.app/...   # macOS Finder application bundle
-```
-
-SQL assets and palettes are embedded. No developer checkout, user profiles,
-passwords, query history or private themes are packaged. Native library mappings
-are recorded in `docs/*-libraries.txt`.
-
-Release builds use Cargo's `strip = "symbols"` for both executables on Linux and
-macOS. This removes ordinary symbol tables as well as debug information, reducing
-installed sizes without removing symbols required for dynamic linking. macOS
-bundle signing happens after the stripped executable is packaged. Release crash
-backtraces can be less informative; the current workflow does not retain separate
-matching debug-symbol artifacts.
-
-## Install using mise
-
-Install **both `rowboat` and `rowboatctl`** from the
-[published GitHub releases](https://github.com/bndnsmth/rowboat/releases):
+Each `rowboat-VERSION-TARGET.tar.gz` has a single matching directory and
+a `.tar.gz.sha256` sidecar. Verify the sidecar against a trusted release
+before running anything. For example, on Linux x86-64:
 
 ```sh
-mise use -g github:bndnsmth/rowboat@0.5.1
-rowboatctl --help
-rowboatctl skills get core
-rowboat
+sha256sum -c rowboat-0.6.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar -xzf rowboat-0.6.0-x86_64-unknown-linux-gnu.tar.gz
+cd rowboat-0.6.0-x86_64-unknown-linux-gnu
+bin/rowboatctl --version
+bin/rowboat --version
 ```
 
-The GitHub backend picks the OS/CPU archive, verifies the published checksum,
-strips its enclosing directory and exposes `bin/`. Both commands are installed
-together. The CLI is independent of the GUI and includes an offline agent guide:
-`rowboatctl skills get core --full`. No custom mise plugin or crates.io publication
-is required.
+`bash install.sh` installs both commands under `~/.local/bin`, private fonts
+under `~/.local/lib/rowboat/fonts`, licenses under `share/licenses/rowboat`
+and documentation under `share/doc/rowboat`. Linux also gets
+`share/applications/dev.bndnsmth.rowboat.desktop` and a matching scalable icon.
+The macOS installer copies the app into `~/Applications`. The installer
+updates files at those locations. Use `--prefix /absolute/path` for a
+separate installation, including `PREFIX/Applications` on macOS. A desktop
+environment generally only discovers launchers under its XDG search paths.
+The install prefix does not select a profile store.
 
-For explicit archive selection, see `packaging/mise.example.toml`. Its
-`strip_components = 1` and `bin_path = "bin"` also document the archive contract.
-Mise does **not** run `install.sh`, create a Linux desktop launcher, or copy the
-macOS app into Applications. Use the manual installer for those integrations.
-Draft releases are deliberately invisible to mise.
-Mise's default 24-hour minimum release age can also hide a newly published release
-from `@latest`; an explicit version pin installs it without weakening that policy.
+Alternatively, `mise use -g github:bndnsmth/rowboat@latest` installs both
+commands. [Explicit asset selection](../packaging/mise.example.toml)
+is also available. Use the archive installer for desktop integration.
 
-## Manual installation
+To remove an installation, remove only the two installed commands, the
+Rowboat-specific font, license and documentation directories, and the icon
+and desktop entry or app bundle you installed. Keep the data directory and
+keyring credentials unless you intend to remove your saved work.
 
-Download the appropriate archive and its `.sha256` asset from GitHub Releases,
-not GitHub's automatically generated source archives. Verify before extracting:
+## Verify a macOS app
+
+For Apple Silicon, run these commands from the folder containing the archive
+and checksum. For Intel, replace `aarch64` with `x86_64`.
 
 ```sh
-# Linux:
-sha256sum --check rowboat-VERSION-TARGET.tar.gz.sha256
-# macOS:
-shasum -a 256 --check rowboat-VERSION-TARGET.tar.gz.sha256
-
-tar -xzf rowboat-VERSION-TARGET.tar.gz
-cd rowboat-VERSION-TARGET
-bash install.sh
+name=rowboat-0.6.0-aarch64-apple-darwin
+shasum -a 256 -c "$name.tar.gz.sha256" &&
+  tar -xzf "$name.tar.gz" &&
+  cd "$name" &&
+  codesign --verify --deep --strict Rowboat.app
 ```
 
-Both platforms install commands beneath `~/.local/bin` and documentation beneath
-`~/.local/share/doc/rowboat`. Add that bin directory to PATH if needed; the
-installer does not edit shell configuration or install system packages.
+The app is ad hoc signed. macOS may block a downloaded copy. To build
+locally, follow the source steps below and run `make package`. Opening
+`Rowboat.app` in Finder uses the default Rowboat store. To try a temporary
+store, follow the [SQLite sample](../README.md#try-a-small-database) from
+the extracted directory.
 
-- **Linux:** desktop entry/icon go beneath `~/.local/share`. The desktop entry
-  uses an absolute executable path, independent of the desktop's PATH.
-- **macOS:** also installs `Rowboat.app` into `~/Applications`. Alternatively,
-  copy the extracted app bundle to Applications yourself.
-- **Custom prefix:** `bash install.sh --prefix /absolute/path` confines all files
-  to that prefix, including macOS `PREFIX/Applications/Rowboat.app`. Custom Linux
-  prefixes may require desktop search-path configuration.
+## Platform requirements
 
-Reinstalling updates Rowboat's installed files without deleting profiles or
-history. State defaults to `$XDG_DATA_HOME/rowboat` (normally
-`~/.local/share/rowboat`) on Linux, and `~/Library/Application Support/rowboat` on
-macOS. `ROWBOAT_DATA_DIR` and the existing legacy fallback still apply.
+- **Linux:** the portable build targets glibc 2.35. The CLI carries its
+  database and TLS clients. The desktop needs a supported graphics driver,
+  Wayland or X11, libxcb, libxkbcommon, Fontconfig, FreeType, HarfBuzz,
+  GLib and the ATK/AT-SPI bridge. Install a scalable CJK font for Chinese,
+  Japanese or Korean. The app includes Noto Emoji outlines for the Linux
+  editor and grid. The monochrome renderer uses these private files without
+  installing fonts on your system.
+  See `docs/rowboat-libraries.txt` and `docs/rowboatctl-libraries.txt` in
+  each archive for the builder's library and symbol checks. A physical ARM64
+  desktop still needs interactive testing.
+- **macOS:** Blood 0.0.19 publishes an Apple Silicon compiler. The target is
+  macOS 15+, AppKit/Metal and Security.framework. The bundle keeps both
+  executables inside `Rowboat.app/Contents/MacOS` with relative links in
+  `bin/`. Developer ID signing, notarization and
+  [interactive Keychain testing](TESTING.md#macos-and-distribution) remain open.
+  Intel uses the two-stage build below because the pinned toolchain has no
+  Intel macOS compiler.
+- **Optional:** use `secret-tool` and an unlocked Secret Service collection
+  for Linux password storage, `zenity` for the Linux file chooser, OpenSSH
+  for tunnels, and a trusted installed agent for AI. PostgreSQL CLI backups
+  and restores need rootless Podman and a cached compatible client image
+  (default `docker.io/library/postgres:18`). Use `--image` to select a different
+  cached image. The desktop also supports installed `pg_dump` and `psql`
+  on direct connections. SQLite uses its online backup API.
 
-## Compatibility and external tools
+## Source build
 
-### Linux
-
-CI builds both architectures against **glibc 2.35** (Ubuntu 22.04), not a rolling
-Arch/Omarchy build host. This is a compatibility floor, not proof that every
-newer distribution works. Alpine/musl is not supported by these archives.
-Locally produced archives inherit the local machine's libc baseline instead.
-
-SQLite is bundled and OpenSSL is vendored; the CLI does not require separately
-installed database libraries or an OpenSSL shared library. The GUI still needs
-a working X11/Wayland desktop, fonts, graphics drivers/Vulkan, XCB and xkbcommon.
-On Debian/Ubuntu these include `libxcb1`, `libxcb-xkb1`, `libxkbcommon0`,
-`libxkbcommon-x11-0`, `libfontconfig1`, fonts and an appropriate Vulkan driver.
-Check `ldd bin/rowboat` and the included library report. This is **not** a fully
-static binary or an AppImage.
-
-Vendored security-library fixes require rebuilt Rowboat releases; they are not
-picked up by replacing the receiver's system OpenSSL package.
-
-Remembered passwords use the existing Secret Service integration (`secret-tool`
-and an unlocked desktop keyring), retaining the legacy attributes. Session-only
-passwords work without that optional helper. System CA certificates are needed
-for normal server TLS verification.
-
-### macOS
-
-The build deployment target and app bundle minimum are **macOS 13.0**. CI runs on
-macOS 15; earlier versions and real Apple/Intel desktop behavior still need
-native acceptance before being advertised as verified. Packaging rejects
-Homebrew/MacPorts/build-machine dylibs: only `/usr/lib` and `/System/Library`
-dependencies are allowed.
-
-Passwords use Apple's Keychain directly through the `security-framework` crate,
-with no `secret-tool`, Homebrew or OpenSSL installation. They are not opted into
-iCloud synchronization. GUI and CLI share the service/account identity; macOS
-may request permission for each executable. A private subprocess makes CLI
-Keychain lookup cancellable without placing passwords in argv or logs.
-
-**Signing status:** bundles currently receive ad-hoc signatures only. Developer
-ID signing, notarization and stapling are not configured. Downloaded bundles may
-be blocked by Gatekeeper; ad-hoc signing must not be presented as notarization.
-Do not remove quarantine attributes or disable security protections as part of
-installation. A frictionless public macOS launch requires the signing work.
-
-### Optional database tools on both platforms
-
-SSH forwarding uses the installed OpenSSH client and existing trusted host keys.
-Native PostgreSQL/MySQL backup/restore needs their client programs. Podman mode
-requires Podman and cached client images (including a working Podman machine on
-macOS); this container path is not yet verified on macOS. Database servers and
-these optional tools are not bundled. SQLite backup needs no external client.
-
-## Build and test locally
-
-Use the project mise-managed toolchain on the native target OS:
+Use `mise install` in this directory for Blood **0.0.19**. The native UI,
+app runner and PostgreSQL package sources come from the pinned Blood
+revision `2d107f137191b2c89b36998034017627a48fbf34`. Run the commands
+below with mise active. The build also uses Python 3, Bash, Make, Git, curl, patch,
+tar, unzip, a C23-capable Clang and a native linker. The Linux
+builder in `packaging/linux.Containerfile` lists the development packages
+and uses Clang 23. Linux source builds need `pkg-config`, `wayland-scanner` and the
+Wayland protocol XML files even if you normally run X11. For the development
+drivers use libpq 17+ and SQLite 3.38+ with column metadata enabled.
+On macOS install the command-line developer tools; `PG_CONFIG` can identify
+a keg-only libpq `pg_config` executable.
 
 ```sh
-mise install
-mise run package
-mise run package:test .local/dist/rowboat-VERSION-TARGET.tar.gz
-mise run lint:distribution
+make deps
+make check test
+make cli gui             # bin/rowboatctl and development bin/rowboat
+make gui-release         # optimized bin/rowboat-release
 ```
 
-The stock mise GitHub backend is also tested against a disposable loopback
-release API, including wrong-platform asset candidates and a real SQLite query:
+`make deps` checks downloaded archives, materializes the pinned first-party
+packages and fetches the lockfile into `.deps/pkg-cache`. The generated
+native host lives under `pkg/*/upstream` and `pkg/ui/wgpu`. Do not edit
+generated copies. Repeating `ROWBOAT_OFFLINE=1 make deps` uses local inputs.
+The standard Blood store and compiled output live in `.blood` and `bin`.
+Run one compiler/test invocation at a time per workspace.
+For reproducible packaging, use a fresh source directory. Cached `.blood`
+stores can affect trace identifiers. `make package-linux` creates a fresh tree.
+The portable Linux package uses full LTO with `--release --opt s` on
+the CLI and `--release --opt z` on the desktop. Native Apple Silicon uses
+the same size levels, with full LTO on the desktop. Cross-compiled Apple
+objects use `-Os` for the CLI and `-Oz` for the desktop after combining
+the IR. Ordinary Linux development uses `--opt s` for both executables.
+
+## Packaging
+
+`make package-source` writes `rowboat-0.6.0-source.tar.gz` and a SHA-256 sidecar under
+`dist/source/`. It includes the Blood packages, native host changes, tests,
+fonts and guides. It excludes compiled binaries, local state, download
+caches and extracted dependencies. After unpacking, use the source build
+commands above.
 
 ```sh
-ROWBOAT_DISTRIBUTION_ARCHIVE="$PWD/.local/dist/rowboat-VERSION-TARGET.tar.gz" \
-  mise run test:distribution
+make package-linux
+ROWBOAT_OFFLINE=1 make package-linux
+ROWBOAT_TEST_LAUNCHER=1 bash scripts/test-package.sh dist/rowboat-0.6.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-This uses isolated mise config/cache/install directories; it neither publishes
-to GitHub nor reads or changes the user's mise configuration. The explicit
-`distribution-tests` feature keeps this artifact-dependent test out of normal
-workspace and database integration runs.
+`make package-linux` uses rootless Podman by default. Select Docker through
+`ROWBOAT_CONTAINER_ENGINE=docker` if needed. A clean Ubuntu 22.04 source
+tree receives the pinned compiler and cached archives; it has no access to
+the user's profile store. The first invocation can fetch missing inputs.
+Offline mode requires the cached builder, packages and source archives and
+disables the container network. `ROWBOAT_BUILD_JOBS` controls driver build
+parallelism. The optional launcher test needs the private Sway dependencies
+from [testing](TESTING.md).
 
-Linux build dependencies are enumerated in the workflow. macOS needs Xcode's
-command-line tools/SDK. The package script uses native GNU/BSD tar, audits
-dependencies, normalizes archive metadata and writes checksums. Cross-packaging
-is rejected; use native runners. Nothing is installed or published by packaging.
+`make package` builds on the current host. Use it for Apple Silicon or
+host-specific Linux packages. It inherits the host's libc requirements.
+`make BUNDLED=1 deps` builds static SQLite 3.55.0, libpq 18.7 and OpenSSL
+3.5.10 clients; the script checks
+archive digests before extracting. This needs bison, flex, Perl, bzip2 and
+GNU Make 3.81+. On macOS the driver build prefers `gmake` and accepts Xcode's
+GNU `make`.
+`scripts/package.sh` runs checks and tests, strips both executables before
+ad hoc signing on macOS, validates versions and linked libraries, and stages the
+archive and digest under `dist/`. Set `ROWBOAT_RELEASE_TAG=v0.6.0` to check
+the tag before packaging. Archive timestamps use `SOURCE_DATE_EPOCH`
+(default zero). Normalizing tar metadata does not guarantee binary identity
+across compiler versions, paths or signing environments.
 
-## GitHub release process and remaining launch gates
+Use the package's own `bin/rowboatctl` and `bin/rowboat` when validating
+a release. A development CLI may use different versions of both drivers.
 
-Pull requests, pushes to `main`, and manual workflow runs build/test all four
-targets and save Actions artifacts. The workflow runs formatting, all-target
-checks, strict Clippy, normal workspace tests, script/workflow lint, extracted
-and temporary-prefix installation tests, the real mise backend against a
-loopback release API, and an isolated native GUI startup
-check. External PostgreSQL/MySQL/SSH tests stay explicitly opt-in: CI never
-discovers user connections. The startup check is not a full visual/input test.
+## Cross-architecture checks and CI
 
-For a release, update `[workspace.package].version` in the root `Cargo.toml` and
-refresh the lockfiles, commit the changes, and push a matching `vVERSION` tag.
-Both application crates inherit this version; GUI/CLI `--version`, archive names
-and macOS bundle metadata derive from it. Packaging rejects a mismatched tag
-before building and verifies both packaged binaries' version output. Only
-after all four jobs pass does the workflow assemble a **draft** GitHub release
-with all archives and checksums. A maintainer must review and publish it; no
-automatic public release is configured. Build jobs have read-only permissions,
-external actions are commit-pinned, and tool/build caches are not restored into
-release builds.
+The portable Linux build selects `BLOOD_CPU=generic` and disables packed
+relative relocations with `BLOOD_NO_RELR=1`. To run it under registered
+binfmt/QEMU emulation, supply `ROWBOAT_LINUX_PLATFORM=linux/arm64`, the
+ARM64 compiler path in `ROWBOAT_BLOOD` and a matching image tag in
+`ROWBOAT_BUILDER_IMAGE`. The compiler's adjacent `std-store` is required.
+For interactive smoke tests, run `scripts/test-package.sh ARCHIVE` under
+Xvfb with `ROWBOAT_TEST_STARTUP=1` and software Vulkan available. The
+installer uses a temporary prefix. `python3 scripts/test-mise.py ARCHIVE`
+checks the mise GitHub backend against a local release fixture.
 
-Before public launch: run this workflow successfully, verify on clean supported
-machines, exercise real GUI/keyring/SSH/TLS behavior on macOS, and complete Apple
-Developer ID signing/notarization. Linux distro packages/AppImage, macOS DMG,
-updaters, artifact attestations and Windows remain separate work. Review platform
-acceptance and signing status before publishing a release.
+For Intel macOS, set `ROWBOAT_INTEL_OBJECTS=1` on the Linux x86-64
+`make package-linux` build. `scripts/apple-objects.py` combines each
+program's Blood LLVM modules with LLVM 23 before assembly and verifies the
+Darwin `$INODE64` filesystem imports. Transfer `.deps/macos-x64/` to the
+same source revision on an Intel Mac. Run `bash scripts/macos-intel.sh`
+there. It compares the object and source hashes, builds the database clients
+and native host against the Apple SDK, links, signs and packages the app.
+`python3 scripts/apple-objects.py --arch arm64` provides an additional
+cross-compilation check; the Apple Silicon release uses the native compiler.
+Mach-O objects alone establish neither a successful SDK link nor a working
+macOS application.
+
+`.github/workflows/distribution.yml` defines native Linux x86-64/ARM64
+and macOS Intel/Apple Silicon jobs. It checks installation, an isolated
+startup query and mise asset selection. On a matching `v` tag, a final job
+checks the four binary archives and the source archive against their digests
+and uses the matching `docs/releases/vVERSION.md` to create a draft. Publishing
+requires a separate review. Consult the [run for the exact revision](https://github.com/bndnsmth/rowboat/actions/workflows/distribution.yml)
+before relying on its platform results.

@@ -1,0 +1,387 @@
+namespace rowboat
+
+/// At most one database operation runs at a time. Discovery runs separately
+/// so an unavailable database never blocks the offline profile list.
+priv struct Invocation {
+    serial: u64
+    call: ToolCall
+    start: u64
+}
+priv struct PendingCall {
+    serial: u64
+    id: jsonrpc.Id
+    discovery: bool
+    format: McpFormat
+    cancelled: bool = false
+}
+priv struct ToolReply { serial: u64, payload: str }
+priv struct McpQueues {
+    live: std.sync.Channel<Invocation>
+    offline: std.sync.Channel<Invocation>
+    replies: std.sync.Channel<ToolReply>
+    interrupts: std.sync.Mutex<Interrupts>
+}
+priv struct Protocol {
+    lifecycle: McpLifecycle = .Waiting
+    specs: Vec<ToolSpec> = tool_specs()
+    next: u64 = 0
+    active: Vec<PendingCall> = []
+}
+
+/// The protocol bounds diagnostics by Unicode scalar count, after removing
+/// credentials and URL tokens. A multibyte character must never be split.
+fn tool_diagnostic(text: str, secret: str) -> str {
+    let safe = redact(text,secret)
+    if safe.len() <= 2048 { return safe }
+    let at = 0u64
+    for _ in 0..2048 {
+        if at == safe.len() { return safe }
+        at += std.text.decode_char_bounded(safe,at,safe.len()).len
+    }
+    safe[0..at].clone()
+}
+
+fn tool_error(code: str, message: str, connection_id: str = "") -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_bool("ok",false)
+        if !connection_id.is_empty() { o.field_str("connection_id",connection_id) }
+        o.field_object("error") { mut e =>
+            e.field_str("code",code)
+            e.field_str("message",message)
+        }
+    }
+    w.finish()
+}
+
+priv fn inspect_live(call: LiveCall, start: u64, target: Target, t: Ticket, timing: Timing) -> str
+    needs { Drivers, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock } fails { Error } {
+    let dest = target.clone()
+    dest.connection = .Some(call.connection_id.clone())
+    let request = dest.resolve(true)?
+    // Reject an unsupported tool before looking up credentials, opening
+    // a tunnel or touching a file. Keep MCP's database-error envelope.
+    let read = try { call.operation.admit(request.profile.kind()?)? } catch {
+        e => return tool_error("database_error",e.message(),call.connection_id)
+    }
+    let secret = provide { Keyring(t) } { request.secret()? }
+    let conn = Connection.open(request,secret,t)?
+    defer conn.close()
+    t.check()?
+    let spent = elapsed(start)
+    if spent >= timing.timeout.ms { fail .Deadline }
+    t.restart(timing.timeout.ms-spent)
+    let reply = try {
+        provide { Buffered, Connected(conn.session,t) } { inspect_tool(call,read,secret)? }
+    } catch {
+        e => {
+            tool_error("database_error",tool_diagnostic(e.message(),secret),call.connection_id)
+        }
+    }
+    t.check()?
+    reply
+}
+
+priv fn invoke_tool(job: Invocation, gate: std.sync.Mutex<Interrupts>, target: Target, timing: Timing) -> str
+    needs { Drivers, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock } fails { Error } {
+    let listing = job.call is .Connections(_)
+    let budget = if listing { timing.timeout.ms } else { std.num.min(timing.timeout.ms,timing.connect_timeout.ms) }
+    let spent = elapsed(job.start)
+    if spent >= budget { retire(job.serial,gate); fail .Deadline }
+    let t = try { Ticket.new(budget-spent)? } catch { e => { retire(job.serial,gate); fail e } }
+    defer t.close()
+    t.register(job.serial,gate)
+    defer retire(job.serial,gate)
+    t.check()?
+    match job.call {
+        .Connections(page) => {
+            let reply = connection_listing(saved_state()?.connections,page)?
+            t.check()?
+            reply
+        }
+        .Live(call) => inspect_live(call,job.start,target,t,timing)?
+    }
+}
+
+priv fn McpQueues.worker(q: McpQueues, listing: bool, target: Target, timing: Timing)
+    needs { Drivers, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    loop {
+        let job = if listing { q.offline.recv() ?? break } else { q.live.recv() ?? break }
+        let payload = try { invoke_tool(job,q.interrupts,target,timing)? } catch {
+            e => match e {
+                .Cancelled(_) => tool_error("cancelled",if listing { "Connection discovery cancelled" }
+                    else { "Tool cancelled; backend termination is best-effort and no SQL is retried" })
+                .Deadline | .SetupTimeout => tool_error("timeout",if listing { "Connection discovery deadline exceeded" }
+                    else { "Tool deadline exceeded; backend termination is best-effort and no SQL is retried" })
+                _ => if listing { tool_error("store_error","Could not list saved connections; check the Rowboat profile store and unique connection IDs") }
+                    else { tool_error("connection_error","Connection setup failed; verify the exact saved connection ID, credentials, transport and database availability") }
+            }
+        }
+        if q.replies.send(ToolReply { serial: job.serial,payload: move payload }) is .Err(_) { break }
+    }
+}
+
+priv fn McpQueues.close(move q: McpQueues) {
+    let McpQueues { live,offline,replies,interrupts } = move q
+    live.release()
+    offline.release()
+    replies.release()
+    let _ = interrupts.into_inner()
+}
+
+/// Enforce the limit on both the text and structured representations together,
+/// accounting for the extra layer of JSON quoting in MCP's text block.
+fn tool_bytes(data: str,format: McpFormat,id: jsonrpc.Id) -> std.bytes.Bytes fails { Error } {
+    let budget = MIB-4096
+    let limit = "Tool response exceeds the 1 MiB encoded result limit; narrow the query, page or definition. The tool is not retried."
+    // Charge the current envelope even for legacy peers. str_encoded_len
+    // includes the text block's quotes; isError:false costs one extra byte.
+    if data.len() <= budget/2 {
+        let ok = std.json.Cursor.new(data).bool_or("ok",false) ?? fail .Output("Invalid tool response")
+        let size = data.len() + std.json.str_encoded_len(data) + (if ok { 98u64 } else { 97u64 })
+        if size <= budget { return encode_tool_result(data,format,ok,size,id)? }
+    }
+    encode_tool_result(tool_error("response_limit",limit),format,false,0,id)?
+}
+
+fn tool_result(data: str,format: McpFormat = .Legacy) -> str fails { Error } {
+    tool_bytes(data,format,.Null)?.into_str() ?? fail .Output("Invalid tool response")
+}
+
+/// Null IDs are rejected on input and here denote a standalone result.
+/// For delivery, write the result directly into the final frame and check
+/// the same result slice as jsonrpc.encode_result_raw_into before sending.
+priv fn encode_tool_result(payload: str,format: McpFormat,ok: bool,size: u64,id: jsonrpc.Id) -> std.bytes.Bytes fails { Error } {
+    let extra = if id is .Str { value } { std.json.str_encoded_len(value) } else { 0u64 }
+    let frame = std.bytes.Bytes.with_capacity(size+64+extra)
+    if !id.is_null() { frame.push_str("{\"jsonrpc\":\"2.0\",\"result\":") }
+    let start = frame.len()
+    let w = std.json.Writer.from_bytes(move frame)
+    w.begin_object()
+    if format is .Current { w.field_str("resultType","complete") }
+    w.field_array("content") { mut content =>
+        content.object { mut block =>
+            block.field_str("type","text")
+            block.field_str("text",payload)
+        }
+    }
+    w.field_raw("structuredContent",payload) ?? fail .Output("Invalid tool response")
+    w.field_bool("isError",!ok)
+    w.end_object()
+    let bytes = w.finish_bytes()
+    if !id.is_null() {
+        jsonrpc.validate_json_value_bytes(bytes.view_of()[start..bytes.len()]) ?? fail .Output("Invalid protocol result")
+        bytes.push_str(",\"id\":")
+        jsonrpc.encode_id_into(id,mut bytes)
+        bytes.push_byte('}')
+    }
+    move bytes
+}
+
+/// The only writer, including protocol errors. A partial write or a stalled
+/// pipe terminates this transport; nothing can append to a broken frame.
+priv fn send_frame(mut bytes: std.bytes.Bytes,timeout_ms: u64 = 5000) needs { Native } fails { Error } {
+    bytes.push_byte(10)
+    let t = Ticket.new(timeout_ms,true)?
+    defer t.close()
+    let partial = false
+    write_interruptible(bytes.view_of(),t,mut partial)?
+}
+priv fn rpc_failure(id: jsonrpc.Id, failure: jsonrpc.RpcError) needs { Native } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id,failure,mut bytes)
+    send_frame(mut bytes)?
+}
+priv fn rpc_invalid() needs { Native } fails { Error } {
+    // Malformed requests have no trustworthy request ID in MCP.
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}")
+    send_frame(mut bytes)?
+}
+priv fn rpc_result(id: jsonrpc.Id, payload: str,timeout_ms: u64 = 5000) needs { Native } fails { Error } {
+    let bytes = std.bytes.Bytes.with_capacity(payload.len()+64)
+    jsonrpc.encode_result_raw_into(id,payload,mut bytes) ?? fail .Output("Invalid protocol result")
+    send_frame(mut bytes,timeout_ms)?
+}
+
+priv fn Protocol.admit(mut p: Protocol, id: jsonrpc.Id, params: std.json.Value, q: McpQueues,format: McpFormat)
+    needs { Native, std.sys.Clock } fails { Error } {
+    let name = field_text(params,"name")
+    for spec in p.specs {
+        if spec.name != name { continue }
+        let call = try {
+            if params.get_view("arguments") is .Some(args) && !args.is_null() { admit_tool(spec,args)? }
+            else { admit_tool(spec,std.json.object().finish())? }
+        } catch {
+            _ => {
+                rpc_result(id,tool_result(tool_error("invalid_arguments","Arguments do not match the tool schema or exceed its limits"),format)?)?
+                return
+            }
+        }
+        let discovery = call is .Connections(_)
+        for active in p.active {
+            if active.id == id { rpc_failure(id,jsonrpc.RpcError.invalid_request_msg("Duplicate request ID"))?; return }
+            if !discovery && !active.discovery {
+                rpc_result(id,tool_result(tool_error("busy","Another database tool is active; wait for it to finish"),format)?)?
+                return
+            }
+        }
+        p.next += 1
+        let job = Invocation { serial: p.next,call: move call,start: std.sys.Clock.now() }
+        q.interrupts.with { mut g => let _ = g.waiting.insert(p.next) }
+        let sent = if discovery { q.offline.try_send(move job) is .Ok(_) } else { q.live.try_send(move job) is .Ok(_) }
+        if sent { p.active.push(PendingCall { serial: p.next,id: id.clone(),discovery,format }) }
+        else { retire(p.next,q.interrupts); rpc_result(id,tool_result(tool_error("busy","The request queue is full."),format)?)? }
+        return
+    }
+    rpc_failure(id,jsonrpc.RpcError.invalid_params("Unknown Rowboat tool"))?
+}
+
+priv fn Protocol.frame(mut p: Protocol, bytes: [u8], q: McpQueues)
+    needs { Native, std.sys.Clock } fails { Error } {
+    if bytes.len == 0 { return }
+    let message = try { mcp_message(bytes)? } catch {
+        e => {
+            if !(e.kind is .ParseError) { rpc_invalid()? }
+            return
+        }
+    }
+    match message {
+        .Notification { notification } => {
+            if p.lifecycle is .Waiting { fail .Output("protocol connection closed or initialization failed") }
+            if notification.method != "notifications/cancelled" { return }
+            let params = load_json(notification.params ?? "{}") ?? return
+            let id = decode_value<jsonrpc.Id>(item(params,"requestId")) ?? return
+            for i in 0..p.active.len() {
+                if p.active[i].id == id {
+                    // The client has abandoned this ID. Retain the slot until
+                    // the driver closes, then consume its reply silently.
+                    p.active[i].cancelled = true
+                    interrupt(q.interrupts,p.active[i].serial)
+                }
+            }
+        }
+        .Request { request } => {
+            let id = request.id
+            if id.is_null() { rpc_invalid()?; return }
+            let params = load_json(request.params ?? "{}")?
+            if !params.is_object() { rpc_invalid()?; return }
+            let route = try { p.lifecycle.route(request.method,params)? } catch {
+                failure => { rpc_failure(id,failure)?; return }
+            }
+            match route {
+                .Ping => rpc_result(id,"{}")?
+                .Initialize(v) => rpc_result(id,mcp_info(.Some(v.clone())))?
+                .Discover => rpc_result(id,mcp_info(.None))?
+                .Tools(format) => rpc_result(id,discover_tools(p.specs,format))?
+                .Call(format) => p.admit(id,params,q,format)?
+                .Empty(name,format) => rpc_result(id,mcp_empty(name,format))?
+            }
+        }
+        .Response { .. } => if p.lifecycle is .Waiting { fail .Output("protocol connection closed or initialization failed") }
+    }
+}
+
+priv fn Protocol.deliver(mut p: Protocol, done: ToolReply,timeout_ms: u64 = 5000) needs { Native } fails { Error } {
+    for i in 0..p.active.len() {
+        if p.active[i].serial == done.serial {
+            let active = p.active.swap_remove(i) ?? fail .Output("Unknown pending request")
+            // invoke_tool retires every serial before publishing its reply.
+            if active.cancelled { return }
+            let frame = tool_bytes(done.payload,active.format,active.id)?
+            send_frame(mut frame,timeout_ms)?
+            return
+        }
+    }
+    fail .Output("Reply without an active request")
+}
+
+/// EOF closes the request side only. Give accepted calls the SDK's five
+/// seconds to finish, with a single shared deadline across all pipe writes.
+/// Signal and output failures still interrupt the workers immediately.
+priv fn Protocol.finish(mut p: Protocol,q: McpQueues,watch: Ticket) needs { Native,std.sys.Clock } fails { Error } {
+    watch.check()?
+    if p.lifecycle is .Waiting { fail .Output("protocol connection closed or initialization failed") }
+    let start = std.sys.Clock.now()
+    while !p.active.is_empty() && elapsed(start) < 5000 {
+        let reply = q.replies.recv_timeout(10000000)
+        watch.check()?
+        let spent = elapsed(start)
+        if spent >= 5000 { break }
+        if reply is .Ok(done) { p.deliver(done,5000-spent)? }
+    }
+}
+
+priv fn Protocol.drain(mut p: Protocol, q: McpQueues) needs { Native } fails { Error } {
+    while !p.active.is_empty() && q.replies.try_recv() is .Ok(done) { p.deliver(done)? }
+}
+
+priv fn rpc_loop(q: McpQueues) needs { Native, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let watch = Ticket.new(0,true)?
+    defer watch.close()
+    let p = Protocol {}
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let discarded = false
+    loop {
+        watch.check()?
+        p.drain(q)?
+        // With work outstanding, sleep on the result channel so a reply
+        // wakes the writer immediately. Revisit stdin for cancellation and
+        // discovery at least every 2 ms, including during slow queries.
+        let ready = Native.ready(0,0,if p.active.is_empty() { 40 } else { 0 })
+        watch.check()?
+        if ready < 0 { fail .Output("MCP input unavailable") }
+        if ready == 0 {
+            if !p.active.is_empty() && q.replies.recv_timeout(2000000) is .Ok(done) { p.deliver(done)? }
+            continue
+        }
+        chunk.clear()
+        let read = std.sys.Stdio.read_in_max(mut chunk,16384) ?? fail .Output("MCP input closed")
+        if read == 0 { p.finish(q,watch)?; return }
+        let start: u64 = 0
+        let bytes = chunk.view_of()
+        while start < read {
+            let end = std.bytes.find_byte(bytes,start,read,'\n')
+            if line.len()+end-start > 131072 { discarded = true }
+            if end == read {
+                if !discarded { line.push_bytes(bytes[start..end]) }
+                break
+            }
+            if !discarded {
+                p.drain(q)?
+                // Borrow complete frames; only split frames need assembly.
+                if line.is_empty() { p.frame(bytes[start..end],q)? }
+                else {
+                    line.push_bytes(bytes[start..end])
+                    p.frame(line.view_of(),q)?
+                }
+            }
+            discarded = false
+            line.clear()
+            start = end+1
+        }
+    }
+}
+
+fn serve_mcp(target: Target, timing: Timing)
+    needs { Drivers, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { Error } {
+    let q = McpQueues {
+        live: std.sync.Channel.new<Invocation>(1),offline: std.sync.Channel.new<Invocation>(8),
+        replies: std.sync.Channel.new<ToolReply>(10),interrupts: std.sync.Mutex.new(Interrupts {})
+    }
+    defer q.close()
+    scope {
+        let live = fork { q.worker(false,target,timing) }
+        let offline = fork { q.worker(true,target,timing) }
+        let result = try rpc_loop(q)
+        interrupt_all(q.interrupts)
+        q.live.close()
+        q.offline.close()
+        q.replies.close()
+        std.tasks.Task.join_ok(move live)
+        std.tasks.Task.join_ok(move offline)
+        if result is .Err(e) { fail e.clone() }
+    }
+}

@@ -1,0 +1,109 @@
+namespace rowboat
+
+/// The explorer carries display labels; under reservation only native
+/// catalog evidence counts. Never interpret a label as a native code.
+enum RelationEvidence { Catalog(str), Native(str) }
+
+fn EditProvider.ordinary_table(provider: EditProvider,name: str,kind: RelationEvidence) -> bool {
+    let label = match provider {
+        .FileReservation => {
+            if lower(name).starts_with("sqlite_") { return false }
+            "table"
+        }
+        .TableLock => "r"
+    }
+    match kind {
+        .Catalog(value) => value == "TABLE"
+        .Native(value) => value == label
+    }
+}
+
+/// Check both before and after taking the write reservation. Every batch
+/// uses the same qualified table in the reserved transaction.
+priv fn file_import_target(t: Table,mode: ImportMode) needs { Database } fails { Error } {
+    if lower(scalar("PRAGMA ${quote(t.schema)}.journal_mode")?) == "off" {
+        fail .Input("Atomic import requires rollback journaling")
+    }
+    if mode is .Changes { return }
+    for schema in [t.schema.clone(),"temp"] {
+        let triggers = metadata(sql"SELECT name FROM ${ident_sql(schema)}.sqlite_schema WHERE type='trigger' AND tbl_name=${t.name} COLLATE NOCASE LIMIT 1")?
+        if !triggers.rows.is_empty() { fail .Input("Atomic SQLite import rejects tables with triggers") }
+    }
+}
+
+priv fn pg_import_target(t: Table) needs { Database } fails { Error } {
+    let g = metadata(sql"""
+        SELECT c.relkind,c.relhasrules,EXISTS(SELECT 1 FROM pg_catalog.pg_trigger tr WHERE tr.tgrelid=c.oid AND NOT tr.tgisinternal)
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname=${t.schema} AND c.relname=${t.name}
+    """, 1)?
+    if g.rows.len() != 1 || !EditProvider.TableLock.ordinary_table(t.name,.Native(g.value(0,0))) ||
+        g.truth(0,1) || g.truth(0,2) {
+        fail .Input("Atomic import requires an ordinary PostgreSQL table without rules or user triggers")
+    }
+}
+
+struct ImportTarget { table: Table,columns: Vec<Column>,writable: Vec<bool> = [] }
+
+/// Ordinary CLI import previews an unqualified INSERT for --schema ''.
+/// Under the lock, reject a current-schema table shadowed by pg_catalog
+/// or a temporary relation. Never redirect the write to the other table.
+fn EditProvider.check_visible_import(provider: EditProvider,t: Table) needs { Database } fails { Error } {
+    match provider {
+        .FileReservation => ()
+        .TableLock => {
+            let key = t.quoted()
+            let visible = metadata(sql"SELECT pg_catalog.pg_table_is_visible(pg_catalog.to_regclass($key::pg_catalog.text))",1)?
+            if !visible.truth(0,0) { fail .Conflict("Import target is shadowed. Specify --schema explicitly.") }
+        }
+    }
+}
+
+fn EditProvider.insert_op(provider: EditProvider,mode: ImportMode) -> str {
+    match provider {
+        .FileReservation => if mode is .Stream { "INSERT OR ABORT" } else { "INSERT" }
+        .TableLock => "INSERT"
+    }
+}
+
+/// This metadata is consumed inside the same BEGIN IMMEDIATE. A one-shot
+/// CLI session has no worker serial or deferred edit proof.
+priv fn reserved_file_import(requested: Table,mode: ImportMode,before: Option<EditTarget>)
+    -> ImportTarget needs { Database } fails { Error } {
+    let target = sqlite_edit_target(requested)?
+    if before is .Some(original) && original != target {
+        fail .Conflict("SQLite import target changed while acquiring the write reservation. Review it again.")
+    }
+    let table = move target.table
+    let paths = metadata(sql"SELECT file FROM pragma_database_list WHERE name=${table.schema}",1)?
+    if paths.rows.len() != 1 { fail .Conflict("SQLite import namespace is no longer attached") }
+    Database.verify_file(table.schema,FileCheck.write(paths.value(0,0)))?
+    file_import_target(table,mode)?
+    ImportTarget { table,columns: move target.columns,writable: move target.writable }
+}
+
+fn EditProvider.reserve_import(provider: EditProvider,requested: Table,mode: ImportMode,before: Option<EditTarget>)
+    -> ImportTarget needs { Database } fails { Error } {
+    match provider {
+        .FileReservation => reserved_file_import(requested,mode,before)?
+        .TableLock => {
+            lock_edit_target(requested,true)?
+            if mode is .Stream { pg_import_target(requested)? }
+            ImportTarget { table: requested.clone(),columns: catalog_columns(requested)? }
+        }
+    }
+}
+
+fn EditProvider.inspect_import(provider: EditProvider,table: Table) -> Option<EditTarget> needs { Database } fails { Error } {
+    match provider {
+        .FileReservation => {
+            let target = sqlite_edit_target(table)?
+            file_import_target(target.table,.Stream)?
+            .Some(move target)
+        }
+        .TableLock => {
+            pg_import_target(table)?
+            .None
+        }
+    }
+}

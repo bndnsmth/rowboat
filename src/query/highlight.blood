@@ -1,0 +1,194 @@
+namespace rowboat
+
+/// Display spans carry neither the parser's normalized key nor its depth.
+/// All positions refer to the same UTF-8 document as the execution ranges.
+@derive(Copy,Eq,Show)
+enum SqlTone { Plain, Keyword, Identifier, Literal, Number, Parameter, Comment, Operator }
+
+@derive(Copy,Eq,Show)
+struct SyntaxRun { start: u64, stop: u64, tone: SqlTone }
+
+/// This vocabulary is for display only. An unquoted name after FROM, JOIN,
+/// INTO or UPDATE gets the same color as a quoted identifier, across dots.
+priv fn sql_keyword(key: str) -> bool {
+    match key {
+        "ADD" | "ALL" | "ALTER" | "ANALYZE" | "AND" | "ANY" | "ARRAY" | "AS" | "ASC" | "AVG" |
+        "BEGIN" | "BETWEEN" | "BIGINT" | "BINARY" | "BIT" | "BOOL" | "BOOLEAN" | "BOTH" | "BY" | "BYTEA" |
+        "CALL" | "CASCADE" | "CASE" | "CAST" | "CHAR" | "CHARACTER" | "CHECK" | "COALESCE" | "COLLATE" |
+        "COLUMN" | "COMMIT" | "CONCURRENTLY" | "CONFLICT" | "CONSTRAINT" | "COPY" | "COUNT" | "CREATE" |
+        "CROSS" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER" | "DATABASE" |
+        "DATE" | "DATETIME" | "DECIMAL" | "DECLARE" | "DEFAULT" | "DELETE" | "DESC" | "DESCRIBE" |
+        "DISTINCT" | "DO" | "DOUBLE" | "DROP" | "DUPLICATE" | "ELSE" | "END" | "ENUM" | "ESCAPE" |
+        "EXCEPT" | "EXCLUDED" | "EXISTS" | "EXPLAIN" | "FALSE" | "FETCH" | "FILTER" | "FIRST" | "FLOAT" |
+        "FOLLOWING" | "FOR" | "FOREIGN" | "FROM" | "FULL" | "FUNCTION" | "GENERATED" | "GRANT" | "GROUP" |
+        "HAVING" | "IF" | "ILIKE" | "IN" | "INDEX" | "INNER" | "INSERT" | "INT" | "INTEGER" | "INTERSECT" |
+        "INTERVAL" | "INTO" | "IS" | "ISOLATION" | "JOIN" | "JSON" | "JSONB" | "KEY" | "LAST" | "LATERAL" |
+        "LEADING" | "LEFT" | "LIKE" | "LIMIT" | "LOCAL" | "LOCK" | "MATERIALIZED" | "MAX" | "MIN" |
+        "NATURAL" | "NOT" | "NOTHING" | "NOW" | "NULL" | "NULLIF" | "NULLS" | "NUMERIC" | "OF" |
+        "OFFSET" | "ON" | "ONLY" | "OR" | "ORDER" | "OUTER" | "OVER" | "PARTITION" | "PRAGMA" |
+        "PRECEDING" | "PRIMARY" | "PROCEDURE" | "RANGE" | "READ" | "REAL" | "RECURSIVE" | "REFERENCES" |
+        "REGEXP" | "RELEASE" | "RENAME" | "REPLACE" | "RESTRICT" | "RETURNING" | "RETURNS" | "REVOKE" |
+        "RIGHT" | "ROLLBACK" | "ROW" | "ROWS" | "SAVEPOINT" | "SCHEMA" | "SELECT" | "SEQUENCE" |
+        "SERIAL" | "SESSION" | "SET" | "SHOW" | "SIMILAR" | "SMALLINT" | "SOME" | "START" | "SUM" |
+        "TABLE" | "TEMP" | "TEMPORARY" | "TEXT" | "THEN" | "TIME" | "TIMESTAMP" | "TIMESTAMPTZ" |
+        "TO" | "TRAILING" | "TRANSACTION" | "TRIGGER" | "TRUE" | "TRUNCATE" | "TYPE" | "UNBOUNDED" |
+        "UNION" | "UNIQUE" | "UNKNOWN" | "UNSIGNED" | "UPDATE" | "USE" | "USER" | "USING" | "UUID" |
+        "VACUUM" | "VALUES" | "VARCHAR" | "VARYING" | "VIEW" | "WHEN" | "WHERE" | "WINDOW" | "WITH" |
+        "WITHOUT" | "WORK" | "WRITE" | "ZONE" => true
+        _ => false
+    }
+}
+
+priv fn radix_digit(b: u8,base: u8) -> bool {
+    if base == 16 { hex_digit(b) } else { b >= '0' && b < '0'+base }
+}
+
+/// A partial exponent is still being typed. Leave its sign and neighboring
+/// operators outside the number. The formatter validates complete literals.
+priv fn display_number(text: str,start: u64) -> u64 {
+    let n = text.len()
+    if start+2 < n && text.byte(start) == '0' {
+        let base: u8 = match text.byte(start+1) {
+            'x' | 'X' => 16
+            'o' | 'O' => 8
+            'b' | 'B' => 2
+            _ => 0
+        }
+        if base != 0 && radix_digit(text.byte(start+2),base) {
+            let end = start+3
+            while end < n && (text.byte(end) == '_' || radix_digit(text.byte(end),base)) { end += 1 }
+            return end
+        }
+    }
+    let i = start
+    while i < n && (digit(text.byte(i)) || text.byte(i) == '_') { i += 1 }
+    if i < n && text.byte(i) == '.' && (i+1 == n || text.byte(i+1) != '.') {
+        i += 1
+        while i < n && (digit(text.byte(i)) || text.byte(i) == '_') { i += 1 }
+    }
+    if i+1 < n && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        let at = i+1
+        if text.byte(at) == '+' || text.byte(at) == '-' { at += 1 }
+        if at < n && digit(text.byte(at)) {
+            i = at+1
+            while i < n && (digit(text.byte(i)) || text.byte(i) == '_') { i += 1 }
+        }
+    }
+    i
+}
+
+priv fn display_word_end(text: str,start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        let b = text.byte(at)
+        if b >= 128 {
+            let ch = std.text.decode_char_bounded(text,at,text.len())
+            if std.text.is_whitespace(ch.c) { break }
+            at += ch.len
+        } else if ident_byte(b) { at += 1 }
+        else { break }
+    }
+    at
+}
+
+/// Refill the same buffer on each revision. Leave neutral text implicit.
+/// Reaching the style budget leaves the rest readable in the default color.
+fn highlight_sql(text: str,engine: Engine,mut runs: Vec<SyntaxRun>) {
+    let n = text.len()
+    runs.clear()
+    let syntax = engine.syntax() ?? return
+    let quotes = syntax.quotes
+    let at = 0u64
+    let relation = false
+    let continued_escape = n
+    while at < n && runs.len() < 262144 {
+        let start = at
+        let b = text.byte(at)
+        at += 1
+        if white(b) || b == 11 { continue }
+        let next: u8 = if at < n { text.byte(at) } else { 0 }
+        let tone = SqlTone.Plain
+        let quote_at = start
+        if next == '\'' && (b == 'X' || b == 'x' || quotes.escape_strings && (b == 'E' || b == 'e') ||
+            quotes.bit_and_national && (b == 'B' || b == 'b' || b == 'N' || b == 'n')) {
+            quote_at += 1
+        } else if quotes.unicode_escapes && (b == 'U' || b == 'u') && next == '&' && at+1 < n &&
+            (text.byte(at+1) == '\'' || text.byte(at+1) == '"') { quote_at += 2 }
+        if b == ':' && parameter_at(text,start) is .Some(param) {
+            at = param.end
+            tone = .Parameter
+        } else if b == '$' && digit(next) {
+            while at < n && digit(text.byte(at)) { at += 1 }
+            tone = .Parameter
+        } else if quotes.region(text,quote_at,if start == continued_escape { .EscapeSegment } else { .Segment }) is .Some(part) {
+            at = part.stop
+            tone = match part.kind { .Comment => .Comment, .Quoted => .Identifier, _ => .Literal }
+            // A CRLF belongs to the line break. In SQLite a bare CR inside
+            // a line comment is still comment text until the next LF.
+            if b == '-' && at < n && text.byte(at) == '\n' && text.byte(at-1) == '\r' { at -= 1 }
+            // Paint comments between continued segments separately. Escape
+            // mode still belongs to the first segment, including after a CR.
+            if quotes.continued_strings && (start == continued_escape || b == 'E' || b == 'e') {
+                continued_escape = pg_continuation(text,at) ?? n
+            }
+        } else if digit(b) || b == '.' && digit(next) {
+            at = display_number(text,start)
+            tone = .Number
+        } else if letter(b) {
+            at = display_word_end(text,start)
+            if at == start {
+                at += std.text.decode_char_bounded(text,start,n).len
+                continue
+            }
+            let key = if at-start >= 2 && at-start <= 17 { upper(text[start..at].clone()) } else { "" }
+            if sql_keyword(key) {
+                tone = .Keyword
+                relation = key == "FROM" || key == "JOIN" || key == "INTO" || key == "UPDATE"
+            } else if relation { tone = .Identifier }
+        } else {
+            tone = match b {
+                '?' => .Parameter
+                '+' | '-' | '*' | '/' | '%' | '=' | '<' | '>' | '!' | '~' | '^' | '|' | '&' | ':' | '#' => .Operator
+                _ => .Plain
+            }
+        }
+        match tone {
+            .Comment | .Keyword => ()
+            .Identifier => relation = relation && at < n && text.byte(at) == '.'
+            _ => relation = relation && b == '.'
+        }
+        if !(tone is .Plain) { runs.push(SyntaxRun { start,stop: at,tone }) }
+    }
+    trim_index(mut runs)
+}
+
+/// Walk just a visible slice, including the gaps between colored spans.
+/// A multiline comment or a string may cross both edges of the slice.
+@derive(Copy)
+struct SyntaxWindow { at: u64, end: u64, index: u64 }
+
+fn SyntaxWindow.new(runs: Vec<SyntaxRun>,span: Span) -> SyntaxWindow {
+    let lo = 0u64
+    let hi = runs.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if runs[mid].stop <= span.start { lo = mid+1 } else { hi = mid }
+    }
+    SyntaxWindow { at: span.start,end: span.end,index: lo }
+}
+
+fn SyntaxWindow.next(mut w: SyntaxWindow,runs: Vec<SyntaxRun>) -> Option<SyntaxRun> {
+    if w.at >= w.end { return .None }
+    let piece = SyntaxRun { start: w.at,stop: w.end,tone: .Plain }
+    if w.index < runs.len() {
+        let t = runs[w.index]
+        if w.at < t.start { piece.stop = std.num.min(w.end,t.start) }
+        else {
+            piece.stop = std.num.min(w.end,t.stop)
+            piece.tone = t.tone
+            w.index += 1
+        }
+    }
+    w.at = piece.stop
+    .Some(piece)
+}

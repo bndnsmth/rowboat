@@ -1,0 +1,371 @@
+namespace rowboat
+
+/// A foreground job can outlive its dialog. Keep the requested page separate
+/// from the current panel, even when the same tool is reopened for the same
+/// object. The worker key is checked against the running job in Desk.finish.
+@derive(Copy)
+struct ToolRequest { owner: SessionOwner, document: u64, page: DocumentPanel }
+
+fn ToolRequest.current(request: ToolRequest,d: Desk) -> bool {
+    if request.owner != d.session_owner() || d.active >= d.tabs.len() ||
+        request.document != d.tabs[d.active].id || request.page != d.document_panel() { return false }
+    if d.panel is .Transfer(f) { return f.current(d) }
+    true
+}
+
+/// These answers only offer an action or disclose a read. A pending Stop
+/// can still withdraw them while the reply waits in the UI queue. Published
+/// files and all database write outcomes must be delivered as reported.
+fn withdrawable(answer: Answer) -> bool {
+    match answer {
+        .Chosen(_) | .Transferred(.Preview(_)) | .Transferred(.Reviewed(_)) | .PreparedChange(_) |
+        .Checked(_) | .Validated(_) | .Definition(_,_) | .Neighbors(_,_) |
+        .Sampled(_) | .ObjectList(_,_,_) | .InspectedObject(_) | .InspectedCatalog(_,_) |
+        .Principals(_,_) | .InspectedAccess(_) => true
+        _ => false
+    }
+}
+
+fn Desk.expect_tool(mut d: Desk) {
+    d.jobs.tool = .Some(ToolRequest { owner: d.session_owner(),document: d.tabs[d.active].id,page: d.document_panel() })
+}
+
+fn Desk.read_tool(mut d: Desk,pool: Workers,move work: Work,label: str,move panel: Panel)
+    needs { std.sys.Clock } fails { Error } {
+    d.queue(pool,move work,label)?
+    d.open_tool(move panel)
+    d.expect_tool()
+}
+
+fn Desk.finish_tool(mut d: Desk,request: ToolRequest,move done: Finished,state: State) {
+    if done.answer is .Published(_,_) {
+        let .Published(data,result) = move done.answer else { return }
+        d.finish_publication(request,move data,move result)
+        return
+    }
+    let physical = request.owner.same_connection(d)
+    let same = request.page == d.document_panel()
+    if physical {
+        d.transaction = done.transaction
+        d.accept_context(move done.context)
+    }
+    if !request.current(d) {
+        if same {
+            if request.page is .Approval(_,_) { d.approval = .None }
+            d.panel = .None
+        }
+        if done.answer is .AppliedChange(out) {
+            d.detached_outcome(out,physical,state)
+        } else if request.page is .Tool(.Transfer,_) && (d.jobs.kind is .Import || d.jobs.kind is .Restore ||
+            d.jobs.kind is .Backup || d.jobs.kind is .Export) {
+            d.detached_transfer(request,done.answer)
+        } else if same { d.notice("Discarded a response for an earlier workspace or document.",true) }
+        else if d.panel is .None && d.approval.is_none() {
+            if d.unverified.is_empty() { d.notice("") } else { d.notice(d.unverified.clone(),true) }
+        }
+        return
+    }
+    if request.page is .Approval(_,_) { d.receive_change(move done.answer,state); return }
+    d.notice("Finished in ${done.elapsed_ms} ms")
+    match d.panel {
+        .Object(_) => d.receive_object(move done.answer)
+        .Catalog(_) => {
+            let room = d.available(state.preferences)
+            d.receive_catalog(move done.answer,room)
+        }
+        .Role(_) => d.receive_roles(move done.answer)
+        .Metrics(_) => d.receive_sample(move done.answer,state)
+        .Definition(_) => d.receive_definition(move done.answer)
+        .Links(_) | .Diagram(_) => match move done.answer {
+            .Neighbors(n,false) => d.links_loaded(move n)
+            .Neighbors(n,true) => d.diagram_loaded(.Some(move n))
+            .Failed(e) => {
+                if d.panel is .Diagram(_) { d.diagram_loaded(.None) }
+                d.notice(e.message(),true)
+            }
+            _ => d.notice("Missing relationship metadata",true)
+        }
+        .Recovery(_) => try {
+            match move done.answer {
+                .Checked(row) => d.receive_checked(move row,state)?
+                .Validated(result) => d.receive_validated(move result,state)?
+                .Failed(e) => fail e
+                _ => fail Error.Conflict("Missing row verification")
+            }
+        } catch { e => d.notice(e.message(),true) }
+        .Transfer(_) => match move done.answer {
+            .Chosen(path) => {
+                let .Transfer(f) = std.mem.replace(mut d.panel,.None) else { return }
+                if move path is .Some(value) { f.path = move value }
+                d.panel = .Transfer(move f)
+                d.notice("")
+            }
+            .Transferred(outcome) => d.file_result(move outcome)
+            .Failed(e) => d.file_error(e)
+            _ => d.notice("Missing file preview",true)
+        }
+        _ => ()
+    }
+}
+
+/// The dialog's input tree and the queued messages have separate lifetimes.
+/// Keep the same set of commands available to both while a tool is displayed.
+fn Desk.tool_input(d: Desk,action: Msg) -> bool {
+    if action is .Dismiss { return true }
+    if action is .Desk(.Stop) { return d.running != 0 }
+    match d.panel {
+        .Tools => match action {
+            .Transfer(.Show(_)) | .Transfer(.Jobs) | .Diagram(.Show) | .Pins(.Show) | .Rows(.Recovery) |
+            .Metrics(.Show(_)) | .Object(.List(_)) | .Catalog(.Open(.Activity)) | .Catalog(.Open(.Connection)) |
+            .Catalog(.Constraints) | .Design(.Open(_,_)) | .Live(.Open) => true
+            .Role(.Open(op,name)) => name.is_empty() && role_shortcut(d.engine.descriptor(),op)
+            _ => false
+        }
+        .Jobs => action is .Transfer(.Diagnostics)
+        .Execution => action is .Desk(.CopyDetails)
+        .Definition(f) => action is .Desk(.DefinitionSearch(_)) || d.running == 0 && f.session == d.session_owner() &&
+            (action is .Desk(.DefinitionSource(t)) && f.offers(t) ||
+            action is .Desk(.CopyDefinition) && f.info is .Some(info) && !info.definition.is_empty())
+        .Parameters(f) => action is .Param(msg) && f.accepts(msg)
+        .Filters(f) => d.running == 0 && action is .Filter(msg) && f.accepts(msg)
+        .Transfer(f) => d.running == 0 && f.current(d) && action is .Transfer(msg) && f.accepts(msg,d)
+        .Metrics(f) => d.running == 0 && action is .Metrics(msg) && f.accepts(msg) &&
+            (!(msg is .Copy) || d.monitor.latest.is_some())
+        .Catalog(f) => d.running == 0 && action is .Catalog(msg) && f.accepts(msg)
+        .Object(f) => d.running == 0 && action is .Object(msg) && f.accepts(msg) &&
+            (!d.profile.read_only || !(msg is .Edit(_) || msg is .Review))
+        .Design(f) => d.running == 0 && action is .Design(msg) && f.accepts(msg)
+        .Role(f) => d.running == 0 && !f.reading && action is .Role(msg) && f.accepts(msg) &&
+            (!d.profile.read_only || !(msg is .Change(_,_) || msg is .Option || msg is .Open(op,_) && op.write()))
+        .Live(f) => d.running == 0 && action is .Live(msg) && f.accepts(msg) &&
+            (!d.profile.read_only || !(msg is .Apply(_) || msg is .Field(.Confirm,_)))
+        _ => false
+    }
+}
+
+fn ParamDraft.accepts(f: ParamDraft,msg: ParamMsg) -> bool {
+    match msg {
+        .Show => false
+        .Type(i,_) => f.raw.is_none() && i < f.fields.len()
+        .Input(i,_) => f.raw.is_none() && i < f.fields.len() && f.fields[i].editable()
+        .Raw(_,_,_) => f.raw.is_some()
+        .Switch => !f.names.is_empty() && f.names.len() <= 64
+        .Done(_) => true
+    }
+}
+
+fn FilterForm.accepts(f: FilterForm,msg: FilterMsg) -> bool {
+    if f.deleting { return msg is .CancelDelete || msg is .Delete(true) }
+    if f.library { return msg is .Saved || msg is .Load(_) }
+    if f.selected >= f.rules.len() { return false }
+    let r = f.rules[f.selected]
+    match msg {
+        .Name(_) | .Saved | .Clear | .Apply => true
+        .Select(i) => i < f.rules.len()
+        .Save(duplicate) => !duplicate || f.saved.is_some()
+        .Delete(confirm) => !confirm && f.saved.is_some()
+        .Remove => !f.picking && f.selected != 0
+        .Add(_) | .Group(_) => !f.picking && r.group
+        .Pick => !r.group
+        .Search(_) | .Column(_) => f.picking
+        .Op(_) => !r.group && !f.picking
+        .Append => !f.picking && r.op.list()
+        .Page(next) => !f.picking && r.op.list() && (if next { f.first+8 < r.values.len() } else { f.first > 0 })
+        .Kind(i,_) | .Drop(i) | .Value(i,_) => !f.picking && i >= f.first && i < f.first+8 &&
+            i < r.values.len() && !(msg is .Kind(_,.Omit)) && (!(msg is .Drop(_)) || r.op.list()) &&
+            (!(msg is .Value(_,_)) || !(r.values[i].kind is .Null))
+        _ => false
+    }
+}
+
+fn TransferForm.accepts(f: TransferForm,msg: TransferMsg,d: Desk) -> bool {
+    let provider = d.engine.descriptor().backup
+    if f.mode.database() && (msg is .Start || msg is .Apply || msg is .Choose) && (try f.runtime(d)).is_err() { return false }
+    match msg {
+        .Show(mode) => f.mode.exporting() && mode.exporting()
+        .Path(_) | .Choose | .Start => true
+        .Native => provider.uses_client() && f.mode.database() && (try provider.admit(d.profile,!f.native_client)).is_ok()
+        .Image(_) => provider.uses_client() && f.mode.database() && !f.native_client && (try provider.admit(d.profile,false)).is_ok()
+        .Format(format) => f.permits(format)
+        .Confirm(_) | .ReviewInput(_,_,_) => f.reviewed.is_some()
+        .Sample(_) => f.sample.is_some()
+        .Apply => f.mode is .Import && f.sample is .Some(preview) && preview.rows != 0 ||
+            f.mode is .Restore && f.reviewed.is_some() && !f.destination.is_empty() && f.confirmation == f.destination
+        _ => false
+    }
+}
+
+fn MetricPanel.shows_metric(f: MetricPanel,id: str) -> bool {
+    if f.page is .Metrics { return true }
+    if !id.is_empty() && f.page is .Cards && f.board is .Some(board) {
+        let key = "custom:$id"
+        for card in board.cards { if card.metric == key { return true } }
+    }
+    false
+}
+
+fn MetricPanel.accepts(f: MetricPanel,msg: MetricMsg) -> bool {
+    if f.deleting { return msg is .Delete(false) || msg is .Remove }
+    let editing = f.page is .Edit || f.page is .Define
+    match msg {
+        .Page(next) => if f.page is .Edit { next is .Cards } else if f.page is .Define { next is .Metrics }
+            else { !(next is .Edit || next is .Define) }
+        .Choose(_) => f.page is .Boards
+        .Edit(create) => f.page is .Cards && (create || f.board.is_some()) || f.page is .Boards && create
+        .Define(id) => f.shows_metric(id)
+        .Name(_) | .Save => editing
+        .Interval(_) | .ChooseCard(_) | .DropCard(_) => f.page is .Edit
+        .Columns(n) => f.page is .Edit && n >= 1 && n <= 4
+        .SQL(_,_,_) | .Enable => f.page is .Define
+        .Delete(yes) => yes && editing && !f.creating
+        .Automatic => f.page is .Cards && f.board.is_some()
+        .Sample => f.page is .Raw || f.page is .Cards && f.board.is_some()
+        .Once(m) => m.enabled && m.connection_id == f.owner && f.shows_metric(m.id)
+        .Copy => f.page is .Raw
+        _ => false
+    }
+}
+
+fn CatalogPanel.accepts(f: CatalogPanel,msg: CatalogMsg) -> bool {
+    match msg {
+        .Open(request) => request == f.request
+        .Page(i) => i < f.pages.len()
+        .Find(_) | .Grid(_) => f.active < f.pages.len() && f.value.is_none()
+        .Text(_,_,_) => f.value.is_some()
+        .Value(open) => open == f.value.is_none() && (!open || f.active < f.pages.len() && f.pages[f.active].selected)
+        // Ctrl+C comes from the shared read-only sheet, including when no
+        // explicit selection was made. The footer also offers headers/JSON.
+        .Copy(format) => f.active < f.pages.len() && (format is .TSV || f.value.is_none() && (format is .Headers || format is .JSON))
+        .Constraints => false
+    }
+}
+
+fn ObjectPanel.accepts(f: ObjectPanel,msg: ObjectMsg) -> bool {
+    if msg is .List(kind) { return f.target.engine.descriptor().has_object(kind) && (f.page is .List || !(f.page is .Edit) && kind == f.kind) }
+    if f.page is .List {
+        if msg is .Filter(_) { return true }
+        if msg is .Page(next) { return if next { f.offset+100 < f.matches().len() } else { f.offset > 0 } }
+        let .Open(id) = msg else { return false }
+        let matches = f.matches()
+        for j in f.offset..std.num.min(matches.len(),f.offset+100) {
+            if f.names[matches[j]] == id { return true }
+        }
+        return false
+    }
+    if msg is .Recheck { return !(f.page is .Edit) }
+    if f.original.is_none() { return false }
+    if msg is .Definition(evidence) { return !evidence || !(f.page is .Edit) }
+    if msg is .Edit(field) { return f.edits.fields.contains(field) }
+    if !(f.page is .Edit) { return msg is .Text(_,_,_) || msg is .Copy }
+    if !f.valid_draft() { return false }
+    match msg {
+        .Text(_,_,_) => f.draft.field is .Query || f.draft.field is .Comment || f.draft.field is .Body
+        .Value(i,_) => f.draft.field is .Options && i < f.draft.values.len() || f.draft.field is .Index && i < 2
+        .Mode(mode) => f.draft.field is .Mode && f.edits.modes.contains(mode)
+        .Cycle(_) => f.draft.field is .Options
+        .Definer => f.draft.field is .Security
+        .Populate => f.draft.field is .Refresh
+        .Concurrent => f.draft.field is .Refresh && f.edits.concurrent
+        .Unique => f.draft.field is .Index
+        .Review => true
+        _ => false
+    }
+}
+
+fn SchemaForm.accepts(f: SchemaForm,msg: SchemaMsg) -> bool {
+    let op = f.op
+    if op is .Menu { return msg is .Open(_,_) }
+    let defaults = op is .AddColumn || op is .AlterColumn || op is .SetDefault
+    match msg {
+        .Open(_,_) => false
+        .Column(i,_,_) | .Flag(i,_) | .Remove(i) => op is .CreateTable && i >= f.first &&
+            i < f.first+DESIGN_PAGE && i < f.design.len() && (!(msg is .Remove(_)) || f.design.len() > 1) &&
+            (!(msg is .Flag(_,false)) || !f.design[i].primary)
+        .Add => op is .CreateTable
+        .Page(next) => op is .CreateTable && (if next { f.first+DESIGN_PAGE < f.design.len() } else { f.first > 0 })
+        .Field(key,_) => match key {
+            .Name => !(op is .DropTable || op is .RenameTable)
+            .Schema => op is .CreateTable
+            .NewName => op is .RenameTable || op is .RenameIndex || op is .RenameColumn || op is .RenameDatabase || op is .RenameSchema
+            .Columns => op is .CreateIndex || op is .CreateUniqueIndex || op is .AddForeign || op is .AddPrimary || op is .AddUnique
+            .Default => defaults && (f.kind is .Literal || f.kind is .Expression)
+            .Type => op is .AddColumn || op is .AlterColumn || op is .SetType
+            .Expression => op is .AddCheck || op is .SetType
+            .RefSchema | .RefTable | .RefColumns => op is .AddForeign
+        }
+        .Kind(_) => defaults
+        .Nullable => op is .AddColumn || op is .AlterColumn || op is .SetNullable
+        .Cascade => op.can_cascade(f.target.engine)
+        .Reference(_,_) => op is .AddForeign
+        .Review => true
+    }
+}
+
+fn RolePanel.accepts(f: RolePanel,msg: RoleMsg) -> bool {
+    let adapter = f.target.engine.descriptor()
+    if !adapter.has_role(f.op) { return false }
+    if msg is .Open(op,_) && !adapter.has_role(op) { return false }
+    if msg is .Change(_,revoke) && !adapter.has_role(privilege_tool(revoke)) { return false }
+    if msg is .Option && f.op is .Matrix && !adapter.has_role(.Grant) { return false }
+    if f.op is .Directory {
+        if msg is .Open(op,name) { return if op is .Create { name.is_empty() } else { !(op is .Directory) && name == f.name } }
+        if msg is .Choose(i) { return i < f.names.principals.len() && search_key(f.names.principals[i].role).contains(search_key(f.search)) }
+        if msg is .Page(n) { return n == f.offset || n == std.u64.saturating_sub(f.offset,ROLE_PAGE) || f.names.next_offset == .Some(n) }
+        return msg is .Field(.Search,_)
+    }
+    let grant = f.op is .Grant || f.op is .Revoke
+    let matrix = f.op is .Matrix && f.matrix.is_some()
+    match msg {
+        .Open(op,_) => op is .Directory && !f.op.write()
+        .Field(k,_) => match k {
+            .Name => true
+            .Other => f.op is .Rename || f.op is .GrantMembership || f.op is .RevokeMembership
+            .Schema => f.op is .Matrix || grant
+            .Relation => f.op is .Matrix || grant && (f.scope is .Table || f.scope is .Sequence)
+            .Column => f.op is .Matrix
+            .Limit | .Expiry => (f.op is .Create || f.op is .Attributes || f.op is .Limits) && adapter.has_role(.Limits)
+            .Search => false
+        }
+        .Submit => true
+        .Secret(_) => (f.op is .Create || f.op is .SetPassword) && adapter.has_role(.SetPassword)
+        .Flag(_,state) => (f.op is .Create && state.is_some() || f.op is .Attributes) && adapter.has_role(.Attributes)
+        .Scope(_) => grant
+        .Toggle(p) => grant && (p is .All || f.grant_target().allowed().contains(p.word()))
+        .Option => f.op is .Grant || f.op is .GrantMembership || matrix && f.matrix is .Some(m) && m.reviewable()
+        .Context(_) => f.op is .Matrix
+        .View(.Evidence(i)) | .Change(i,_) => matrix && f.page is .Privileges && f.matrix is .Some(m) &&
+            i < m.report.rows.len() && (!(msg is .Change(_,_)) || m.reviewable())
+        .View(_) | .Copy => matrix
+        _ => false
+    }
+}
+
+fn LiveForm.accepts(f: LiveForm,msg: LiveMsg) -> bool {
+    if msg is .Compare { return true }
+    if f.page is .Inputs {
+        return match msg {
+            .Select(_) | .Mode(_) | .Field(.Source,_) | .Field(.Destination,_) => true
+            .Field(.Name,_) => !(f.mode is .Tables)
+            .Field(.Signature,_) => f.mode.kind() is .Some(kind) && kind.routine()
+            .Field(.Parent,_) => f.mode is .Trigger
+            .ToggleDrop => f.mode is .Tables
+            _ => false
+        }
+    }
+    match msg {
+        .View(.Inputs) | .Text(_,_,_) => true
+        .Copy => match f.page {
+            .Report => f.review is .Some(r) && !r.report.is_empty()
+            .SQL => f.review is .Some(r) && r.can_apply()
+            _ => true
+        }
+        .View(.Details) | .View(.Report) => f.review.is_some()
+        .View(.SQL) => f.review is .Some(r) && r.steps > 0
+        .View(.Source) => f.review is .Some(r) && !r.source.is_empty()
+        .View(.Destination) => f.review is .Some(r) && !r.destination.is_empty()
+        .Field(.Confirm,_) => f.review is .Some(r) && r.can_apply()
+        .Apply(serial) => serial == f.serial && f.review is .Some(r) && r.can_apply() &&
+            !f.into.is_empty() && f.confirmation == f.into
+        _ => false
+    }
+}

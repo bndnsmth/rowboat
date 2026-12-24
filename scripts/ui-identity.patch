@@ -1,0 +1,70 @@
+--- a/linux/shell_linux.h
++++ b/linux/shell_linux.h
+@@ -7,6 +7,8 @@
+ #include "../ui_ime.h"
+ #include "../ui_inbox.h"
+ 
++// A window title can contain a connection name and changes during use.
++#define UI_DESKTOP_ID "dev.bndnsmth.rowboat"
+ #if UI_LINUX_HAS_SHELL
+ #include "third_party/xdg-shell-client-protocol.h"
+ #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
+--- a/linux/wayland_linux.c
++++ b/linux/wayland_linux.c
+@@ -773,17 +773,6 @@
+ static void reg_remove(void *d, struct wl_registry *r, uint32_t name) { (void)d; (void)r; (void)name; }
+ static const struct wl_registry_listener reg_l = { .global = reg_global, .global_remove = reg_remove };
+ 
+-// The lowercase, dash-joined title as the window's app id.
+-static void app_id_of(const char *title, char *out, size_t cap) {
+-    size_t o = 0;
+-    for (size_t i = 0; title[i] && o + 1 < cap; i++) {
+-        char c = title[i];
+-        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+-        out[o++] = (c == ' ') ? '-' : c;
+-    }
+-    out[o] = 0;
+-}
+-
+ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
+     if (s->activation_pending) xdg_activation_token_v1_destroy(s->activation_pending);
+     if (s->activation) xdg_activation_v1_destroy(s->activation);
+@@ -863,10 +852,8 @@
+     s->xdg_top = xdg_surface_get_toplevel(s->xdg_surf);
+     if (!s->xdg_top) goto fail;
+     xdg_toplevel_add_listener(s->xdg_top, &top_l, s);
+-    char app_id[256];
+-    app_id_of(s->title, app_id, sizeof(app_id));
+     xdg_toplevel_set_title(s->xdg_top, s->title);
+-    xdg_toplevel_set_app_id(s->xdg_top, app_id);
++    xdg_toplevel_set_app_id(s->xdg_top, UI_DESKTOP_ID);
+     if (s->deco_mgr) {
+         s->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(s->deco_mgr, s->xdg_top);
+         if (s->deco) {
+--- a/linux/x11_linux.c
++++ b/linux/x11_linux.c
+@@ -347,20 +347,10 @@
+             }
+         }
+     }
+-    char exe_path[PATH_MAX];
+-    const char *inst = "blood";
+-    ssize_t n = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1u);
+-    if (n > 0) {
+-        exe_path[n] = '\0';
+-        const char *slash = strrchr(exe_path, '/');
+-        const char *base = slash ? slash + 1 : exe_path;
+-        if (base[0] != '\0') inst = base;
+-    }
+-    // ICCCM WM_CLASS: two consecutive NUL-terminated STRINGs (instance\0Class\0) derived from the
+-    // executable name so multiple windows of the same app share a stable class.
+-    char buf[512];
+-    size_t pos = x11_format_wm_class(inst, buf);
+-    xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8u, (uint32_t)pos, buf);
++    // ICCCM instance and class, both NUL-terminated, same for all windows.
++    static const char wm_class[] = "rowboat\0" UI_DESKTOP_ID;
++    xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, XCB_ATOM_WM_CLASS,
++                        XCB_ATOM_STRING, 8u, sizeof(wm_class), wm_class);
+ }
+ 
+ // Pure X11 core keyboard-mapping lookup (X11 protocol section 5 + negotiated XKB group bits in

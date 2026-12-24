@@ -1,0 +1,556 @@
+namespace rowboat
+
+/// Grid always retains source order and exact types. Local sort, Find and
+/// selection address a projection; changing it never changes the source data.
+@derive(Copy, Eq, Show)
+struct Point { row: u64 = 0, col: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+struct Region { first: Point, last: Point }
+
+@derive(Copy, Eq)
+struct OrderKey { col: u64, asc: bool, numeric: bool = false }
+
+@derive(Copy, Eq, Show, ui.Choice)
+enum CopyAs { TSV, Headers, CSV, JSON, Markdown }
+
+@derive(Copy)
+enum SelectionUnit { Cell, Row }
+
+/// A copied selection or rows include staged changes. A full view (for
+/// catalog sheets with no selection) always uses the original values.
+@derive(Copy)
+enum CopyScope { Selection, SelectedRows, Visible }
+
+const CLIPBOARD_BYTES: u64 = 16*MIB
+
+struct Sheet {
+    source: Grid
+    /// Only the keys from a recovery check, independent of the browse recipe.
+    checked_only: bool = false
+    retained: u64 = 0
+    visible: RowProjection = .Identity(0)
+    columns: Vec<u64> = []
+    // Durable widths stay independent of the space taken by Review.
+    widths: Vec<f32> = []
+    sized: Set<u64> = Set.new<u64>()
+    reviewing: bool = false
+    find: str = ""
+    sort: Vec<OrderKey> = []
+    anchor: Point = Point {}
+    focus: Point = Point {}
+    selected: bool = false
+    drag: GridDrag = .None
+    scroll_x: f32 = 0.0
+    scroll_y: f32 = 0.0
+    width: f32 = 940.0
+    height: f32 = 284.0
+    row_h: f32 = 29.0
+    advance: f32 = 8.25
+    header_h: f32 = 46.0
+    gutter: f32 = 48.0
+    inspect: bool = false
+    record: RecordState = RecordState {}
+    changes: u64 = 0
+    projection: u64 = 0
+    whole_rows: bool = false
+    bottom: bool = false
+    freeze: bool = false
+    hidden: Set<u64> = Set.new<u64>()
+    assigned: Map<u64,Cell> = Map.new<u64,Cell>()
+    deleting: Set<u64> = Set.new<u64>()
+}
+
+fn Sheet.cell_index(sh: Sheet,r: u64,c: u64) -> u64 { r*sh.source.columns.len()+c }
+
+fn Sheet.display_cell(sh: Sheet,r: u64,c: u64) -> Cell {
+    sh.assigned.lookup(sh.cell_index(r,c)) ?? sh.source.rows[r][c].clone()
+}
+
+fn Sheet.clear_drafts(mut sh: Sheet) {
+    sh.changes += 1
+    sh.record.expanded = Set.new<u64>()
+    sh.assigned = Map.new<u64,Cell>()
+    sh.deleting = Set.new<u64>()
+}
+
+fn Sheet.overlay(mut sh: Sheet,b: EditBatch) {
+    sh.clear_drafts()
+    for r in b.rows {
+        let .Some(i) = r.index else { continue }
+        if r.intent.op is .Delete { let _ = sh.deleting.insert(i); continue }
+        for f in r.intent.values {
+            let j = column_position(b.spec.columns,f.name) ?? continue
+            let key = sh.cell_index(i,j)
+            let _ = sh.assigned.put(key,f.value.clone())
+        }
+    }
+}
+
+fn short_text(text: str, n: u64) -> str {
+    let at = std.num.min(n*4+4,text.len())
+    while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+    let s = display_safe(text[0..at].clone())
+    if s.str_width() <= n && at == text.len() { return s }
+    let end: u64 = 0
+    let width: u64 = 0
+    while end < s.len() {
+        let next = std.text.next_grapheme(s,end)
+        width += std.text.grapheme_width(s[end..next].clone())
+        if width >= n { break }
+        end = next
+    }
+    "${s[0..end]}…"
+}
+
+fn cell_preview(cell: Cell, cap: u64) -> str {
+    match cell {
+        .Null => "NULL"
+        .Text(t) => short_text(t,cap)
+        .Binary(b) => {
+            let n = std.num.min(b.len(),cap/2)
+            let text = std.enc.hex_str(b.view_of()[0..n])
+            if n < b.len() { "0x$text…" } else { "0x$text" }
+        }
+    }
+}
+
+/// Keep empty text and literal sentinel strings visually distinct from
+/// database NULL. Clipboard, comparison and editing use the typed value.
+fn grid_text_preview(text: str,cap: u64) -> str {
+    match text {
+        "" => "\"\""
+        "NULL" => "\"NULL\""
+        "\"\"" => "\"\\\"\\\"\""
+        _ => short_text(text,cap)
+    }
+}
+
+fn grid_preview(cell: Cell,cap: u64) -> str {
+    match cell {
+        .Text(t) => grid_text_preview(t,cap)
+        .Binary(b) => if b.len() > 240 { "Binary · ${b.len()} bytes" } else { cell_preview(cell,cap) }
+        _ => cell_preview(cell,cap)
+    }
+}
+
+fn Sheet.new(move source: Grid) -> Sheet {
+    let sh = Sheet { retained: source.retained(),source: move source }
+    for j in 0..sh.source.columns.len() {
+        let col = sh.source.columns[j]
+        let n = std.num.max(col.name.len(),col.data_type.len())
+        for i in 0..std.num.min(64u64,sh.source.rows.len()) {
+            n = std.num.max(n,sh.source.rows[i][j].bytes())
+        }
+        sh.widths.push(clamp(n.to_f32()*8.25+38.0,112.0,312.0))
+        sh.columns.push(j)
+    }
+    sh.visible = .Identity(sh.source.rows.len())
+    sh
+}
+
+fn Region.between(anchor: Point,focus: Point) -> Region {
+    Region { first: Point { row: std.num.min(anchor.row,focus.row),col: std.num.min(anchor.col,focus.col) },
+        last: Point { row: std.num.max(anchor.row,focus.row),col: std.num.max(anchor.col,focus.col) } }
+}
+
+fn Sheet.region(sh: Sheet) -> Region fails { Error } {
+    if !sh.selected || sh.visible.is_empty() || sh.columns.is_empty() { fail .Input("Select cells first") }
+    let bounds = Region.between(sh.anchor,sh.focus)
+    if bounds.last.row >= sh.visible.len() || bounds.last.col >= sh.columns.len() { fail .Conflict("The selection has changed") }
+    bounds
+}
+
+fn Sheet.selected_point(sh: Sheet) -> Option<Point> {
+    if !sh.selected || sh.focus.row >= sh.visible.len() || sh.focus.col >= sh.columns.len() { return .None }
+    .Some(Point { row: sh.visible.at(sh.focus.row),col: sh.columns[sh.focus.col] })
+}
+
+fn Sheet.project(sh: Sheet,scope: CopyScope) -> Grid fails { Error } {
+    let first = Point {}
+    let rows = sh.visible.len()
+    let cols = sh.columns.len()
+    if !(scope is .Visible) {
+        let bounds = sh.region()?
+        first.row = bounds.first.row
+        rows = bounds.last.row+1
+        if scope is .Selection {
+            first.col = bounds.first.col
+            cols = bounds.last.col+1
+        }
+    }
+    if rows-first.row > 10000 || cols-first.col > 1000 || (rows-first.row)*(cols-first.col) > 1000000 {
+        fail .Limit("Selection exceeds the clipboard limit of 10,000 rows, 1,000 columns or 1 million cells")
+    }
+    // Inspect borrowed cells before cloning a rectangle. Column headings
+    // have their own budget: plain TSV omits them and can use all 16 MiB.
+    let headings = 0u64
+    for c in first.col..cols {
+        if sh.columns[c] >= sh.source.columns.len() { fail .Conflict("Result columns changed") }
+        headings += sh.source.columns[sh.columns[c]].name.len()
+        if headings > CLIPBOARD_BYTES { fail .Limit("Column headings exceed 16 MiB") }
+    }
+    let bytes = 0u64
+    for r in first.row..rows {
+        let i = sh.visible.at(r)
+        if i >= sh.source.rows.len() || sh.source.rows[i].len() != sh.source.columns.len() { fail .Conflict("Result rows changed") }
+        for c in first.col..cols {
+            let j = sh.columns[c]
+            if !(scope is .Visible) && sh.assigned.get_view(sh.cell_index(i,j)) is .Some(value) { bytes += value.bytes() }
+            else { bytes += sh.source.rows[i][j].bytes() }
+            if bytes > CLIPBOARD_BYTES { fail .Limit("Selection exceeds 16 MiB") }
+        }
+    }
+    let grid = Grid { complete: sh.source.complete,truncated: sh.source.truncated,
+        columns: Vec.with_capacity<Column>(cols-first.col),rows: Vec.with_capacity<Vec<Cell>>(rows-first.row) }
+    for c in first.col..cols { grid.columns.push(sh.source.columns[sh.columns[c]].clone()) }
+    for r in first.row..rows {
+        let row = Vec.with_capacity<Cell>(cols-first.col)
+        for c in first.col..cols {
+            let value = if !(scope is .Visible) { sh.display_cell(sh.visible.at(r),sh.columns[c]) }
+                else { sh.source.rows[sh.visible.at(r)][sh.columns[c]].clone() }
+            row.push(move value)
+        }
+        grid.rows.push(move row)
+    }
+    grid.emitted = grid.rows.len()
+    grid.seen = grid.emitted
+    grid
+}
+
+priv fn clipboard_field(value: str, markdown: bool) -> str {
+    if markdown {
+        return value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\\","\\\\").replace("|","\\|").replace("\r\n","<br>").replace("\n","<br>").replace("\r","<br>")
+    }
+    if value.is_empty() { return "\"\"" }
+    if !value.contains("\t") && !value.contains("\n") && !value.contains("\r") && !value.contains("\"") { return value.clone() }
+    let quoted = value.replace("\"","\"\"")
+    "\"$quoted\""
+}
+
+fn clipboard_grid(grid: Grid, format: CopyAs,lossless: bool = false) -> str fails { Error } {
+    let text = ""
+    if format is .JSON {
+        let bytes = 0u64
+        for c in grid.columns { bytes += c.name.len() }
+        if bytes*grid.rows.len() > CLIPBOARD_BYTES { fail .Limit("Repeated JSON headings exceed 16 MiB") }
+        text = grid_json(grid)?
+    }
+    else if format is .CSV { text = csv_grid(grid)? }
+    else {
+        let markdown = format is .Markdown
+        let delim = if markdown { " | " } else { "\t" }
+        if !(format is .TSV) {
+            if markdown { text.push("| ") }
+            for c in 0..grid.columns.len() {
+                if c > 0 { text.push(delim) }
+                let name = grid.columns[c].name
+                text.push(clipboard_field(if !markdown && lossless && name.starts_with("\\") { "\\$name" } else { name.clone() },markdown))
+            }
+            if markdown {
+                text.push(" |\n|")
+                for _ in grid.columns { text.push(" --- |") }
+            }
+            text.push("\n")
+        }
+        for i in 0..grid.rows.len() {
+            if i > 0 { text.push("\n") }
+            if markdown { text.push("| ") }
+            for j in 0..grid.columns.len() {
+                if j > 0 { text.push(delim) }
+                let cell = grid.rows[i][j]
+                if cell is .Binary(b) && text.len()+2+b.len()*2 > CLIPBOARD_BYTES { fail .Limit("Clipboard text exceeds 16 MiB") }
+                let value = if markdown && cell is .Null { "*NULL*" }
+                    else if markdown || !lossless { cell.display() } else { cell.csv_text() }
+                text.push(clipboard_field(value,markdown))
+                if text.len() > CLIPBOARD_BYTES { fail .Limit("Clipboard text exceeds 16 MiB") }
+            }
+            if markdown { text.push(" |") }
+        }
+    }
+    if text.len() > CLIPBOARD_BYTES { fail .Limit("Clipboard text exceeds 16 MiB") }
+    text
+}
+
+/// In a lowercase hex display, 'x' occurs only in the leading "0x".
+/// Prefix searches need only enough bytes to cover the requested digits.
+@derive(Copy)
+enum BinaryFind { Never, Prefix(u64), Anywhere }
+
+/// Scratch belongs to one Find scan or incoming batch.
+struct RowSearch {
+    needle: view str
+    binary: BinaryFind
+    hex: str = ""
+}
+
+fn RowSearch.new(needle: str) -> RowSearch from { needle } {
+    let start = if needle.starts_with("0x") { 2u64 } else if needle.starts_with("x") { 1u64 } else { 0u64 }
+    let binary: BinaryFind = if needle.is_empty() || !std.enc.is_lower_hex(needle[start..needle.len()]) { .Never }
+        else if start > 0 { .Prefix((needle.len()-start+1)/2) } else { .Anywhere }
+    RowSearch { needle,binary }
+}
+
+/// Find searches the retained original row, including hidden columns. It
+/// never consults staged values or requests another page from the server.
+fn RowSearch.matches(mut search: RowSearch,row: Vec<Cell>) -> bool {
+    if search.needle.is_empty() { return true }
+    for cell in row {
+        match cell {
+            .Null => if "null".contains(search.needle) { return true }
+            .Text(value) => {
+                // The Unicode path must retain contextual Σ and expanding İ.
+                if std.text.is_ascii(value) {
+                    if (try std.text.find_fold_from(value,search.needle,0)).is_ok() { return true }
+                } else if search_key(value).contains(search.needle) { return true }
+            }
+            .Binary(data) => {
+                let count = match search.binary {
+                    .Never => continue
+                    .Prefix(n) => n
+                    .Anywhere => data.len()
+                }
+                if count > data.len() || search.needle.len() > 2+count*2 { continue }
+                search.hex.clear()
+                search.hex.push("0x")
+                std.enc.push_hex(mut search.hex,data,count)
+                if search.hex.contains(search.needle) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn Sheet.compare_rows(sh: Sheet,a: u64,b: u64) -> std.Ordering {
+    for k in sh.sort {
+        let x = sh.source.rows[a][k.col]
+        let y = sh.source.rows[b][k.col]
+        let cmp = if k.asc { cell_order(x,y,k.numeric) } else { cell_order(y,x,k.numeric) }
+        if !(cmp is .Equal) { return cmp }
+    }
+    a.cmp(b)
+}
+
+fn Sheet.rebuild(mut sh: Sheet) {
+    sh.projection += 1
+    let count = sh.source.rows.len()
+    if sh.find.is_empty() && sh.sort.is_empty() {
+        sh.visible = .Identity(count)
+    } else {
+        let rows = match std.mem.replace(mut sh.visible,.Identity(0)) {
+            .Identity(_) => Vec.new<u64>()
+            .Indexed(old) => move old
+        }
+        rows.clear()
+        if sh.find.is_empty() {
+            rows.reserve(count)
+            for i in 0..count { rows.push(i) }
+        } else {
+            let needle = search_key(sh.find)
+            let search = RowSearch.new(needle)
+            for i in 0..count {
+                if search.matches(sh.source.rows[i]) { rows.push(i) }
+            }
+        }
+        if !sh.sort.is_empty() {
+            // Source ordinal breaks all ties, so no stable-sort scratch is needed.
+            rows.sort_unstable_by(|a: u64,b: u64| -> std.Ordering { sh.compare_rows(a,b) })
+        }
+        sh.visible = .Indexed(move rows)
+    }
+    sh.scroll_y = 0.0
+    sh.selected = false
+    sh.whole_rows = false
+    sh.drag = .None
+    sh.focus = Point {}
+    sh.anchor = Point {}
+}
+
+fn Sheet.order(mut sh: Sheet, col: u64, extra: bool) {
+    if col >= sh.widths.len() { return }
+    let asc = true
+    for i in 0..sh.sort.len() {
+        if sh.sort[i].col == col {
+            if extra { sh.sort[i].asc = !sh.sort[i].asc; sh.rebuild(); return }
+            if i == 0 { asc = !sh.sort[i].asc }
+            break
+        }
+    }
+    if !extra { sh.sort.clear() }
+    sh.sort.push(OrderKey { col,asc,numeric: numeric_type(sh.source.columns[col].data_type) })
+    sh.rebuild()
+}
+
+fn Sheet.content_width(sh: Sheet) -> f32 {
+    let w = sh.gutter
+    for col in sh.columns { w += sh.widths[col] }
+    w
+}
+
+fn Sheet.scroll(mut sh: Sheet, dx: f32, dy: f32) {
+    let a = sh.area()
+    sh.scroll_x = clamp(sh.scroll_x+dx,0.0,a.x.maximum)
+    sh.scroll_y = clamp(sh.scroll_y+dy,0.0,a.y.maximum)
+}
+
+fn Sheet.select(mut sh: Sheet, point: Point, extend: bool, unit: SelectionUnit = .Cell) {
+    sh.mark(point,extend,unit)
+    sh.reveal_focus()
+}
+
+fn Sheet.focus_grid(mut sh: Sheet) {
+    if sh.selected { sh.reveal_focus() } else { sh.select(Point {},false) }
+}
+
+fn Sheet.show_record(mut sh: Sheet,open: bool) {
+    sh.record.configured = true
+    sh.inspect = open
+    if open {
+        if sh.record.search.is_empty() { sh.record.page = .None }
+        sh.focus_grid()
+    }
+}
+
+fn Sheet.mark(mut sh: Sheet, point: Point, extend: bool, unit: SelectionUnit) {
+    if sh.visible.is_empty() || sh.columns.is_empty() { return }
+    let dest = Point { row: std.num.min(point.row,sh.visible.len()-1), col: std.num.min(point.col,sh.columns.len()-1) }
+    if !sh.selected || dest.row != sh.focus.row { sh.record.expanded = Set.new<u64>() }
+    if sh.record.search.is_empty() && (!sh.selected || dest != sh.focus) { sh.record.page = .None }
+    // Shift extends a rectangle or a run of rows, never both. Changing
+    // units starts from the new position, even if Shift is still held.
+    let whole = unit is .Row
+    if !extend || !sh.selected || sh.whole_rows != whole { sh.anchor = dest }
+    sh.whole_rows = whole
+    sh.focus = dest
+    if sh.whole_rows { sh.anchor.col = 0; sh.focus.col = sh.columns.len()-1 }
+    sh.selected = true
+}
+
+fn Sheet.reveal_focus(mut sh: Sheet) {
+    if !sh.selected || sh.focus.row >= sh.visible.len() || sh.focus.col >= sh.columns.len() { return }
+    let dest = sh.focus
+    let y = dest.row.to_f32()*sh.row_h
+    let a = sh.area()
+    let dx = if sh.whole_rows { 0.0 } else { sh.column_delta(dest.col,a) }
+    sh.scroll(dx,clamp(sh.scroll_y,y+sh.row_h+sh.header_h-a.bottom,y)-sh.scroll_y)
+}
+
+fn Sheet.column_delta(sh: Sheet,col: u64,a: GridArea) -> f32 {
+    if col < a.frozen || col >= sh.columns.len() { return 0.0 }
+    let x = 0.0
+    for i in a.frozen..col { x += sh.display_width(sh.columns[i],a) }
+    let end = x+sh.display_width(sh.columns[col],a)
+    std.num.min(x,std.num.max(sh.scroll_x,end+a.left-a.right))-sh.scroll_x
+}
+
+fn Sheet.reveal_column(mut sh: Sheet,col: u64) {
+    let dx = sh.column_delta(col,sh.area())
+    sh.scroll(dx,0.0)
+}
+
+fn Sheet.readonly_input(mut sh: Sheet,e: ui.InputEvent) {
+    if sh.reject_press(e) { return }
+    if sh.handle(e) is .Some(c) {
+        if e.mods.cmd { sh.sort.clear(); sh.rebuild() }
+        else { sh.order(c,e.mods.shift) }
+    }
+}
+
+/// Both live and read-only sheets receive events after the window shortcuts.
+/// Modified arrows, Page keys and Enter must not move or edit a selection.
+fn sheet_key(key: ui.KeyIn,mods: ui.Mods) -> bool {
+    if mods.opt || mods.ctrl { return false }
+    match key {
+        .Home | .End => true
+        .Up | .Down | .Left | .Right | .PageUp | .PageDown | .Enter | .Escape => !mods.cmd
+        .Space => mods.shift && !mods.cmd
+        .Char { ch } => ch == 'a' && mods.cmd && !mods.shift
+        _ => false
+    }
+}
+
+/// Only the cell hit by this press can be activated. The header, row gutter,
+/// blank space and scroll tracks may leave an older selection in place.
+fn Sheet.activated(sh: Sheet,e: ui.InputEvent) -> bool {
+    if !sh.selected { return false }
+    match e.kind {
+        .Key { key: .Enter,.. } => sheet_key(.Enter,e.mods)
+        .Down { button: .Left,clicks: 2,.. } => sh.drag is .Select(_) && !sh.whole_rows
+        _ => false
+    }
+}
+
+fn Sheet.handle(mut sh: Sheet, e: ui.InputEvent) -> Option<u64> {
+    // A press must use the exact geometry just validated, including tracks
+    // and frozen columns. The runner measures new bounds after presentation.
+    if e.kind is .Key { .. } || e.kind is .Wheel { .. } { let _ = sh.resize_view(e.rect.w,e.rect.h) }
+    match e.kind {
+        // Some hosts already normalize Shift+wheel into a horizontal delta.
+        .Wheel { dx,dy,.. } => if e.mods.shift { sh.scroll(if dx != 0.0 { dx } else { dy },0.0) }
+            else { sh.scroll(dx,dy) }
+        .Up { .. } | .Cancel | .Blur => sh.drag = .None
+        .Move => sh.drag_grid(e.x,e.y)
+        .Down { button: .Left,clicks,.. } => {
+            sh.drag = .None
+            if sh.columns.is_empty() { return .None }
+            let a = sh.area()
+            if e.x >= a.right { sh.track_down(a.y,false,e.y); return .None }
+            if e.y >= a.bottom { sh.track_down(a.x,true,e.x); return .None }
+            if e.y < sh.header_h && sh.grip_at(e.x,a) is .Some(c) {
+                if clicks >= 2 { sh.fit(c) }
+                else { sh.drag = .Resize { column: c,start: e.x,width: sh.display_width(c,a) } }
+                return .None
+            }
+            let col = sh.column_at(e.x,a)
+            if e.y < sh.header_h {
+                if col < sh.columns.len() && e.x >= sh.gutter { return .Some(sh.columns[col]) }
+                return .None
+            }
+            let row = positive((e.y-sh.header_h+sh.scroll_y)/sh.row_h)
+            if row >= sh.visible.len() || col >= sh.columns.len() { sh.selected = false; return .None }
+            sh.drag = .Select(SelectionDrag { start_x: e.x,start_y: e.y,x: e.x,y: e.y })
+            sh.select(Point { row,col },e.mods.shift,if e.x < sh.gutter { .Row } else { .Cell })
+        }
+        .Key { key,.. } => {
+            if !sheet_key(key,e.mods) { return .None }
+            sh.drag = .None
+            let pos = if sh.selected { sh.focus } else { Point {} }
+            match key {
+                .Up => pos.row = std.u64.saturating_sub(pos.row,1)
+                .Down => pos.row += 1
+                .Left => pos.col = std.u64.saturating_sub(pos.col,1)
+                .Right => pos.col += 1
+                .PageUp | .PageDown => {
+                    // Keep one complete row in common, excluding the
+                    // horizontal scrollbar from the scrollable viewport.
+                    let rows = positive((sh.area().bottom-sh.header_h)/sh.row_h)
+                    let page = std.num.max(2u64,rows)-1
+                    if key is .PageUp { pos.row = std.u64.saturating_sub(pos.row,page) }
+                    else { pos.row += page }
+                }
+                .Home => { pos.col = 0; if e.mods.cmd { pos.row = 0 } }
+                .End => { pos.col = sh.columns.len(); if e.mods.cmd { pos.row = sh.visible.len() } }
+                .Space => { sh.select(pos,false,.Row); return .None }
+                // Plain Enter edits the focus cell. Shift+Enter and the
+                // explicit Fill command preserve a rectangular selection.
+                .Enter => ()
+                .Escape => {
+                    if sh.inspect { sh.show_record(false) }
+                    else { sh.selected = false; sh.whole_rows = false }
+                    return .None
+                }
+                .Char { .. } => {
+                    sh.select(Point {},false)
+                    sh.select(Point { row: sh.visible.len(),col: sh.columns.len() },true)
+                    return .None
+                }
+                _ => return .None
+            }
+            let whole = sh.whole_rows && e.mods.shift && (key is .Up || key is .Down || key is .PageUp || key is .PageDown ||
+                e.mods.cmd && (key is .Home || key is .End))
+            sh.select(pos,e.mods.shift,if whole { .Row } else { .Cell })
+        }
+        _ => ()
+    }
+    .None
+}

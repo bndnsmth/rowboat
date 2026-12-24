@@ -1,0 +1,42 @@
+namespace rowboat
+
+/// Metadata providers decide which related reads share a snapshot and
+/// whether the search path must be restricted while resolving catalog names.
+@derive(Copy,Eq,Show)
+enum CatalogScope { Direct, Read, Snapshot, Restricted }
+
+@derive(Copy,Eq,Show)
+struct CatalogPolicy {
+    browse: CatalogScope
+    constraints: CatalogScope
+    reconstructed_ddl: bool
+    detailed_constraints: bool
+}
+
+fn CatalogProvider.policy(p: CatalogProvider) -> CatalogPolicy {
+    match p {
+        .Pragma => CatalogPolicy { browse: .Read,constraints: .Direct,
+            reconstructed_ddl: false,detailed_constraints: true }
+        .PgCatalog => CatalogPolicy { browse: .Direct,constraints: .Restricted,
+            reconstructed_ddl: true,detailed_constraints: false }
+    }
+}
+
+fn CatalogProvider.internal_index(p: CatalogProvider,name: str) -> bool {
+    match p { .Pragma => lower(name).starts_with("sqlite_"), .PgCatalog => false }
+}
+
+/// No transaction is borrowed implicitly. The caller checks idle state or
+/// explicitly elects to reuse the active snapshot before entering this scope.
+@inline
+fn with_catalog_scope<T>(scope: CatalogScope,body: || -> T from { body } fails E) -> T
+    needs { Database } fails { Error,E } {
+    match scope {
+        .Direct => ()
+        .Read => Database.begin(.Read)?
+        .Snapshot => Database.begin(.Snapshot)?
+        .Restricted => Database.begin(.Catalog)?
+    }
+    defer { if !(scope is .Direct) { Database.finish(false)? } }
+    body()?
+}

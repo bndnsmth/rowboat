@@ -1,0 +1,117 @@
+namespace rowboat
+
+enum CredentialOp { Load, Remember(str), Forget }
+
+fn CredentialOp.run(op: CredentialOp, id: str) -> Option<str> needs { Credentials } fails { Error } {
+    match op {
+        .Load => Credentials.get(id)?
+        .Remember(password) => { Credentials.remember(id,password)?; .None }
+        .Forget => { Credentials.forget(id)?; .None }
+    }
+}
+
+/// Portable documents never have access to login requests, the keyring or
+/// a database. Preview returns the exact profiles offered for approval.
+enum ProfileTask { Preview(str), Export(str,Vec<Profile>) }
+enum ProfileReply { Preview(Vec<Profile>), Exported(u64) }
+
+fn ProfileTask.run(task: ProfileTask) -> ProfileReply needs { std.sys.Fs,std.sys.Random } fails { Error } {
+    match task {
+        .Preview(path) => {
+            let text = read_text(path,5*MIB) ?? fail .Input("Choose a regular UTF-8 connections file of at most 5 MiB.")
+            let profiles = import_profiles(text)?
+            if profiles.is_empty() { fail .Input("The document has no connections.") }
+            .Preview(move profiles)
+        }
+        .Export(path,profiles) => {
+            if profiles.is_empty() { fail .Input("There are no connections to export.") }
+            new_output(export_profiles(profiles)?,std.path.OsPath.from_str(path))?
+            .Exported(profiles.len())
+        }
+    }
+}
+
+/// Recheck on the owning worker both before and after the new handshake.
+/// A checked recovery snapshot can authorize retirement only for Unknown.
+fn replaceable(tx: Transaction, acknowledged: bool) fails { Error } {
+    match tx {
+        .Idle => ()
+        .Unknown => if !acknowledged { fail .Conflict("Previous outcome unknown. Review recovery and explicitly replace the session.") }
+        _ => fail .Conflict("Commit or roll back the active transaction before reconnecting.")
+    }
+}
+
+/// Only a fixed category crosses the worker boundary for a failed desktop
+/// handshake. Driver messages can contain passwords, paths and URL fragments.
+@derive(Copy,Eq,Show)
+enum ConnectionIssue {
+    File, Keyring, Authentication, Timeout, Dns, Refused, Database, Tls,
+    SshIdentity, SshTrust, SshLogin, SshForward, Ssh, Unknown
+}
+
+fn ConnectionIssue.message(issue: ConnectionIssue) -> str {
+    match issue {
+        .File => "Cannot open database file. Check the path, file format and permissions."
+        .Keyring => "Keyring unavailable. Enter a session password or unlock your keyring."
+        .Authentication => "Authentication failed. Check the username, password and account access."
+        .Timeout => "Connection timed out. Check network, VPN and port settings."
+        .Dns => "Cannot resolve host. Check the name, VPN and DNS settings."
+        .Refused => "Connection refused. Check the host, port and server availability."
+        .Database => "Database unavailable. Check its name and CONNECT permission."
+        .Tls => "TLS verification failed. Check hostname, CA and client certificate settings."
+        .SshIdentity => "Check the OpenSSH installation and SSH identity file permissions."
+        .SshTrust => "SSH host verification failed. Verify the host fingerprint and known_hosts."
+        .SshLogin => "SSH authentication failed. Check the SSH user, agent and identity file."
+        .SshForward => "SSH forwarding failed. Check server permissions and database reachability."
+        .Ssh => "Check the SSH endpoint, verified host key, agent and identity file."
+        .Unknown => "Connection failed. Check the database endpoint, account and TLS settings."
+    }
+}
+
+fn connection_issue(err: Error, p: Profile) -> Error {
+    if err is .Cancelled(_) { return .Connect("Connection cancelled.") }
+    if err is .Deadline || err is .SetupTimeout { return .Attention(.Timeout) }
+    if err is .Conflict(_) { return err.clone() }
+    .Attention(p.handshake_issue(err))
+}
+
+priv fn transport_issue(msg: str) -> Option<ConnectionIssue> {
+    if msg.contains("keyring") || msg.contains("secret-tool") { return .Some(.Keyring) }
+    if msg.contains("ssh") {
+        if msg.contains("identity") && msg.contains("unavailable") || msg.contains("cannot start") {
+            return .Some(.SshIdentity)
+        }
+        if msg.contains("host key") || msg.contains("identification has changed") {
+            return .Some(.SshTrust)
+        }
+        if msg.contains("authentication") { return .Some(.SshLogin) }
+        if msg.contains("forward") { return .Some(.SshForward) }
+        return .Some(.Ssh)
+    }
+    .None
+}
+
+/// The desktop has no file dialog in ui.app yet. Use the system chooser
+/// where available, with editable path fields as the universal fallback.
+fn choose_file(save: bool, t: Ticket) -> Option<str> needs { std.sys.Process,std.sys.Env,std.sys.Clock,Native } fails { Error } {
+    let cmd = if std.os.target() is .MacOs {
+        let apple = std.sys.command("osascript")
+        apple.args = ["-e",if save { "POSIX path of (choose file name)" } else { "POSIX path of (choose file)" }]
+        apple
+    } else {
+        let gtk = std.sys.command("zenity")
+        gtk.args = ["--file-selection","--title=Rowboat"]
+        if save { gtk.args.push("--save") }
+        gtk
+    }
+    let out = helper(cmd,.None,t,65536) ?? fail .Input("File chooser unavailable. Enter the path directly.")
+    if out.status is .Code { code } {
+        if code == 1 { return .None }
+        if code == 0 {
+            let path = if out.stdout.ends_with("\n") { out.stdout[0..out.stdout.len()-1].clone() } else { move out.stdout }
+            check_text(path,"File path")?
+            return .Some(move path)
+        }
+    }
+    fail .Input("File chooser unavailable. Enter the path directly.")
+}

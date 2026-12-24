@@ -1,0 +1,328 @@
+namespace rowboat
+
+/// PostgreSQL operator/cast records can be several MiB. Keep each catalog
+/// proof as checked, canonical JSON, without expanding it to a heap per key.
+@derive(Eq)
+priv struct CatalogProof { raw: str }
+
+impl std.Json for CatalogProof {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) { std.json.put(mut out,mut at,x.raw) }
+    fn from_json(bytes: [u8],mut at: u64) -> CatalogProof fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> CatalogProof fails { std.json.Bad } {
+        CatalogProof { raw: std.json.raw_value_at(bytes,mut at,depth)? }
+    }
+    fn absent() -> CatalogProof fails { std.json.Bad } { fail bad_field(0,"catalog proof") }
+}
+
+@derive(std.Json,Eq)
+priv struct Resolution { operators: CatalogProof,casts: CatalogProof }
+
+@derive(std.Json,Eq)
+struct DefinitionEvidence {
+    dependencies: Vec<std.json.Value>
+    environment: std.json.Value
+    locale: std.json.Value
+    resolution: Resolution
+    @std.Json(omit_empty: true) query: Option<str> = .None
+    @std.Json(omit_empty: true) outputs: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) output_types: Option<Vec<std.json.Value>> = .None
+    @std.Json(omit_empty: true) view_dependencies: Option<Vec<std.json.Value>> = .None
+    @std.Json(omit_empty: true) relations: Option<Vec<Table>> = .None
+    @std.Json(omit_empty: true) table: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) unsupported: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) body: Option<str> = .None
+    @std.Json(omit_empty: true) language: Option<str> = .None
+    @std.Json(omit_empty: true) signature: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) positional_count: Option<u64> = .None
+    @std.Json(omit_empty: true) parameters: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) out_parameters: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) types: Option<Vec<std.json.Value>> = .None
+}
+
+@derive(std.Json,Eq)
+struct DefinitionSnapshot {
+    object: ObjectSnapshot
+    scope: DefinitionScope
+    evidence: DefinitionEvidence
+    blockers: Vec<str>
+}
+
+priv fn resolution_proof(query: sql.Query,category: str,mut blockers: Vec<str>) -> CatalogProof needs { Database } fails { Error } {
+    let g = metadata(sql"""
+        SELECT pg_catalog.jsonb_agg(data ORDER BY oid)::text,bool_and((data->>'builtin')::bool)
+        FROM ($query) records
+    """,1)?
+    if !g.truth(0,1) { blockers.push("Custom or unproven PostgreSQL $category require explicit overload and cast mapping") }
+    std.json.decode<CatalogProof>(g.value(0,0)) ?? fail .Query("Missing PostgreSQL $category records")
+}
+
+priv fn definition_environment(oid: u64,scope: DefinitionScope,mut blockers: Vec<str>) -> DefinitionEvidence needs { Database } fails { Error } {
+    let environment = catalog_one(sql"""
+        SELECT pg_catalog.json_build_object('catalog_first',(pg_catalog.current_schemas(true))[1]='pg_catalog',
+            'role',current_user,'session_user',session_user)::text
+    """)?
+    if !field_bool(environment,"catalog_first") { blockers.push("PostgreSQL catalog must be first in the effective search path") }
+    let locale = catalog_one(sql"""
+        SELECT json_build_object('encoding',pg_encoding_to_char(encoding),'collate',datcollate,'ctype',datctype,
+            'provider',datlocprovider,'locale',to_jsonb(d)->'datlocale','icu',to_jsonb(d)->'daticulocale','version',datcollversion)::text
+        FROM pg_catalog.pg_database d WHERE datname=current_database()
+    """)?
+    let class = if scope is .ViewQuery { "pg_catalog.pg_class" } else { "pg_catalog.pg_proc" }
+    let dependencies = catalog_json(sql"""
+        SELECT json_build_object('direction','incoming','record',to_jsonb(d),
+            'description',pg_describe_object(d.classid,d.objid,d.objsubid))::text FROM pg_catalog.pg_depend d
+            WHERE d.refclassid=$class::regclass AND d.refobjid=$oid::oid
+        UNION ALL SELECT json_build_object('direction','outgoing','record',to_jsonb(d),
+            'description',pg_describe_object(d.refclassid,d.refobjid,d.refobjsubid))::text FROM pg_catalog.pg_depend d
+            WHERE d.classid=$class::regclass AND d.objid=$oid::oid ORDER BY 1
+    """)?
+    for d in dependencies {
+        if field_text(d,"direction") == "outgoing" {
+            let kind = field_text(item(d,"record"),"deptype")
+            if kind == "e" || kind == "x" { blockers.push("Extension membership requires explicit migration") }
+        }
+    }
+    // Bindings of quoted function bodies are not fully represented in
+    // pg_depend. Verify visible operators and all casts including their I/O.
+    let operators = resolution_proof(sql"""
+        SELECT o.oid,jsonb_build_object('operator',to_jsonb(o),'implementation',to_jsonb(p),
+          'builtin',coalesce(o.oid<16384 AND o.oprnamespace='pg_catalog'::regnamespace
+            AND o.oprleft<16384 AND o.oprright<16384 AND o.oprresult BETWEEN 1 AND 16383
+            AND p.oid<16384 AND p.pronamespace='pg_catalog'::regnamespace,false)) AS data
+        FROM pg_catalog.pg_operator o LEFT JOIN pg_catalog.pg_proc p ON p.oid=o.oprcode
+        WHERE o.oprnamespace=ANY(current_schemas(true)::regnamespace[])
+    ""","operators",mut blockers)?
+    let casts = resolution_proof(sql"""
+        SELECT c.oid,jsonb_build_object('cast',to_jsonb(c),'source_type',to_jsonb(s),'target_type',to_jsonb(t),
+          'implementation',to_jsonb(p),'source_output',to_jsonb(op),'target_input',to_jsonb(ip),
+          'builtin',coalesce(c.oid<16384 AND s.oid<16384 AND t.oid<16384
+            AND s.typnamespace='pg_catalog'::regnamespace AND t.typnamespace='pg_catalog'::regnamespace
+            AND (c.castfunc=0 OR (p.oid<16384 AND p.pronamespace='pg_catalog'::regnamespace))
+            AND op.oid<16384 AND op.pronamespace='pg_catalog'::regnamespace
+            AND ip.oid<16384 AND ip.pronamespace='pg_catalog'::regnamespace,false)) AS data
+        FROM pg_catalog.pg_cast c JOIN pg_catalog.pg_type s ON s.oid=c.castsource JOIN pg_catalog.pg_type t ON t.oid=c.casttarget
+        LEFT JOIN pg_catalog.pg_proc p ON p.oid=c.castfunc LEFT JOIN pg_catalog.pg_proc op ON op.oid=s.typoutput
+        LEFT JOIN pg_catalog.pg_proc ip ON ip.oid=t.typinput
+    ""","casts",mut blockers)?
+    DefinitionEvidence { environment,locale,dependencies,resolution: Resolution { operators,casts } }
+}
+
+priv fn portable_scalar(engine: Engine,record: std.json.Value,schema_key: str) -> bool {
+    if field_text(record,schema_key) != "pg_catalog" || field_text(record,"collation_schema","pg_catalog") != "pg_catalog" { return false }
+    let text = field_text(record,"type")
+    match text {
+        "character varying" | "numeric" | "decimal" | "character" | "varchar" | "char" => true
+        _ => {
+            let t = parse_type(text,engine) ?? return false
+            if t.dimensions != 0 { return false }
+            match t.base {
+                .SmallInt | .Integer | .BigInt | .Boolean | .Real | .Double | .Text | .Char { .. } | .VarChar { .. } | .Decimal { .. } => true
+                _ => false
+            }
+        }
+    }
+}
+
+priv fn view_base(t: Table) -> std.json.Value needs { Database } fails { Error } {
+    let data = catalog_one(sql"""
+        SELECT json_build_object('record',to_jsonb(c),'columns',(SELECT json_agg(json_build_object(
+          'name',a.attname,'type',format_type(a.atttypid,a.atttypmod),'schema',tn.nspname,
+          'collation',co.collname,'collation_schema',cn.nspname,'record',to_jsonb(a)) ORDER BY a.attnum)
+          FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type ty ON ty.oid=a.atttypid
+          JOIN pg_catalog.pg_namespace tn ON tn.oid=ty.typnamespace
+          LEFT JOIN pg_catalog.pg_collation co ON co.oid=a.attcollation LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid=co.collnamespace
+          WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
+          'inherited',EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid))::text
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname=${t.schema} AND c.relname=${t.name}
+    """)?
+    let record = item(data,"record")
+    if field_text(record,"relkind") != "r" || field_text(record,"relpersistence") != "p" ||
+        field_bool(record,"relrowsecurity",true) || field_bool(data,"inherited",true) {
+        fail .Unsupported("Only ordinary permanent tables without RLS or inheritance are supported")
+    }
+    for c in decode_value<Vec<std.json.Value>>(item(data,"columns"))? {
+        if !portable_scalar(Database.engine(),c,"schema") || field_text(item(c,"record"),"attgenerated") != "" {
+            fail .Unsupported("Generated columns, custom collations or nonportable types in the base table")
+        }
+    }
+    data
+}
+
+priv fn view_evidence(oid: u64,obj: ObjectSnapshot,mut e: DefinitionEvidence,mut blockers: Vec<str>) needs { Database } fails { Error } {
+    e.query = .Some(field_text(obj.catalog,"query"))
+    let outputs = catalog_json(sql"""
+        SELECT json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),'type_schema',n.nspname,
+          'collation',co.collname,'collation_schema',cn.nspname)::text FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace
+        LEFT JOIN pg_catalog.pg_collation co ON co.oid=a.attcollation LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid=co.collnamespace
+        WHERE a.attrelid=$oid::oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum
+    """)?
+    let names: Vec<str> = []
+    for col in outputs {
+        if !portable_scalar(Database.engine(),col,"type_schema") { blockers.push("Unsupported view output type or collation") }
+        names.push(field_text(col,"name"))
+    }
+    e.outputs = .Some(move names)
+    e.output_types = .Some(move outputs)
+    let deps = sql"""
+        SELECT d.* FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_rewrite r ON r.oid=d.objid
+        WHERE d.classid='pg_catalog.pg_rewrite'::regclass AND r.ev_class=$oid::oid
+          AND NOT (d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=$oid::oid)
+    """
+    e.view_dependencies = .Some(catalog_json(sql"""
+        SELECT json_build_object('record',to_jsonb(d),
+          'description',pg_describe_object(d.refclassid,d.refobjid,d.refobjsubid))::text FROM ($deps) d ORDER BY 1
+    """)?)
+    let unsupported = catalog_one(sql"""
+        SELECT json_build_object('custom_dependencies',EXISTS(SELECT FROM ($deps) d WHERE d.refclassid<>'pg_catalog.pg_class'::regclass),
+          'extra_rules',EXISTS(SELECT FROM pg_catalog.pg_rewrite WHERE ev_class=$oid::oid AND rulename<>'_RETURN'))::text
+    """)?
+    if field_bool(unsupported,"custom_dependencies") || field_bool(unsupported,"extra_rules") {
+        blockers.push("View uses a custom function, type or rule dependency")
+    }
+    e.unsupported = .Some(move unsupported)
+    let rows = metadata(sql"""
+        SELECT DISTINCT n.nspname,c.relname FROM ($deps) d
+        JOIN pg_catalog.pg_class c ON d.refclassid='pg_catalog.pg_class'::regclass AND c.oid=d.refobjid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace ORDER BY 1,2
+    """)?
+    let relations: Vec<Table> = []
+    for i in 0..rows.rows.len() { relations.push(Table { schema: rows.value(i,0),name: rows.value(i,1) }) }
+    if relations.len() == 1 && relations[0].schema == obj.identity.schema {
+        try { e.table = .Some(view_base(relations[0])?) } catch { err => blockers.push("Base table: ${err.message()}") }
+    } else if !relations.is_empty() { blockers.push("Only one relation in the mapped namespace can be proven") }
+    e.relations = .Some(move relations)
+}
+
+priv fn routine_evidence(oid: u64,obj: ObjectSnapshot,mut e: DefinitionEvidence,mut blockers: Vec<str>) needs { Database } fails { Error } {
+    let p = item(obj.catalog,"record")
+    e.body = .Some(field_text(p,"prosrc"))
+    e.language = .Some(field_text(obj.catalog,"language"))
+    e.signature = .Some(catalog_one(sql"""
+        SELECT json_build_object('arguments',p.proargtypes,'all_types',p.proallargtypes,'names',p.proargnames,
+          'modes',p.proargmodes,'return',p.prorettype,'set',p.proretset,'language',l.lanname)::text
+        FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid=p.prolang WHERE p.oid=$oid::oid
+    """)?)
+    let parameters: Vec<str> = []
+    if item(p,"proargnames") is .List { items } {
+        for i in 0..items.len() { if items[i].as_str() is .Some(name) { parameters.push(name.clone()) } }
+    }
+    e.positional_count = .Some(decode_value<u64>(item(p,"pronargs"))?)
+    e.parameters = .Some(move parameters)
+    e.out_parameters = .Some([])
+    let types = catalog_json(sql"""
+        SELECT json_build_object('type',format_type(t.oid,NULL),'schema',n.nspname,'kind',t.typtype)::text
+        FROM pg_catalog.pg_proc p CROSS JOIN LATERAL unnest(coalesce(p.proallargtypes,p.proargtypes::oid[])||ARRAY[p.prorettype]) arg(oid)
+        JOIN pg_catalog.pg_type t ON t.oid=arg.oid JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace
+        WHERE p.oid=$oid::oid ORDER BY 1
+    """)?
+    for ty in types {
+        if !portable_scalar(Database.engine(),ty,"schema") || field_text(ty,"kind") != "b" { blockers.push("Unsupported routine argument or result type") }
+    }
+    e.types = .Some(move types)
+    if !(obj.identity.kind is .Function) || field_bool(p,"proretset",true) || any_attribute(p,["proargmodes","proargdefaults","prosqlbody","proconfig"]) {
+        blockers.push("Only scalar quoted functions without defaults, OUT modes, custom configuration or SQL-standard bodies are supported")
+    }
+}
+
+priv fn pg_read_definition(id: ObjectIdentity,scope: DefinitionScope) -> DefinitionSnapshot needs { Database } fails { Error } {
+    let object = inspect_object(id)?
+    let raw = item(item(object.catalog,"record"),"oid")
+    let oid = std.num.parse_u64(raw.as_str() ?? raw.encode()) ?? fail .Query("Missing object OID")
+    let blockers: Vec<str> = []
+    let evidence = definition_environment(oid,scope,mut blockers)?
+    match scope {
+        .ViewQuery => view_evidence(oid,object,mut evidence,mut blockers)?
+        .RoutineBody => routine_evidence(oid,object,mut evidence,mut blockers)?
+    }
+    DefinitionSnapshot { object,scope,evidence,blockers }
+}
+
+@derive(Eq)
+priv struct BaseColumn { name: str,ty: str,collation: str,collation_schema: str }
+
+priv fn base_shape(e: DefinitionEvidence) -> Vec<BaseColumn> fails { Error } {
+    let .Some(base) = e.table else { return [] }
+    let cols: Vec<BaseColumn> = []
+    for c in decode_value<Vec<std.json.Value>>(item(base,"columns"))? {
+        cols.push(BaseColumn { name: field_text(c,"name"),ty: field_text(c,"type"),
+            collation: field_text(c,"collation"),collation_schema: field_text(c,"collation_schema") })
+    }
+    cols
+}
+
+priv fn render_definition(d: DefinitionSnapshot,ns: str) -> str fails { Error } {
+    let engine = Engine.from_wire(d.object.identity.engine)?
+    if !(engine.descriptor().comparison_support(.Some(d.object.identity.kind),.Some(d.scope)) is .Plan) {
+        fail .Unsupported("This definition can only be inspected")
+    }
+    let e = d.evidence
+    if d.scope is .RoutineBody {
+        return engine.mapped_routine(e.body ?? "",e.language ?? "",e.parameters ?? [],e.positional_count ?? 0)?
+    }
+    let relations = e.relations ?? fail .Query("Missing native relation proof")
+    let base: Option<Table> = if relations.is_empty() { .None } else { .Some(relations[0].clone()) }
+    let names: Vec<str> = [c.name.clone() for c in base_shape(e)?]
+    engine.mapped_view(e.query ?? "",d.object.identity.schema,ns,base,names,e.outputs ?? [])?
+}
+
+priv fn definition_delta(a: DefinitionSnapshot,b: DefinitionSnapshot) -> Option<ObjectPatch> fails { Error } {
+    for key in ["encoding","version","standard_conforming_strings"] {
+        if item(a.object.origin,key) != item(b.object.origin,key) { fail .Conflict("Connection $key differs between endpoints") }
+    }
+    let x = a.evidence
+    let y = b.evidence
+    if x.locale != y.locale { fail .Conflict("Database locales or collation versions differ") }
+    if x.resolution != y.resolution { fail .Conflict("PostgreSQL operators or cast implementations differ") }
+    if a.scope is .ViewQuery {
+        if x.outputs != y.outputs || x.output_types != y.output_types { fail .Conflict("View output signatures differ") }
+        let src = x.relations ?? fail .Query("Missing relation evidence")
+        let dst = y.relations ?? fail .Query("Missing relation evidence")
+        if src.len() != dst.len() || (!src.is_empty() && src[0].name != dst[0].name) || base_shape(x)? != base_shape(y)? {
+            fail .Conflict("Mapped base relations differ in name, columns, types or collations")
+        }
+    } else if x.signature != y.signature { fail .Conflict("Routine signatures or languages differ") }
+    let ns = b.object.identity.schema
+    let desired = render_definition(a,ns)?
+    if desired == render_definition(b,ns)? { return .None }
+    if a.scope is .ViewQuery { .Some(.ViewQuery { query: desired }) } else { .Some(.RoutineBody { body: desired }) }
+}
+
+fn compare_definitions(a: DefinitionSnapshot,b: DefinitionSnapshot,mapping: NamespaceMapping,encode: bool) -> ComparisonReview fails { Error } {
+    verify_pair(a.object.identity,b.object.identity,mapping)?
+    if a.scope != b.scope { fail .Conflict("Different definition scopes") }
+    let blockers: Vec<str> = []
+    for s in a.blockers { blockers.push("Source: $s") }
+    for s in b.blockers { blockers.push("Destination: $s") }
+    let differences: Vec<str> = []
+    let plan = DdlPlan {}
+    if blockers.is_empty() {
+        try {
+            if definition_delta(a,b)? is .Some(patch) {
+                plan = object_plan(b.object,patch)?
+                differences.push(if a.scope is .ViewQuery { "ViewQuery definition differs" } else { "RoutineBody definition differs" })
+            }
+        } catch { err => blockers.push(err.message()) }
+    }
+    plan.warnings.push("Only the definition is compared. Existing destination options, comments, ownership and grants are retained. Recheck both live objects before Apply.")
+    let json = ""
+    if encode {
+        let w = std.json.Writer.new()
+        w.object { mut o =>
+            o.field("source",a)
+            o.field("destination",b)
+            o.field("mapping",mapping)
+            o.field("differences",differences)
+            o.field("blockers",blockers)
+            o.field("warnings",plan.warnings)
+            o.field("plan",plan)
+            if differences.is_empty() { o.field_null("edit") }
+            else { o.field("edit",ObjectEdit { original: b.object.clone(),plan: plan.clone() }) }
+        }
+        json = pretty(w.finish())
+    }
+    ComparisonReview { plan,blockers,differences,json }
+}

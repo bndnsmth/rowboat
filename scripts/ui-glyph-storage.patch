@@ -1,0 +1,325 @@
+--- a/mac/metal_mac.m
++++ b/mac/metal_mac.m
+@@ -79,7 +79,7 @@
+ #define ICON_UPLOAD_CAP        256
+ // Per ring slot: initial and max staged bytes for new small R8 glyphs (auto-grows on burst frames
+ // so atlas_tex is never mutated from the CPU while earlier ring frames still sample it).
+-#define GLYPH_STAGE_INIT_BYTES (256u << 10)
++#define GLYPH_STAGE_INIT_BYTES (32u << 10)
+ #define GLYPH_STAGE_MAX_BYTES  (6u << 20)
+ // Release idle staging buffers and frost blur targets after this many consecutive unused frames.
+ #define IDLE_RELEASE_FRAMES    60u
+@@ -211,7 +211,7 @@
+ // Render-thread only. Maps (base_font_id, Unicode scalar) to a resolved font_id, CGGlyph and
+ // horizontal advance so single-codepoint and system-mono ASCII runs skip CoreText attributed-string
+ // and CTLine construction (avoiding 4096-slot label-cache thrash on dense Unicode frames).
+-// 8192 sets x 4 ways (32768 entries, 640 KiB), lazily allocated on first use and cleared with
++// 8192 sets x 4 ways (32768 entries, 640 KiB), allocated by set and cleared with
+ // clear_font_ids. Move-to-front gives exact LRU per set with zero wraparound counters.
+ #define CP_GLYPH_SETS 8192u
+ #define CP_GLYPH_WAYS 4u
+@@ -230,6 +230,41 @@
+     uint8_t  single_bin;
+     float    advance;
+ } CpGlyphEntry;
++
++// Preserve hash positions, probe limits and LRU sets. Only one-based indices are
++// sparse; pack occupied slots (whole sets for labels/codepoints) in insertion order.
++// Pointers last until the next insertion into the same store. Render thread only,
++// except widths where lookup, insertion and invalidation all hold width_mu.
++_Static_assert(GLYPH_HASH_SIZE <= UINT16_MAX && WIDTH_CACHE_SIZE <= UINT16_MAX &&
++               LABEL_SETS <= UINT16_MAX && CP_GLYPH_SETS <= UINT16_MAX, "text slot index");
++typedef struct {
++    uint8_t *data;
++    uint32_t count, capacity;
++} TextStore;
++
++static inline void *text_slot(TextStore *store, uint16_t *index, size_t stride, bool create) {
++    if (*index) return store->data + (*index - 1u) * stride;
++    if (!create) return NULL;
++    // Each index reserves at most one slot, even if staging fails and a glyph retries.
++    if (store->count == store->capacity) {
++        uint32_t cap = store->capacity ? store->capacity * 2u : 64u;
++        uint8_t *data = realloc(store->data, cap * stride);
++        if (!data) return NULL;
++        store->data = data;
++        store->capacity = cap;
++    }
++    void *slot = store->data + store->count * stride;
++    memset(slot, 0, stride);
++    *index = (uint16_t)++store->count;
++    return slot;
++}
++
++static void text_store_clear(TextStore *store, uint16_t *indices, size_t bytes) {
++    if (!store->data) return;
++    free(store->data);
++    *store = (TextStore){0};
++    memset(indices, 0, bytes);
++}
+ 
+ // Per-frame clip-table deduplication slot (render-thread only; cleared in O(1) via generation).
+ #define CLIP_DEDUP_SIZE 2048u
+@@ -492,12 +527,13 @@
+     uint16_t                   shelf_x;
+     uint16_t                   shelf_y;
+     uint16_t                   shelf_h;
+-    AtlasEntry                 glyph_map[GLYPH_HASH_SIZE];
++    TextStore                  glyph_store, label_store, width_store, cp_store;
++    uint16_t                   glyph_map[GLYPH_HASH_SIZE];
+     CachedFont                 fonts[FONT_CACHE_SIZE];
+     FaceSlot                   faces[FACE_SLOTS];
+-    Label                      labels[LABEL_SETS][LABEL_WAYS];
++    uint16_t                   labels[LABEL_SETS];
+     uint64_t                   label_clock;
+-    WidthCacheEntry            width_cache[WIDTH_CACHE_SIZE];
++    uint16_t                   width_cache[WIDTH_CACHE_SIZE];
+     // Guards width_cache and width_gen: measuring and face rebinding may run on different
+     // threads. calloc leaves it at OS_UNFAIR_LOCK_INIT. Never held across CoreText work.
+     os_unfair_lock             width_mu;
+@@ -516,7 +552,7 @@
+     uint64_t                   font_id_clock;
+     CTFontRef                  last_font;
+     uint32_t                   last_font_id;
+-    CpGlyphEntry              *cp_glyphs;
++    uint16_t                   cp_glyphs[CP_GLYPH_SETS];
+     ClipDedupEntry             clip_dedup[CLIP_DEDUP_SIZE];
+     uint32_t                   clip_dedup_gen;
+ 
+@@ -599,8 +635,6 @@
+     uint32_t                   glyph_blit_n;
+     uint32_t                   glyph_blit_cap;
+ 
+-    // Reusable scratch buffers for glyph and icon rasterization
+-    uint8_t                    raster_buf[128 * 128];
+     // One persistent DeviceGray bitmap context for R8 glyph rasterization; regrown only when a
+     // glyph exceeds it, so steady-state misses allocate no color space, context or backing store.
+     CGColorSpaceRef            txb_gray_space;
+@@ -1029,7 +1063,7 @@
+ static void invalidate_face_caches(UiMetal *m) {
+     txb_frame_cache_clear(m);
+     os_unfair_lock_lock(&m->width_mu);
+-    memset(m->width_cache, 0, sizeof(m->width_cache));
++    text_store_clear(&m->width_store, m->width_cache, sizeof(m->width_cache));
+     m->width_gen++;
+     os_unfair_lock_unlock(&m->width_mu);
+     atomic_fetch_or_explicit(&m->atlas_reset_bits, ATLAS_RESET_OTHER, memory_order_release);
+@@ -1587,18 +1621,21 @@
+ } WidthLookup;
+ 
+ static WidthLookup width_lookup(UiMetal *m, const uint8_t *text, uint32_t len,
+-                                uint16_t size_milli, uint8_t face) {
++                                uint16_t size_milli, uint8_t face, bool insert) {
+     uint64_t h = text_hash(text, len, size_milli, face);
+     uint32_t start = (uint32_t)(h ^ (h >> 32));
++    WidthCacheEntry *first = NULL;
+     for (uint32_t i = 0; i < 4; ++i) {
+-        WidthCacheEntry *we = &m->width_cache[(start + i) & (WIDTH_CACHE_SIZE - 1u)];
+-        if (!we->used) return (WidthLookup){ we, h, false };
++        uint16_t *index = &m->width_cache[(start + i) & (WIDTH_CACHE_SIZE - 1u)];
++        WidthCacheEntry *we = text_slot(&m->width_store, index, sizeof(*we), insert);
++        if (!we || !we->used) return (WidthLookup){ we, h, false };
++        if (!i) first = we;
+         if (we->hash == h && we->size_milli == size_milli && we->face == face &&
+             we->len == len && memcmp(we->bytes, text, len) == 0) {
+             return (WidthLookup){ we, h, true };
+         }
+     }
+-    return (WidthLookup){ &m->width_cache[start & (WIDTH_CACHE_SIZE - 1u)], h, false };
++    return (WidthLookup){ first, h, false };
+ }
+ 
+ // Slot faces only. No Objective-C objects or autoreleases on this path.
+@@ -1609,7 +1646,7 @@
+     uint8_t face = weight < FACE_SLOTS ? (uint8_t)weight : 0;
+     uint16_t size_milli = txb_size_milli(size_pt);
+     os_unfair_lock_lock(&m->width_mu);
+-    WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
++    WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face, false);
+     if (found.hit) *width = found.entry->width_pt;
+     os_unfair_lock_unlock(&m->width_mu);
+     // Count only hits here: misses and length bypasses fall through to ui_metal_measure_text.
+@@ -1633,7 +1670,7 @@
+     uint64_t gen = 0;
+     if (cacheable) {
+         os_unfair_lock_lock(&m->width_mu);
+-        WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
++        WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face, false);
+         float hit_pt = found.hit ? found.entry->width_pt : 0.0f;
+         gen = m->width_gen;
+         os_unfair_lock_unlock(&m->width_mu);
+@@ -1697,8 +1734,12 @@
+         // means this width came from the old binding and must not be cached.
+         os_unfair_lock_lock(&m->width_mu);
+         if (m->width_gen == gen) {
+-            WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
++            WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face, true);
+             WidthCacheEntry *we = found.entry;
++            if (!we) {
++                os_unfair_lock_unlock(&m->width_mu);
++                return out_pt;
++            }
+             we->hash = found.hash;
+             we->width_pt = out_pt;
+             we->size_milli = size_milli;
+@@ -2253,18 +2294,17 @@
+ static void clear_font_ids(UiMetal *m) {
+     // This is the render-thread reset after a face rebind or scale change,
+     // and also runs on teardown. No line may outlive its font generation.
+-    for (size_t s = 0; s < LABEL_SETS; s++) {
++    for (size_t s = 0; s < m->label_store.count; s++) {
+         for (size_t i = 0; i < LABEL_WAYS; i++) {
+-            Label *l = &m->labels[s][i];
++            Label *l = &((Label *)m->label_store.data)[s * LABEL_WAYS + i];
+             if (l->line) CFRelease(l->line);
+             if (l->trunc) CFRelease(l->trunc);
+             free(l->bytes);
+         }
+     }
+-    memset(m->labels, 0, sizeof(m->labels));
+-    if (m->cp_glyphs) {
+-        memset(m->cp_glyphs, 0, (size_t)CP_GLYPH_SETS * CP_GLYPH_WAYS * sizeof(CpGlyphEntry));
+-    }
++    text_store_clear(&m->label_store, m->labels, sizeof(m->labels));
++    text_store_clear(&m->cp_store, m->cp_glyphs, sizeof(m->cp_glyphs));
++    text_store_clear(&m->glyph_store, m->glyph_map, sizeof(m->glyph_map));
+     for (uint32_t i = 0; i < m->font_id_count; i++) {
+         if (m->font_ids[i].attrs) CFRelease(m->font_ids[i].attrs);
+         if (m->font_ids[i].font) CFRelease(m->font_ids[i].font);
+@@ -2484,11 +2524,12 @@
+     uint32_t idx = (uint32_t)(h & mask);
+     for (uint32_t probe = 0; probe < 64; probe++) {
+         uint32_t slot = (idx + probe) & mask;
+-        if (!m->glyph_map[slot].used) {
++        AtlasEntry *item = text_slot(&m->glyph_store, &m->glyph_map[slot], sizeof(*item), false);
++        if (!item || !item->used) {
+             idx = slot;
+             goto miss;
+         }
+-        if (m->glyph_map[slot].key == key) return &m->glyph_map[slot];
++        if (item->key == key) return item;
+     }
+     // Never reset mid-frame on pressure; schedule a cooldown-gated reset at the start of a later frame so a working set larger than the cache cannot thrash every frame.
+     m->atlas_overflowed = true;
+@@ -2501,6 +2542,8 @@
+         m->glyph_budget_short = true;
+         return NULL;
+     }
++    AtlasEntry *entry = text_slot(&m->glyph_store, &m->glyph_map[idx], sizeof(*entry), true);
++    if (!entry) return glyph_fallback(m);
+     CGRect bb = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &glyph, NULL, 1);
+     float sc = m->scale;
+     float sub_off = (float)(subbin & 3u) * 0.25f;
+@@ -2517,8 +2560,8 @@
+     int gw = px1 - px0;
+     int gh = py1 - py0;
+     if (gw <= 0 || gh <= 0 || bb.size.width <= 0.0 || bb.size.height <= 0.0) {
+-        m->glyph_map[idx] = (AtlasEntry){ .key = key, .used = true };
+-        return &m->glyph_map[idx];
++        *entry = (AtlasEntry){ .key = key, .used = true };
++        return entry;
+     }
+     if (gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX) goto fallback;
+ 
+@@ -2590,8 +2633,8 @@
+         trim_t++;
+     }
+     if (trim_t == trim_b) {
+-        m->glyph_map[idx] = (AtlasEntry){ .key = key, .used = true };
+-        return &m->glyph_map[idx];
++        *entry = (AtlasEntry){ .key = key, .used = true };
++        return entry;
+     }
+     while (trim_b > trim_t) {
+         const uint8_t *row = scratch + (size_t)(trim_b - 1) * scratch_stride;
+@@ -2644,8 +2687,8 @@
+             m->glyph_stage_short = true;
+             return glyph_fallback(m);
+         }
+-        for (int y = 0; y < gh; y++) memcpy(m->raster_buf + (size_t)y * (size_t)gw, src + (size_t)y * scratch_stride, (size_t)gw);
+-        memcpy(m->glyph_stage_dst + stage_off, m->raster_buf, bytes);
++        uint8_t *dst = m->glyph_stage_dst + stage_off;
++        for (int y = 0; y < gh; y++) memcpy(dst + (size_t)y * (size_t)gw, src + (size_t)y * scratch_stride, (size_t)gw);
+         m->glyph_blits[m->glyph_blit_n++] = (GlyphBlit){
+             .x = ax, .y = ay, .w = (uint16_t)gw, .h = (uint16_t)gh, .off = stage_off,
+         };
+@@ -2659,18 +2702,18 @@
+ #endif
+ 
+     // CoreGraphics bitmap origin is bottom-left; top-left Y offset from baseline in screen-down px is -py1.
+-    m->glyph_map[idx] = (AtlasEntry){
++    *entry = (AtlasEntry){
+         .key = key,
+         .ax = ax, .ay = ay, .w = (uint16_t)gw, .h = (uint16_t)gh,
+         .bx = (int16_t)px0, .by = (int16_t)(-py1),
+         .used = true, .texture = texture,
+     };
+-    return &m->glyph_map[idx];
++    return entry;
+ 
+ fallback:
+-    m->glyph_map[idx] = *glyph_fallback(m);
+-    m->glyph_map[idx].key = key;
+-    return &m->glyph_map[idx];
++    *entry = *glyph_fallback(m);
++    entry->key = key;
++    return entry;
+ }
+ 
+ static bool emit_glyph_inst(
+@@ -2798,15 +2841,13 @@
+     CTFontRef *out_rf
+ ) {
+     if (!m || !base_font || base_font_id == 0u) return false;
+-    if (!m->cp_glyphs) {
+-        m->cp_glyphs = (CpGlyphEntry *)calloc((size_t)CP_GLYPH_SETS * CP_GLYPH_WAYS, sizeof(CpGlyphEntry));
+-        if (!m->cp_glyphs) return false;
+-    }
+     uint64_t h = ((uint64_t)base_font_id << 32) | (uint64_t)cp;
+     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9uLL;
+     h = (h ^ (h >> 27)) * 0x94d049bb133111ebuLL;
+     h ^= h >> 31;
+-    CpGlyphEntry *set = &m->cp_glyphs[(size_t)(h & (CP_GLYPH_SETS - 1u)) * CP_GLYPH_WAYS];
++    uint16_t *index = &m->cp_glyphs[h & (CP_GLYPH_SETS - 1u)];
++    CpGlyphEntry *set = text_slot(&m->cp_store, index, CP_GLYPH_WAYS * sizeof(*set), true);
++    if (!set) return false;
+     for (uint32_t i = 0; i < CP_GLYPH_WAYS; i++) {
+         CpGlyphEntry item = set[i];
+         if (item.status == CP_GLYPH_EMPTY) break;
+@@ -3121,7 +3162,9 @@
+     *out_slot = NULL;
+     if (len <= LABEL_MAX_BYTES) {
+         uint64_t h = text_hash(text, len, run->size_milli, run->face);
+-        Label *set = m->labels[(h ^ (h >> 32)) & (LABEL_SETS - 1)];
++        uint16_t *index = &m->labels[(h ^ (h >> 32)) & (LABEL_SETS - 1)];
++        Label *set = text_slot(&m->label_store, index, LABEL_WAYS * sizeof(*set), true);
++        if (!set) goto uncached;
+         slot = set;
+         for (uint32_t i = 0; i < LABEL_WAYS; i++) {
+             Label *item = &set[i];
+@@ -3143,6 +3186,7 @@
+         }
+     }
+ 
++uncached:;
+     // The caller lends its text only until present returns. A cached CTLine
+     // may keep its attributed string, so it needs a copy even on ASCII input.
+     CFStringRef str = slot
+@@ -5799,7 +5843,6 @@
+                     uint64_t rt = now_ns(m);
+                     m->last_atlas_reset_ns = rt ? rt : 1uLL;
+                 }
+-                memset(m->glyph_map, 0, sizeof(m->glyph_map));
+                 m->shelf_x = 1; m->shelf_y = 1; m->shelf_h = 0;
+                 if (m->atlas_tex) m->atlas_needs_clear = true;
+                 clear_font_ids(m);
+@@ -6739,8 +6782,7 @@
+         m->icon_mu_init = false;
+     }
+     clear_font_ids(m);
+-    free(m->cp_glyphs);
+-    m->cp_glyphs = NULL;
++    text_store_clear(&m->width_store, m->width_cache, sizeof(m->width_cache));
+     for (uint32_t i = 0; i < m->font_count; i++) {
+         if (m->fonts[i].font) CFRelease(m->fonts[i].font);
+     }

@@ -1,0 +1,583 @@
+namespace rowboat
+
+test "Mac font discovery waits for Appearance, refreshes open searches and never repeats" {
+    provide { std.sys.Host,IsolatedState } {
+        let s = Workbench {}
+        let watch = ThemeWatch.new()
+        defer watch.close()
+        let store = Store { path: "" }
+        assert !s.poll_desktop(watch,true) && watch.requests.len() == 0 && s.work_wait_ms(0).is_none()
+        s.state.preferences.interface_font = SYSTEM_INTERFACE
+        s.settings(.Open(.Results),store)?
+        s.style_dirty = false
+        assert !s.poll_desktop(watch,true) && watch.requests.len() == 0
+        s.settings(.Page(.Appearance),store)?
+        assert !s.poll_desktop(watch,true) && s.appearance.reading
+        assert watch.requests.try_recv() is .Ok(r) && r.fonts && !r.omarchy
+        s.settings(.List(.Sans),store)?
+        s.settings(.Search("example"),store)?
+        assert !s.poll_desktop(watch,true) && watch.requests.len() == 0
+        assert s.appearance.accept_mac(7)
+        assert watch.answers.try_send(ObservedTheme { fonts: .Some([SYSTEM_INTERFACE,"Example"]) }).is_ok()
+        assert s.poll_desktop(watch,true) && !s.style_dirty && s.appearance.desktop.light && s.appearance.reduced
+        assert s.options is .Some(f) && f.search == "example" && f.choices.entries.len() == 1 && f.draft.interface_font == SYSTEM_INTERFACE
+        assert !s.poll_desktop(watch,true) && !s.appearance.reading && watch.requests.len() == 0
+    }
+}
+
+test "Mac font discovery follows saved families and preview drafts independently of theme polls" {
+    provide { std.sys.Host } {
+        for sans in [true,false] {
+            let s = Workbench {}
+            if sans { s.state.preferences.interface_font = "Example" } else { s.state.preferences.mono_font = "Example" }
+            let watch = ThemeWatch.new()
+            defer watch.close()
+            assert !s.poll_desktop(watch,true) && watch.requests.try_recv() is .Ok(r) && r.fonts
+            assert watch.answers.try_send(ObservedTheme { fonts: .Some(["Example"]) }).is_ok()
+            assert s.poll_desktop(watch,true) && s.style_dirty
+        }
+        let s = Workbench { spaces: [Desk.new(1,Profile.offline(),Explorer {},false)] }
+        let watch = ThemeWatch.new()
+        defer watch.close()
+        s.state.preferences.theme = "omarchy"
+        assert !s.poll_desktop(watch,true) && watch.requests.try_recv() is .Ok(r) && !r.fonts && r.omarchy
+        s.spaces[0].panel = .Settings(Settings.new(Preferences { mono_font: "Example" },.Appearance))
+        assert watch.answers.try_send(ObservedTheme {}).is_ok()
+        assert !s.poll_desktop(watch,true) && watch.requests.try_recv() is .Ok(r) && r.fonts && r.omarchy
+        assert watch.answers.try_send(ObservedTheme { fonts: .Some(["Example"]) }).is_ok()
+        assert s.poll_desktop(watch,true) && !s.style_dirty
+        s.appearance.checked = 0
+        assert !s.poll_desktop(watch,true) && watch.requests.try_recv() is .Ok(r) && !r.fonts && r.omarchy
+        assert watch.answers.try_send(ObservedTheme {}).is_ok()
+        assert !s.poll_desktop(watch,true) && s.appearance.fonts == ["Example"]
+    }
+}
+
+test "Mac font discovery leaves default previews alone and treats empty inventories as complete" {
+    provide { std.sys.Host } {
+        for empty in [false,true] {
+            let s = Workbench { options: .Some(Settings.new(Preferences {},.Appearance)) }
+            let watch = ThemeWatch.new()
+            defer watch.close()
+            assert !s.poll_desktop(watch,true) && watch.requests.try_recv() is .Ok(r) && r.fonts
+            let names: Vec<str> = if empty { [] } else { ["Other"] }
+            assert watch.answers.try_send(ObservedTheme { fonts: .Some(move names) }).is_ok()
+            assert !s.poll_desktop(watch,true) && !s.style_dirty && s.appearance.fonts_loaded
+            assert !s.poll_desktop(watch,true) && watch.requests.len() == 0
+        }
+        let linux = Workbench {}
+        let watch = ThemeWatch.new()
+        defer watch.close()
+        assert !linux.poll_desktop(watch,false) && watch.requests.try_recv() is .Ok(r) && r.fonts
+    }
+}
+
+test "Mac font registration compares effective sources and grows ambiguous CoreText buffers" {
+    let a = Appearance { bundled: "/fonts" }
+    let p = Preferences {}
+    assert a.rebind(p) && !a.rebind(p)
+    p.mono_font = "Example"
+    assert !a.rebind(p)
+    a.fonts = ["Example"]
+    assert a.rebind(p) && !a.rebind(p)
+    p.interface_font = SYSTEM_INTERFACE
+    assert a.rebind(p) && !a.rebind(p)
+    assert font_capacity(16384,16384-257) == 16384
+    assert font_capacity(16384,16384-256) == 32768
+    assert font_capacity(16384,16384) == 32768
+    assert font_capacity(8192*257,8192*257) == 8192*257
+}
+
+test "native appearance keeps motion and colors across delayed font discovery and avoids needless wakeups" {
+    provide { std.sys.Host } {
+        let s = Workbench {}
+        s.appearance.mac_checked = .Some(0)
+        assert !s.appearance.accept_mac(0) && s.appearance.reduced
+        assert s.appearance.accept_mac(7) && s.appearance.desktop.light && s.appearance.reduced
+        assert !s.appearance.accept_mac(7)
+        let watch = ThemeWatch.new()
+        defer watch.close()
+        assert watch.answers.try_send(ObservedTheme { fonts: .Some(["Example"]) }).is_ok()
+        assert s.poll_theme(watch) && s.appearance.reduced && s.appearance.desktop.light
+        assert watch.requests.len() == 0 && s.work_wait_ms(0).is_none()
+        assert s.appearance.accept_mac(1) && !s.appearance.desktop.light && !s.appearance.reduced
+        assert s.appearance.accept_mac(5) && s.appearance.reduced && !s.appearance.desktop.light
+        s.state.preferences.theme = "omarchy"
+        assert !s.poll_theme(watch)
+        assert watch.requests.try_recv() is .Ok(request) && request.omarchy && !request.fonts
+        s.state.preferences.theme = "dark"
+        s.appearance.checked = 0
+        assert watch.answers.try_send(ObservedTheme { portal: true }).is_ok()
+        assert !s.poll_theme(watch)
+        assert watch.requests.try_recv() is .Ok(request) && !request.omarchy && !request.fonts
+    }
+}
+
+test "appearance polling follows fallback and preview deadlines without owning a palette" {
+    let a = Appearance.new()
+    assert !a.poll_due("system",false,5001)
+    a.portal = true
+    assert a.poll_due("nord",false,0)
+    a.checked = 1
+    for id in ["dark","light","omarchy","system","nord","unknown"] {
+        let live = id == "omarchy" || a.resolve(id).id == "system"
+        let before = std.perf.heap_allocs()
+        for _ in 0..100 {
+            assert !a.poll_due(id,id == "omarchy",999)
+            assert a.poll_due(id,id == "omarchy",1000) == live
+            assert a.poll_due(id,id == "omarchy",4999) == live
+            assert a.poll_due(id,id == "omarchy",5000)
+        }
+        assert std.perf.heap_allocs() == before
+    }
+    a.portal = false
+    assert a.poll_due("dark",true,1000)
+}
+
+test "recovery and suggestions wait for their earliest deadline while live work keeps polling" {
+    let s = Workbench { recovery_pending: true,recovery_since: 1000000 }
+    assert s.work_wait_ms(1000000) == .Some(400)
+    assert s.work_wait_ms(400999999) == .Some(1)
+    assert s.work_wait_ms(401000000) == .Some(0)
+    s.saving = 1
+    assert s.work_wait_ms(1000000) == .Some(16)
+    s.saving = 0
+    s.spaces.push(Desk.new(1,Profile.offline(),Explorer {},false))
+    s.spaces[0].suggest_at = 151000000
+    assert s.work_wait_ms(1000000) == .Some(150)
+    assert s.work_wait_ms(150999999) == .Some(1)
+    assert s.work_wait_ms(151000000) == .Some(16)
+    s.spaces[0].suggest_at = 501000000
+    assert s.work_wait_ms(351000000) == .Some(50)
+    s.spaces[0].suggest_at = 0
+    s.recovery_pending = false
+    assert s.work_wait_ms(401000000).is_none()
+}
+
+test "font discovery replaces provisional faces only for available saved families" {
+    provide { std.sys.Host } {
+        for preferred in ["","Missing","Example"] {
+            let s = Workbench {}
+            s.state.preferences.mono_font = preferred.clone()
+            let watch = ThemeWatch.new()
+            defer watch.close()
+            assert watch.answers.try_send(ObservedTheme { fonts: .Some(["Example"]) }).is_ok()
+            assert s.poll_theme(watch)
+            assert s.style_dirty == (preferred == "Example")
+        }
+    }
+}
+
+test "desktop font family discovery preserves unicode names and excludes file paths, duplicates and controls" {
+    assert font_names("  Atlas  \nAtlas\n\n日本語\nPreferred Sans\n/opt/fonts.ttf\nA\0bad\nB\tC\n") ==
+        ["Atlas","Preferred Sans","日本語"]
+    assert font_names("é".repeat(129)).is_empty()
+}
+
+test "desktop color scheme and motion are independent of theme selection and each other" {
+    let a = ObservedTheme {}
+    portal_appearance(mut a,"({'org.freedesktop.appearance': {'color-scheme': <uint32 1>, 'contrast': <uint32 2>}},)")
+    assert a.light == .Some(false) && a.reduced.is_none()
+    portal_appearance(mut a,"({'org.freedesktop.appearance': {'color-scheme': <uint32 2>, 'reduced-motion': <uint32 1>}},)")
+    assert a.light == .Some(true) && a.reduced == .Some(true)
+    portal_appearance(mut a,"({'org.freedesktop.appearance': {'reduced-motion': <uint32 0>, 'color-scheme': <uint32 1>}},)")
+    assert a.light == .Some(false) && a.reduced == .Some(false)
+    provide { std.sys.Host } {
+        let s = Workbench {}
+        s.state.preferences.theme = "dark"
+        let watch = ThemeWatch.new()
+        defer watch.close()
+        s.appearance.reading = true
+        assert watch.answers.try_send(ObservedTheme { light: .Some(true),reduced: .Some(true),fonts: .Some(["Example"]) }).is_ok()
+        assert s.poll_theme(watch)
+        assert s.appearance.reduced && s.appearance.desktop.light && !s.appearance.resolve("dark").palette.light
+        assert watch.answers.try_send(ObservedTheme {}).is_ok()
+        assert !s.poll_theme(watch)
+        assert s.appearance.reduced && s.appearance.desktop.light && s.appearance.fonts == ["Example"]
+        assert watch.answers.try_send(ObservedTheme { reduced: .Some(false) }).is_ok()
+        assert s.poll_theme(watch) && !s.appearance.reduced
+    }
+}
+
+test "bundled themes load with bounded allocations and live colors retain fallbacks" {
+    let before = std.perf.heap_allocs()
+    let a = Appearance.new()
+    assert std.perf.heap_allocs()-before <= 8
+    assert a.choices.len() == 22
+    assert a.choices[0].id == "catppuccin" && a.choices[21].name == "White"
+    let p = parse_theme("background = '#ffffff'\nforeground = '#000000'\naccent = '#ff0000'")?
+    assert p.light && p.primary == 0xe00000 && p.on_primary == 0xffffff
+    assert p.side == 0xf4f4f4 && p.field == 0xf9f9f9 && p.line == 0xcccccc && p.active == 0xffc6c6
+    assert p.green == p.accent && p.amber == p.accent && p.purple == p.accent && p.error == p.accent
+}
+
+test "follow mode tracks updates and unknown theme IDs stay portable" {
+    let a = Appearance.new()
+    assert a.resolve("nord").palette.bg == 0x2e3440
+    assert a.resolve("catppuccin-latte").palette.light
+    assert a.resolve("gruvbox").palette != a.resolve("system").palette
+    a.omarchy = .Some(a.resolve("nord").palette)
+    assert a.resolve("omarchy").palette.bg == 0x2e3440
+    a.desktop = light_theme()
+    assert a.resolve("system").palette.light && a.resolve("future-theme").palette.light
+    assert !a.resolve("dark").palette.light
+    a.omarchy = .None
+    assert a.resolve("omarchy").palette.light
+    assert (try parse_theme("foreground = 'oops'")).is_err()
+    let p = Preferences { theme: "unavailable-future-theme",mono_font: "A portable family" }
+    let f = Settings.new(p,.Appearance)
+    assert f.value()?.theme == p.theme && f.value()?.mono_font == p.mono_font
+}
+
+test "configurable shortcuts validate effective conflicts, preserve old overrides and reset hidden drafts" {
+    let defaults = shortcuts(Preferences {})?
+    assert defaults.len() == 13
+    assert shortcut_label(defaults,.Run) == if std.os.macos() { "Cmd Enter" } else { "Ctrl Enter" }
+    assert key_hint("Ctrl Alt Shift P",true) == "Cmd Option Shift P"
+    assert key_hint("Ctrl+Enter",false) == "Ctrl+Enter"
+    assert key_hint("Alt+PageUp",true) == "Option+PageUp"
+    assert chord(.New," Shift-CTRL-Alt-B ")?.text == "ctrl-alt-shift-b"
+    for bad in ["ctrl-ctrl-r","shift-y","ctrl-a","ctrl-z","super-p","alt-f4","ctrl-f01","ctrl-f13","ctrl-_","a"] {
+        assert (try chord(.New,bad)).is_err()
+    }
+    let f = Settings.new(Preferences {},.Shortcuts)
+    f.change(.Shortcut(.Run,"ctrl-t"))
+    assert (try f.value()).is_err()
+    f.change(.Shortcut(.Run,"ctrl-shift-t"))
+    f.change(.Search("comment"))
+    f.change(.Shortcut(.Comment,"Alt-C"))
+    assert shortcut_label(shortcuts(f.value()?)?,.Reopen).is_empty()
+    assert f.value()?.shortcuts.get("toggle_comment")? == "alt-c"
+    f.change(.Shortcut(.Run,""))
+    assert shortcut_label(shortcuts(f.value()?)?,.Reopen) == host_hint("Ctrl Shift T")
+    assert shortcut_label(shortcuts(f.value()?)?,.Run) == host_hint("Ctrl Enter")
+    f.change(.Number(.Budget,"513"))
+    assert (try f.value()).is_err()
+    f.change(.Number(.Budget,"16"))
+    f.change(.Number(.Height,"NaN"))
+    assert (try f.value()).is_err()
+    f.change(.ResetFonts)
+    assert f.value()?.query_result_limit_mib == 16
+}
+
+test "a new agent clears only the previous provider's overrides in the preferences draft" {
+    let p = Preferences { ai: AiPreferences { enabled: true,executable: "/tmp/fixture-codex",model: "fixture",timeout_secs: 45 } }
+    let f = Settings.new(p,.Assistant)
+    f.checked = "Verified"
+    f.change(.Provider(.Codex))
+    assert f.value()?.ai == p.ai && f.checked == "Verified"
+    for provider in [AgentProvider.Claude,AgentProvider.Opencode,AgentProvider.Codex] {
+        f.change(.Provider(provider))
+        let ai = f.value()?.ai
+        assert ai.provider == provider && ai.enabled && ai.timeout_secs == 45
+        assert ai.executable.is_empty() && ai.model.is_empty() && f.checked.is_empty()
+        f.change(.Program("/tmp/fixture"))
+        f.change(.Model("custom"))
+        f.change(.Provider(provider))
+        assert f.draft.ai.executable == "/tmp/fixture" && f.draft.ai.model == "custom"
+    }
+    assert p.ai.provider is .Codex && p.ai.executable == "/tmp/fixture-codex" && p.ai.model == "fixture"
+}
+
+test "preferences require explicit trusted opt-in and stale drafts cannot overwrite another window" {
+    provide { std.sys.Host,IsolatedState } {
+        let root = std.r#test.TempDir.with_prefix("rowboat-preferences")?
+        defer root.close_quiet()
+        let store = Store { path: root.path() }
+        let s = Workbench {}
+        let profile = parse_url("postgres://demo@localhost/one")?.profile
+        profile.id = "db"
+        s.state.connections = [profile.clone()]
+        s.settings(.Open(.Assistant),store)?
+        s.settings(.Enable,store)?
+        let request = SettingsMsg.access_for(profile,.Investigation(true))
+        s.state.connections[0].name = "${profile.name} (renamed)"
+        assert (try s.settings(request.clone(),store)).is_err()
+        assert s.options is .Some(draft) && draft.consent.is_none()
+        s.state.connections[0].name = profile.name.clone()
+        s.settings(move request,store)?
+        assert (try s.settings(.Save,store)).is_err()
+        s.settings(.Approve,store)?
+        assert !s.state.preferences.ai.enabled
+        s.settings(.Save,store)?
+        assert store.load()?.preferences.ai.investigation_allowed("db")
+        s.settings(.Open(.Appearance),store)?
+        s.settings(.Theme("white"),store)?
+        s.state.preferences.theme = "dark"
+        assert (try s.settings(.Save,store)).is_err()
+        assert s.state.preferences.theme == "dark"
+    }
+}
+
+test "Results budget explanation wraps inside the scrollable form at maximum interface size" {
+    provide { std.sys.Host,IsolatedState } {
+        let s = Workbench { appearance: Appearance.new() }
+        s.palette.base_size = 16.0
+        s.settings(.Open(.Results),Store { path: "" })?
+        let scene = ui.Scene.open<WindowMessage>(512,606.0,480.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let body = field_target("settings").child("preferences")
+        let viewport = scene.rect_of(body) ?? fail Error.Input("Missing preferences viewport")
+        let hint = body.child("hint")
+        let bottom = 0.0
+        let count = 0u64
+        for n in 0..64 {
+            let line = scene.rect_of(hint.child("line$n")) ?? break
+            assert line.y >= bottom && line.x >= viewport.x && line.x+line.w <= viewport.x+viewport.w
+            bottom = line.y+line.h
+            count += 1
+        }
+        assert count >= 3 && bottom > viewport.y+viewport.h
+    }
+}
+
+test "settings search and navigation keep a short native list even with thousands of families" {
+    provide { std.sys.Host,IsolatedState } {
+        let s = Workbench { appearance: Appearance.new() }
+        let store = Store { path: "" }
+        s.settings(.Open(.Appearance),store)?
+        s.settings(.List(.Themes),store)?
+        let stale = s.message(0,0,.Settings(.Choose(.Some("dark"))))
+        assert s.options is .Some(f) && f.choices.entries.len() == 26 && f.choices.selected() == .Some(0)
+        s.settings(.Step(.Last),store)?
+        s.settings(.Choose(.None),store)?
+        assert s.options is .Some(f) && f.draft.theme == "white" && f.list is .None && f.return_to is .Themes
+        assert !s.current_message(stale) && s.state.preferences.theme == "system"
+        s.settings(.List(.Sans),store)?
+        s.settings(.Search("σΊΓ"),store)?
+        assert s.options is .Some(f) && f.choices.entries.is_empty()
+        s.appearance.fonts.push("Σίγμα")
+        for n in 0..8190 { s.appearance.fonts.push("Family $n") }
+        s.fonts_ready()
+        assert s.options is .Some(f) && f.choices.entries.len() == 1 && f.search == "σΊΓ"
+        s.settings(.Search(""),store)?
+        s.settings(.Step(.Last),store)?
+        let scene = ui.Scene.open<WindowMessage>(512,800.0,480.0)
+        scene.prefer(.Instant)
+        let text = ui.OutlineText {}
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let f = std.mem.replace(mut s.options,.None) ?? fail Error.Input("Missing font form")
+        let viewport = field_target("settings").child(f.choice_key())
+        let list = viewport.child("list")
+        assert f.choices.selected() == .Some(8192) && f.measure_choices(mut scene)
+        s.options = .Some(move f)
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let rect = scene.rect_of(viewport) ?? fail Error.Input("Missing font viewport")
+        let last = scene.rect_of(list.child("item8192")) ?? fail Error.Input("Missing last font")
+        assert last.h == 35.0 && last.y >= rect.y && last.y+last.h <= rect.y+rect.h+0.5
+        assert scene.rect_of(list.child("item4000")).is_none()
+        let content = scene.rect_of(list) ?? fail Error.Input("Missing font list")
+        assert scene.eph.scroll_by(viewport,-4000.0*35.0,content.h-rect.h,scene.now_ns)
+        let form = std.mem.replace(mut s.options,.None) ?? fail Error.Input("Missing scrolled form")
+        assert form.measure_choices(mut scene) && !form.measure_choices(mut scene)
+        s.options = .Some(move form)
+        s.settings(.Choose(.None),store)?
+        assert s.options is .Some(open) && open.list is .Sans && open.choices.view.reveal
+        s.settings(.Jump(false),store)?
+        assert s.options is .Some(open) && open.choices.selected() != .Some(8192)
+        s.settings(.Search("FaMiLy 7192"),store)?
+        s.settings(.Choose(.Some("Family 7000")),store)?
+        assert s.options is .Some(open) && open.list is .Sans && open.choices.entries.len() == 1
+        s.settings(.Choose(.None),store)?
+        assert s.options is .Some(open) && open.draft.interface_font == "Family 7192" && open.draft.mono_font.is_empty()
+        s.settings(.List(.Mono),store)?
+        s.settings(.Choose(.Some(SYSTEM_INTERFACE)),store)?
+        assert s.options is .Some(open) && open.list is .Mono
+        s.settings(.List(.None),store)?
+        assert s.options is .Some(open) && open.list is .None && open.return_to is .Mono
+        assert s.state.preferences.interface_font.is_empty()
+    }
+}
+
+test "queued settings changes cannot cross pages, providers, saved connection reviews or windows" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let root = std.r#test.TempDir.with_prefix("rowboat-settings-owners")?
+        defer root.close_quiet()
+        let store = Store { path: root.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let p = parse_url("postgres://demo@localhost/demo")?.profile
+        let s = Workbench { state: State { connections: [p.clone()] },spaces: [Desk.new(7,p.clone(),Explorer {},false)] }
+        s.spaces[0].separate = true
+        s.settings(.Open(.Assistant),store)?
+        let stale = s.message(0,0,.Settings(.Program("old path")))
+        s.settings(.Provider(.Claude),store)?
+        assert !s.current_message(stale)
+        let enabled = s.message(0,0,.Settings(.Enable))
+        s.settings(.Enable,store)?
+        s.settings(SettingsMsg.access_for(p,.Investigation(true)),store)?
+        assert !s.current_message(enabled)
+        let old_approval = s.message(0,0,.Settings(.Approve))
+        s.settings(.Page(.Assistant),store)?
+        s.settings(SettingsMsg.access_for(p,.Investigation(true)),store)?
+        assert !s.current_message(old_approval)
+        s.state.connections[0].host = "changed"
+        assert (try s.settings(.Approve,store)).is_err()
+        s.state.connections[0] = p.clone()
+        s.settings(.Approve,store)?
+        s.state.connections[0].host = "changed"
+        assert (try s.settings(.Save,store)).is_err()
+        assert !s.state.preferences.ai.enabled && !s.state.preferences.ai.investigation_allowed(p.id)
+        s.state.connections[0] = p.clone()
+        s.browser = false
+        s.assistant_action(.Open(.Workspace),pool,0,store)?
+        let allow = s.message(7,7,.Assistant(.Enable))
+        s.settings(.Open(.Appearance),store)?
+        let initial = s.message(7,7,.Settings(.Save))
+        assert s.current_message(initial)
+        assert !s.spaces[0].document_input(.Desk(.Run(false))) && !s.spaces[0].document_input(.New)
+        s.settings(.Page(.Results),store)?
+        assert !s.current_message(initial)
+        s.settings(.Number(.Budget," 16 "),store)?
+        s.settings(.Shortcut(.Run,"ctrl-shift-h"),store)?
+        assert s.spaces[0].panel is .Settings(f) && f.value()?.query_result_limit_mib == 16 && f.draft.shortcuts.len() == 0
+        let save = s.message(7,7,.Settings(.Save))
+        s.spaces[0].running = 88
+        assert s.current_message(save)
+        s.spaces[0].running = 0
+        s.spaces[0].panel = .None
+        s.browser = true
+        assert s.current_message(allow)
+        s.settings(.Save,store)?
+        assert !s.current_message(allow) && store.load()?.preferences.ai.investigation_allowed(p.id)
+        s.browser = false
+        s.settings(.Open(.Results),store)?
+        assert !s.current_message(save)
+        s.settings(.Number(.Budget,"16"),store)?
+        s.writable = false
+        assert (try s.settings(.Save,store)).is_err()
+        assert s.spaces[0].panel is .Settings(f) && f.number(.Budget) == "16"
+        assert s.state.preferences.query_result_limit_mib == 256 && store.load()?.preferences.query_result_limit_mib == 256
+        assert pool.agents.try_recv().is_err()
+    }
+}
+
+test "agent check starts and cancels only the displayed executable and job" {
+    provide { std.sys.Host,IsolatedState,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let store = Store { path: "" }
+        let s = Workbench {}
+        s.settings(.Open(.Assistant),store)?
+        let .Some(initial) = s.options else { assert false; return }
+        let old = initial.check_action()
+        s.settings(.Program("  /tmp/fixture  "),store)?
+        s.settings(.Model("  local-test  "),store)?
+        s.settings(.Number(.Timeout," 18 "),store)?
+        s.check_settings(old,pool)?
+        assert pool.agents.try_recv().is_err()
+        let .Some(edited) = s.options else { assert false; return }
+        let begin = edited.check_action()
+        s.check_settings(begin,pool)?
+        s.check_settings(begin,pool)?
+        let job = pool.agents.try_recv()?
+        let id = job.key.serial
+        assert job.settings.executable == "/tmp/fixture" && job.settings.model == "local-test" && job.settings.timeout_secs == 18
+        assert job.task is .Check && s.probing == id && pool.agents.try_recv().is_err()
+        s.agent_reply(TaskKey { workspace: 15,document: 0,serial: id },.Checked(.Ok("mismatched")),pool)
+        assert s.probing == id && s.options is .Some(f) && f.checked.is_empty()
+        s.settings(.Page(.Appearance),store)?
+        s.sync_agents(pool)
+        assert s.probing == 0 && !claim_delivery(pool.gate,id)
+        retire(id,pool.gate)
+        s.settings(.Page(.Assistant),store)?
+        s.check_settings(begin,pool)?
+        let second = pool.agents.try_recv()?
+        s.agent_reply(job.key,.Checked(.Ok("obsolete")),pool)
+        s.check_settings(.Cancel(id),pool)?
+        assert s.probing == second.key.serial && s.options is .Some(f) && f.checked.is_empty()
+        s.agent_reply(second.key,.Checked(.Ok("available")),pool)
+        s.check_settings(.Cancel(second.key.serial),pool)?
+        assert s.probing == 0 && s.options is .Some(f) && f.checked == "available" && f.check == 0
+        assert pool.agents.try_recv().is_err() && !s.state.preferences.ai.enabled
+    }
+}
+
+test "AI access remains bound to saved destinations and the reviewed permission" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let root = std.r#test.TempDir.with_prefix("rowboat-agent-target")?
+        defer root.close_quiet()
+        let store = Store { path: root.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let p = parse_url("postgres://demo@localhost/demo")?.profile
+        let s = Workbench { browser: false,spaces: [Desk.new(8,p.clone(),Explorer { database: "demo" },true)] }
+        s.assistant_action(.Open(.Workspace),pool,0,store)?
+        assert (try s.assistant_action(.Trust,pool,0,store)).is_err()
+        assert (try s.assistant_action(.Enable,pool,0,store)).is_err()
+        s.save_profile(p,store)?
+        s.assistant_action(.Trust,pool,0,store)?
+        let consent = s.message(0,8,.Assistant(.Confirm(true)))
+        assert s.spaces[0].assistant.confirm && s.current_message(consent)
+        let edited = p.clone()
+        edited.host = "replacement"
+        s.save_profile(edited,store)?
+        assert !s.current_message(consent) && !s.spaces[0].assistant.confirm
+        assert (try s.assistant_action(.Trust,pool,0,store)).is_err()
+        assert !store.load()?.preferences.ai.enabled
+        s.settings(.Open(.Assistant),store)?
+        s.settings(.Enable,store)?
+        assert (try s.settings(SettingsMsg.access_for(p,.Advice(false)),store)).is_err()
+        for _ in 0..2 { s.settings(SettingsMsg.access_for(edited,.Advice(false)),store)? }
+        s.settings(SettingsMsg.access_for(edited,.Investigation(true)),store)?
+        assert s.spaces[0].panel is .Settings(f) && f.consent.is_none() && !f.draft.ai.allowed(p.id)
+        for _ in 0..2 { s.settings(SettingsMsg.access_for(edited,.Advice(true)),store)? }
+        s.settings(SettingsMsg.access_for(edited,.Investigation(true)),store)?
+        s.settings(.Approve,store)?
+        s.settings(.Save,store)?
+        assert store.load()?.preferences.ai.investigation_allowed(edited.id)
+        s.assistant_action(.Preset(.Explain),pool,0,store)?
+        s.assistant_action(.Preview,pool,0,store)?
+        s.assistant_action(.Page(.Payload),pool,0,store)?
+        let stamp = s.spaces[0].assistant.stamp
+        assert (try s.assistant_action(.Send(stamp),pool,0,store)).is_err()
+        assert pool.agents.try_recv().is_err()
+        s.save_profile(p,store)?
+        assert !store.load()?.preferences.ai.investigation_allowed(p.id)
+        let other = p.clone()
+        other.database = "other"
+        assert !same_agent_target(p,other) && same_agent_target(p,other,true)
+        other.username = "changed"
+        assert !same_agent_target(p,other,true)
+        let local = file_profile(root.join("create.sqlite")?,.CreateIfMissing)?
+        let session = existing_profile(local)
+        assert same_agent_target(local,session)
+        session.file = .Some(FileOptions { path: "/different.sqlite" })
+        assert !same_agent_target(local,session,true)
+    }
+}
+
+test "metadata navigation resolves aliases and attached tables without executing editor text" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-sources")?
+        defer dir.close_quiet()
+        let profile = file_profile(dir.join("main.db")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let session = Session.open(profile,"",ticket)?
+        defer session.close()
+        provide { Connected(session,ticket) } {
+            let _ = select_sql("CREATE TABLE teams(id INTEGER PRIMARY KEY)")?
+            let _ = select_sql("ATTACH DATABASE ':memory:' AS other")?
+            let _ = select_sql("CREATE TABLE other.teams(other_id INTEGER PRIMARY KEY)")?
+            let sql = "SELECT t.other_id FROM Other.Teams AS t JOIN teams m ON m.id = t.other_id; DELETE FROM teams"
+            let refs = definition_references(sql,.SQLite,.None)?
+            assert refs.len() == 2 && refs[0].table.schema == "Other"
+            let direct = definition_references(sql,.SQLite,.Some(10))?
+            assert direct.len() == 1 && resolve_definition(direct[0].table)?.schema == "other"
+            assert resolve_definition(refs[1].table)?.schema == "main"
+            assert definition_references(sql,.SQLite,.Some(31))? == direct
+            assert (try definition_references("SELECT f.id FROM teams f JOIN teams f",.SQLite,.Some(9))).is_err()
+            assert (try definition_references("WITH q AS (SELECT * FROM teams) SELECT q.id FROM q",.SQLite,.Some(41))).is_err()
+            assert (try definition_references("SELECT 'teams' FROM teams",.SQLite,.Some(9))).is_err()
+            assert (try definition_references("SELECT * FROM json_each('[]') j",.SQLite,.Some(18))).is_err()
+            let inner = "SELECT id FROM (SELECT m.id FROM teams m) q"
+            assert definition_references(inner,.SQLite,.Some(24))?[0].table.name == "teams"
+        }
+    }
+}

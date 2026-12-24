@@ -1,0 +1,389 @@
+namespace rowboat
+
+test "loaded exports preserve binary, NULL, leading backslashes, quoted identifiers and complete literal values" {
+    provide { std.sys.Host,Native,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-roundtrip")?
+        defer dir.close_quiet()
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let data = LoadedExport { path: dir.join("insert.sql")?,format: .Sql,engine: .SQLite,
+            table: .Some(Table { schema: "main",name: "a\"b" }),execution: 2,index: 0,order: .Indexed([1,0]),
+            columns: [Column { name: "x" },Column { name: "y" }],
+            values: [[.Binary([0,255]),.Null],[.Text("O'Brien\n"),.Text("\\N")]] }
+        let _ = data.write(t)?
+        let prefix = "INSERT INTO \"main\".\"a\"\"b\" (\"x\", \"y\") VALUES ("
+        assert read_text(data.path,1024)? == "$prefix'O''Brien\n', '\\N');\n${prefix}X'00ff', NULL);\n"
+        for format in [Format.Csv,.Json] {
+            data.format = format
+            data.path = dir.join(if format is .Csv { "rows.csv" } else { "rows.json" })?
+            let _ = data.write(t)?
+            let preview = preview_import(data.path,if format is .Csv { .Csv } else { .JsonArray },t)?
+            assert preview.sample.len() == 2 && preview.sample[0] == data.values[1] && preview.sample[1] == data.values[0]
+        }
+        data.order = .Identity(2)
+        data.path = dir.join("original.json")?
+        let _ = data.write(t)?
+        assert preview_import(data.path,.JsonArray,t)?.sample == data.values
+        data.path = dir.join("bad")?
+        data.order = .Indexed([1,0,6])
+        assert (try data.write(t)).is_err() && !present(data.path)?
+    }
+}
+
+test "matching export keeps typed predicates and tie breakers, drops the page window and preserves caller transactions" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("matching-export")?
+        defer dir.close_quiet()
+        let profile = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(profile,"",t)?
+        defer db.close()
+        let table = Table { schema: "main",name: "catalog" }
+        let path = dir.join("result.csv")?
+        let page = Page { limit: 1,offset: 1,sort: [Ordering { column: "tag",ascending: false }],
+            filter: .Some(.Leaf(Condition { column: "data",op: .Eq,value: .Binary([0,255]) })) }
+        let (target,shape) = provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE catalog(id INTEGER PRIMARY KEY, tag TEXT, data BLOB)")?
+            let _ = select_sql("INSERT INTO catalog VALUES(7,'A',x'00ff'),(6,'B',x'00ff'),(3,'B',x'00ff'),(1,'C',NULL)")?
+            let _ = select_sql("BEGIN")?
+            let g = browse(table,page)?
+            assert g.rows.len() == 1 && g.value(0,0) == "6"
+            (verify_target(profile)?.target,column_digest(g.columns))
+        }
+        let request = TransferTask.Matching(table,page,shape,.Csv,path.clone())
+        let result = run_transfer(request,db,profile,target,t)?
+        assert result is .Exported(stats) && stats.rows == 3
+        assert read_text(path,1024)? == "id,tag,data\n3,B,\\x00ff\n6,B,\\x00ff\n7,A,\\x00ff\n"
+        assert (try run_transfer(request,db,profile,target,t)).is_err()
+        assert db.transaction() is .Active
+        let other = dir.join("bad")?
+        for text in ["SELECT 1; SELECT 2","DELETE FROM catalog RETURNING *","PRAGMA user_version","SELECT 1 x, 2 x"] {
+            let invalid = TransferTask.Select(text.clone(),.Csv,other.clone())
+            assert (try run_transfer(invalid,db,profile,target,t)).is_err() && !present(other)?
+        }
+        let cte = TransferTask.Select("WITH seq AS (SELECT 42 AS id) SELECT id FROM seq;",.Jsonl,other.clone())
+        let _ = run_transfer(cte,db,profile,target,t)?
+        assert read_text(other,1024)? == "{\"id\":\"42\"}\n"
+        provide { Connected(db,t) } {
+            Database.finish(false)?
+            assert scalar("SELECT count(*) FROM catalog")? == "4"
+        }
+    }
+}
+
+test "import compares the reviewed shape under the same reservation as each insert" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("import-schema")?
+        defer dir.close_quiet()
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("db")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        let path = dir.join("rows.json")?
+        save_private(path,"[{\"id\":5,\"tag\":\"🛶\"}]")?
+        let sample = preview_import(path,.JsonArray,t)?
+        let table = Table { schema: "main",name: "items" }
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE items(id INTEGER PRIMARY KEY, tag TEXT)")?
+            let shape = column_digest(transfer_columns(table)?)
+            let _ = select_sql("ALTER TABLE items ADD COLUMN extra INTEGER")?
+            assert (try apply_import(table,sample,t,shape)) is .Err(.Conflict(_))
+            assert scalar("SELECT count(*) FROM items")? == "0" && Database.transaction() is .Idle
+            apply_import(table,sample,t,column_digest(transfer_columns(table)?))?
+            assert scalar("SELECT tag FROM items")? == "🛶"
+        }
+    }
+}
+
+test "restore review binds file identity and WAL, recognizes SQLite metadata and clips plain SQL at character boundaries" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("restore-review")?
+        defer dir.close_quiet()
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        let dest = dir.join("copy")?
+        provide { Connected(db,t) } { let _ = select_sql("PRAGMA user_version=456")? }
+        snapshot(p,dest,false,t)?
+        let review = review_restore(dest,.SQLite,t)?
+        assert review.preview.contains("User version: 456") && review.stamp.wal.is_none()
+        review.check(.SQLite,dest)?
+        save_private("$dest-wal","changed")?
+        assert (try review.check(.SQLite,dest)).is_err()
+        assert (try snapshot(p,dest,true,t,.Some(review.stamp.clone()))).is_err()
+        std.sys.Fs.remove("$dest-wal")?
+        assert (try snapshot(p,dest,true,t,.Some(review.stamp.clone()),.Some(review.stamp.image))).is_err()
+        let text = dir.join("script.sql")?
+        for n in 65533..65537 {
+            let prefix = std.text.repeat("x",n)
+            save_private(text,"$prefix🛶xyz")?
+            let r = review_restore(text,.PostgreSQL,t)?
+            assert r.preview == prefix
+            save_private(text,"changed")?
+            assert (try r.check(.PostgreSQL,text)).is_err()
+        }
+        assert (try review_restore(text,.SQLite,t)).is_err()
+        assert (try sql_preview(b"\xff")).is_err()
+        assert (try sql_preview(b"\x00")).is_err()
+    }
+}
+
+/// Inject an interrupt at a real SQLite backup_step boundary. No timing race
+/// or secondary database worker is needed to exercise the commit boundary.
+priv layer PageInterrupt(t: Ticket,last: bool): Progress needs { Native } {
+    fn update(info: ProgressInfo) {
+        if (info.phase is .Reading || info.phase is .Writing) && info.done > 0 &&
+            (info.done == info.total) == last { Native.cancel(t.token) }
+    }
+}
+
+priv layer LateJournal(path: str): Progress needs { std.sys.Fs } {
+    fn update(info: ProgressInfo) {
+        if info.phase is .Committing { assert (try save_private(path,"other process")).is_ok() }
+    }
+}
+
+test "SQLite cancellation rolls back partial copies and never retracts a committed restore" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-interrupt")?
+        defer dir.close_quiet()
+        let t = Ticket.new(10000)?
+        defer t.close()
+        let profile = file_profile(dir.join("source")?,.CreateIfMissing)?
+        let db = Session.open(profile,"",t)?
+        defer db.close()
+        let copy = dir.join("copy")?
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE payload(data BLOB)")?
+            let _ = select_sql("INSERT INTO payload VALUES(zeroblob(2097152))")?
+        }
+        let interrupted = Ticket.new(0)?
+        defer interrupted.close()
+        provide { PageInterrupt(interrupted,false) } {
+            assert (try snapshot(profile,copy,false,interrupted)) is .Err(.Cancelled(_))
+        }
+        assert !present(copy)? && std.sys.Fs.list(dir.path())?.len() == 1
+        provide { SilentProgress } { snapshot(profile,copy,false,t)? }
+        provide { Connected(db,t) } {
+            let _ = select_sql("UPDATE payload SET data=x'01'")?
+        }
+        for last in [false,true] {
+            let stop = Ticket.new(0)?
+            defer stop.close()
+            provide { PageInterrupt(stop,last) } {
+                let result = try snapshot(profile,copy,true,stop)
+                assert (try stop.check()) is .Err(.Cancelled(_))
+                if last { assert result.is_ok() } else { assert result is .Err(.Cancelled(_)) }
+            }
+            provide { Connected(db,t) } {
+                assert scalar("PRAGMA integrity_check")? == "ok"
+                assert scalar("SELECT length(data) FROM payload")? == (if last { "2097152" } else { "1" })
+            }
+        }
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+/// APFS can report ENOENT on lookup but EILSEQ on creation. Probe the
+/// temporary volume itself so byte-preserving mounts keep the raw-name cases.
+priv fn supports_byte_names(root: std.path.OsPath) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let probe = root.join(b"test-\xff")
+    try { std.sys.Fs.create_dir_mode_os(probe,448)? } catch { e => {
+        if std.os.target() is .MacOs && e.kind is .Other { code: 92 } { return false }
+        fail e
+    } }
+    std.sys.Fs.remove_os(probe)?
+    true
+}
+
+test "snapshot publication rechecks sidecars, links and byte paths without leaving private journals" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-sidecar")?
+        defer dir.close_quiet()
+        let source = dir.join("db.sqlite")?
+        let profile = file_profile(source,.CreateIfMissing)?
+        let t = Ticket.new(0)?
+        defer t.close()
+        let db = Session.open(profile,"",t)?
+        defer db.close()
+        provide { Connected(db,t) } { let _ = select_sql("PRAGMA user_version=27")? }
+        let name = dir.join("out.sqlite")?
+        for suffix in ["-shm","-wal","-journal"] {
+            let recovery = "$name$suffix"
+            provide { LateJournal(recovery) } {
+                assert (try snapshot(profile,name,false,t)) is .Err(.Output(_))
+            }
+            assert !present(name)? && read_text(recovery)? == "other process"
+            assert std.sys.Fs.list(dir.path())?.len() == 2
+            std.sys.Fs.remove(recovery)?
+        }
+        provide { SilentProgress } {
+            let link = dir.join("other")?
+            std.sys.Fs.symlink(source,link)?
+            assert (try snapshot(profile,link,true,t)).is_err()
+            assert (try snapshot(profile,source,true,t)).is_err()
+            std.sys.Fs.remove(link)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(source),std.path.OsPath.from_str(link))?
+            assert (try snapshot(profile,name,false,t)).is_err() && !present(name)?
+            std.sys.Fs.remove(link)?
+            let root = std.path.OsPath.from_str(dir.path())
+            let raw = supports_byte_names(root)?
+            let parent = if raw { root.join(b"folder-\xff") } else { root.join_str("folder-🛶") }
+            std.sys.Fs.create_dir_mode_os(parent,448)?
+            let opaque = parent.join(b"snapshot-\xfe.sqlite")
+            if !raw {
+                assert (try snapshot_os(profile,opaque,false,t)).is_err()
+                assert std.sys.Fs.list(parent.to_str()?)?.is_empty()
+                opaque = parent.join_str("snapshot-雪.sqlite")
+            }
+            snapshot_os(profile,opaque,false,t)?
+            assert (std.sys.Fs.stat_os(opaque)?.mode & 511) == 384
+            assert (try snapshot_os(profile,opaque,false,t)).is_err()
+            provide { Connected(db,t) } { let _ = select_sql("PRAGMA user_version=99")? }
+            snapshot_os(profile,opaque,true,t)?
+            provide { Connected(db,t) } { assert scalar("PRAGMA user_version")? == "27" }
+            std.sys.Fs.remove_os(opaque)?
+            std.sys.Fs.remove_os(parent)?
+        }
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a WAL restore refuses incompatible page sizes and a WAL backup includes uncheckpointed commits" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-wal")?
+        defer dir.close_quiet()
+        let t = Ticket.new(0)?
+        defer t.close()
+        let path = dir.join("wal.db")?
+        let profile = file_profile(path,.CreateIfMissing)?
+        let other = file_profile(dir.join("other.db")?,.CreateIfMissing)?
+        let db = Session.open(profile,"",t)?
+        defer db.close()
+        let alt = Session.open(other,"",t)?
+        defer alt.close()
+        let copy = dir.join("other.copy")?
+        let live = dir.join("live.copy")?
+        provide { Connected(db,t) } {
+            let _ = select_sql("PRAGMA page_size=4096")?
+            assert scalar("PRAGMA journal_mode=wal")? == "wal"
+            let _ = select_sql("PRAGMA wal_autocheckpoint=0")?
+            let _ = select_sql("CREATE TABLE log(v);")?
+            let _ = select_sql("INSERT INTO log VALUES('committed')")?
+            let _ = select_sql("BEGIN IMMEDIATE")?
+            let _ = select_sql("INSERT INTO log VALUES('pending')")?
+        }
+        assert image_stamp(path)?.wal.is_some()
+        snapshot(profile,live,false,t)?
+        assert db.transaction() is .Active
+        provide { Connected(db,t) } { Database.finish(false)? }
+        let saved = Session.open(file_profile(live,.Existing)?,"",t)?
+        defer saved.close()
+        provide { Connected(saved,t) } { assert scalar("SELECT group_concat(v) FROM log")? == "committed" }
+        provide { Connected(alt,t) } {
+            let _ = select_sql("PRAGMA page_size=8192")?
+            let _ = select_sql("CREATE TABLE alternate(id INTEGER)")?
+            assert scalar("PRAGMA page_size")? == "8192"
+        }
+        snapshot(other,copy,false,t)?
+        assert (try snapshot(profile,copy,true,t)) is .Err(.Conflict(_))
+        provide { Connected(db,t) } { assert scalar("SELECT group_concat(v) FROM log")? == "committed" }
+    }
+}
+
+test "a SELECT export publishes only one verified statement and preserves the active SQLite transaction" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-select")?
+        defer dir.close_quiet()
+        let t = Ticket.new(10000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("source")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        let table = Table { schema: "main",name: "marks" }
+        let path = std.path.OsPath.from_str(dir.join("export.csv")?)
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE marks(n INTEGER)")?
+            let _ = select_sql("BEGIN")?
+            let _ = select_sql("INSERT INTO marks VALUES(7)")?
+        }
+        for s in ["SELECT 1; DELETE FROM marks","SELECT 'x'; SELECT 2","SELECT n AS [for] FROM marks",
+                "SELECT (","SELECT 1 /* unfinished", "SELECT 1${" ".repeat(65529)}"] {
+            assert (try stream_select(db,t,table,s,[],.Csv,path)).is_err()
+            assert !present_os(path)? && db.transaction() is .Active
+        }
+        let read = ";; /* read */ SELECT n FROM marks WHERE n=?; ; -- done"
+        assert stream_select(db,t,table,read,[.Int(7)],.Csv,path)?.rows == 1
+        assert preview_import_os(path,.Csv,t)?.sample == [[Cell.Text("7")]]
+        assert db.transaction() is .Active
+        provide { Connected(db,t) } {
+            assert scalar("SELECT count(*) FROM marks")? == "1"
+            let _ = select_sql("ROLLBACK")?
+            assert scalar("SELECT count(*) FROM marks")? == "0"
+        }
+    }
+}
+
+test "streamed table batches reuse storage without repeating headers or previous records" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-batches")?
+        defer dir.close_quiet()
+        let t = Ticket.new(10000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("source")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        let table = Table { schema: "main",name: "items" }
+        let path = dir.join("export")?
+        let grid = provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE items(n INTEGER PRIMARY KEY,v TEXT)")?
+            let _ = select_sql("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<513) INSERT INTO items SELECT n,printf('x,%d',n) FROM seq")?
+            select_sql("SELECT * FROM items")?
+        }
+        for format in [Format.Csv,.Jsonl,.Sql] {
+            let expected = std.bytes.Bytes.new()
+            if format is .Csv { expected.push_str("n,v\n") }
+            render_rows(mut expected,format,.SQLite,table,grid.columns,grid.rows)?
+            let stats = stream_table(db,t,table,format,std.path.OsPath.from_str(path))?
+            assert stats.rows == 513 && stats.bytes == expected.len()
+            assert expected.view_of().eq(read_text(path)?)
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+test "encoded records enforce the limit separately and leave no output after a later oversized row" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-record")?
+        defer dir.close_quiet()
+        let t = Ticket.new(10000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("source")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        let table = Table { schema: "main",name: "wide" }
+        let root = std.path.OsPath.from_str(dir.path())
+        let path = root.join(b"\xffdata.csv")
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE wide(v)")?
+            let _ = select_sql("INSERT INTO wide VALUES(printf('%.*c',1048575,'x')),('ok')")?
+        }
+        if !supports_byte_names(root)? {
+            assert (try stream_table(db,t,table,.Csv,path)).is_err()
+            assert std.sys.Fs.list(dir.path())?.len() == 1
+            path = root.join_str("🛶data.csv")
+        }
+        let stats = stream_table(db,t,table,.Csv,path)?
+        assert stats.bytes == MIB+5 && stats.rows == 2
+        let preview = preview_import_os(path,.Csv,t)?
+        assert preview.rows == 2 && preview.sample == [[Cell.Text("ok")]]
+        std.sys.Fs.remove_os(path)?
+        provide { Connected(db,t) } {
+            let _ = select_sql("INSERT INTO wide VALUES(printf('%.*c',530000,'\"'))")?
+        }
+        for format in [Format.Csv,.Jsonl,.Sql] {
+            assert (try stream_table(db,t,table,format,path)).is_err()
+            assert !present_os(path)? && std.sys.Fs.list(dir.path())?.len() == 1
+        }
+    }
+}

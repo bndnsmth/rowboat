@@ -1,0 +1,189 @@
+namespace rowboat
+
+fn SchemaForm.focus_key(f: SchemaForm) -> ui.Id {
+    let k = field_target("design")
+    if f.op is .Menu || f.op is .DropTable { return ui.Id.none() }
+    if f.op is .CreateTable {
+        if f.focus is .Some(i) { return k.child("rows${f.first}").child("c$i").child("name") }
+        return k.child("meta").child("table").child("input")
+    }
+    let field = if f.op is .RenameTable { DesignField.NewName } else { DesignField.Name }
+    k.child("fields").child("f${ui.Choice.index(field)}").child("input")
+}
+
+fn design_panel(mut v: ui.View<Msg>,d: Desk,f: SchemaForm,p: Palette,frame: DialogFrame) {
+    let caption = if f.target.table is .Some(t) && (f.op.bound() || f.op is .Menu) { t.quoted() }
+        else { f.target.schema.clone() }
+    let subtitle = "${d.profile.name}   ·   ${d.engine.label()}   ·   $caption"
+    panel(mut v,frame,f.op.label(),subtitle,p,panel_problem(d)) { mut v,footer =>
+        if footer { design_footer(mut v,f,p,frame.size.w) }
+        else if f.op is .Menu { schema_menu(mut v,d,p,frame.content.w) }
+        else if f.op is .CreateTable { design_table(mut v,f,p,frame.content.w > 774.0) }
+        else { design_fields(mut v,f,p) }
+    }
+    if !(f.op is .Menu) { v.key(.Enter,ui.Mods { cmd: true },.Design(.Review)) }
+}
+
+fn design_footer(mut v: ui.View<Msg>,f: SchemaForm,p: Palette,width: f32) {
+    chip(mut v,"close",if f.op is .Menu { "Close" } else { "Cancel" },.Dismiss,p)
+    if f.op is .Menu { return }
+    if f.op is .CreateTable && f.design.len() > DESIGN_PAGE {
+        if f.first > 0 { chip(mut v,"prev","Previous",.Design(.Page(false)),p) }
+        p.label(mut v,"page","${f.first+1}–${std.num.min(f.first+DESIGN_PAGE,f.design.len())} of ${f.design.len()}",p.muted)
+        if f.first+DESIGN_PAGE < f.design.len() { chip(mut v,"next","Next",.Design(.Page(true)),p) }
+    }
+    v.space()
+    if width > 804.0 { p.label(mut v,"tip","Review the generated SQL before applying.",p.muted,12.0) }
+    action(mut v,"review","Review SQL",.Design(.Review),p,true)
+}
+
+fn schema_menu(mut v: ui.View<Msg>,d: Desk,p: Palette,width: f32) {
+    let reason = d.management_reason(.ChangeTable)
+    if !reason.is_empty() { p.label(mut v,"tip","$reason  ·  Some actions are unavailable.",p.amber) }
+    else {
+        let notice = d.engine.descriptor().ddl.notice()
+        if !notice.is_empty() { p.label(mut v,"sqlite",notice,p.muted) }
+    }
+    v.scroll("groups",ui.Box { h: .Fill,gap: 15.0 }) { mut v =>
+        for (label,items) in schema_groups(d.engine) {
+            let style = box_style(mut v,p.panel,p.line,8.0)
+            v.col(label,ui.Box { gap: 7.0,pad: ui.Insets.xy(14.0,11.0),style }) { mut v =>
+                p.label(mut v,"title",label,p.text,14.0,ui.FACE_SEMIBOLD)
+                let count = if width < 796.0 { 2u64 } else { 4u64 }
+                for row in 0..(items.len()+count-1)/count {
+                    schema_row(mut v,d,items,row,count,p)
+                }
+            }
+        }
+    }
+}
+
+fn schema_row(mut v: ui.View<Msg>,d: Desk,items: Vec<SchemaTool>,row: u64,count: u64,p: Palette) {
+    v.row("row$row",ui.Box.row(9.0)) { mut v =>
+        for i in row*count..std.num.min((row+1)*count,items.len()) {
+            let op = items[i]
+            if op.reason(d).is_empty() { chip(mut v,"op$i",op.label(),.Design(.Open(op,"")),p,false,.Fill) }
+            else {
+                let style = v.style(ui.Style { color: .Some(rgb(p.muted)),font: p.font(13.0) })
+                v.text_box("off$i",op.label(),.Fill,.Fixed(28.0),style)
+            }
+        }
+    }
+}
+
+fn design_table(mut v: ui.View<Msg>,f: SchemaForm,p: Palette,wide: bool) {
+    v.row("meta",ui.Box.row(14.0)) { mut v =>
+        panel_field(mut v,"table",FieldLabel { title: "Table name",hint: "e.g. invoices" },f.name,p) { move s => .Design(.Field(.Name,move s)) }
+        let schema = FieldLabel { title: ExplorerScope.for_adapter(f.target.engine.descriptor()).labels().kind,hint: "Explorer namespace" }
+        panel_field(mut v,"schema",schema,f.schema,p) { move s => .Design(.Field(.Schema,move s)) }
+    }
+    rule(mut v,"line",p)
+    v.row("header",ui.Box.row(9.0)) { mut v =>
+        p.label(mut v,"heading","Columns  ·  ${f.design.len()}",p.text,16.0,ui.FACE_SEMIBOLD)
+        v.space()
+        action(mut v,"add","+  Add column",.Design(.Add),p)
+    }
+    let types = f.target.engine.descriptor().ddl.examples()
+    p.label(mut v,"types","Examples: $types",p.muted,12.5,ui.FACE_MONO)
+    v.scroll("rows${f.first}",ui.Box { h: .Fill,gap: 8.0 }) { mut v =>
+        for i in f.first..std.num.min(f.first+DESIGN_PAGE,f.design.len()) {
+            design_row(mut v,i,f.design[i],f.design.len() > 1,p,wide)
+        }
+    }
+    p.label(mut v,"note","Primary key columns use the order above and cannot be NULL.",p.muted,12.5)
+}
+
+priv fn design_row(mut v: ui.View<Msg>,i: u64,c: DesignColumn,remove: bool,p: Palette,wide: bool) {
+    let style = box_style(mut v,p.panel,p.line,7.0)
+    v.row("c$i",ui.Box { h: .Fixed(53.0),gap: 12.0,align: .Center,pad: ui.Insets.xy(12.0,0.0),style }) { mut v =>
+        p.label(mut v,"number","${i+1}",p.muted,12.0,ui.FACE_MONO)
+        light_field(mut v,"name","Column name",c.name,p,.Fill) { move name => .Design(.Column(i,false,move name)) }
+        light_field(mut v,"type","Data type",c.declaration,p,.Fill) { move ty => .Design(.Column(i,true,move ty)) }
+        check_box(mut v,"key",if wide { "Primary key" } else { "PK" },c.primary,.Design(.Flag(i,true)),p)
+        if !c.primary { check_box(mut v,"null",if wide { "Allow NULL" } else { "NULL" },c.nullable,.Design(.Flag(i,false)),p) }
+        else { p.label(mut v,"required","NOT NULL",p.amber,12.0,ui.FACE_MEDIUM) }
+        if remove { chip(mut v,"remove","×",.Design(.Remove(i)),p,false,.Fixed(27.0)); v.describe(0,"Remove column ${i+1}") }
+        else { v.rect("gap",ui.Box.fixed(27.0,1.0)) }
+    }
+}
+
+fn design_field(mut v: ui.View<Msg>,id: DesignField,label: str,hint: str,text: str,p: Palette) {
+    panel_field(mut v,"f${ui.Choice.index(id)}",FieldLabel { title: label.clone(),hint: hint.clone() },text,p) { move t => .Design(.Field(id,move t)) }
+}
+
+fn schema_name_label(op: SchemaTool) -> str {
+    match op {
+        .CreateIndex | .CreateUniqueIndex | .RenameIndex | .DropIndex => "Index name"
+        .CreateSchema | .DropSchema | .RenameSchema => "Schema name"
+        .CreateDatabase | .DropDatabase | .RenameDatabase => "Database name"
+        .AddPrimary | .DropPrimary | .AddForeign | .DropForeign | .AddUnique | .DropUnique |
+        .AddCheck | .DropCheck => "Constraint name"
+        _ => "Column name"
+    }
+}
+
+fn design_fields(mut v: ui.View<Msg>,f: SchemaForm,p: Palette) {
+    let op = f.op
+    v.scroll("fields",ui.Box { h: .Fill,gap: 17.0,pad: ui.Insets.xy(2.0,3.0) }) { mut v =>
+        if !(op is .DropTable || op is .RenameTable) {
+            design_field(mut v,.Name,schema_name_label(op),"Exact name, without SQL quotes",f.name,p)
+        }
+        if op is .RenameTable || op is .RenameIndex || op is .RenameColumn || op is .RenameSchema || op is .RenameDatabase {
+            design_field(mut v,.NewName,"New name","New name",f.next,p)
+        }
+        if op is .AddColumn || op is .AlterColumn || op is .SetType {
+            design_field(mut v,.Type,"Data type","e.g. text, integer, decimal(12,2)",f.declaration,p)
+        }
+        if op is .AddColumn || op is .AlterColumn || op is .SetNullable {
+            check_box(mut v,"null","Allow NULL",f.nullable,.Design(.Nullable),p)
+        }
+        if op is .AddColumn || op is .AlterColumn || op is .SetDefault { design_default(mut v,f,p) }
+        if op is .AddCheck || op is .SetType {
+            design_field(mut v,.Expression,if op is .AddCheck { "CHECK expression" } else { "USING expression  ·  optional" },
+                "Trusted SQL expression",f.expression,p)
+        }
+        if op is .CreateIndex || op is .CreateUniqueIndex || op is .AddForeign || op is .AddPrimary || op is .AddUnique {
+            design_field(mut v,.Columns,"Column names in key order  ·  JSON array","[\"id\", \"tenant_id\"]",f.columns,p)
+        }
+        if op is .AddForeign { design_reference(mut v,f,p) }
+        if op is .DropSchema || op is .DropTable {
+            if op.can_cascade(f.target.engine) { check_box(mut v,"cascade","CASCADE  ·  Remove dependent objects",f.cascade,.Design(.Cascade),p) }
+            p.label(mut v,"drop","This removes the object and its data. Check the target carefully.",p.amber)
+        } else if op is .CreateDatabase || op is .DropDatabase {
+            p.label(mut v,"outside","${f.target.engine.label()} runs this command outside a transaction. It cannot be rolled back.",p.amber)
+        } else if op is .AlterColumn {
+            p.label(mut v,"all","This changes type, nullability and default together. Choose a single property to preserve the others.",p.amber)
+        } else if op is .DropColumn || op is .DropIndex || op is .DropCheck || op is .DropUnique || op is .DropForeign || op is .DropPrimary {
+            p.label(mut v,"destructive","This can remove data or constraint enforcement. Confirm the name in the SQL review.",p.amber)
+        }
+    }
+}
+
+fn design_default(mut v: ui.View<Msg>,f: SchemaForm,p: Palette) {
+    p.label(mut v,"default","Default value",p.body,13.0,ui.FACE_MEDIUM)
+    ui.kit.segments(mut v,"kind",["None","Literal","SQL NULL","Expression"],ui.Choice.index(f.kind),
+        std.num.min(490.0,v.width()-114.0),p.theme()) { n => .Design(.Kind(ui.Choice.from_index<DefaultKind>(n) ?? .None)) }
+    if f.kind is .Expression || f.kind is .Literal {
+        design_field(mut v,.Default,if f.kind is .Expression { "Trusted SQL expression" } else { "Literal text  ·  leave blank for empty text" },
+            if f.kind is .Expression { "e.g. CURRENT_TIMESTAMP" } else { "Unquoted value" },f.value,p)
+    }
+}
+
+fn design_reference(mut v: ui.View<Msg>,f: SchemaForm,p: Palette) {
+    v.row("destination",ui.Box.row(12.0)) { mut v =>
+        design_field(mut v,.RefSchema,"Referenced schema","Schema",f.remote.schema,p)
+        design_field(mut v,.RefTable,"Referenced table","Table name",f.remote.name,p)
+    }
+    design_field(mut v,.RefColumns,"Referenced columns  ·  JSON array","[\"id\"]",f.referenced,p)
+    let choices: Vec<ReferentialAction> = [.NoAction,.Restrict,.Cascade,.SetNull,.SetDefault]
+    for update in [true,false] {
+        let title = if update { "On update" } else { "On delete" }
+        let selected = if update { f.on_update } else { f.on_delete }
+        v.row(title,ui.Box.row(6.0)) { mut v =>
+            p.label(mut v,"label",title,p.body)
+            for choice in choices {
+                chip(mut v,choice.sql(),choice.sql(),.Design(.Reference(update,choice)),p,selected == choice)
+            }
+        }
+    }
+}

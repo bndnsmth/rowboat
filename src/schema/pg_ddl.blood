@@ -1,0 +1,240 @@
+namespace rowboat
+
+priv fn default_clause(d: Option<DefaultExpr>,engine: Engine) -> str fails { Error } {
+    if d is .Some(v) { "SET DEFAULT ${v.sql(engine)?}" } else { "DROP DEFAULT" }
+}
+
+priv fn null_clause(nullable: bool) -> str { if nullable { "DROP NOT NULL" } else { "SET NOT NULL" } }
+
+fn pg_render_alter(engine: Engine,mut plan: DdlPlan,op: DdlOperation,alter: str) fails { Error } {
+    match op {
+        .AlterColumn { column,.. } => {
+            let prefix = "$alter ALTER COLUMN ${quoted_name(column.name)?}"
+            plan.push("$prefix TYPE ${column.data_type.sql(engine)?}",true,"Change type; conversion may require an explicit USING expression")
+            plan.push("$prefix ${null_clause(column.nullable)}",false,"Change nullability")
+            plan.push("$prefix ${default_clause(column.default,engine)?}",false,"Change default")
+        }
+        .SetColumnDefault { name,default,.. } => plan.push("$alter ALTER COLUMN ${quoted_name(name)?} ${default_clause(default,engine)?}",false,"Change only the column default")
+        .SetColumnNullable { name,nullable,.. } => plan.push("$alter ALTER COLUMN ${quoted_name(name)?} ${null_clause(nullable)}",false,"Change only column nullability")
+        .SetColumnType { name,data_type,using,.. } => {
+            let tail = if using is .Some(s) { " USING ${expression_sql(s,engine)?}" } else { "" }
+            plan.push("$alter ALTER COLUMN ${quoted_name(name)?} TYPE ${data_type.sql(engine)?}$tail",true,"Change column type; conversion can lose data")
+        }
+        .RenameIndex { table,name,new_name } => {
+            let index = Table { schema: table.schema.clone(),name: name.clone() }
+            plan.push("ALTER INDEX ${index.ddl(engine)?} RENAME TO ${quoted_name(new_name)?}",false,"Rename index")
+        }
+        .AddForeignKey { foreign_key,.. } => plan.push("$alter ADD ${foreign_key.sql(engine)?}",false,"Add foreign key")
+        .AddPrimaryKey { primary_key,.. } => plan.push("$alter ADD ${primary_key.sql(true,engine)?}",false,"Add primary key")
+        .AddCheck { check,.. } => plan.push("$alter ADD ${check.sql(engine)?}",false,"Add CHECK constraint; existing rows must satisfy it")
+        .AddUnique { unique,.. } => plan.push("$alter ADD ${unique.sql(false,engine)?}",false,"Add UNIQUE constraint; existing rows must be unique")
+        .DropForeignKey { name,.. } | .DropPrimaryKey { name,.. } | .DropCheck { name,.. } | .DropUnique { name,.. } =>
+            plan.push("$alter DROP CONSTRAINT ${quoted_name(name)?}",true,"Remove constraint enforcement")
+        _ => fail .Unsupported("Unsupported server ALTER operation")
+    }
+}
+
+/// DEFAULT, CHECK and USING are reviewed with standard strings. An editor
+/// command or DDL trigger may change the mode between statements.
+fn pg_ddl_strings(statement: str) needs { Database } fails { Error } {
+    if statement.contains("\\") { let _ = select_sql("SET LOCAL standard_conforming_strings=on")? }
+}
+
+/// PostgreSQL silently truncates long identifiers. A reviewed target must
+/// resolve under its exact name, including quoted multibyte identifiers.
+fn pg_identifier(name: str) -> str fails { Error } {
+    CatalogNames.PgName.validate(name)?
+    quote(name)
+}
+
+@derive(Eq,Show)
+enum NamespaceChange {
+    CreateSchema(str)
+    DropSchema(str,bool)
+    RenameSchema(str,str)
+    CreateDatabase(str)
+    DropDatabase(str)
+    RenameDatabase(str,str)
+}
+
+fn NamespaceChange.name(op: NamespaceChange) -> str {
+    match op {
+        .CreateSchema(n) | .DropSchema(n,_) | .RenameSchema(n,_) |
+        .CreateDatabase(n) | .DropDatabase(n) | .RenameDatabase(n,_) => n.clone()
+    }
+}
+
+fn NamespaceChange.database(op: NamespaceChange) -> bool {
+    op is .CreateDatabase(_) || op is .DropDatabase(_) || op is .RenameDatabase(_,_)
+}
+
+fn NamespaceChange.plan(op: NamespaceChange) -> DdlPlan fails { Error } {
+    let name = pg_identifier(op.name())?
+    let p = DdlPlan {}
+    match op {
+        .CreateSchema(_) => p.push("CREATE SCHEMA $name",false,"Create schema")
+        .DropSchema(_,cascade) => {
+            let tail = if cascade { " CASCADE" } else { "" }
+            p.push("DROP SCHEMA $name$tail",true,"Drop schema")
+            if cascade { p.warnings.push("CASCADE can also remove dependent objects in other schemas.") }
+        }
+        .RenameSchema(_,next) => p.push("ALTER SCHEMA $name RENAME TO ${pg_identifier(next)?}",false,"Rename schema")
+        .CreateDatabase(_) => p.push("CREATE DATABASE $name",false,"Create database")
+        .DropDatabase(_) => p.push("DROP DATABASE $name",true,"Drop database and all its data")
+        .RenameDatabase(_,next) => p.push("ALTER DATABASE $name RENAME TO ${pg_identifier(next)?}",false,"Rename database")
+    }
+    if op.database() {
+        p.warnings.push("Use a separate maintenance connection. Active connections can prevent rename or drop.")
+        if p.outside() { p.warnings.push("This operation runs outside a transaction. It cannot be rolled back.") }
+    }
+    p
+}
+
+@derive(Eq)
+struct PgEvidence {
+    origin: std.json.Value
+    records: Vec<Vec<Cell>>
+}
+
+fn NamespaceChange.evidence(op: NamespaceChange) -> PgEvidence needs { Database } fails { Error } {
+    op.admit(Database.engine())?
+    let origin = connection_origin()?
+    let name = op.name()
+    if op.database() && name == field_text(origin,"database") {
+        fail .Conflict("Use another database on this server to manage the current database")
+    }
+    let g = if op.database() {
+        metadata(sql"""
+            SELECT d.oid::text,d.datdba::text,d.datistemplate,d.datallowconn,d.datconnlimit,d.datacl::text
+            FROM pg_catalog.pg_database d WHERE d.datname=$name
+        """,1)?
+    } else {
+        metadata(sql"""
+            SELECT n.oid::text,n.nspowner::text,n.nspacl::text,
+              (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(d.classid,d.objid,d.deptype)
+                        ORDER BY d.classid,d.objid,d.deptype)::text
+                FROM pg_catalog.pg_depend d
+                WHERE d.refclassid='pg_catalog.pg_namespace'::regclass AND d.refobjid=n.oid)
+            FROM pg_catalog.pg_namespace n WHERE n.nspname=$name
+        """,1)?
+    }
+    if op is .CreateDatabase(_) || op is .CreateSchema(_) {
+        if !g.rows.is_empty() { fail .Conflict("That namespace already exists") }
+    } else {
+        if g.rows.is_empty() { fail .Conflict("Namespace is no longer present. Refresh the catalog.") }
+        if op.database() && g.truth(0,2) { fail .Conflict("Template databases cannot be changed here") }
+    }
+    PgEvidence { origin,records: move g.rows }
+}
+
+priv fn validate_pg_names(op: DdlOperation) fails { Error } {
+    let table = op.table()
+    let _ = pg_identifier(table.name)?
+    let _ = pg_identifier(table.schema)?
+    match op {
+        .DropTable { .. } => ()
+        .CreateTable { columns,primary_key,indexes,foreign_keys,.. } => {
+            for col in columns { let _ = pg_identifier(col.name)? }
+            for ix in indexes { let _ = pg_identifier(ix.name)? }
+            if primary_key is .Some(pk) { let _ = pg_identifier(pk.name)? }
+            for fk in foreign_keys { validate_fk_names(fk)? }
+        }
+        .RenameColumn { name,new_name,.. } | .RenameIndex { name,new_name,.. } => {
+            let _ = pg_identifier(name)?
+            let _ = pg_identifier(new_name)?
+        }
+        .RenameTable { new_name,.. } => { let _ = pg_identifier(new_name)? }
+        .DropColumn { name,.. } | .DropIndex { name,.. } | .SetColumnDefault { name,.. } |
+        .SetColumnNullable { name,.. } | .SetColumnType { name,.. } | .DropPrimaryKey { name,.. } |
+        .DropForeignKey { name,.. } | .DropCheck { name,.. } | .DropUnique { name,.. } => { let _ = pg_identifier(name)? }
+        .AddColumn { column,.. } | .AlterColumn { column,.. } => { let _ = pg_identifier(column.name)? }
+        .CreateIndex { index,.. } => {
+            let _ = pg_identifier(index.name)?
+            for col in index.columns { let _ = pg_identifier(col)? }
+        }
+        .AddForeignKey { foreign_key,.. } => validate_fk_names(foreign_key)?
+        .AddCheck { check,.. } => { let _ = pg_identifier(check.name)? }
+        .AddUnique { unique: k,.. } | .AddPrimaryKey { primary_key: k,.. } => {
+            let _ = pg_identifier(k.name)?
+            for col in k.columns { let _ = pg_identifier(col)? }
+        }
+    }
+}
+
+priv fn validate_fk_names(fk: ForeignKeyDesign) fails { Error } {
+    let _ = pg_identifier(fk.name)?
+    let _ = pg_identifier(fk.referenced_table.schema)?
+    let _ = pg_identifier(fk.referenced_table.name)?
+    for name in fk.referenced_columns { let _ = pg_identifier(name)? }
+    for name in fk.columns { let _ = pg_identifier(name)? }
+}
+
+/// A single catalog statement captures one edited table independently of
+/// the rest of a schema. Exclude row estimates, autovacuum and runtime data.
+priv fn pg_table_record(t: Table) -> Grid needs { Database } fails { Error } {
+    metadata(sql"""
+        SELECT n.oid::text,n.nspowner::text,c.oid::text,c.relkind::text,c.relowner::text,c.relfilenode::text,
+          c.relpersistence::text,c.relacl::text,c.reloptions::text,c.relispartition,c.relrowsecurity,
+          (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(a,d.adbin) ORDER BY a.attnum)::text
+           FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+           WHERE a.attrelid=c.oid AND a.attnum>0),
+          (SELECT pg_catalog.jsonb_agg(k ORDER BY k.oid)::text FROM pg_catalog.pg_constraint k
+           WHERE k.conrelid=c.oid OR k.confrelid=c.oid),
+          (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(i,x.relname,x.reltablespace,x.reloptions) ORDER BY x.oid)::text
+           FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid=i.indexrelid WHERE i.indrelid=c.oid),
+          (SELECT pg_catalog.jsonb_agg(g ORDER BY g.oid)::text FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid),
+          (SELECT pg_catalog.jsonb_agg(pg_catalog.to_jsonb(d) ORDER BY d.classid,d.objid,d.objsubid,d.refobjsubid,d.deptype)::text
+           FROM pg_catalog.pg_depend d WHERE d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=c.oid)
+        FROM pg_catalog.pg_namespace n LEFT JOIN pg_catalog.pg_class c ON n.oid=c.relnamespace AND c.relname=${t.name}
+        WHERE n.nspname=${t.schema} AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+    """,1)?
+}
+
+priv fn check_pg_members(t: Table,op: DdlOperation) needs { Database } fails { Error } {
+    let index: Option<str> = match op {
+        .DropIndex { name,.. } | .RenameIndex { name,.. } => .Some(name.clone())
+        _ => .None
+    }
+    if index is .Some(name) {
+        let owned = metadata(sql"""
+            SELECT i.indisprimary FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid=i.indexrelid
+            JOIN pg_catalog.pg_class c ON i.indrelid=c.oid JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid
+            WHERE n.nspname=${t.schema} AND c.relname=${t.name} AND x.relname=$name
+        """,1)?
+        if owned.rows.is_empty() { fail .Conflict("Index does not belong to the selected table") }
+    }
+    let (name,kind) = match op {
+        .DropPrimaryKey { name,.. } => (name.clone(),"p")
+        .DropForeignKey { name,.. } => (name.clone(),"f")
+        .DropCheck { name,.. } => (name.clone(),"c")
+        .DropUnique { name,.. } => (name.clone(),"u")
+        _ => return
+    }
+    let constraint = metadata(sql"""
+        SELECT k.contype::text FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON k.conrelid=c.oid
+        JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid
+        WHERE n.nspname=${t.schema} AND c.relname=${t.name} AND k.conname=$name
+    """,1)?
+    if constraint.value(0,0) != kind { fail .Conflict("No constraint with this name and kind on the selected table") }
+}
+
+fn pg_ddl_evidence(ops: Vec<DdlOperation>,lock: bool) -> PgEvidence needs { Database } fails { Error } {
+    let t = ops[0].table()
+    for op in ops {
+        if op.table() != t { fail .Input("Use one target table per schema review") }
+        validate_pg_names(op)?
+    }
+    let creating = ops[0] is .CreateTable { .. }
+    if lock && !creating {
+        let _ = select_sql("LOCK TABLE ONLY ${t.quoted()} IN ACCESS EXCLUSIVE MODE")?
+    }
+    let g = pg_table_record(t)?
+    if g.rows.is_empty() { fail .Conflict("Schema is missing or lacks USAGE permission") }
+    if creating {
+        if g.optional(0,2).is_some() { fail .Conflict("A relation already uses this name") }
+    } else {
+        if g.value(0,3) != "r" && g.value(0,3) != "p" { fail .Conflict("Select a PostgreSQL base table") }
+        for op in ops { check_pg_members(t,op)? }
+    }
+    PgEvidence { origin: connection_origin()?,records: move g.rows }
+}

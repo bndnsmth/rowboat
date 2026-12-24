@@ -1,0 +1,221 @@
+namespace rowboat
+
+@derive(std.Json,Eq,Show)
+struct ColumnDesign { name: str,data_type: DataType,nullable: bool,default: Option<DefaultExpr> = .None }
+@derive(std.Json,Eq,Show)
+struct KeyDesign { name: str,columns: Vec<str> }
+@derive(std.Json,Eq,Show)
+struct CheckDesign { name: str,expression: str }
+@derive(std.Json,Eq,Show)
+struct IndexDesign { name: str,columns: Vec<str>,unique: bool }
+@derive(std.Json,Eq,Show,Copy)
+enum ReferentialAction { NoAction,Restrict,Cascade,SetNull,SetDefault }
+@derive(std.Json,Eq,Show)
+struct ForeignKeyDesign {
+    name: str
+    columns: Vec<str>
+    referenced_table: Table
+    referenced_columns: Vec<str>
+    on_update: ReferentialAction
+    on_delete: ReferentialAction
+}
+@derive(std.Json,Eq,Show)
+struct TableDesign {
+    table: Table
+    columns: Vec<ColumnDesign>
+    primary_key: Option<KeyDesign> = .None
+    indexes: Vec<IndexDesign>
+    foreign_keys: Vec<ForeignKeyDesign>
+}
+
+/// Start an in-memory design without treating omitted snapshot evidence as
+/// an explicit request to drop every index or foreign key during a diff.
+fn TableDesign.empty(move table: Table) -> TableDesign {
+    TableDesign { table,columns: [],indexes: [],foreign_keys: [] }
+}
+
+@derive(std.Json,Eq,Show)
+enum DdlOperation {
+    CreateTable { table: Table,columns: Vec<ColumnDesign>,primary_key: Option<KeyDesign>,indexes: Vec<IndexDesign>,foreign_keys: Vec<ForeignKeyDesign> }
+    DropTable { table: Table,cascade: bool }
+    RenameTable { table: Table,new_name: str }
+    AddColumn { table: Table,column: ColumnDesign }
+    DropColumn { table: Table,name: str }
+    RenameColumn { table: Table,name: str,new_name: str }
+    AlterColumn { table: Table,column: ColumnDesign }
+    SetColumnDefault { table: Table,name: str,default: Option<DefaultExpr> }
+    SetColumnNullable { table: Table,name: str,nullable: bool }
+    SetColumnType { table: Table,name: str,data_type: DataType,using: Option<str> }
+    CreateIndex { table: Table,index: IndexDesign }
+    DropIndex { table: Table,name: str }
+    RenameIndex { table: Table,name: str,new_name: str }
+    AddForeignKey { table: Table,foreign_key: ForeignKeyDesign }
+    DropForeignKey { table: Table,name: str }
+    AddPrimaryKey { table: Table,primary_key: KeyDesign }
+    DropPrimaryKey { table: Table,name: str }
+    AddCheck { table: Table,check: CheckDesign }
+    DropCheck { table: Table,name: str }
+    AddUnique { table: Table,unique: KeyDesign }
+    DropUnique { table: Table,name: str }
+}
+
+fn DdlOperation.table(op: DdlOperation) -> Table {
+    match op {
+        .CreateTable { table,.. } | .DropTable { table,.. } | .RenameTable { table,.. } |
+        .AddColumn { table,.. } | .DropColumn { table,.. } | .RenameColumn { table,.. } | .AlterColumn { table,.. } |
+        .SetColumnDefault { table,.. } | .SetColumnNullable { table,.. } | .SetColumnType { table,.. } |
+        .CreateIndex { table,.. } | .DropIndex { table,.. } | .RenameIndex { table,.. } |
+        .AddForeignKey { table,.. } | .DropForeignKey { table,.. } | .AddPrimaryKey { table,.. } | .DropPrimaryKey { table,.. } |
+        .AddCheck { table,.. } | .DropCheck { table,.. } | .AddUnique { table,.. } | .DropUnique { table,.. } => table.clone()
+    }
+}
+
+fn TableDesign.create(t: TableDesign, include_foreign: bool = true) -> DdlOperation {
+    .CreateTable { table: t.table.clone(),columns: t.columns.clone(),primary_key: t.primary_key.clone(),
+        indexes: t.indexes.clone(),foreign_keys: if include_foreign { t.foreign_keys.clone() } else { [] } }
+}
+
+fn ReferentialAction.sql(action: ReferentialAction) -> str {
+    match action {
+        .NoAction => "NO ACTION"
+        .Restrict => "RESTRICT"
+        .Cascade => "CASCADE"
+        .SetNull => "SET NULL"
+        .SetDefault => "SET DEFAULT"
+    }
+}
+
+fn validate_column_names(names: Vec<str>) fails { Error } {
+    if names.is_empty() { fail .Input("At least one column is required") }
+    let seen = Set.new<str>()
+    for name in names {
+        if !seen.insert(name.clone()) { fail .Input("Duplicate column: $name") }
+        validate_name(name)?
+    }
+}
+
+priv fn Engine.ddl_columns(engine: Engine,names: Vec<str>) -> str fails { Error } {
+    validate_column_names(names)?
+    std.text.join(names.map { name => engine.quote(name) },", ")
+}
+
+fn ColumnDesign.sql(c: ColumnDesign,engine: Engine) -> str fails { Error } {
+    let result = "${engine.ddl_name(c.name)?} ${c.data_type.sql(engine)?}"
+    result.push(if c.nullable { " NULL" } else { " NOT NULL" })
+    if c.default is .Some(d) { result.push(" DEFAULT ${d.sql(engine)?}") }
+    result
+}
+
+fn KeyDesign.sql(k: KeyDesign,primary: bool,engine: Engine) -> str fails { Error } {
+    let keyword = if primary { "PRIMARY KEY" } else { "UNIQUE" }
+    "CONSTRAINT ${engine.ddl_name(k.name)?} $keyword (${engine.ddl_columns(k.columns)?})"
+}
+
+fn CheckDesign.sql(c: CheckDesign,engine: Engine) -> str fails { Error } {
+    "CONSTRAINT ${engine.ddl_name(c.name)?} CHECK ${expression_sql(c.expression,engine)?}"
+}
+
+fn ForeignKeyDesign.sql(f: ForeignKeyDesign,engine: Engine) -> str fails { Error } {
+    if f.columns.len() != f.referenced_columns.len() { fail .Input("Foreign key column counts differ") }
+    let target = engine.reference(f.referenced_table)?
+    let base = "CONSTRAINT ${engine.ddl_name(f.name)?} FOREIGN KEY (${engine.ddl_columns(f.columns)?}) REFERENCES $target (${engine.ddl_columns(f.referenced_columns)?})"
+    "$base ON UPDATE ${f.on_update.sql()} ON DELETE ${f.on_delete.sql()}"
+}
+
+fn TableDesign.position(t: TableDesign,name: str) -> Option<u64> {
+    for i in 0..t.columns.len() { if t.columns[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn TableDesign.check_columns(t: TableDesign,names: Vec<str>) fails { Error } {
+    validate_column_names(names)?
+    for name in names {
+        if t.position(name).is_none() { fail .Input("Unknown column: $name") }
+    }
+}
+
+fn TableDesign.validate(t: TableDesign,engine: Engine) fails { Error } {
+    let _ = t.table.ddl(engine)?
+    if t.columns.is_empty() { fail .Input("A table must have at least one column") }
+    let seen = Set.new<str>()
+    for c in t.columns {
+        let _ = c.sql(engine)?
+        if !seen.insert(c.name.clone()) { fail .Input("Duplicate column: ${c.name}") }
+    }
+    let keys = Set.new<str>()
+    if t.primary_key is .Some(k) {
+        let _ = k.sql(true,engine)?
+        let _ = keys.insert(k.name.clone())
+        t.check_columns(k.columns)?
+        for c in t.columns {
+            if c.nullable && k.columns.contains(c.name) { fail .Input("Primary key column ${c.name} must be NOT NULL") }
+        }
+    }
+    let indexes = Set.new<str>()
+    for i in t.indexes {
+        validate_name(i.name)?
+        if !indexes.insert(i.name.clone()) { fail .Input("Duplicate index: ${i.name}") }
+        t.check_columns(i.columns)?
+    }
+    for f in t.foreign_keys {
+        let _ = f.sql(engine)?
+        t.check_columns(f.columns)?
+        engine.descriptor().ddl.check_reference(t.table,f.referenced_table)?
+        if !keys.insert(f.name.clone()) { fail .Input("Duplicate constraint: ${f.name}") }
+        if f.on_update is .SetNull || f.on_delete is .SetNull {
+            for c in t.columns {
+                if !c.nullable && f.columns.contains(c.name) { fail .Input("SET NULL requires a nullable column: ${c.name}") }
+            }
+        }
+    }
+}
+
+fn IndexDesign.sql(i: IndexDesign,t: Table,engine: Engine) -> str fails { Error } {
+    let unique = if i.unique { "UNIQUE " } else { "" }
+    let target = engine.index_target(t,i.name)?
+    "CREATE ${unique}INDEX $target (${engine.ddl_columns(i.columns)?})"
+}
+
+priv fn create_table(mut plan: DdlPlan,engine: Engine,t: TableDesign,ops: Vec<DdlOperation>,mut next: u64) fails { Error } {
+    t.validate(engine)?
+    let parts: Vec<str> = []
+    for c in t.columns { parts.push(c.sql(engine)?) }
+    if t.primary_key is .Some(key) { parts.push(key.sql(true,engine)?) }
+    for f in t.foreign_keys { parts.push(f.sql(engine)?) }
+    engine.inline_constraints(mut parts,t,ops,mut next)?
+    plan.push("CREATE TABLE ${t.table.ddl(engine)?} (\n    ${std.text.join(parts,",\n    ")}\n)",false,"Create table")
+    for index in t.indexes { plan.push(index.sql(t.table,engine)?,false,"Create index") }
+}
+
+fn preview_ddl(engine: Engine,ops: Vec<DdlOperation>) -> DdlPlan fails { Error } {
+    let plan = DdlPlan {}
+    let next: u64 = 0
+    while next < ops.len() {
+        let op = ops[next]
+        next += 1
+        let t = op.table()
+        engine.admit_ddl(op,t)?
+        let name_sql = t.ddl(engine)?
+        let alter = "ALTER TABLE $name_sql"
+        match op {
+            .CreateTable { columns,primary_key,indexes,foreign_keys,.. } => {
+                let design = TableDesign { table: t.clone(),columns: columns.clone(),primary_key: primary_key.clone(),
+                    indexes: indexes.clone(),foreign_keys: foreign_keys.clone() }
+                create_table(mut plan,engine,design,ops,mut next)?
+            }
+            .DropTable { cascade,.. } => plan.push("DROP TABLE $name_sql${if cascade { " CASCADE" } else { "" }}",true,"Drop table and its data")
+            .RenameTable { new_name,.. } => plan.push("$alter RENAME TO ${engine.ddl_name(new_name)?}",false,"Rename table")
+            .AddColumn { column,.. } => plan.push("$alter ADD COLUMN ${column.sql(engine)?}",false,"Add column")
+            .DropColumn { name,.. } => plan.push("$alter DROP COLUMN ${engine.ddl_name(name)?}",true,"Drop column and its data")
+            .RenameColumn { name,new_name,.. } => plan.push("$alter RENAME COLUMN ${engine.ddl_name(name)?} TO ${engine.ddl_name(new_name)?}",false,"Rename column")
+            .CreateIndex { index,.. } => plan.push(index.sql(t,engine)?,false,"Create index")
+            .DropIndex { name,.. } => {
+                let index = Table { schema: t.schema.clone(),name: name.clone() }
+                plan.push("DROP INDEX ${index.ddl(engine)?}",true,"Drop index; uniqueness enforcement may be removed")
+            }
+            _ => engine.render_alter(mut plan,op,alter)?
+        }
+    }
+    engine.descriptor().ddl.finish_plan(mut plan)
+    plan
+}

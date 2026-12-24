@@ -1,0 +1,163 @@
+--- a/mac/metal_mac.m
++++ b/mac/metal_mac.m
+@@ -450,6 +450,7 @@
+ #ifdef UI_METAL_TEST
+     uint32_t                   test_offscreen_w;
+     uint32_t                   test_offscreen_h;
++    uint32_t                   test_direct_uploads;
+ #endif
+     id<MTLTexture>             atlas_tex;
+     float                      atlas_inv_height;
+@@ -2193,6 +2194,8 @@
+     return true;
+ }
+ 
++uint32_t ui_metal_test_direct_uploads(UiMetal *m) { return m->test_direct_uploads; }
++
+ bool ui_metal_test_atlas_state(UiMetal *m, uint32_t *out_usage, uint32_t *out_storage, bool *out_needs_clear, uint64_t *out_nonzero) {
+     if (!m || !m->atlas_tex || !m->device || !m->queue) return false;
+     if (out_usage) *out_usage = (uint32_t)m->atlas_tex.usage;
+@@ -2426,13 +2429,17 @@
+ static id<MTLTexture> alloc_glyph_atlas(UiMetal *m, NSUInteger rows) {
+     MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:ATLAS_SIZE height:rows mipmapped:NO];
+     ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++    if (rows == ATLAS_INITIAL_ROWS && cpu_tex_storage_mode(m->device) == MTLStorageModeShared) {
++        ad.storageMode = MTLStorageModeShared;
++        id<MTLTexture> shared = [m->device newTextureWithDescriptor:ad];
++        if (shared) return shared;
++    }
+     ad.storageMode = MTLStorageModePrivate;
+     return [m->device newTextureWithDescriptor:ad];
+ }
+ 
+-// No atlas allocation in windows without text. The private texture is cleared
+-// to zero on the GPU before first use and after each atlas reset so
+-// uninitialized 1 px gutters cannot bleed along glyph edges.
++// No atlas allocation in windows without text. Clear all 1 px gutters before
++// first use and after each reset so unused texels cannot bleed into glyphs.
+ static bool ensure_glyph_atlas(UiMetal *m) {
+     if (m->atlas_tex) return true;
+     id<MTLTexture> atlas = alloc_glyph_atlas(m, ATLAS_INITIAL_ROWS);
+@@ -2455,6 +2462,36 @@
+ static inline bool slot_is_gpu_idle(const UiMetal *m, uint32_t ri) {
+     return m && ri < RING_COUNT && m->slot_done[ri] &&
+            dispatch_group_wait(m->slot_done[ri], DISPATCH_TIME_NOW) == 0;
++}
++
++// A small, idle unified-memory atlas can receive staged glyphs without
++// starting a GPU copy pass. The caller already holds one permit. Acquire
++// all others without blocking: this covers offscreen replay as well as the
++// ring slots. If any reader is still live, keep the ordered GPU blit.
++static bool upload_idle_glyphs(UiMetal *m, id<MTLTexture> atlas) {
++    if ((!m->glyph_blit_n && !m->atlas_needs_clear) || !atlas ||
++        atlas.storageMode != MTLStorageModeShared || atlas != m->atlas_tex) return false;
++    uint32_t held = 0;
++    while (held < RING_COUNT - 1 && !dispatch_semaphore_wait(m->inflight, DISPATCH_TIME_NOW)) held++;
++    bool direct = held == RING_COUNT - 1;
++    if (direct && m->atlas_needs_clear) {
++        const uint8_t blank[ATLAS_SIZE * 4] = {0};
++        for (NSUInteger y = 0; y < atlas.height; y += 4)
++            [atlas replaceRegion:MTLRegionMake2D(0, y, ATLAS_SIZE, 4) mipmapLevel:0
++                       withBytes:blank bytesPerRow:ATLAS_SIZE];
++    }
++    if (direct) {
++        for (uint32_t i = 0; i < m->glyph_blit_n; i++) {
++            GlyphBlit b = m->glyph_blits[i];
++            [atlas replaceRegion:MTLRegionMake2D(b.x, b.y, b.w, b.h) mipmapLevel:0
++                       withBytes:m->glyph_stage_dst + b.off bytesPerRow:b.w];
++        }
++#ifdef UI_METAL_TEST
++        m->test_direct_uploads += m->glyph_blit_n;
++#endif
++    }
++    for (uint32_t i = 0; i < held; i++) dispatch_semaphore_signal(m->inflight);
++    return direct;
+ }
+ 
+ // Only marks *buf empty (discarding shared physical pages immediately) when gpu_idle is proven for
+@@ -2712,8 +2749,8 @@
+         m->large_glyph_bytes += bytes;
+         texture = (uint16_t)m->large_glyph_count;
+     } else {
+-        // Stage into this frame's GPU-idle ring buffer and blit before the render pass so we
+-        // never CPU-write atlas_tex tiles while earlier command buffers are still sampling them.
++        // Stage in the current ring buffer until atlas growth and GPU
++        // ownership have been resolved for the entire frame.
+         uint32_t stage_off = 0u;
+         if (!glyph_stage_reserve(m, (uint16_t)gw, (uint16_t)gh, &stage_off)) {
+             // Transient per-frame staging limit: skip caching GLYPH_FALLBACK so the next frame retries without wiping the atlas.
+@@ -6324,8 +6361,10 @@
+                 g[i].uv_size[1] = (_Float16)(g[i].uv_size[1] * scale);
+             }
+         }
+-        bool atlas_cleared = false;
+-        if ((m->atlas_needs_clear || atlas != old_atlas) && atlas) {
++        bool direct = upload_idle_glyphs(m, atlas);
++        uint32_t glyph_copies = direct ? 0 : m->glyph_blit_n;
++        bool atlas_cleared = direct && m->atlas_needs_clear;
++        if (!direct && (m->atlas_needs_clear || atlas != old_atlas) && atlas) {
+             MTLRenderPassDescriptor *cpd = [MTLRenderPassDescriptor renderPassDescriptor];
+             cpd.colorAttachments[0].texture = atlas;
+             cpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+@@ -6339,7 +6378,7 @@
+             [cenc endEncoding];
+             atlas_cleared = true;
+         }
+-        if (m->icon_atlas_prev || m->icon_upload_n > 0 || m->glyph_blit_n > 0) {
++        if (m->icon_atlas_prev || m->icon_upload_n > 0 || glyph_copies > 0) {
+             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+             if (!blit) {
+                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
+@@ -6369,7 +6408,7 @@
+                            destinationOrigin:MTLOriginMake(m->icon_uploads[i].x, m->icon_uploads[i].y, 0)];
+                 }
+             }
+-            for (uint32_t i = 0; i < m->glyph_blit_n; i++) {
++            for (uint32_t i = 0; i < glyph_copies; i++) {
+                 NSUInteger w = m->glyph_blits[i].w, h = m->glyph_blits[i].h;
+                 [blit copyFromBuffer:m->glyph_stage[ri] sourceOffset:m->glyph_blits[i].off sourceBytesPerRow:w
+                      sourceBytesPerImage:w * h sourceSize:MTLSizeMake(w, h, 1) toTexture:atlas
+--- a/mac/smoke_mac.m
++++ b/mac/smoke_mac.m
+@@ -329,6 +329,7 @@
+ extern void ui_metal_test_set_offscreen_size(UiMetal *, uint32_t pw, uint32_t ph);
+ extern bool ui_metal_test_atlas_state(UiMetal *, uint32_t *out_usage, uint32_t *out_storage, bool *out_needs_clear, uint64_t *out_nonzero);
+ extern bool ui_metal_test_atlas_shelf(UiMetal *, uint32_t expected_rows, uint16_t next_y);
++extern uint32_t ui_metal_test_direct_uploads(UiMetal *);
+ extern bool ui_metal_test_cached_frame_probe(UiMetal *, double *out_trunc_w);
+ extern uint32_t ui_metal_test_size_milli(float size_pt);
+ extern bool ui_metal_test_tabular_colon(UiMetal *m, float size_pt, float *colon_center, float *zero_center);
+@@ -1659,13 +1660,13 @@
+     tr.size_milli = 13u * 16u;
+     tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
+ 
+-    // First text frame with no rasterized glyphs still clears the newly created private atlas.
++    // First text frame with no rasterized glyphs still clears the newly created atlas.
+     tr.byte_len = 1u;
+     ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)" ", 1, NULL, 0, NULL, 0, false, 0) > 0;
+     const uint32_t want_usage = (uint32_t)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+     ok = ok && ui_metal_test_atlas_state(m, &usage, &storage, &needs_clear, &nz) &&
+          (usage & want_usage) == want_usage &&
+-         storage == (uint32_t)MTLStorageModePrivate &&
++         (storage == (uint32_t)MTLStorageModePrivate || storage == (uint32_t)MTLStorageModeShared) &&
+          !needs_clear && nz == 0uLL;
+ 
+     // Compare mixed cached/new glyphs with an ungrown atlas, then force replay
+@@ -1683,9 +1684,16 @@
+         letters[i].byte_off = i;
+         letters[i].rect[0] += 20.0f * (float)i;
+         letters[i].rect[2] = 19.0f;
+-        ok = ui_metal_render(control, NULL, 0, letters, i + 1, text, i + 1, NULL, 0, NULL, 0, false, 0) > 0 &&
++        // Force a busy GPU on the control's second upload. It must use a
++        // GPU blit even though no ring slot itself is outstanding.
++        bool held = i == 1 && ui_metal_test_take_inflight(control);
++        ok = (i != 1 || held) && ui_metal_render(control, NULL, 0, letters, i + 1, text, i + 1, NULL, 0, NULL, 0, false, 0) > 0;
++        if (held) ui_metal_test_release_inflight(control);
++        uint32_t direct = storage == (uint32_t)MTLStorageModeShared;
++        ok = ok && ui_metal_test_direct_uploads(control) == direct * (i == 2 ? 2u : 1u) &&
+              ui_metal_read_pixels(control, ref, sizeof(ref)) == sizeof(ref) &&
+              ui_metal_render(m, NULL, 0, letters, i + 1, text, i + 1, NULL, 0, NULL, 0, false, 0) > 0 &&
++             ui_metal_test_direct_uploads(m) == direct &&
+              ui_metal_test_glyph_uploads(m) == uploads + i + 1 &&
+              ui_metal_read_pixels(m, got, sizeof(got)) == sizeof(got) && !memcmp(ref, got, sizeof(ref)) &&
+              ui_metal_test_atlas_state(m, NULL, NULL, &needs_clear, &nz) && !needs_clear && nz > 0;

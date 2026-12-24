@@ -1,0 +1,117 @@
+namespace rowboat
+
+// Bundled Omarchy palettes. See docs/OMARCHY-NOTICE.txt.
+fn stock_themes() -> Vec<ThemeChoice> {
+    [
+        ThemeChoice { id: "catppuccin",name: "Catppuccin",palette: theme_palette(Palette {
+            light: false,bg: 0x1e1e2e,text: 0xcdd6f4,accent: 0x89b4fa,
+            side: 0x161622,field: 0x101019,line: 0x585b70,active: 0x45475a,
+            green: 0xa6e3a1,amber: 0xf9e2af,purple: 0xf5c2e7,error: 0xf38ba8,
+        }) },
+        ThemeChoice { id: "catppuccin-latte",name: "Catppuccin Latte",palette: theme_palette(Palette {
+            light: true,bg: 0xeff1f5,text: 0x4c4f69,accent: 0x1e66f5,
+            side: 0xe3e4e8,field: 0xd7d8dc,line: 0xacb0be,active: 0xccd0da,
+            green: 0x40a02b,amber: 0xdf8e1d,purple: 0xea76cb,error: 0xd20f39,
+        }) },
+        ThemeChoice { id: "ethereal",name: "Ethereal",palette: theme_palette(Palette {
+            light: false,bg: 0x060b1e,text: 0xffcead,accent: 0x7d82d9,
+            side: 0x040816,field: 0x030610,line: 0x6d7db6,active: 0x252e56,
+            green: 0x92a593,amber: 0xe9bb4f,purple: 0xc89dc1,error: 0xed5b5a,
+        }) },
+        ThemeChoice { id: "everforest",name: "Everforest",palette: theme_palette(Palette {
+            light: false,bg: 0x2d353b,text: 0xd3c6aa,accent: 0x7fbbb3,
+            side: 0x21272c,field: 0x181d20,line: 0x475258,active: 0x3d484d,
+            green: 0xa7c080,amber: 0xdbbc7f,purple: 0xd699b6,error: 0xe67e80,
+        }) },
+        ThemeChoice { id: "flexoki-light",name: "Flexoki Light",palette: theme_palette(Palette {
+            light: true,bg: 0xfffcf0,text: 0x100f0f,accent: 0x205ea6,
+            side: 0xf2efe4,field: 0xe5e2d8,line: 0xb7b5ac,active: 0xcecdc3,
+            green: 0x879a39,amber: 0xd0a215,purple: 0xce5d97,error: 0xd14d41,
+        }) },
+        ThemeChoice { id: "gruvbox",name: "Gruvbox",palette: theme_palette(Palette {
+            light: false,bg: 0x282828,text: 0xd4be98,accent: 0x7daea3,
+            side: 0x1e1e1e,field: 0x161616,line: 0x665c54,active: 0x504945,
+            green: 0xa9b665,amber: 0xd8a657,purple: 0xd3869b,error: 0xea6962,
+        }) },
+        ThemeChoice { id: "hackerman",name: "Hackerman",palette: theme_palette(Palette {
+            light: false,bg: 0x0b0c16,text: 0xddf7ff,accent: 0x82fb9c,
+            side: 0x080910,field: 0x06060c,line: 0x2d3450,active: 0x1f253a,
+            green: 0x4fe88f,amber: 0x50f7d4,purple: 0x86a7df,error: 0x50f872,
+        }) },
+        ThemeChoice { id: "kanagawa",name: "Kanagawa",palette: theme_palette(Palette {
+            light: false,bg: 0x1f1f28,text: 0xdcd7ba,accent: 0xdcd7ba,
+            side: 0x17171e,field: 0x111116,line: 0x54546d,active: 0x363646,
+            green: 0x76946a,amber: 0xc0a36e,purple: 0x957fb8,error: 0xc34043,
+        }) },
+        ThemeChoice { id: "last-horizon",name: "Last Horizon",palette: theme_palette(Palette {
+            light: false,bg: 0x0c0b0c,text: 0xfafcfb,accent: 0xb59790,
+            side: 0x090809,field: 0x060606,line: 0x584e51,active: 0x584e51,
+            green: 0x87a9b0,amber: 0x6b5e73,purple: 0xc4d8e2,error: 0xc38b7b,
+        }) },
+        ThemeChoice { id: "lumon",name: "Lumon",palette: theme_palette(Palette {
+            light: false,bg: 0x16242d,text: 0xd6e2ee,accent: 0x8bc9eb,
+            side: 0x101b21,field: 0x0b1216,line: 0x304860,active: 0x243d56,
+            green: 0x5e95bc,amber: 0x6fa4c9,purple: 0x8bc9eb,error: 0x4d86b0,
+        }) },
+        ThemeChoice { id: "lupine",name: "Lupine",palette: theme_palette(Palette {
+            light: true,bg: 0xfafafa,text: 0x212121,accent: 0x3264eb,
+            side: 0xececec,field: 0xdedede,line: 0x9e9e9e,active: 0xd0d0d0,
+            green: 0x4a2fd0,amber: 0x026fde,purple: 0x8a4ad7,error: 0xc900c4,
+        }) },
+        ThemeChoice { id: "matte-black",name: "Matte Black",palette: theme_palette(Palette {
+            light: false,bg: 0x121212,text: 0xbebebe,accent: 0xe68e0d,
+            side: 0x0d0d0d,field: 0x090909,line: 0x333333,active: 0x2a2a2a,
+            green: 0xffc107,amber: 0xb91c1c,purple: 0xd35f5f,error: 0xd35f5f,
+        }) },
+        ThemeChoice { id: "miasma",name: "Miasma",palette: theme_palette(Palette {
+            light: false,bg: 0x222222,text: 0xc2c2b0,accent: 0x78824b,
+            side: 0x191919,field: 0x121212,line: 0x666666,active: 0x383838,
+            green: 0x5f875f,amber: 0xb36d43,purple: 0xbb7744,error: 0x685742,
+        }) },
+        ThemeChoice { id: "nord",name: "Nord",palette: theme_palette(Palette {
+            light: false,bg: 0x2e3440,text: 0xd8dee9,accent: 0x81a1c1,
+            side: 0x222730,field: 0x191c23,line: 0x4c566a,active: 0x434c5e,
+            green: 0xa3be8c,amber: 0xebcb8b,purple: 0xb48ead,error: 0xbf616a,
+        }) },
+        ThemeChoice { id: "osaka-jade",name: "Osaka Jade",palette: theme_palette(Palette {
+            light: false,bg: 0x111c18,text: 0xc1c497,accent: 0x509475,
+            side: 0x0c1512,field: 0x090f0d,line: 0x53685b,active: 0x32473b,
+            green: 0x549e6a,amber: 0x459451,purple: 0xd2689c,error: 0xff5345,
+        }) },
+        ThemeChoice { id: "retro-82",name: "Retro 82",palette: theme_palette(Palette {
+            light: false,bg: 0x05182e,text: 0xf6dcac,accent: 0xfaa968,
+            side: 0x031222,field: 0x020c17,line: 0x2a6b78,active: 0x134e5a,
+            green: 0x028391,amber: 0xe97b3c,purple: 0x3f8f8a,error: 0xf85525,
+        }) },
+        ThemeChoice { id: "ristretto",name: "Ristretto",palette: theme_palette(Palette {
+            light: false,bg: 0x2c2525,text: 0xe6d9db,accent: 0xf38d70,
+            side: 0x211b1b,field: 0x181414,line: 0x72696a,active: 0x403e41,
+            green: 0xadda78,amber: 0xf9cc6c,purple: 0xa8a9eb,error: 0xfd6883,
+        }) },
+        ThemeChoice { id: "rose-pine",name: "Rose Pine",palette: theme_palette(Palette {
+            light: true,bg: 0xfaf4ed,text: 0x575279,accent: 0x56949f,
+            side: 0xede7e1,field: 0xe1dbd5,line: 0xcecacd,active: 0xdfdad9,
+            green: 0x286983,amber: 0xea9d34,purple: 0x907aa9,error: 0xb4637a,
+        }) },
+        ThemeChoice { id: "solitude",name: "Solitude",palette: theme_palette(Palette {
+            light: false,bg: 0x101315,text: 0xcacccc,accent: 0x798186,
+            side: 0x0c0e10,field: 0x080a0b,line: 0x4b4e55,active: 0x343d41,
+            green: 0x9fa5a9,amber: 0xd9dbdc,purple: 0xaeaeae,error: 0x565d60,
+        }) },
+        ThemeChoice { id: "tokyo-night",name: "Tokyo Night",palette: theme_palette(Palette {
+            light: false,bg: 0x1a1b26,text: 0xa9b1d6,accent: 0x7aa2f7,
+            side: 0x13141c,field: 0x0e0e14,line: 0x414868,active: 0x292e42,
+            green: 0x9ece6a,amber: 0xe0af68,purple: 0xad8ee6,error: 0xf7768e,
+        }) },
+        ThemeChoice { id: "vantablack",name: "Vantablack",palette: theme_palette(Palette {
+            light: false,bg: 0x000000,text: 0xffffff,accent: 0x8d8d8d,
+            side: 0x090909,field: 0x070707,line: 0x7a7a7a,active: 0x1a1a1a,
+            green: 0xb6b6b6,amber: 0xcecece,purple: 0x9b9b9b,error: 0xa4a4a4,
+        }) },
+        ThemeChoice { id: "white",name: "White",palette: theme_palette(Palette {
+            light: true,bg: 0xffffff,text: 0x000000,accent: 0x6e6e6e,
+            side: 0xf5f5f5,field: 0xe8e8e8,line: 0x808080,active: 0xc0c0c0,
+            green: 0x3a3a3a,amber: 0x4a4a4a,purple: 0x2e2e2e,error: 0x2a2a2a,
+        }) },
+    ]
+}

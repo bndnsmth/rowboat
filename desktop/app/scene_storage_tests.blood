@@ -1,0 +1,175 @@
+namespace rowboat
+
+priv fn storage_field(f: ui.TextField,mut v: ui.View<u64>) {
+    v.text_field("value","Value",f,ui.FieldSpec {}) { move _change => 1u64 }
+}
+
+priv fn storage_ignore(mut f: ui.TextField,move msg: u64,move commands: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    move commands
+}
+
+test "scene storage rotates long field stops across drops, growth and IME" {
+    provide { ui.WindowHost } {
+        let scene = ui.Scene.open<u64>(128,800.0,600.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let f = ui.TextField {}
+        f.set("short")
+        f.layout(0,ui.FieldFont {},700.0)
+        let _ = scene.step_with(f,mut shell,text,storage_field)
+        assert scene.latch.routes().stops.len() == 6
+        scene.auto_confirm = false
+        f.set("a".repeat(1100))
+        f.layout(0,ui.FieldFont {},700.0)
+        scene.invalidate()
+        let _ = scene.step_with(f,mut shell,text,storage_field)
+        let stamp = scene.prepared_stamp() ?? fail Error.Input("Missing field frame")
+        let receipt = ui.authority.Submission { stamp,device_gen: 1,fence: 1 }
+        assert scene.submit_present(receipt)
+        f.set("b".repeat(1600))
+        f.layout(0,ui.FieldFont {},700.0)
+        scene.invalidate()
+        let _ = scene.step_with(f,mut shell,text,storage_field)
+        assert scene.latch.routes().stops.len() == 6
+        assert scene.confirm_present(receipt,.Dropped)
+        assert scene.latch.routes().stops.len() == 6
+        let next = scene.prepared_stamp() ?? fail Error.Input("Missing replacement frame")
+        let replacement = ui.authority.Submission { stamp: next,device_gen: 1,fence: 2 }
+        assert scene.submit_present(replacement) && scene.confirm_present(replacement,.Displayed)
+        assert scene.latch.routes().stops.len() == 1601 && scene.latch.routes().stops[1600].byte == 1600
+        scene.auto_confirm = true
+        // More stops than the former node-based reserve, but the text itself fits
+        // in both accessibility buffers. Even the first rotation must be warm.
+        for i in 0..6 {
+            scene.pending = .Relayout
+            let before = std.perf.heap_allocs()
+            let _ = scene.step_with(f,mut shell,text,storage_field)
+            assert std.perf.heap_allocs() == before
+            assert scene.latch.routes().stops.len() == 1601
+        }
+        scene.input_with(mut f,.Focus { id: ui.key("value") },storage_field,storage_ignore)
+        scene.input_with(mut f,.Preedit { text: "雪",cursor_start: 0,cursor_end: 3 },storage_field,storage_ignore)
+        let _ = scene.step_with(f,mut shell,text,storage_field)
+        assert scene.slab.shown.field_text.len() == 1603
+        assert scene.slab.shown.field_paints.len() == 2
+        for i in 0..4 {
+            scene.pending = .Paint
+            let before = std.perf.heap_allocs()
+            let _ = scene.step_with(f,mut shell,text,storage_field)
+            assert std.perf.heap_allocs() == before
+            assert scene.slab.shown.field_text.len() == 1603
+        }
+        assert scene.latch.routes().stops.len() == 1601
+    }
+}
+
+priv fn storage_styles(count: u64,mut v: ui.View<u64>) {
+    v.col("root",ui.Box { h: .Fill }) { mut v =>
+        for i in 0..count {
+            let style = v.style(ui.Style { radius: i.to_f32()+1.0 })
+            v.button_styled("row$i","Button",style,i)
+        }
+    }
+}
+
+test "scene storage grows interned styles independently of node capacity" {
+    let scene = ui.Scene.open<u64>(128,800.0,16000.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    for n in [96u64,300,12,300] {
+        scene.invalidate()
+        let _ = scene.step_with(n,mut shell,text,storage_styles)
+        assert scene.slab.shown.style.len() == n+1
+        for i in 0..n { assert scene.slab.shown.style[i+1].radius == i.to_f32()+1.0 }
+    }
+}
+
+priv fn storage_boxes(phase: u64,mut v: ui.View<u64>) {
+    let style = v.style(ui.Style { fade_exit: phase == 1 })
+    v.col("root",ui.Box { h: .Fill }) { mut v =>
+        for i in 0..63 {
+            v.col("box$phase-$i",ui.Box { h: .Fixed(10.0),style }) { mut _v => }
+        }
+    }
+}
+
+test "scene storage keeps payload-less exit ghosts across rotation and growth" {
+    let scene = ui.Scene.open<u64>(64,800.0,1600.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    for phase in [0u64,1,2] {
+        scene.invalidate()
+        let _ = scene.step_with(phase,mut shell,text,storage_boxes)
+    }
+    assert scene.slab.shown.exiting_from == 64 && scene.slab.shown.style.len() == 127
+    scene.reserve(256)
+    for i in 0..4 {
+        scene.pending = .Paint
+        let before = std.perf.heap_allocs()
+        let _ = scene.step_with(2u64,mut shell,text,storage_boxes)
+        assert std.perf.heap_allocs() == before
+        assert scene.slab.shown.style.len() == 127
+    }
+}
+
+priv fn storage_many_fields(count: u64,mut v: ui.View<u64>) {
+    let f = ui.TextField {}
+    v.col("root",ui.Box { h: .Fill }) { mut v =>
+        for i in 0..count {
+            v.text_field("field$i","Value",f,ui.FieldSpec {}) { move _change => 1u64 }
+        }
+    }
+}
+
+test "scene storage grows field routes and chrome independently of node capacity" {
+    let scene = ui.Scene.open<u64>(16,800.0,16000.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    for count in [1u64,12,140,0,140] {
+        scene.invalidate()
+        let _ = scene.step_with(count,mut shell,text,storage_many_fields)
+        for i in 0..5 {
+            scene.pending = .Relayout
+            let before = std.perf.heap_allocs()
+            let _ = scene.step_with(count,mut shell,text,storage_many_fields)
+            assert std.perf.heap_allocs() == before
+            assert scene.slab.shown.field_slides.len() == count
+            assert scene.latch.routes().fields.len() == count
+        }
+    }
+}
+
+priv fn storage_fading_text(old: bool,mut v: ui.View<u64>) {
+    let style = v.style(ui.Style { fade_exit: old })
+    let key = if old { "old" } else { "next" }
+    v.col(key,ui.Box { style }) { mut v =>
+        for i in 0..31 { v.label("雪") }
+    }
+}
+
+test "scene storage preserves inherited exit text when the incoming tree grows" {
+    let scene = ui.Scene.open<u64>(8,800.0,1600.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(true,mut shell,text,storage_fading_text)
+    assert scene.slab.shown.fade_texts.len() == 31
+    scene.invalidate()
+    let _ = scene.step_with(false,mut shell,text,storage_fading_text)
+    for i in 0..4 {
+        assert scene.slab.shown.id.len() == 64
+        assert scene.slab.shown.fade_texts.len() == 31 && scene.slab.shown.fade_bytes.len() == 93
+        scene.pending = .Paint
+        let before = std.perf.heap_allocs()
+        let _ = scene.step_with(false,mut shell,text,storage_fading_text)
+        assert std.perf.heap_allocs() == before
+    }
+}
+
+test "scene storage bounds constructor allocations at ordinary and large capacities" {
+    for cap in [128u64,1024u64] {
+        let before = std.perf.heap_bytes()
+        let scene = ui.Scene.open<u64>(cap,1280.0,800.0)
+        assert std.perf.heap_bytes()-before < cap*8192
+        assert scene.node_count() == 0 && scene.slab.shown.ghost_cap == cap
+    }
+}

@@ -1,0 +1,70 @@
+namespace rowboat
+
+/// One complete input, with no lossy replacement of invalid UTF-16 escapes.
+/// A replacement character in a path, identifier or saved SQL changes its
+/// meaning. Pull validates before invoking the ordinary derived decoder, so
+/// the record type still owns its unknown-field and duplicate-key policy.
+fn decode_document<T: std.Json>(bytes: [u8]) -> T fails { std.json.Bad } {
+    let input = std.json.Pull.with_surrogates(bytes,.Reject)
+    if input.next_doc()?.is_none() { fail bad_field(0,"JSON document") }
+    // Rowboat accepts 127 nested containers. Reserve
+    // one of Blood's 128 levels without allocating a second document tree.
+    std.json.check_depth_at(bytes,input.offset(),1)?
+    let value = input.decode<T>()?
+    if !input.at_end() { fail bad_field(input.offset(),"end of document") }
+    value
+}
+
+test "one strict document preserves escapes and accepts at most 127 nested containers" {
+    assert decode_document<str>(" \n\"\\ud83d\\udea4\" \r")? == "🚤"
+    assert decode_document<str>(r#""\\ud800""#)? == r"\ud800"
+    for wrong in [""," ","null true","true\ntrue",r#"{"\ud800":1}"#,r#"["\udfff"]"#,r#""x\ud800!""#] {
+        assert (try decode_document<std.json.Value>(wrong)).is_err()
+    }
+    let edge = "${"[".repeat(127)}0${"]".repeat(127)}"
+    assert (try decode_document<std.json.Value>(edge)).is_ok()
+    assert (try decode_document<std.json.Value>(" [$edge]")).is_err()
+}
+
+/// Query parameters and assistant messages use ordered JSON objects. The
+/// last occurrence of a key supplies the value at its original position.
+/// Closed input records still check duplicates, and the JSON inspector
+/// keeps its original document, including the exact spelling of every key.
+fn ordered_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_with(text,std.json.ParseOptions { max_depth: 127,surrogates: .Reject })?
+    ordered_value(doc.root())?
+}
+
+priv fn ordered_value(node: std.json.DocNode) -> std.json.Value fails { std.json.Bad } {
+    if node.is_object() {
+        let positions = Map.new<str,u64>()
+        let keys = std.buf.new<str>()
+        let values = std.buf.new<std.json.Value>()
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            let key = field.key_str()
+            let value = ordered_value(field.value)?
+            if positions.lookup(key) is .Some(index) { values[index] = move value }
+            else {
+                positions.insert(key.clone(),keys.len())
+                keys.push(move key)
+                values.push(move value)
+            }
+        }
+        return .Object { keys: move keys,values: move values }
+    }
+    if node.is_array() {
+        let items = std.buf.new<std.json.Value>()
+        items.reserve(node.len())
+        let elements = node.elems()
+        while elements.next(node) is .Some(child) { items.push(ordered_value(child)?) }
+        return .List { items: move items }
+    }
+    // Doc's numeric getters use machine numbers. Keep the validated source
+    // lexeme so a parameter, cost or identifier cannot be rounded.
+    if node.is_number() {
+        let text = std.text.from_utf8_slice(node.raw_bytes()) ?? fail bad_field(0,"JSON number")
+        return .Number { value: std.json.Number { text: decimal_text(text) } }
+    }
+    node.to_value()
+}

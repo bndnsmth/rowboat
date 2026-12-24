@@ -1,0 +1,300 @@
+namespace rowboat
+
+/// In-memory locations contain private filter values and, when available,
+/// bounded evidence for the cursor. Only TableView may cross a restart.
+struct Location {
+    session: u64
+    owner: str
+    layout: TableView
+    page: Page
+    saved: Option<str>
+    position: Option<TablePosition> = .None
+    bytes: u64
+}
+
+@derive(Copy,Eq)
+enum Travel { Follow, Back, Forward }
+struct Trip { here: Location, next: Table, direction: Travel, execution: u64 }
+struct Trail {
+    back: Vec<Location> = []
+    forward: Vec<Location> = []
+    pending: Option<Trip> = .None
+}
+
+/// The first metadata request gives a dialog a unique identity, even if the
+/// same table is closed and opened again in the same frame.
+@derive(Copy,Eq)
+struct RelationView { session: SessionOwner, serial: u64 }
+
+struct Links {
+    view: RelationView
+    origin: GridOrigin
+    table: Table
+    row: Vec<Cell>
+    shape: str
+    edges: Vec<Relationship> = []
+    selected: u64 = 0
+    loaded: bool = false
+    from_cell: bool = false
+    reveal: bool = true
+    visible: bool = false
+    height: f32 = 0.0
+}
+
+@derive(Copy)
+enum LinkMsg { Show, Step(MenuKey), Page(bool), Accept(u64,Direction), Follow(u64,Direction), History(bool) }
+
+fn filter_memory(condition: Predicate) -> u64 {
+    let size = 112u64
+    match condition {
+        .Leaf(c) => size += c.column.len()+c.value.bytes()
+        .In { column,values,.. } => size += column.len()+row_cost(values)
+        .Between { column,low,high,.. } => size += column.len()+low.bytes()+high.bytes()
+        .Group { children,.. } => for child in children { size += filter_memory(child) }
+    }
+    size
+}
+
+fn Desk.location(d: Desk,state: State) -> Location fails { Error } {
+    let tab = d.tabs[d.active]
+    let layout = tab.table_view(d.explorer,d.profile.id,state) ?? fail .Conflict("Reload the original table")
+    let size = 512+std.json.encode(layout).len()+d.profile.id.len()
+    if tab.page.filter is .Some(filter) { size += filter_memory(filter) }
+    for order in tab.page.sort { size += 32+order.column.len() }
+    let position: Option<TablePosition> = if tab.retained_data() {
+        let sh = tab.results[tab.index]
+        for c in sh.source.columns { size += 32+c.name.len() }
+        .Some(sh.position())
+    } else { tab.parked.clone() }
+    if position is .Some(p) { size += row_cost(p.original)+p.find.len() }
+    if size > 2*MIB { fail .Limit("Current filters and layout exceed the 2 MiB history limit") }
+    Location { session: d.generation,owner: d.profile.id.clone(),layout: move layout,page: tab.page.clone(),
+        saved: tab.filter_id.clone(),position: move position,bytes: size }
+}
+
+fn Trail.push(mut trail: Trail,move here: Location,direction: Travel) {
+    if direction is .Follow { trail.forward.clear() }
+    if direction is .Back { trail.forward.push(move here) } else { trail.back.push(move here) }
+    let size = 0u64
+    for t in trail.forward { size += t.bytes }
+    for t in trail.back { size += t.bytes }
+    let ahead = 0u64
+    let behind = 0u64
+    while size > 2*MIB || trail.forward.len()+trail.back.len()-ahead-behind > 24 {
+        let f = trail.forward.len()-ahead
+        let b = trail.back.len()-behind
+        let forward = if direction is .Back { f > 1 || b == 0 } else { b <= 1 && f > 0 }
+        if forward { size -= trail.forward[ahead].bytes; ahead += 1 }
+        else { size -= trail.back[behind].bytes; behind += 1 }
+    }
+    trail.forward.drop_front(ahead)
+    trail.back.drop_front(behind)
+}
+
+fn Desk.navigation_reason(d: Desk) -> str {
+    let tab = d.tabs[d.active]
+    if !d.online || tab.table.is_none() || tab.restore.is_some() { return "Open a connected table" }
+    if d.running != 0 { return "Wait for the active job" }
+    if d.staged.is_some() { return "Apply or revert staged edits first" }
+    if d.transaction is .Unknown || d.transaction is .Failed || !d.unverified.is_empty() { return "Verify the connection first" }
+    ""
+}
+
+fn Desk.links_reason(d: Desk) -> str {
+    let reason = d.navigation_reason()
+    if !reason.is_empty() { return reason }
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() || !tab.fresh { return "Load a fresh table page" }
+    if !tab.results[tab.index].selected { return "Select a row" }
+    ""
+}
+
+fn Desk.show_links(mut d: Desk,pool: Workers,from_cell: bool = false) needs { std.sys.Clock } fails { Error } {
+    let reason = d.links_reason()
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let origin = d.grid_origin()?
+    let pos = origin.physical ?? fail .Conflict("Select a table row")
+    let tab = d.tabs[d.active]
+    let table = tab.table.clone() ?? fail .Conflict("Select a table")
+    let g = tab.results[tab.index].source
+    let row = g.rows[pos.row].clone()
+    let shape = column_digest(g.columns)
+    d.queue(pool,.Neighbors(table.clone(),false),"Reading foreign keys")?
+    let view = RelationView { session: d.session_owner(),serial: d.running }
+    let links = Links { view,origin,table: move table,row: move row,shape: move shape,from_cell }
+    d.panel = .Links(move links)
+    d.expect_tool()
+}
+
+fn Links.current(f: Links,d: Desk) -> bool {
+    let here = d.grid_origin() ?? return false
+    if f.view.session != d.session_owner() || here != f.origin || !d.links_reason().is_empty() { return false }
+    let point = here.physical ?? return false
+    let tab = d.tabs[d.active]
+    let g = tab.results[tab.index].source
+    tab.table == .Some(f.table.clone()) && column_digest(g.columns) == f.shape &&
+        point.row < g.rows.len() && g.rows[point.row] == f.row
+}
+
+fn Desk.links_loaded(mut d: Desk,move n: Neighborhood) {
+    let .Links(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if !f.current(d) || n.table != f.table { d.notice("The original row changed. Select it again.",true); return }
+    f.edges = move n.edges
+    if f.from_cell && f.origin.physical is .Some(cell) {
+        let column = d.tabs[d.active].results[f.origin.result.index].source.columns[cell.col].name
+        for i in 0..f.edges.len() {
+            let edge = f.edges[i]
+            if edge.source == f.table && edge.columns.len() == 1 && edge.columns[0].source == column {
+                f.selected = i
+                break
+            }
+        } else {
+            d.notice("That foreign key changed. Refresh the table and check its relationships.",true)
+            return
+        }
+    }
+    f.loaded = true
+    d.panel = .Links(move f)
+    d.notice("Relationships loaded")
+}
+
+fn Desk.link_action(mut d: Desk,msg: LinkMsg,pool: Workers,state: State) needs { std.sys.Clock } fails { Error } {
+    if msg is .Show { d.show_links(pool)?; return }
+    if msg is .History(forward) { d.travel(pool,state,forward)?; return }
+    if !(d.panel is .Links(_)) || d.running != 0 { return }
+    if msg is .Step(_) || msg is .Page(_) || msg is .Accept(_,_) {
+        let .Links(f) = std.mem.replace(mut d.panel,.None) else { return }
+        defer d.panel = .Links(move f)
+        if f.selected >= f.edges.len() || !f.loaded { return }
+        let end = f.edges.len()-1
+        match msg {
+            .Step(.First) => f.selected = 0
+            .Step(.Last) => f.selected = end
+            .Step(.Previous) => f.selected = std.u64.saturating_sub(f.selected,1)
+            .Step(.Next) => f.selected = std.num.min(end,f.selected+1)
+            .Page(next) => f.selected = if next { std.num.min(end,f.selected+5) } else { std.u64.saturating_sub(f.selected,5) }
+            .Accept(k,_) => if f.selected != k { return }
+            _ => return
+        }
+        if !(msg is .Accept(_,_)) || !f.visible {
+            f.reveal = true
+            f.visible = false
+            return
+        }
+    }
+    let .Links(f) = d.panel else { return }
+    let (k,direction) = match msg {
+        .Follow(n,dir) | .Accept(n,dir) => (n,dir)
+        _ => return
+    }
+    if !f.current(d) || !f.loaded || k >= f.edges.len() { fail .Conflict("The selection or connection changed. Select the row again.") }
+    let i = d.active
+    let cols = d.tabs[i].results[f.origin.result.index].source.columns
+    let (next,filter) = f.edges[k].destination(f.table,direction,cols,f.row)?
+    let page = Page { limit: page_limit(state.preferences.page_size),filter: .Some(move filter) }
+    let pending = Trip { here: d.location(state)?,next: next.clone(),direction: .Follow,execution: d.tabs[i].execution }
+    d.queue(pool,.Browse { table: move next,page: move page },"Loading related rows")?
+    d.tabs[i].trail.pending = .Some(move pending)
+    d.panel = .None
+}
+
+fn Desk.travel(mut d: Desk,pool: Workers,state: State,forward: bool) needs { std.sys.Clock } fails { Error } {
+    let reason = d.navigation_reason()
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let i = d.active
+    let trail = d.tabs[i].trail
+    let stack = if forward { trail.forward.view_of() } else { trail.back.view_of() }
+    if stack.is_empty() { fail .Input("No further relationship history") }
+    let destination = stack[stack.len()-1]
+    if destination.session != d.generation || d.profile.id != destination.owner || destination.layout.target != d.explorer.target {
+        d.tabs[i].trail = Trail {}
+        fail .Conflict("Navigation belongs to an earlier session")
+    }
+    let next = destination.layout.table.clone()
+    let work: Work = if destination.layout.structure { .Describe(next.clone()) }
+        else { .Browse { table: next.clone(),page: Page.for_browse(destination.page.clone(),state.preferences.page_size) } }
+    let pending = Trip { here: d.location(state)?,next: move next,direction: if forward { .Forward } else { .Back },
+        execution: d.tabs[i].execution }
+    d.queue(pool,move work,"Restoring table view")?
+    d.tabs[i].trail.pending = .Some(move pending)
+}
+
+/// Commit a navigation only when its complete page fits. A cancellation,
+/// failed read or queue rejection leaves both the source and trail usable.
+fn Desk.arrive(mut d: Desk,i: u64,move trip: Trip,move answer: Answer,state: State,ms: u64) fails { Error } {
+    if trip.here.session != d.generation || trip.here.owner != d.profile.id || trip.here.layout.target != d.explorer.target ||
+        d.tabs[i].execution != trip.execution || d.tabs[i].table != .Some(trip.here.layout.table.clone()) {
+        fail .Conflict("The original table or session changed during navigation")
+    }
+    let next = Tab { id: d.tabs[i].id,title: trip.next.name.clone(),table: .Some(trip.next.clone()),
+        mode: .Data,execution: trip.execution,result_started: d.tabs[i].pending_start.clone() }
+    match move answer {
+        .Browsed(t,page,data) => {
+            if t != trip.next { fail .Conflict("Unexpected table in relationship response") }
+            check_table_page(mut data,d.available(state.preferences,.Some(next.id)))?
+            next.page = move page
+            next.structure = move data.info
+            next.store(Report { results: [move data.grid],elapsed_ms: ms })
+        }
+        .Described(t,info) => {
+            if trip.direction is .Follow || t != trip.next { fail .Conflict("Unexpected structure in relationship response") }
+            if info.retained() > d.available(state.preferences,.Some(next.id)) { fail .Limit(SHARED_LIMIT) }
+            next.mode = .Structure
+            next.execution += 1
+            next.structure = .Some(move info)
+            next.fresh = true
+        }
+        .Failed(e) => fail e
+        _ => fail .Conflict("Expected a table page or structure")
+    }
+    // Finish all fallible checks before moving the source trail. A rejected
+    // return must keep both navigation directions available for a retry.
+    if !(trip.direction is .Follow) {
+        let trail = d.tabs[i].trail
+        let stack = if trip.direction is .Back { trail.back.view_of() } else { trail.forward.view_of() }
+        if stack.is_empty() { fail .Conflict("The relationship history changed") }
+        let dest = stack[stack.len()-1]
+        if dest.session != d.generation || dest.owner != d.profile.id || dest.layout.target != d.explorer.target ||
+            dest.layout.table != trip.next || dest.layout.structure != (next.mode is .Structure) ||
+            next.mode is .Data && Page.for_browse(dest.page.clone(),next.page.limit) != next.page {
+            fail .Conflict("The destination changed during navigation")
+        }
+    }
+    next.trail = std.mem.replace(mut d.tabs[i].trail,Trail {})
+    let returning: Option<Location> = match trip.direction {
+        .Back => .Some(next.trail.back.pop() ?? fail .Conflict("Back history changed"))
+        .Forward => .Some(next.trail.forward.pop() ?? fail .Conflict("Forward history changed"))
+        .Follow => .None
+    }
+    next.trail.push(move trip.here,trip.direction)
+    let status = "Loaded ${trip.next.quoted()}  ·  $ms ms"
+    if move returning is .Some(place) {
+        next.filter_id = move place.saved
+        if next.mode is .Structure {
+            next.page = move place.page
+            if next.structure is .Some(info) && column_digest(info.columns) == place.layout.shape {
+                // Keep the bounded cursor witness. Only Data can authorize
+                // the read that proves whether this row is still present.
+                next.layout = .Some(move place.layout)
+                next.parked = move place.position
+            } else { status.push(" · columns changed, layout reset") }
+        }
+        else if place.layout.shape != column_digest(next.results[0].source.columns) { status.push(" · columns changed, layout reset") }
+        else {
+            next.results[0].restore_layout(place.layout)
+            if place.position is .Some(pos) && !next.results[0].restore_position(pos) {
+                status.push(" · original row changed, missing or unverified · selection cleared")
+            }
+        }
+    } else { next.results[0].select(Point {},false) }
+    if d.preview_tab == .Some(next.id) { d.preview_tab = .None }
+    d.tabs[i] = move next
+    d.size_rows(state.preferences)
+    if i == d.active {
+        d.grid_focus = d.tabs[i].has_grid()
+        d.explorer_focus = false
+        d.show_find = d.grid_focus && !d.tabs[i].results[0].find.is_empty()
+        d.focus_request += 1
+    }
+    d.notice(move status)
+}

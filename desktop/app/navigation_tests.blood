@@ -1,0 +1,711 @@
+namespace rowboat
+
+test "Explorer labels and recovery follow namespace policy independently of connection switching" {
+    let d = URL_ENGINE.descriptor()
+    let file = ConnectionEditor.for_adapter(FILE_ENGINE.descriptor())
+    assert file.location() == "Local" && file.first_field() is .Path
+    let connection = ExplorerScope.Connection
+    assert connection.labels().title == "Database · connection" && connection.labels().tag == "DB"
+    assert connection.choice(URL_ENGINE) == URL_ENGINE.label() && connection.command() == "Switch database…"
+    for policy in [DatabaseSelection.Fixed,.Reconnect] {
+        d.selection = policy
+        d.namespaces = .Schemas
+        let schemas = ExplorerScope.for_adapter(d)
+        assert schemas.follows_schema() && schemas.choice(FILE_ENGINE) == "Schema"
+        assert schemas.labels().kind == "Schema" && schemas.labels().tag == "Schema"
+        assert schemas.hint("inventory").contains("inventory") && schemas.command() == "Choose Explorer schema…"
+        d.namespaces = .Attached
+        let local = ExplorerScope.for_adapter(d)
+        assert !local.follows_schema() && local.choice(URL_ENGINE) == URL_ENGINE.label()
+        assert local.labels().kind == "Database" && local.labels().tag == "DB"
+        assert !local.hint("private").contains("private") && local.command() == "Choose attached database…"
+        assert d.supports(.SwitchDatabase) == (policy is .Reconnect)
+    }
+}
+
+test "a completed job does not eat a search keystroke or enable a previously unavailable command" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench { browser: false,spaces: [Desk.new(1,Profile.offline("SQL"),Explorer {},true)] }
+        s.spaces[0].running = 123
+        let _ = s.picker(.Show(.Commands),pool)?
+        let text = s.message(0,1,.Picker(.Text("run")))
+        let enter = s.message(0,1,.Picker(.Choose(.None,false)))
+        s.spaces[0].running = 0
+        assert s.current_message(text) && !s.current_message(enter)
+        s.spaces[0].panel = .None
+        assert !s.current_message(text)
+        s.spaces[0].library_form(.Queries,s.state)?
+        s.spaces[0].running = 124
+        let filter = s.message(0,1,.Library(.Field(.Search,"orders")))
+        s.spaces[0].running = 0
+        assert s.current_message(filter)
+        s.refresh_libraries()
+        assert !s.current_message(filter)
+    }
+}
+
+test "navigation uses stable ranking, aliases, names ahead of bodies and an 80 item display limit" {
+    let rows: Vec<Pick> = []
+    for name in ["Show query history","Query","Query tools","Query 2","Quavery","Other"] {
+        rows.push(Pick { title: name.clone(),target: .Tab(rows.len()) })
+    }
+    let state = State { snippets: [SavedQuery { id: "q",name: "Report",sql: "SELECT x FROM query" }] }
+    rows.push(Pick { title: "Report",target: .Saved("q") })
+    let matches = ranked(move rows,"query",state)
+    let titles: Vec<str> = []
+    for m in matches { titles.push(m.title.clone()) }
+    assert titles == ["Query","Query tools","Query 2","Show query history","Report","Quavery"]
+    assert ranked(matches.clone(),"HISTORY qry",state)[0].title == "Show query history"
+    let sql: Vec<Pick> = [Pick { target: .Saved("q"),title: "Report" }]
+    assert ranked(sql.clone(),"qry",state).is_empty()
+    assert ranked(move sql,"from query",state).len() == 1
+    let tables: Vec<Pick> = []
+    for i in 0..200 { tables.push(Pick { title: "Invoices $i",target: .Tab(i) }) }
+    for schema in ["archive","billing"] {
+        tables.push(Pick { title: "$schema.Invoices",target: .Relation(Table { schema: schema.clone(),name: "Invoices" }) })
+    }
+    let hits = ranked(move tables,"invoices",state)
+    assert hits.len() == 80 && hits[0].title == "archive.Invoices" && hits[1].title == "billing.Invoices"
+    let d = Desk.new(1,Profile.offline(),Explorer {},false)
+    let actions = command_items(Workbench {},d,false)
+    assert ranked(actions.clone(),"sw ws",state)[0].target == Destination.Command(.Pick(.Workspaces))
+    assert ranked(actions.clone(),"change database",state)[0].target == Destination.Command(.Pick(.Workspaces))
+    assert ranked(actions.clone(),"fmt",state)[0].target == Destination.Command(.Key(.Format))
+    assert ranked(move actions,"structure",state)[0].target == Destination.Command(.Key(.Definition))
+}
+
+test "Quick Open scores the earliest Unicode subsequence in bytes and preserves ties" {
+    let rows: Vec<Pick> = []
+    for name in ["r......r_un","r__un","ru_n","🛶ru_n","r.xun","r...un","Run…","Run……","Run more"] {
+        rows.push(Pick { title: name.clone(),target: .Tab(rows.len()) })
+    }
+    let found = ranked(move rows,"\u{2003}RUN\u{a0}",State {})
+    assert found.map { item => item.title.clone() } == ["Run…","Run……","Run more","ru_n","r__un","r.xun","🛶ru_n"]
+    assert found[0].rank == PickRank {} && found[1].rank == PickRank {}
+    assert found[3].rank == PickRank { tier: 6,gap: 2 }
+    assert found[6].rank == PickRank { tier: 6,gap: 6 }
+    assert ranked(move found,"…",State {}).is_empty()
+    let letters: Vec<Pick> = [
+        Pick { title: "話é雪b",target: .Tab(1) },
+        Pick { title: "話éλb",target: .Tab(2) },
+        Pick { title: "話éλb",target: .Tab(3) }]
+    let hits = ranked(move letters,"ÉB",State {})
+    assert hits.len() == 2 && hits[0].target == Destination.Tab(2) && hits[1].target == Destination.Tab(3)
+    assert hits[0].rank == PickRank { tier: 6,gap: 7 }
+}
+
+test "Quick Open separates Unicode words and respects title, command and favorite precedence" {
+    let state = State { snippets: [SavedQuery { id: "same",name: "First",sql: "SELECT previous" },
+        SavedQuery { id: "same",name: "Second",sql: "SELECT 'ΣΟΣ' AS present" }] }
+    let items: Vec<Pick> = [
+        Pick { target: .Saved("same"),title: "Report" },
+        Pick { target: .Tab(1),title: "Report",detail: "ΣΟΣ result" },
+        Pick { target: .Tab(2),title: "Report ΣΟΣ" },
+        Pick { target: .Command(.Explorer),title: "Report",detail: "ΣΟΣ result" }]
+    let hits = ranked(items.clone(),"\u{3000}REPORT\u{b}\u{2002}σος\t",state)
+    assert hits.len() == 3 && hits[0].target == Destination.Tab(2)
+    assert hits[1].target == Destination.Tab(1) && hits[2].target == Destination.Saved("same")
+    assert ranked(items.clone(),"previous",state).is_empty()
+    assert ranked(items.clone(),"prst",state).is_empty()
+    assert ranked(move items,"present",state).len() == 1
+    let actions: Vec<Pick> = [
+        Pick { target: .Command(.Explorer),title: "r__un",aliases: "ru_n" },
+        Pick { target: .Command(.Cancel),title: "Stop",aliases: "r__un|ru_n" }]
+    let ordered = ranked(move actions,"run",state)
+    assert ordered.len() == 2 && ordered[0].rank.gap == 2 && ordered[1].rank.gap == 4
+    assert picker_name(Table { schema: "a",name: "table\u{2003}" }) == "\"a\".\"table\u{2003}\""
+}
+
+test "command acceptance guards source, empty run, unavailable exact matches and nested picker cancellation" {
+    provide { std.sys.Host } {
+        let d = Desk.new(1,Profile.offline("shop"),Explorer {},true)
+        d.tabs[0].editor.replace("select 42;",.SQLite)
+        let s = Workbench { spaces: [move d],browser: false,keys: shortcuts(Preferences {})? }
+        let pool = Workers.new()
+        defer pool.close()
+        let _ = s.picker(.Show(.Commands),pool)?
+        if s.spaces[0].panel is .Picker(f) {
+            for item in f.items { if item.target is .Command(a) && a.executes() { assert !item.disabled.is_empty() } }
+        } else { assert false }
+        let _ = s.picker(.Text("run selection"),pool)?
+        assert s.picker(.Choose(.None,false),pool)?.is_none()
+        assert s.spaces[0].panel is .Picker(_)
+        let _ = s.picker(.Text("theme"),pool)?
+        let _ = s.picker(.Choose(.None,false),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.mode is .Themes
+        let _ = s.picker(.Back,pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.mode is .Commands && f.text == "theme"
+        let _ = s.picker(.Text("run"),pool)?
+        s.spaces[0].tabs[0].editor.select(2,2)
+        assert (try s.picker(.Choose(.None,false),pool)).is_err()
+        assert s.spaces[0].running == 0 && s.spaces[0].panel is .None
+        let _ = s.picker(.Show(.Quick),pool)?
+        let _ = s.picker(.Text("> fmt"),pool)?
+        assert s.picker(.Choose(.None,false),pool)? is .Some(.Desk(.Format))
+        assert s.recent[0] == CommandAction.Key(.Format)
+    }
+}
+
+test "keyboard cursor wraps through enabled targets and column hiding preserves at least one field" {
+    let d = Desk.new(2,Profile.offline(),Explorer {},false)
+    let f = Picker.new(d,.Commands)
+    f.items = [Pick { target: .Tab(1),title: "A" },Pick { target: .Tab(2),title: "B",disabled: "unavailable" },
+        Pick { target: .Tab(3),title: "C" }]
+    f.step(.First)
+    assert f.selected == .Some(0)
+    f.step(.Next)
+    assert f.selected == .Some(2)
+    f.step(.Next)
+    assert f.selected == .Some(0)
+    f.step(.Previous)
+    assert f.selected == .Some(2)
+    let sh = Sheet.new(Grid { columns: [Column { name: "value" },Column { name: "id",primary_key: true }],rows: [[.Text("a"),.Text("1")]] })
+    sh.column_action(.Freeze)?
+    assert sh.columns == [1u64,0u64]
+    sh.column_action(.Column(0,true))?
+    assert (try sh.column_action(.Column(1,true))).is_err()
+    sh.column_action(.Column(0,false))?
+    assert sh.selected && sh.focus.col == 1 && sh.project(.Selection)?.rows[0][0] == Cell.Text("a")
+}
+
+test "show and jump preserves the selected displayed row and can reveal a header with no rows" {
+    let g = Grid { complete: true }
+    for n in 0..12 { g.columns.push(Column { name: "field$n" }) }
+    for n in 0..40 {
+        let cells: Vec<Cell> = []
+        for c in 0..12 { cells.push(.Text("$n:$c")) }
+        g.rows.push(move cells)
+    }
+    let sh = Sheet.new(move g)
+    let _ = sh.resize_view(432.0,230.0)
+    sh.order(1,false)
+    sh.search("1:")
+    sh.select(Point { row: 3 },false)
+    let original = sh.visible.at(3)
+    sh.column_action(.Column(11,true))?
+    assert !sh.selected && sh.hidden.contains(11)
+    sh.select(Point { row: 3 },false)
+    sh.column_action(.Column(11,false))?
+    assert sh.focus == (Point { row: 3,col: 11 }) && sh.scroll_x > 0.0
+    assert sh.project(.Selection)?.rows[0][0] == Cell.Text("$original:11")
+    assert sh.sort.len() == 1 && sh.find == "1:"
+    sh.search("unmatched")
+    sh.column_action(.Column(0,false))?
+    assert sh.visible.is_empty() && sh.scroll_x == 0.0
+    sh.column_action(.Column(11,false))?
+    assert sh.scroll_x == sh.area().x.maximum && !sh.selected
+}
+
+test "duplicate column choices and exact numeric sorting are local to the selected result" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let g = Grid { complete: true,columns: [Column { name: "id",data_type: "INTEGER" },
+            Column { name: "id",data_type: "INTEGER" }],rows: [[.Text("1"),.Text("20")],[.Text("2"),.Text("10")],
+                [.Text("3"),.Null],[.Text("4"),.Text("9007199254740993")],[.Text("5"),.Text("9007199254740992")],
+                [.Text("6"),.Text("-2")]] }
+        let d = Desk.new(1,Profile.offline(),Explorer {},false)
+        d.tabs[0].store(Report { results: [g.clone(),move g] })
+        d.tabs[0].index = 0
+        d.tabs[0].results[0].order(1,false)
+        assert d.tabs[0].results[0].visible == .Indexed([2u64,5,1,0,4,3])
+        assert sort_indicator(d.tabs[0].results[0],d.tabs[0],0).is_empty()
+        assert sort_indicator(d.tabs[0].results[0],d.tabs[0],1) == " ↑"
+        d.tabs[0].results[0].order(1,false)
+        assert d.tabs[0].results[0].visible == .Indexed([3u64,4,0,1,5,2])
+        let s = Workbench { browser: false,spaces: [move d] }
+        let _ = s.picker(.Show(.Columns),pool)?
+        let _ = s.picker(.Text("hide id"),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.items.len() == 2 && f.items[1].detail == "Column 2"
+        let _ = s.picker(.Step(.Last),pool)?
+        let _ = s.picker(.Choose(.None,false),pool)?
+        assert s.spaces[0].tabs[0].results[0].columns == [0u64] && s.spaces[0].grid_focus
+        let first = s.spaces[0].result_target()
+        s.spaces[0].result_action(first,.Select(1))
+        assert s.spaces[0].tabs[0].results[1].columns == [0u64,1u64] && s.spaces[0].tabs[0].results[1].sort.is_empty()
+        let second = s.spaces[0].result_target()
+        s.spaces[0].result_action(second,.Select(0))
+        let _ = s.picker(.Show(.Columns),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.items[0].target is .ResetColumns && f.items[1].target is .ClearSort
+        let _ = s.picker(.Text("clear sort"),pool)?
+        let _ = s.picker(.Choose(.None,false),pool)?
+        assert s.spaces[0].tabs[0].results[0].visible == .Identity(6) && s.spaces[0].tabs[0].results[0].columns == [0u64]
+        let _ = s.picker(.Show(.Columns),pool)?
+        let _ = s.picker(.Text("hide id"),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.selected.is_none() && f.items[0].disabled == "Keep one visible column"
+        let _ = s.picker(.Text("id"),pool)?
+        s.spaces[0].tabs[0].results[0].order(0,false)
+        assert (try s.picker(.Choose(.Some(.Column(1,false)),false),pool)) is .Err(.Conflict(_))
+        assert s.spaces[0].tabs[0].results[0].columns == [0u64] && pool.inputs[1].len() == 0
+    }
+}
+
+test "a repeated preview keeps its slot and current rows until ordinary open keeps it" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        d.tabs[1].results[0].select(Point { row: 1 },false)
+        let table = d.tabs[1].table.clone() ?? fail Error.Input("Missing table")
+        let execution = d.tabs[1].execution
+        d.preview_tab = .Some(d.tabs[1].id)
+        let state = State {}
+        let kept = false
+        for preview in [true,true,false,true] {
+            d.focus_sql(0)
+            d.pick_table(pool,table,preview,state)?
+            assert d.active == 1 && d.tabs.len() == 2 && d.tabs[1].execution == execution
+            assert d.tabs[1].results[0].selected && d.tabs[1].results[0].focus.row == 1
+            assert pool.inputs[0].len() == 0 && d.running == 0 && d.recent_tables == [table.clone()]
+            if !preview { kept = true }
+            assert d.preview_tab.is_none() == kept
+        }
+        assert d.preview_tab.is_none()
+    }
+}
+
+test "a queued Quick Open acceptance cannot insert a changed template with the same id and title" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let s = Workbench { browser: false,spaces: [Desk.new(3,Profile.offline(),Explorer {},false)] }
+        s.state.snippet_templates.push(Snippet { id: "one",name: "Amount",trigger: "amt",body: "SELECT 1" })
+        let _ = s.picker(.Show(.Quick),pool)?
+        let _ = s.picker(.Text("amt"),pool)?
+        let first = s.message(0,3,.Picker(.Choose(.None,false)))
+        let pointer = s.message(0,3,.Picker(.Choose(.Some(.Template("one")),false)))
+        s.state.snippet_templates[0].body = "SELECT 2"
+        s.refresh_libraries()
+        let store = Store { path: "" }
+        s.route(move first,pool,store,w,0)?
+        s.route(move pointer,pool,store,w,0)?
+        assert s.spaces[0].panel is .Picker(f) && f.text == "amt" && f.selected.is_some()
+        assert s.spaces[0].tabs[0].editor.text.is_empty()
+        let fresh = s.message(0,3,.Picker(.Choose(.None,false)))
+        s.route(move fresh,pool,store,w,0)?
+        assert s.spaces[0].tabs[0].editor.text == "SELECT 2" && s.state.history.is_empty()
+    }
+}
+
+test "Quick Open keeps the matching SQL tab identity and cannot open a replacement at the same offset" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(4,Profile.offline(),Explorer {},false)
+        d.tabs[0].title = "Orders"
+        d.new_tab("SELECT 42")
+        d.tabs[1].title = "Invoices"
+        let s = Workbench { spaces: [move d],browser: false }
+        let _ = s.picker(.Show(.Quick),pool)?
+        let _ = s.picker(.Text("ordrs"),pool)?
+        let _ = s.picker(.Choose(.None,false),pool)?
+        assert s.spaces[0].active == 0 && s.spaces[0].tabs[1].editor.text == "SELECT 42"
+        let _ = s.picker(.Show(.Quick),pool)?
+        let _ = s.picker(.Text("invoices"),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.items[0].target == Destination.Tab(2)
+        s.spaces[0].tabs[0].title = "Invoices"
+        s.spaces[0].tabs[1].title = "Archived"
+        assert (try s.picker(.Choose(.None,false),pool)) is .Err(.Conflict(_))
+        assert s.spaces[0].panel is .Picker(f) && f.items[0].target == Destination.Tab(2)
+        assert s.spaces[0].active == 0 && s.spaces[0].running == 0 && s.state.history.is_empty()
+    }
+}
+
+test "Quick Open prioritizes visible names, keeps the selected identity and retries a failed relation index on reopening only" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let active = Relation { table: Table { schema: "public",name: "orders" },kind: "TABLE" }
+        let other = Relation { table: Table { schema: "archive",name: "orders" },kind: "VIEW" }
+        let info = Explorer { selected: "public",tables: [active.clone()] }
+        let d = Desk.new(1,Profile.offline(),move info,true)
+        let s = Workbench { browser: false,spaces: [move d] }
+        let _ = s.picker(.Show(.Quick),pool)?
+        let first = pool.inputs[1].try_recv()?
+        assert first.work is .Relations
+        s.finish(Finished { key: first.key,answer: .Failed(.Deadline) },pool)?
+        let _ = s.picker(.Text("orders"),pool)?
+        let _ = s.picker(.Step(.Next),pool)?
+        assert s.spaces[0].partial && pool.inputs[1].len() == 0
+        assert s.spaces[0].panel is .Picker(f) && f.items.len() == 1 && f.items[0].title == "public.orders"
+        let _ = s.picker(.Back,pool)?
+        let _ = s.picker(.Show(.Quick),pool)?
+        let retry = pool.inputs[1].try_recv()?
+        assert retry.work is .Relations
+        let _ = s.picker(.Text("orders"),pool)?
+        s.finish(Finished { key: retry.key,answer: .Relations([other.clone(),active.clone()]) },pool)?
+        assert s.spaces[0].indexed && !s.spaces[0].partial
+        assert s.spaces[0].panel is .Picker(f) && f.selected == .Some(0) && f.items.len() == 2 &&
+            f.items[0].title == "public.orders" && f.items[1].title == "archive.orders"
+        let _ = s.picker(.Text("archive.orders"),pool)?
+        let _ = s.picker(.Choose(.None,true),pool)?
+        let read = pool.inputs[1].try_recv()?
+        assert read.work is .Browse { table,.. } && table == other.table
+        assert s.spaces[0].preview_tab == .Some(2) && s.spaces[0].explorer.selected == "public" && s.state.history.is_empty()
+    }
+}
+
+test "qualified picker labels distinguish literal dots and quotes without changing the browse target" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let tables: Vec<Table> = [Table { schema: "finance.eu",name: "orders" },
+            Table { schema: "finance",name: "eu.orders" },Table { schema: "finance",name: " orders " },
+            Table { schema: "finance",name: "Q\"4" }]
+        assert picker_name(tables[0]) == "\"finance.eu\".\"orders\""
+        assert picker_name(tables[1]) == "\"finance\".\"eu.orders\""
+        assert picker_name(tables[2]) == "\"finance\".\" orders \""
+        assert picker_name(tables[3]) == "\"finance\".\"Q\"\"4\""
+        for t in tables {
+            let d = Desk.new(1,Profile.offline(),Explorer { selected: "public" },true)
+            let rows: Vec<Relation> = []
+            for dest in tables { rows.push(Relation { table: dest.clone(),kind: "VIEW" }) }
+            d.accept_relations(move rows)
+            let s = Workbench { browser: false,spaces: [move d] }
+            let _ = s.picker(.Show(.Quick),pool)?
+            let _ = s.picker(.Text(t.quoted()),pool)?
+            assert s.spaces[0].panel is .Picker(f) && f.selected == .Some(0) && f.items[0].title == t.quoted()
+            let _ = s.picker(.Choose(.None,true),pool)?
+            let read = pool.inputs[1].try_recv()?
+            assert read.work is .Browse { table,.. } && table == t && s.spaces[0].explorer.selected == "public"
+            retire(read.key.serial,pool.gate)
+        }
+    }
+}
+
+test "Quick Open bounds visible and readable catalogs separately, retaining the visible namespace first" {
+    let local = Relation { table: Table { schema: "public",name: "local" },kind: "TABLE" }
+    let d = Desk.new(1,Profile.offline(),Explorer { selected: "public",tables: [local.clone()] },true)
+    let readable: Vec<Relation> = []
+    for i in 0..10000 {
+        readable.push(Relation { table: Table { schema: "billing",name: "report$i" },kind: "VIEW" })
+    }
+    d.accept_relations(readable.clone())
+    assert d.indexed && !d.partial && d.relations.len() == 10001 && d.relations[0].table == local.table
+    assert d.relations[10000].table.name == "report9999"
+    readable.push(move local)
+    d.accept_relations(move readable)
+    assert !d.indexed && d.partial && d.relations.is_empty() && d.explorer.tables.len() == 1
+}
+
+test "following a palette relation respects the grouped page, Unicode filter and collapsed groups" {
+    let d = Desk.new(1,Profile.offline(),Explorer {},true)
+    let target = Table { schema: "Été",name: "accounts" }
+    d.explorer.tables.push(Relation { table: target.clone(),kind: "VIEW" })
+    for n in 0..213 { d.explorer.tables.push(Relation { table: Table { schema: "Été",name: "z$n" },kind: "TABLE" }) }
+    d.search = "ÉTÉ."
+    d.follow_relation(target)
+    assert d.sidebar.reveal && d.sidebar.cursor == 213 && d.page == 1 && d.search == "ÉTÉ."
+    assert d.tree(d.page).items[13] == (TreeRow { group: 1,index: 0 })
+    d.sidebar.reveal = false
+    d.follow_relation(Table { schema: "other",name: "accounts" })
+    assert !d.sidebar.reveal && d.sidebar.cursor == 213
+    d.sidebar.groups[0].expanded = false
+    d.follow_relation(target)
+    assert d.sidebar.reveal && d.sidebar.cursor == 0 && d.page == 0
+    d.sidebar.groups[1].expanded = false
+    d.sidebar.reveal = false
+    d.follow_relation(target)
+    assert !d.sidebar.reveal && !d.sidebar.groups[1].expanded
+}
+
+test "palette choices belong to the displayed picker and the original grid selection" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        d.tabs[1].fresh = true
+        d.tabs[1].results[0].select(Point { col: 1 },false)
+        let s = Workbench { browser: false,spaces: [move d] }
+        let _ = s.picker(.Show(.Commands),pool)?
+        let _ = s.picker(.Text("export"),pool)?
+        let first = s.message(0,4,.Picker(.Choose(.None,false)))
+        assert s.current_message(first)
+        assert s.picker(.Choose(.None,false),pool)?.is_none()
+        assert !s.current_message(first)
+        assert s.spaces[0].panel is .Picker(f) && f.mode is .Export && f.items.len() == 6 &&
+            f.items[2].target == Destination.Command(.Preset(.Loaded,.Sql)) && f.items[5].title == "Entire table"
+        let dismiss = s.message(0,4,.Dismiss)
+        let _ = s.picker(.Text("JSON"),pool)?
+        let _ = s.picker(.Back,pool)?
+        assert !s.current_message(dismiss) && !s.current_message(first)
+        assert s.spaces[0].panel is .Picker(f) && f.text == "export" && f.mode is .Commands
+        let _ = s.picker(.Choose(.None,false),pool)?
+        let _ = s.picker(.Text("Selection"),pool)?
+        s.spaces[0].tabs[1].results[0].select(Point { row: 1 },false)
+        assert (try s.picker(.Choose(.None,false),pool)) is .Err(.Conflict(_))
+        assert s.spaces[0].panel is .Picker(f) && f.text == "Selection"
+        let _ = s.picker(.Back,pool)?
+        let _ = s.picker(.Back,pool)?
+        let _ = s.picker(.Show(.Commands),pool)?
+        let _ = s.picker(.Text("select whole row"),pool)?
+        let .Some(.Desk(select)) = s.picker(.Choose(.None,false),pool)? else { fail Error.Input("Missing row selection") }
+        s.spaces[0].act(move select,pool,s.state,0)?
+        let sh = s.spaces[0].tabs[1].results[0]
+        assert sh.whole_rows && sh.region()?.first.row == 1 && sh.region()?.last.col == 1 && s.spaces[0].grid_focus
+        let _ = s.picker(.Show(.Commands),pool)?
+        let _ = s.picker(.Text("export results"),pool)?
+        let _ = s.picker(.Choose(.None,false),pool)?
+        let _ = s.picker(.Text("JSON"),pool)?
+        let .Some(.Transfer(preset)) = s.picker(.Choose(.None,false),pool)? else { fail Error.Input("Expected JSON preset") }
+        s.transfer_action(move preset,pool,0)?
+        assert s.spaces[0].panel is .Transfer(f) && f.format is .Json && f.mode is .Loaded && f.path.is_empty()
+        assert s.spaces[0].running == 0 && s.state.history.is_empty() && pool.inputs[0].len() == 0
+    }
+}
+
+test "the palette identifies both execution scopes, rejects modified Enter and restores the exact parent action" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(1,Profile.offline("shop"),Explorer {},true)
+        d.tabs[0].editor = Editor.new("SELECT 10; SELECT 20;",.SQLite)
+        let s = Workbench { browser: false,spaces: [move d],keys: shortcuts(Preferences {})? }
+        for selected in [true,false] {
+            s.spaces[0].tabs[0].editor.select(11,if selected { 21 } else { 11 })
+            let _ = s.picker(.Show(.Commands),pool)?
+            let _ = s.picker(.Text("run"),pool)?
+            let .Picker(f) = s.spaces[0].panel else { fail Error.Input("Missing palette") }
+            assert f.items[0].target == Destination.Command(.Key(.Run)) && f.items[0].keys == shortcut_label(s.keys,.Run)
+            assert f.items[0].title == (if selected { "Run selection" } else { "Run current statement" })
+            let count = 0u64
+            for row in f.items {
+                if row.title == "Run selection" || row.title == "Run current statement" { count += 1 }
+            }
+            assert count == 2
+            assert s.picker(.Choose(.None,true),pool)?.is_none()
+            let _ = s.picker(.Text("fmt"),pool)?
+            assert s.spaces[0].panel is .Picker(fmt) && fmt.items[0].title == (if selected { "Format selection" } else { "Format SQL" })
+            let _ = s.picker(.Text(""),pool)?
+            let _ = s.picker(.Choose(.Some(.Command(.Pick(.Themes))),false),pool)?
+            let _ = s.picker(.Back,pool)?
+            assert s.spaces[0].panel is .Picker(parent) && parent.selected is .Some(n) && n != 0 &&
+                parent.items[n].target == Destination.Command(.Pick(.Themes))
+            let _ = s.picker(.Switch,pool)?
+            assert s.spaces[0].panel is .Picker(quick) && quick.mode is .Quick && quick.text.is_empty()
+            let _ = s.picker(.Switch,pool)?
+            let _ = s.picker(.Text("execute"),pool)?
+            s.spaces[0].host_epoch += 1
+            assert (try s.picker(.Choose(.None,false),pool)) is .Err(.Conflict(_)) && s.spaces[0].panel is .None
+            assert s.spaces[0].running == 0 && s.recent.is_empty() && s.state.history.is_empty()
+        }
+    }
+}
+
+test "a native catalog picker reveals the active item, leaves wheel scrolling alone and realizes only visible rows" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench { browser: false }
+        let d = Desk.new(7,Profile.offline("shop"),Explorer { selected: "db9999" },true)
+        for n in 0..10000 { d.explorer.namespaces.push("db$n") }
+        s.spaces.push(move d)
+        let _ = s.picker(.Show(.Namespaces),pool)?
+        let scene = ui.Scene.open<WindowMessage>(512,960.0,640.0)
+        scene.prefer(.Instant)
+        let text = ui.OutlineText {}
+        let shell = ui.FakeShell {}
+        let viewport = field_target("picker").child(s.spaces[0].picker_key())
+        let entries = viewport.child("list")
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        assert s.spaces[0].measure_picker(mut scene)
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let view = scene.rect_of(viewport) ?? fail Error.Input("Missing picker viewport")
+        let content = scene.rect_of(entries) ?? fail Error.Input("Missing picker rows")
+        let items = entries.child("item")
+        let end = scene.rect_of(items.index(9999)) ?? fail Error.Input("Missing selection")
+        assert content.h == 10000.0*PICK_HEIGHT && end.h == PICK_HEIGHT && end.y >= view.y && end.y+end.h <= view.y+view.h+0.5
+        assert scene.rect_of(items.index(5000)).is_none()
+        let time = scene.now_ns
+        assert scene.eph.scroll_by(viewport,-5000.0*PICK_HEIGHT,content.h-view.h,time)
+        assert s.spaces[0].measure_picker(mut scene) && !s.spaces[0].measure_picker(mut scene)
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        assert scene.rect_of(items.index(9999)).is_none()
+        let middle = scene.rect_of(items.index(4999)) ?? fail Error.Input("Missing scrolled name")
+        let _ = s.picker(.Choose(.None,false),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.view.reveal && f.selected == .Some(9999)
+        assert pool.inputs[1].len() == 0 && s.spaces[0].running == 0
+        let x = middle.x+middle.w/2.0
+        let y = middle.y+middle.h/2.0
+        scene.input_with(mut s,.Down { x,y },feedback_draw,feedback_update)
+        scene.input_with(mut s,.Up { x,y },feedback_draw,feedback_update)
+        let event = s.inbox.pop() ?? fail Error.Input("Scrolled row did not receive a click")
+        assert event.action is .Picker(.Choose(.Some(.Namespace(name)),false)) && name == "db4999"
+        let _ = s.picker(.Text("db123"),pool)?
+        assert s.spaces[0].measure_picker(mut scene) && scene.scroll_of(viewport) == 0.0
+    }
+}
+
+test "palette file and connection destinations keep their meaning and cannot fall through to another operation" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://reader@localhost/shop")?.profile
+        let s = Workbench { browser: false,state: State { connections: [p.clone()] } }
+        let i = s.space(p)
+        s.spaces[i].tabs[0].editor = Editor.new("SELECT 42",.PostgreSQL)
+        let _ = s.picker(.Show(.Commands),pool)?
+        for text in ["switch workspace","unassigned SQL drafts","export","select whole row"] {
+            let _ = s.picker(.Text(text.clone()),pool)?
+            assert s.picker(.Choose(.None,false),pool)?.is_none()
+            assert s.spaces[0].panel is .Picker(f) && f.mode is .Commands && f.selected.is_none() && !f.items[0].disabled.is_empty()
+        }
+        let _ = s.picker(.Back,pool)?
+        assert CommandAction.SaveFile.action(s.spaces[0]) is .Library(.Show(.SaveFile))
+        assert CommandAction.SaveNamed.action(s.spaces[0]) is .Library(.Show(.Name))
+        for (name,action) in [("paste url",CommandAction.ConnectionUrl),("import profiles",.ImportProfiles),
+            ("export connections",.ExportProfiles),("connection settings",.ConnectionSettings)] {
+            let _ = s.picker(.Show(.Commands),pool)?
+            let _ = s.picker(.Text(name.clone()),pool)?
+            let message = s.picker(.Choose(.None,false),pool)? ?? fail Error.Input("Missing connection action")
+            assert s.recent[0] == action && message.changes_owner(s.spaces[0])
+            s.dispatch(move message,pool,0,store,writer)?
+            assert s.browser && s.spaces.len() == 1 && s.manager.job == 0 && s.pending == 0
+            if action is .ConnectionUrl {
+                assert s.manager.page is .Edit && s.draft.section is .Url && s.draft.url_binding is .Scheme
+                let before = s.manager_view(0)
+                s.manage(.Engine(s.draft.engine),pool,0,store,writer)?
+                assert s.draft.url_binding is .Selected && s.manager_view(0) != before
+            }
+            if action is .ImportProfiles { assert s.manager.page is .Import }
+            if action is .ExportProfiles { assert s.manager.page is .Export && !s.manager.single }
+            if action is .ConnectionSettings { assert s.manager.page is .Edit && s.draft.original.is_some() }
+            s.manage(.Back,pool,0,store,writer)?
+            s.manage(.Back,pool,0,store,writer)?
+            assert !s.browser && s.spaces[0].tabs[0].editor.text == "SELECT 42" && s.state.history.is_empty()
+        }
+    }
+}
+
+test "query menu, commands and quick picker reject replaced SQL, changed parameters and later executions" {
+    for i in 0..5 {
+        let s = menu_fixture()
+        s.active = 1
+        s.spaces[1].tabs[0].editor = Editor.new("SELECT :id",s.spaces[1].engine)
+        s.spaces[1].tabs[0].editor.split = true
+        let rev = s.spaces[1].tabs[0].editor.document.rev()
+        let commands = Picker.new(s.spaces[1],.Commands)
+        let quick = Picker.new(s.spaces[1],.Quick)
+        let _ = s.menu_input(1,.Show(.Query))?
+        let .Some(f) = s.spaces[1].actions else { fail Error.Input("Missing query menu") }
+        let slot = f.position(.Command(.RunAll))
+        assert slot < f.targets.len() && f.entries[slot].is_selectable()
+        let serial = f.serial
+        assert commands.matches(s.spaces[1]) && quick.matches(s.spaces[1])
+        if i == 0 { s.spaces[1].tabs[0].editor = Editor.new("DELETE FROM t",s.spaces[1].engine) }
+        else if i == 1 { s.spaces[1].tabs[0].parameters = r#"{"id":1}"# }
+        else if i == 2 { s.spaces[1].tabs[0].execution += 1 }
+        else if i == 3 { s.spaces[1].tabs[0].editor.second = true }
+        else { s.spaces[1].profile.id = "different" }
+        assert s.spaces[1].tabs[0].editor.document.rev() == rev
+        assert !commands.matches(s.spaces[1]) && !quick.matches(s.spaces[1])
+        assert (try s.menu_input(1,.Choose(serial,.Some(slot)))).is_err() && s.spaces[1].running == 0
+    }
+}
+
+test "namespace choices retain exact names, cross the command limit and recheck discovery, scope and transaction" {
+    provide { std.sys.Host } {
+        let p = parse_url("postgres://test@localhost/work")?.profile
+        let info = Explorer { database: "work",schema: "public",selected: "public" }
+        for i in 0..122 { info.namespaces.push("scope_$i") }
+        info.namespaces.push("public")
+        info.namespaces.push("Été '雪")
+        let d = Desk.new(1,p.clone(),move info,true)
+        d.tabs[0].editor.replace("SELECT 1/0;",.PostgreSQL)
+        let s = Workbench { browser: false,spaces: [move d] }
+        let pool = Workers.new()
+        defer pool.close()
+        s.spaces[0].discovery = .Reading(12)
+        for mode in [PickerMode.Namespaces,.Databases] {
+            assert (try s.picker(.Show(mode),pool)).is_err() && s.spaces[0].panel is .None
+        }
+        s.spaces[0].discovery = .Settled
+        let _ = s.picker(.Show(.Namespaces),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.items.len() == 124 && f.selected == .Some(122)
+        let _ = s.picker(.Step(.First),pool)?
+        let _ = s.picker(.Step(.Previous),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.selected == .Some(0)
+        let _ = s.picker(.Step(.Last),pool)?
+        let _ = s.picker(.Step(.Next),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.selected == .Some(123)
+        let _ = s.picker(.Text("été"),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.items.len() == 1 && f.items[0].title == "Été '雪"
+        for tx in [Transaction.Active,.Failed,.Unknown] {
+            s.spaces[0].transaction = tx
+            assert (try s.picker(.Choose(.None,false),pool)).is_err() && s.spaces[0].running == 0
+        }
+        s.spaces[0].transaction = .Idle
+        let _ = s.spaces[0].explorer.namespaces.pop()?
+        assert (try s.picker(.Choose(.None,false),pool)).is_err() && s.spaces[0].running == 0
+        s.spaces[0].explorer.namespaces.push("Été '雪")
+        let _ = s.picker(.Choose(.None,false),pool)?
+        let job = pool.inputs[1].try_recv()?
+        assert job.work is .SelectNamespace(ns) && ns == "Été '雪"
+        assert s.spaces[0].explorer.selected == "public" && s.spaces[0].explorer.schema == "public"
+        s.finish(Finished { key: job.key,answer: .Failed(.Conflict("dropped")) },pool)?
+        assert s.spaces[0].explorer.selected == "public" && s.spaces[0].unverified.is_empty()
+        let _ = s.picker(.Show(.Databases),pool)?
+        let catalog = pool.inputs[1].try_recv()?
+        let _ = s.picker(.Text("db_"),pool)?
+        s.finish(Finished { key: catalog.key,answer: .Databases(["work","db_gone","db_雪"]) },pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.selected == .Some(0) && f.items.len() == 2
+        let _ = s.spaces[0].databases.remove(1)?
+        assert (try s.picker(.Choose(.None,false),pool)).is_err()
+        assert s.spaces[0].running == 0 && s.spaces[0].profile == p && s.state.history.is_empty()
+        s.spaces[0].generation += 1
+        assert (try s.picker(.Choose(.Some(.Database("db_雪")),false),pool)).is_err()
+        assert s.spaces[0].panel is .None && pool.inputs[1].try_recv().is_err()
+    }
+}
+
+test "rehosting revokes a pending switch, and a worker claim wins only before a rehost or Stop" {
+    provide { std.sys.Host,IsolatedState,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://test@localhost/work")?.profile
+        let d = Desk.new(1,p.clone(),Explorer { database: "work" },true)
+        d.databases = ["work","other"]
+        d.session_secret = .Some("session-only")
+        d.generation = 9
+        let s = Workbench { browser: false,spaces: [move d],state: State { connections: [p.clone()] } }
+        for phase in ["queue","connecting","stopped","claimed"] {
+            s.database(pool,store,"other",false)?
+            let job = pool.inputs[1].try_recv()?
+            let serial = job.key.serial
+            assert job.work is .Open { request,purpose: .Switch } && request.profile.database == "other" &&
+                request.password == .Some("session-only")
+            let t = Ticket.new(5000)?
+            defer t.close()
+            defer retire(serial,pool.gate)
+            if phase != "queue" { t.register(serial,pool.gate) }
+            if phase == "claimed" {
+                assert claim_delivery(pool.gate,serial)
+                assert !request_stop(pool.gate,serial) && (try s.move_workspace(0,pool)).is_err()
+                assert !s.spaces[0].separate && !claim_delivery(pool.gate,serial)
+                let next = p.clone()
+                next.database = "other"
+                s.finish(Finished { key: job.key,answer: .Open(move next,Explorer { database: "other" },.Some("session-only")) },pool)?
+                assert s.spaces[0].generation == 10 && s.spaces[0].profile.database == "other"
+                break
+            }
+            if phase == "stopped" { interrupt(pool.gate,serial) }
+            else { s.move_workspace(0,pool)?; assert s.spaces[0].separate }
+            if phase == "queue" { t.register(serial,pool.gate) }
+            assert !claim_delivery(pool.gate,serial) && (try t.check()).is_err()
+            s.finish(Finished { key: job.key,answer: .Failed(.Cancelled(0)) },pool)?
+            assert s.spaces[0].profile == p && s.spaces[0].generation == 9 && s.spaces[0].running == 0
+            if s.spaces[0].separate { s.move_workspace(0,pool)? }
+        }
+        assert s.state.connections == [p.clone()] && s.state.history.is_empty()
+    }
+}

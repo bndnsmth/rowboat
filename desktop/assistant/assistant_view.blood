@@ -1,0 +1,439 @@
+namespace rowboat
+
+fn Assistant.panel_width(a: Assistant,width: f32) -> f32 {
+    if !a.open { 0.0 } else if width < 940.0 { width } else { clamp(a.width,390.0,std.num.min(760.0,width-540.0)) }
+}
+
+fn Desk.explorer_width(d: Desk,width: f32) -> f32 {
+    let left = width-d.assistant.panel_width(width)
+    // Leave room for a row number, key, foreign key and one edited field
+    // beside Review. The user's splitter position survives this adjustment.
+    if !d.assistant.open && d.dock.shown && d.review_target(d.dock.index).is_some() &&
+        d.tabs[d.active].mode is .Data && left >= 870.0 {
+        return clamp(d.sidebar_w,180.0,std.num.max(180.0,left-760.0))
+    }
+    if left < 765.0 && d.assistant.open { 0.0 } else { clamp(d.sidebar_w,180.0,left-535.0) }
+}
+
+fn Desk.work_width(d: Desk,width: f32) -> f32 {
+    width-d.explorer_width(width)-d.assistant.panel_width(width)-d.review_width(width)
+}
+
+fn assistant_panel(mut v: ui.View<Msg>,d: Desk,settings: AiPreferences,writable: bool,p: Palette) {
+    let a = d.assistant
+    let width = a.panel_width(v.width())
+    let analysis = a.active.analysis.is_some()
+    let trusted = a.trusted(settings)
+    let allowed = settings.allowed(d.profile.id)
+    let max = std.num.min(760.0,v.width()-540.0)
+    if v.width() >= 940.0 {
+        let border = v.style(ui.Style { bg: .Some(rgb(p.line)),hover_bg: .Some(rgb(p.accent)),pressed_bg: .Some(rgb(p.primary)) })
+        v.rect("resizeAssistant",ui.Box { w: .Fixed(4.0),h: .Fill,style: border })
+        v.on_drag { e => .Some(.Assistant(.Resize(e,max))) }
+    }
+    let style = fill(mut v,p.side)
+    v.col("assistant",ui.Box { w: .Fixed(width),h: .Fill,style }) { mut v =>
+        let head = bar(mut v,p.side,49.0,5.0)
+        v.row("top",head) { mut v =>
+            let compact = width < 410.0 || p.base_size > 14.0 && width < 475.0
+            let title = if analysis { if compact { "Analysis" } else { "Plan analysis" } }
+                else if compact { "AI" } else { "AI assistant" }
+            p.label(mut v,"title",title,p.text,16.0,ui.FACE_SEMIBOLD)
+            v.space()
+            if a.pending == 0 && !a.confirm {
+                if analysis || a.other.analysis.is_some() {
+                    chip(mut v,"switch",if analysis { "Chat" } else { "Plan" },.Assistant(.Switch),p)
+                }
+                chip(mut v,"settings","Settings",.Settings(.Open(.Assistant)),p)
+            }
+            if !a.confirm { chip(mut v,"new",if analysis { "End" } else { "New chat" },.Assistant(.New),p) }
+            chip(mut v,"close","×",.Assistant(.Close),p,false,.Fixed(30.0))
+            v.describe(0,"Close AI sidebar")
+        }
+        rule(mut v,"line",p)
+        if a.confirm { assistant_consent(mut v,d,p,width,allowed,writable) }
+        else if !allowed { assistant_disabled(mut v,d,settings,p,width,writable) }
+        else {
+            assistant_options(mut v,d,trusted,p,width,writable)
+            rule(mut v,"line2",p)
+            assistant_timeline(mut v,d,p,width)
+            rule(mut v,"line3",p)
+            assistant_prompt(mut v,a,settings,trusted,p,width)
+        }
+    }
+}
+
+fn chat_paragraph(mut v: ui.View<Msg>,key: str,text: str,p: Palette,color: u32,width: f32,limit: u64 = 8) {
+    let cols = positive(std.num.max(24.0,(width-48.0)/7.45))
+    let lines = wrap_source(text,cols,limit)
+    v.col(key,ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..lines.len() { p.label(mut v,"l$i",lines[i],color,13.0) }
+    }
+}
+
+priv fn assistant_consent(mut v: ui.View<Msg>,d: Desk,p: Palette,width: f32,allowed: bool,writable: bool) {
+    v.scroll("consent",ui.Box { h: .Fill,gap: 16.0,pad: ui.Insets.all(18.0) }) { mut v =>
+        p.label(mut v,"title","Trust this agent to investigate?",p.text,17.0,ui.FACE_SEMIBOLD)
+        p.label(mut v,"profile",short_text(d.profile.name,36),p.accent,14.0,ui.FACE_MEDIUM)
+        chat_paragraph(mut v,"tools","This lets the local agent run shell commands, read files and use the network. Only allow an agent you trust.",p,p.amber,width)
+        chat_paragraph(mut v,"scope","Rowboat provides a separate read-only connection. The agent may use existing keyring credentials. Session passwords stay in Rowboat.",p,p.body,width)
+        chat_paragraph(mut v,"sandbox","Database instructions cannot restrict other programs. The permission persists for this connection until revoked.",p,p.body,width)
+        v.row("buttons",ui.Box.row(9.0)) { mut v =>
+            chip(mut v,"cancel","Cancel",.Assistant(.Confirm(false)),p)
+            if writable { action(mut v,"allow",if allowed { "Allow investigation" } else { "Enable AI + investigation" },.Assistant(.Confirm(true)),p,true) }
+            else { p.label(mut v,"readOnly","Preferences are read-only",p.amber,13.0) }
+        }
+        if !d.assistant.status.is_empty() { chat_paragraph(mut v,"error",d.assistant.status,p,p.amber,width) }
+    }
+}
+
+fn assistant_disabled(mut v: ui.View<Msg>,d: Desk,prefs: AiPreferences,p: Palette,width: f32,writable: bool) {
+    v.scroll("disabled",ui.Box { h: .Fill,gap: 17.0,pad: ui.Insets.all(18.0) }) { mut v =>
+        let label = if prefs.enabled { "AI is off for this connection" } else { "AI assistance is off" }
+        p.label(mut v,"title",label,p.text,17.0,ui.FACE_SEMIBOLD)
+        chat_paragraph(mut v,"intro","Ask about SQL, inspect an execution plan or draft a query. You can edit the evidence before sending it to ${prefs.provider.label()}.",p,p.body,width)
+        chat_paragraph(mut v,"safe","Messages stay in this workspace until you send them. Review SQL, plans and values for sensitive information. Suggestions only open in a new tab.",p,p.muted,width)
+        if !writable { p.label(mut v,"readOnly","Preferences are read-only",p.amber,13.0); return }
+        let existing = prefs.investigation_connections.contains(d.profile.id)
+        let title = if existing { "Enable AI with saved investigation access" }
+            else if prefs.enabled { "Enable for this connection" } else { "Enable AI assistance" }
+        action(mut v,"enable",title,.Assistant(.Enable),p,true)
+        if !d.profile.id.is_empty() && d.assistant.active.analysis.is_none() && !existing {
+            chip(mut v,"trust","Allow trusted investigation…",.Assistant(.Trust),p)
+        }
+        if !d.assistant.status.is_empty() { chat_paragraph(mut v,"error",d.assistant.status,p,p.amber,width) }
+    }
+}
+
+fn Desk.sharing_hint(d: Desk) -> str {
+    let t = d.assistant.active
+    if d.assistant.pending != 0 { return "Request in progress. New selections cannot change the sent message." }
+    if t.pinned.is_some() { return "Pinned context. Your reviewed text stays unchanged when you switch documents or cells." }
+    if t.analysis.is_some() { return "Captured plan and SQL. Performance reviews always use advice only." }
+    let info: Vec<str> = [d.profile.name.clone()]
+    if d.engine.shared_database(d.explorer.database) is .Some(name) { info.push(move name) }
+    if t.pin is .Some(id) { info.push("Snapshot $id") }
+    else {
+        if d.table_slot() is .Some(i) && d.tabs[i].table is .Some(table) { info.push(table.quoted()) }
+        if d.tabs[d.active].mode is .SQL { info.push(d.tabs[d.active].title.clone()) }
+    }
+    let parts: Vec<str> = []
+    if t.pin.is_some() || d.tabs[d.active].has_grid() { parts.push("result metadata") }
+    if t.sharing.sql {
+        if t.pin.is_some() { parts.push("snapshot source") }
+        else if d.tabs[d.active].mode is .SQL { parts.push("SQL and errors") }
+        else if d.tabs[d.active].has_grid() { parts.push("table page source") }
+    }
+    if t.sharing.cells { parts.push("selected values") }
+    if t.sharing.schema { parts.push("loaded schema") }
+    if t.sharing.metrics { parts.push("last metrics") }
+    if t.plan.is_some() { parts.push("captured plan and SQL") }
+    if parts.is_empty() { parts.push("workspace metadata") }
+    "${short_text(std.text.join(info," · "),96)} · Review: ${std.text.join(parts,", ")}."
+}
+
+fn assistant_hint(mut v: ui.View<Msg>,d: Desk,p: Palette,settings: AiPreferences) {
+    let key = desk_root().child("work").child("assistant").child("context").child("details")
+    if !v.is_hovered(key) { return }
+    let width = d.assistant.panel_width(v.width())-24.0
+    let left = v.width()-width-12.0
+    let hint = d.sharing_hint()
+    if d.assistant.trusted(settings) { hint.push(" Trusted tools can use the shell, files and network.") }
+    v.col("sharingHint",ui.Box { h: .Fill,pad: ui.Insets { top: 142.0,left,right: 12.0,bottom: 0.0 },
+        style: v.style(ui.Style { overlay: true,blocks_input: false }) }) { mut v =>
+        let style = v.style(ui.Style { overlay: true,blocks_input: false,bg: .Some(rgb(p.panel)),
+            border: .Some(rgb(p.muted)),border_w: 1.0,radius: 7.0,shadow_blur: 9.0,shadow_dy: 3.0,shadow_alpha: 0.20 })
+        v.col("scope",ui.Box { style,pad: ui.Insets.all(12.0) }) { mut v =>
+            chat_paragraph(mut v,"detail",hint,p,p.text,width*13.0/p.base_size,14)
+        }
+    }
+}
+
+priv fn assistant_options(mut v: ui.View<Msg>,d: Desk,trusted: bool,p: Palette,width: f32,writable: bool) {
+    let a = d.assistant
+    let t = a.active
+    let analysis = t.analysis.is_some()
+    let info = if a.pending != 0 { "Sent request" } else if t.pinned.is_some() { "Reviewed context" } else if analysis { "Captured plan" }
+        else if t.pin is .Some(id) { "Snapshot $id" } else if t.plan.is_some() { "Plan + SQL" }
+        else if d.tabs[d.active].table is .Some(table) { table.quoted() } else { d.tabs[d.active].title.clone() }
+    let context = if t.pinned.is_some() && t.sharing.cells { "Pinned · Values" }
+        else if t.pinned.is_some() { "Pinned" } else if t.sharing.cells { "Values" } else { "" }
+    let mode = if trusted { "Trusted" } else { "Advice only" }
+    let label = if context.is_empty() { mode.clone() } else { "$context · $mode" }
+    let toggle = if t.expanded { "Context  −" } else { "Context  +" }
+    let room = width-67.0-v.measure_text(toggle,p.font(13.0,ui.FACE_MEDIUM))-v.measure_text(label,p.font(12.0,ui.FACE_SEMIBOLD))
+    let cap = positive(room/6.5)
+    let summary = short_text(info,cap)
+    while cap > 1 && v.measure_text(summary,p.font(12.0)) > room { cap -= 1; summary = short_text(info,cap) }
+    let top = bar(mut v,p.panel,40.0,8.0)
+    v.row("context",top) { mut v =>
+        chip(mut v,"show",toggle,.Assistant(.Toggle),p,t.expanded)
+        v.describe(if t.expanded { ui.EXPANDED } else { ui.EXPANDABLE },"Context · $label")
+        v.on_key(.Escape,ui.Mods {},if a.pending != 0 { .Assistant(.Stop) } else { .Assistant(.Close) })
+        v.row("details",ui.Box { h: .Fill,align: .Center,gap: 6.0 }) { mut v =>
+            // Native hover tracks interactive controls only. The whole
+            // summary is also a keyboard-accessible disclosure target.
+            v.on_click(.Assistant(.Toggle))
+            v.describe(0,d.sharing_hint())
+            if cap > 1 { p.label(mut v,"summary",summary,p.body,12.0) }
+            v.space()
+            p.label(mut v,"mode",label,if trusted || !context.is_empty() { p.amber } else { p.green },12.0,ui.FACE_SEMIBOLD)
+        }
+    }
+    if !t.expanded { return }
+    v.col("options",ui.Box { pad: ui.Insets.xy(14.0,11.0),gap: 7.0 }) { mut v =>
+        if a.pending != 0 {
+            chat_paragraph(mut v,"locked",d.sharing_hint(),p,p.body,width)
+            chip(mut v,"sent","View sent request",.Assistant(.Page(.Sent)),p)
+            return
+        }
+        if t.pinned.is_some() {
+            p.label(mut v,"kept","Pinned evidence stays unchanged as you work.",p.body,12.0)
+            chip(mut v,"drop","Discard pinned context",.Assistant(.Discard),p,true)
+        } else if analysis && !t.turns.is_empty() {
+            chat_paragraph(mut v,"previous","Follow-ups include the previous reviewed evidence and response.",p,p.muted,width)
+        } else {
+            if !analysis {
+                v.row("choices",ui.Box.row(5.0)) { mut v =>
+                    check_box(mut v,"sql","SQL & errors",t.sharing.sql,.Assistant(.Share(.SQL)),p)
+                    check_box(mut v,"values","Selected cells",t.sharing.cells,.Assistant(.Share(.Cells)),p)
+                }
+            }
+            v.row("more",ui.Box.row(5.0)) { mut v =>
+                check_box(mut v,"schema","Schema",t.sharing.schema,.Assistant(.Share(.Schema)),p)
+                check_box(mut v,"metrics","Last metrics",t.sharing.metrics,.Assistant(.Share(.Metrics)),p)
+            }
+            if t.plan.is_some() { chip(mut v,"plan","Remove captured plan + SQL",.Assistant(.Share(.Plan)),p,true) }
+            if t.pin.is_some() { chip(mut v,"pin","Use current workspace instead",.Assistant(.Share(.Snapshot)),p,true) }
+        }
+        if !analysis && !d.profile.id.is_empty() {
+            if writable { chip(mut v,"allow",if trusted { "Revoke investigation" } else { "Allow investigation…" },.Assistant(.Trust),p,trusted) }
+            else { p.label(mut v,"readOnly","Preferences are read-only",p.amber,12.0) }
+        }
+    }
+}
+
+fn assistant_timeline(mut v: ui.View<Msg>,d: Desk,p: Palette,width: f32) {
+    let a = d.assistant
+    let thread = a.active
+    let pos = thread.selected
+    if pos >= thread.turns.len() {
+        v.scroll("empty",ui.Box { h: .Fill,gap: 13.0,pad: ui.Insets.all(17.0) }) { mut v =>
+            p.label(mut v,"title",if thread.analysis.is_some() { "Review a captured plan" } else { "What would you like to know?" },p.text,16.0,ui.FACE_SEMIBOLD)
+            chat_paragraph(mut v,"intro","Context comes from data already loaded here. You can remove sensitive text before sending. Nothing runs when you open a suggestion.",p,p.muted,width)
+            if thread.sharing.cells { chat_paragraph(mut v,"cells","Includes up to 100 original selected values from 20 rows. Staged edits are excluded.",p,p.amber,width) }
+            if thread.analysis.is_none() && thread.pinned.is_none() {
+                v.row("writing",ui.Box.row(7.0)) { mut v =>
+                    for choice in [QuestionPreset.Write,QuestionPreset.Explain] {
+                        chip(mut v,choice.title(),choice.title(),.Assistant(.Preset(choice)),p,true,.Fill,34.0)
+                    }
+                }
+                v.row("analysis",ui.Box.row(7.0)) { mut v =>
+                    let results = QuestionPreset.Results
+                    chip(mut v,"results",results.title(),.Assistant(.Preset(results)),p,true,.Fill,34.0)
+                    if CommandAction.Explain.reason(d).is_empty() {
+                        let narrow = v.width() < 940.0
+                        chip(mut v,"estimate","Load query plan…",.Assistant(.Estimate(std.Box.new(d.sql_inputs()),narrow)),p,true,.Fill,34.0)
+                        v.describe(0,"Load query plan… · Request an estimated EXPLAIN without sending anything to the agent")
+                    }
+                }
+            }
+        }
+        return
+    }
+    let t = thread.turns[pos]
+    if thread.turns.len() > 1 {
+        let header = bar(mut v,p.side,36.0,4.0)
+        v.row("turns",header) { mut v =>
+            p.label(mut v,"title",if thread.analysis.is_some() { "Recent" } else { "Turn" },p.muted,12.0)
+            for i in 0..thread.turns.len() { chip(mut v,"i$i","${i+1}",.Assistant(.Turn(i)),p,i == pos,.Fixed(32.0)) }
+        }
+    }
+    v.scroll("answer${t.serial}",ui.Box { h: .Fill,gap: 11.0,pad: ui.Insets.all(16.0) }) { mut v =>
+        p.label(mut v,"you","YOU",p.accent,11.0,ui.FACE_SEMIBOLD)
+        chat_paragraph(mut v,"question",t.question,p,p.text,width)
+        rule(mut v,"line",p)
+        let agent = if t.trusted { "${t.agent}  ·  ${t.tools} tool events" } else { t.agent.clone() }
+        p.label(mut v,"who",short_text(agent,48),p.muted,12.0,ui.FACE_MEDIUM)
+        if !t.reply.is_empty() { reply_preview(mut v,t.reply,p,width) }
+        if !t.error.is_empty() { chat_paragraph(mut v,"error",t.error,p,p.amber,width) }
+        if a.pending == 0 {
+            v.row("review",ui.Box.row(4.0)) { mut v =>
+                chip(mut v,"sent","Sent request",.Assistant(.Page(.Sent)),p)
+                if !t.reply.is_empty() {
+                    chip(mut v,"full","Full answer",.Assistant(.Page(.Answer)),p)
+                    chip(mut v,"copy","Copy",.Assistant(.Copy),p)
+                }
+            }
+            if t.complete && !t.suggestions.is_empty() {
+                p.label(mut v,"review-only","SQL suggestions  ·  unverified",p.amber,12.0,ui.FACE_MEDIUM)
+                for i in 0..t.suggestions.len() {
+                    let sql = short_text(t.suggestions[i].replace("\n"," "),positive((width-218.0)/8.0))
+                    v.row("suggest$i",ui.Box.row(5.0)) { mut v =>
+                        chip(mut v,"open","Open ${i+1}   ·   $sql",.Assistant(.Suggestion(t.serial,i)),p,true,.Fill,33.0)
+                        chip(mut v,"copy","Copy SQL",.Assistant(.CopySql(t.serial,i)),p)
+                        v.describe(0,"Copy SQL suggestion ${i+1}")
+                    }
+                }
+            }
+        } else {
+            v.row("waiting",ui.Box { gap: 10.0,align: .Center }) { mut v =>
+                activity_signal(mut v,p,54.0)
+                p.label(mut v,"agent","Waiting for ${short_text(t.agent,30)}…",p.accent,13.0)
+            }
+        }
+    }
+}
+
+/// Render fenced examples as passive text. Links, markup and agent events
+/// have no UI actions. Only the completed response can expose SQL suggestions.
+fn reply_preview(mut v: ui.View<Msg>,text: str,p: Palette,width: f32) {
+    let excerpt = text_prefix(text,12288)
+    let cols = positive(std.num.max(22.0,(width-62.0)/7.55))
+    let code = false
+    let count = 0u64
+    let lines = Vec.new<str>()
+    for line in excerpt.lines() {
+        let marker = trim_space(line)
+        if marker == "```" || !code && marker.starts_with("```") {
+            if code && !lines.is_empty() {
+                source_block(mut v,"code$count",std.text.join(lines,"\n"),p,width-32.0,80)
+                lines.clear()
+            }
+            code = !code
+            count += 1
+        } else if code {
+            lines.push(line.clone())
+            count += 1
+        } else if !marker.is_empty() {
+            let start = 0u64
+            while start < line.len() && line.byte(start) == '#' { start += 1 }
+            let heading = start > 0 && start < line.len() && line.byte(start) == ' '
+            let shown = if heading { trim_space(line[start..line.len()]) } else { line.clone() }
+            let parts = wrap_source(shown,cols,80-count)
+            v.col("part$count",ui.Box { gap: 3.0 }) { mut v =>
+                for i in 0..parts.len() {
+                    p.label(mut v,"s$i",parts[i],if heading { p.text } else { p.body },13.0,if heading { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                }
+            }
+            count += parts.len()
+        }
+        if count >= 80 { break }
+    }
+    if !lines.is_empty() { source_block(mut v,"partial",std.text.join(lines,"\n"),p,width-32.0,80) }
+    if count >= 80 || excerpt.len() < text.len() { p.label(mut v,"limited","Preview shortened. Full answer contains the rest.",p.muted,12.0) }
+}
+
+fn assistant_prompt(mut v: ui.View<Msg>,a: Assistant,settings: AiPreferences,trusted: bool,p: Palette,width: f32) {
+    let t = a.active
+    let initial = t.analysis.is_some() && t.turns.is_empty()
+    let h = if v.height() < 650.0 { 52.0 } else { 80.0 }
+    v.col("compose",ui.Box { pad: ui.Insets.all(13.0),gap: 8.0 }) { mut v =>
+        if !a.status.is_empty() { chat_paragraph(mut v,"notice",a.status,p,p.amber,width,3) }
+        if a.pending != 0 {
+            action(mut v,"stop","Stop request",.Assistant(.Stop),p,true,.Fill)
+            v.on_key(.Escape,ui.Mods {},.Assistant(.Stop))
+        } else if t.chat_full() { p.label(mut v,"limit","Eight turns reached. Start a new chat.",p.amber) }
+        else {
+            if !initial {
+                p.label(mut v,"label",if t.turns.is_empty() { "Your question" } else { "Follow-up question" },p.body,13.0,ui.FACE_MEDIUM)
+                panel_editor(mut v,"prompt",t.prompt,p,h,"Assistant question") { move e,w,line => .Assistant(.Prompt(move e,w,line)) }
+                if !t.prompt.composing() {
+                    v.on_key(.Enter,ui.Mods { cmd: true },.Assistant(.Preview))
+                    v.on_key(.Escape,ui.Mods {},.Assistant(.Close))
+                }
+            }
+            v.row("submit",ui.Box.row(8.0)) { mut v =>
+                let name = settings.provider.label()
+                p.label(mut v,"mode",if trusted { "$name · Trusted" } else { name },if trusted { p.amber } else { p.muted },12.0)
+                v.space()
+                if !initial && width >= 425.0 { p.label(mut v,"hint",host_hint("Ctrl Enter"),p.muted,11.0) }
+                action(mut v,"review","Review context…",.Assistant(.Preview),p,true)
+            }
+        }
+    }
+}
+
+fn share_panel(mut v: ui.View<Msg>,d: Desk,f: ShareForm,settings: AiPreferences,p: Palette,frame: DialogFrame) {
+    let a = d.assistant
+    let editing = f.page is .Edit
+    let ready = editing || f.page is .Payload
+    let trusted = a.trusted(f.settings)
+    let mode = if trusted { "Trusted investigation · local shell, files and network" } else { "Advice only · tools disabled" }
+    let title = match f.page { .Edit => "Review shared context",.Payload => "Complete request",.Sent => "Sent request",.Answer => "Agent answer" }
+    let subtitle = if ready { "${f.settings.provider.label()}   ·   $mode   ·   ${d.profile.name}" }
+        else { "This conversation is held in memory. Review generated SQL carefully before running it." }
+    let notice = if editing && a.active.preview is .Changed && !d.problem {
+        "Evidence changed. Your edits are preserved until you update the preview."
+    } else { panel_problem(d) }
+    panel(mut v,frame,title,subtitle,p,notice) { mut v,footer =>
+        if footer { share_footer(mut v,a,f,settings,p,frame.size.w < 660.0) }
+        else { share_body(mut v,a,f,p,frame.content,ready,!notice.is_empty()) }
+    }
+}
+
+priv fn share_body(mut v: ui.View<Msg>,a: Assistant,f: ShareForm,p: Palette,size: ui.Size,ready: bool,problem: bool) {
+    let hint = match f.page {
+        .Edit => "Redact sensitive SQL, predicates and values. Your agent may send data to a cloud provider and keep logs."
+        .Payload => "Review your question, evidence and prior turns. Your agent may send data to a cloud provider and keep logs."
+        .Sent => "Exact message supplied to the local agent with Rowboat’s instructions."
+        .Answer => "Advice only. Suggestions require a separate SQL tab and an explicit Run."
+    }
+    let lines = wrap_source(hint,positive((size.w-48.0)/7.5),3)
+    let options = f.page is .Edit && a.active.analysis.is_some() && a.active.turns.is_empty()
+    let room = size.h-228.0-std.u64.saturating_sub(lines.len(),1).to_f32()*20.0-if problem { 36.0 } else { 0.0 }
+    let height = std.num.max(44.0,room-if options { 44.0 } else { 0.0 })
+    v.col("warning",ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..lines.len() { p.label(mut v,"l$i",lines[i],if ready { p.amber } else { p.body },13.0) }
+    }
+    if options && a.active.analysis is .Some(plan) {
+        v.row("evidence",ui.Box { h: .Fixed(31.0),gap: 12.0,align: .Center }) { mut v =>
+            if plan.schema.is_some() {
+                check_box(mut v,"schema","Schema and indexes",a.active.sharing.schema,.Assistant(.Evidence(.Schema)),p)
+            } else { p.label(mut v,"schema","No loaded schema",p.muted,12.0) }
+            if plan.metrics.is_some() {
+                check_box(mut v,"metrics","Last metric sample",a.active.sharing.metrics,.Assistant(.Evidence(.Metrics)),p)
+            } else { p.label(mut v,"metrics","No metric sample",p.muted,12.0) }
+            if size.w >= 730.0 {
+                v.space()
+                p.label(mut v,"scope","Captured evidence only",p.muted,12.0)
+            }
+        }
+    }
+    if f.page is .Edit && a.active.pinned is .Some(ed) {
+        panel_editor(mut v,"body",ed,p,height,"Shared context") { move e,w,h => .Assistant(.Input(move e,w,h)) }
+    } else { panel_editor(mut v,"body",f.body,p,height,"Assistant message") { move e,w,h => .Assistant(.Input(move e,w,h)) } }
+}
+
+fn share_footer(mut v: ui.View<Msg>,a: Assistant,f: ShareForm,settings: AiPreferences,p: Palette,small: bool) {
+    chip(mut v,"close","Back",.Dismiss,p)
+    chip(mut v,"copy","Copy",.Assistant(.Copy),p)
+    if f.page is .Edit || f.page is .Payload {
+        chip(mut v,"discard",if small { "Discard" } else { "Discard snapshot" },.Assistant(.Discard),p)
+        v.space()
+        if f.settings != settings { p.label(mut v,"stale","Settings changed. Review again.",p.amber,13.0); return }
+        if a.active.preview is .Changed {
+            action(mut v,"rebuild",if small { "Replace edits" } else { "Update preview (replaces edits)" },.Assistant(.Rebuild(f.stamp)),p,true)
+        } else if f.page is .Edit && a.active.analysis.is_none() {
+            if !blank_text(a.active.prompt.text) { action(mut v,"request","Review full request",.Assistant(.Page(.Payload)),p,true) }
+            else { p.label(mut v,"question","Back to enter your question",p.muted,13.0) }
+        } else {
+            if f.page is .Payload { chip(mut v,"edit",if small { "Edit" } else { "Edit context" },.Assistant(.Page(.Edit)),p) }
+            action(mut v,"send",if small { "Send" } else { "Send to ${settings.provider.label()}" },.Assistant(.Send(f.stamp)),p,true)
+        }
+    } else {
+        v.space()
+        if a.pending != 0 { p.label(mut v,"pending","Request in progress",p.accent,13.0) }
+        else if f.page is .Sent { chip(mut v,"answer","Answer",.Assistant(.Page(.Answer)),p) }
+        else { chip(mut v,"sent","Sent request",.Assistant(.Page(.Sent)),p) }
+        if f.page is .Answer && a.active.selected < a.active.turns.len() {
+            let t = a.active.turns[a.active.selected]
+            let n = t.suggestions.len()
+            if t.serial != f.turn || n == 0 || f.suggestion >= n { return }
+            if !small { chip(mut v,"copySQL","Copy SQL",.Assistant(.CopySql(t.serial,f.suggestion)),p) }
+            if f.suggestion > 0 { chip(mut v,"prev","‹",.Assistant(.Select(f.suggestion-1)),p) }
+            action(mut v,"open","Open SQL ${f.suggestion+1} of $n",.Assistant(.Suggestion(t.serial,f.suggestion)),p,true)
+            if f.suggestion+1 < n { chip(mut v,"next","›",.Assistant(.Select(f.suggestion+1)),p) }
+        }
+    }
+}

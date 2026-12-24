@@ -1,0 +1,234 @@
+namespace rowboat
+
+/// Parse a closed set of fields on untrusted inputs (including escaped keys).
+/// An error never includes an untrusted key, value, or the raw JSON.
+fn closed_object(value: std.json.Value, required: [str], optional: [str]) fails { Error } {
+    let .Object { keys, .. } = value else { fail .Input("Expected a JSON object") }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !seen.insert(key.clone()) { fail .Input("Duplicate JSON field") }
+        let ok = false
+        for k in required { if k == key { ok = true } }
+        for k in optional { if k == key { ok = true } }
+        if !ok { fail .Input("Unknown JSON field") }
+    }
+    for key in required {
+        if !seen.contains(key) { fail .Input("Missing required field: $key") }
+    }
+}
+
+fn item(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? .Null
+}
+
+fn field_text(value: std.json.Value, key: str, fallback: str = "") -> str {
+    item(value, key).as_str() ?? fallback.clone()
+}
+
+fn field_bool(value: std.json.Value, key: str, fallback: bool = false) -> bool {
+    item(value, key).as_bool() ?? fallback
+}
+
+fn field_uint(value: std.json.Value, key: str, fallback: u64 = 0) -> u64 {
+    item(value, key).as_u64() ?? fallback
+}
+
+fn decode_value<T: std.Json>(value: std.json.Value) -> T fails { Error } {
+    std.json.decode<T>(value.encode()) ?? fail .Input("Malformed JSON value")
+}
+
+fn load_json(text: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(text) ?? fail .Input("Invalid JSON")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ConnectionDocument { format: str, version: u64, connections: Vec<std.json.Value> }
+
+/// Portable records have defaults that would be unsafe on a saved connection.
+/// Decode each shape independently to reject credentials and mixed transports.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PortableFile {
+    id: str, name: str, group: str = "", engine: ProfileEngine, file: FileOptions
+    color: str = "blue", read_only: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PortableNetwork {
+    id: str, name: str, group: str = "", engine: ProfileEngine
+    host: str, port: u16, database: str, username: str, ssl_mode: str
+    ssl_ca: Option<str>, ssl_cert: Option<str>, ssl_key: Option<str>
+    color: str = "blue", read_only: bool = false, ssh: Option<Tunnel>
+}
+
+priv fn from_portable(value: std.json.Value, version: u64) -> Profile fails { Error } {
+    let engine = Engine.from_wire(field_text(value,"engine"))?
+    let p = if engine.supports(.DatabaseFile) {
+        if version != 2 { fail .Input("File profiles require connection document version 2") }
+        closed_object(item(value, "file"), ["path"], ["mode"])?
+        let f = decode_value<PortableFile>(value)?
+        let access = engine.file_access(f.file.mode,f.read_only)?
+        let file = engine.bind_file(move f.id,move f.file.path,access)?
+        file.name = move f.name
+        file.group = move f.group
+        file.color = move f.color
+        file
+    } else {
+        if !item(value, "ssh").is_null() {
+            closed_object(item(value, "ssh"), ["host","port","username"], ["identity_file"])?
+        }
+        let n = decode_value<PortableNetwork>(value)?
+        Profile { id: n.id,name: n.name,group: n.group,engine: n.engine,host: n.host,port: n.port,
+            database: n.database,username: n.username,ssl_mode: n.ssl_mode,ssl_ca: n.ssl_ca,
+            ssl_cert: n.ssl_cert,ssl_key: n.ssl_key,color: n.color,read_only: n.read_only,ssh: n.ssh }
+    }
+    p.validate()?
+    p
+}
+
+fn import_profiles(text: str, new_ids: bool = true) -> Vec<Profile> needs { std.sys.Random } fails { Error } {
+    let doc = decode_document<ConnectionDocument>(text) ?? fail .Input("Invalid connection document")
+    if (doc.format != "rowboat-connections" && !(doc.format == "keel-connections" && doc.version == 1)) ||
+        (doc.version != 1 && doc.version != 2) { fail .Input("Unsupported connection document format or version") }
+    let ids = Set.new<str>()
+    let profiles: Vec<Profile> = []
+    for value in doc.connections {
+        let p = from_portable(value, doc.version) ?? fail .Input("Invalid connection document: malformed, missing, unknown or duplicate fields; passwords are not permitted")
+        if !ids.insert(p.id.clone()) { fail .Input("Duplicate connection IDs are not allowed") }
+        profiles.push(move p)
+    }
+    if new_ids {
+        for i in 0..profiles.len() {
+            let id = fresh_id()?
+            if !ids.insert(id.clone()) { fail .Conflict("Generated ID collision") }
+            profiles[i].id = id
+        }
+    }
+    profiles
+}
+
+fn export_profiles(profiles: Vec<Profile>, paths: bool = false) -> str fails { Error } {
+    let ids = Set.new<str>()
+    let version: u64 = 1
+    for p in profiles {
+        p.validate()?
+        if p.file.is_some() { version = 2 }
+        if !ids.insert(p.id.clone()) { fail .Conflict("Duplicate connection IDs are not allowed") }
+    }
+    let w = std.json.Writer.new()
+    w.object { mut doc =>
+        doc.field_str("format", "rowboat-connections")
+        doc.field_u64("version", version)
+        doc.field_array("connections") { mut list =>
+            for p in profiles {
+                list.object { mut obj =>
+                    obj.field_str("id", p.id)
+                    obj.field_str("name", p.name)
+                    obj.field_str("group", p.group)
+                    obj.field("engine", p.engine)
+                    if p.file is .Some(file) {
+                        obj.field("file", file)
+                    } else {
+                        obj.field_str("host", p.host)
+                        obj.field_u64("port", p.port.to_u64())
+                        obj.field_str("database", p.database)
+                        obj.field_str("username", p.username)
+                        obj.field_str("ssl_mode", p.ssl_mode)
+                        if paths {
+                            if p.ssl_ca is .Some(ca) { obj.field_str("ssl_ca", ca) }
+                            if p.ssl_cert is .Some(cert) { obj.field_str("ssl_cert", cert) }
+                            if p.ssl_key is .Some(key) { obj.field_str("ssl_key", key) }
+                        }
+                        if p.ssh is .Some(tunnel) {
+                            obj.field_object("ssh") { mut ssh =>
+                                ssh.field_str("host", tunnel.host)
+                                ssh.field_u64("port", tunnel.port.to_u64())
+                                ssh.field_str("username", tunnel.username)
+                                if paths && tunnel.identity_file is .Some(identity) { ssh.field_str("identity_file", identity) }
+                            }
+                        }
+                    }
+                    obj.field_str("color", p.color)
+                    obj.field_bool("read_only", p.read_only)
+                }
+            }
+        }
+    }
+    pretty(w.finish())
+}
+
+fn State.merge(mut state: State, incoming: Vec<Profile>) fails { Error } {
+    let ids = Set.new<str>()
+    for p in state.connections {
+        if !(p.engine is .Unsupported) { p.validate()? }
+        if !ids.insert(p.id.clone()) { fail .Conflict("Duplicate saved connection IDs") }
+    }
+    for p in incoming {
+        p.validate()?
+        if !ids.insert(p.id.clone()) { fail .Conflict("Connection ID collision") }
+    }
+    for p in incoming { state.connections.push(p.clone()) }
+}
+
+fn run_profiles(args: Profiles, read_only: bool) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let store = Store.open()?
+    match args {
+        .Url { profile } => {
+            let p = select_profile(store.load()?.connections, profile)?
+            out_line(p.url()?)?
+        }
+        .Export { profile, output: path } => {
+            let profiles = supported(store.load()?.connections)
+            if profile is .Some(key) { profiles = [select_profile(profiles, key)?] }
+            let json = export_profiles(profiles)?
+            output("$json\n", path)?
+        }
+        .Import { file, preview } => {
+            let incoming = import_profiles(read_document(file)?)?
+            if preview { out_line(std.json.encode_pretty(incoming))?; return }
+            let fd = store.lock()?
+            defer std.sys.close_quiet(move fd)
+            let state = store.load()?
+            state.merge(incoming)?
+            store.save(state)?
+            std.sys.Stdio.eprintln("Imported ${incoming.len()} connections with fresh IDs; existing profiles preserved")
+        }
+        .AddFile { path, name, group } => {
+            let fd = store.lock()?
+            defer std.sys.close_quiet(move fd)
+            let p = FILE_ENGINE.file_argument(path,.OpenExisting,read_only)?
+            p.name = name.clone()
+            p.group = group.clone()
+            let state = store.load()?
+            state.merge([p.clone()])?
+            store.save(state)?
+            std.sys.Stdio.eprintln("Saved connection ${p.id}; database file was not opened")
+        }
+        .AddUrl { name, group, stdin } => {
+            let input = if stdin { trim_space(stdin_text(65536)?) } else {
+                environment("URL")? ?? fail .Input("Set ROWBOAT_URL or use --stdin to supply a database URL")
+            }
+            let fd = store.lock()?
+            defer std.sys.close_quiet(move fd)
+            let request = parse_url(input)?
+            let p = move request.profile
+            p.name = name.clone()
+            p.group = group.clone()
+            p.read_only = read_only
+            p.validate()?
+            let state = store.load()?
+            for old in state.connections {
+                if old.id == p.id { fail .Conflict("Generated profile ID already exists; retry import") }
+            }
+            state.connections.push(p.clone())
+            store.save(state)?
+            std.sys.Stdio.eprintln("Saved connection ${p.id}")
+            if request.password.is_some() {
+                std.sys.Stdio.eprintln("URL password was discarded; use ROWBOAT_PASSWORD or the GUI keyring controls when connecting")
+            }
+        }
+    }
+}

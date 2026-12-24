@@ -1,0 +1,202 @@
+namespace rowboat
+
+test "diagram interprets printable zoom keys once and passes other text to the host" {
+    for text in ["+","=","-","−","--",""] {
+        let reply = graph_reply(input_at(.Text { text: text.clone() },0.0,0.0))
+        if text == "+" || text == "=" { assert reply is .Send(.Diagram(.Zoom(true))) }
+        else if text == "-" || text == "−" { assert reply is .Send(.Diagram(.Zoom(false))) }
+        else { assert reply is .Pass }
+    }
+    let event = input_at(.Text { text: "+" },0.0,0.0)
+    event.mods.cmd = true
+    assert graph_reply(move event) is .Pass
+}
+
+test "a diagram accepts only its own pending inspection and cannot reopen after cancellation" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        for n in 0..7 {
+            let d = snapshot_fixture()
+            d.diagram_action(.Show,pool,state)?
+            let job = pool.inputs[1].recv() ?? fail Error.Input("Missing inspection")
+            let .Neighbors(table,true) = job.work else { fail Error.Input("Wrong metadata request") }
+            let info = Neighborhood { table: table.clone(),columns: [Column { name: "id" }] }
+            if n == 0 { d.generation += 1 }
+            if n == 1 { d.panel = .None; interrupt(pool.gate,job.key.serial) }
+            if n == 2 { info.table.name = "other" }
+            if n == 5 { d.host_epoch += 1 }
+            if n == 6 { d.id += 1 }
+            let reply: Answer = if n == 3 { .Failed(.Cancelled(2)) } else { .Neighbors(move info,true) }
+            let _ = d.finish(Finished { key: job.key,answer: move reply,transaction: .Active },mut state)
+            retire(job.key.serial,pool.gate)
+            if n == 6 { assert d.panel is .Diagram(f) && f.pending.is_some() }
+            else if n < 3 || n == 5 { assert d.panel is .None }
+            else {
+                let .Diagram(f) = d.panel else { fail Error.Input("Diagram disappeared") }
+                assert f.pending.is_none() && f.graph.nodes[0].inspected == (n == 4)
+            }
+            assert d.running == (if n == 6 { job.key.serial } else { 0 }) && d.tabs[1].has_grid()
+            assert (d.transaction is .Active) == (n != 0 && n != 6)
+        }
+    }
+}
+
+fn diagram_edge(a: Table,b: Table,name: str) -> Relationship {
+    Relationship { name: name.clone(),source: a.clone(),referenced: b.clone(),on_update: "NO ACTION",on_delete: "NO ACTION",
+        columns: [KeyPair { source: "org",referenced: "org",nullable: false },KeyPair { source: "parent",referenced: "id",nullable: true }] }
+}
+
+test "opening and expanding nodes requires the displayed table and the same diagram instance" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench { browser: false,spaces: [snapshot_fixture()] }
+        let id = s.spaces[0].id
+        let t = Table { schema: "main",name: "items" }
+        let other = Table { schema: "main",name: "shops" }
+        s.spaces[0].diagram_action(.Show,pool,s.state)?
+        let read = pool.inputs[1].try_recv()?
+        let typed = s.message(0,id,.Diagram(.Search("shops")))
+        let n = Neighborhood { table: t.clone(),edges: [diagram_edge(t,other,"shop")] }
+        s.finish(Finished { key: read.key,answer: .Neighbors(n.clone(),true) },pool)?
+        retire(read.key.serial,pool.gate)
+        assert s.current_message(typed) && !s.spaces[0].document_input(.Desk(.New))
+        let click = s.message(0,id,.Diagram(.Navigate(t.clone(),false)))
+        let dismiss = s.message(0,id,.Dismiss)
+        s.spaces[0].diagram_action(.Select(1),pool,s.state)?
+        assert (try s.spaces[0].diagram_action(.Navigate(t.clone(),false),pool,s.state)) is .Err(.Conflict(_))
+        assert (try s.spaces[0].diagram_action(.Expand(t.clone()),pool,s.state)) is .Err(.Conflict(_))
+        assert s.spaces[0].running == 0 && s.spaces[0].panel is .Diagram(f) && f.selected == 1
+        s.spaces[0].panel = .None
+        s.spaces[0].diagram_action(.Show,pool,s.state)?
+        let second = pool.inputs[1].try_recv()?
+        s.finish(Finished { key: second.key,answer: .Neighbors(move n,true) },pool)?
+        retire(second.key.serial,pool.gate)
+        assert !s.current_message(typed) && !s.current_message(click) && !s.current_message(dismiss)
+        s.spaces[0].diagram_action(.Select(1),pool,s.state)?
+        s.spaces[0].diagram_action(.Navigate(other.clone(),true),pool,s.state)?
+        let open = pool.inputs[1].try_recv()?
+        assert open.work is .Describe(target) && target == other && s.spaces[0].panel is .None
+        assert s.state.history.is_empty() && pool.inputs[1].len() == 0
+        retire(open.key.serial,pool.gate)
+    }
+}
+
+test "a dropped SQLite table leaves the diagram and caller transaction usable for another inspection" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-diagram-retry")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE shops(id INTEGER PRIMARY KEY)")?
+            let _ = select_sql("CREATE TABLE items(id INTEGER PRIMARY KEY, shop INTEGER REFERENCES shops)")?
+            let _ = select_sql("CREATE TABLE gone(id INTEGER PRIMARY KEY)")?
+            let d = Desk.new(1,p.clone(),inspect_session(p,"")?,true)
+            d.open_table(pool,Table { schema: "main",name: "items" },false,state)?
+            complete_fixture(mut d,pool,mut state)?
+            let target = d.result_target()
+            for describe in [true,false] {
+                d.diagram_action(.Show,pool,state)?
+                complete_fixture(mut d,pool,mut state)?
+                d.diagram_action(.Navigate(Table { schema: "main",name: "items" },describe),pool,state)?
+                assert d.panel is .None && d.result_target() == target && d.tabs[1].has_grid() != describe
+                assert d.running == 0 && pool.inputs[1].len() == 0
+            }
+            Database.begin(.Manual)?
+            let _ = select_sql("DROP TABLE gone")?
+            d.diagram_action(.Show,pool,state)?
+            complete_fixture(mut d,pool,mut state)?
+            d.diagram_action(.Search("gone"),pool,state)?
+            d.diagram_action(.Add(Table { schema: "main",name: "gone" }),pool,state)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.problem && d.panel is .Diagram(f) && f.pending.is_none() && !f.graph.nodes[f.selected].inspected
+            assert d.running == 0 && d.transaction is .Active && d.tabs[1].has_grid()
+            d.diagram_action(.Select(1),pool,state)?
+            d.diagram_action(.Expand(Table { schema: "main",name: "shops" }),pool,state)?
+            complete_fixture(mut d,pool,mut state)?
+            assert !d.problem && d.panel is .Diagram(f) && f.graph.nodes[1].inspected && f.graph.edges.len() == 1
+            assert Database.transaction() is .Active && state.history.is_empty()
+            Database.finish(false)?
+            assert neighborhood(Table { schema: "main",name: "gone" })?.columns.len() == 1
+            assert Database.transaction() is .Idle
+        }
+    }
+}
+
+test "diagram distinguishes dotted identifiers, handles self and cycles, and knows only inspected keys" {
+    let a = Table { schema: "one.two",name: "three" }
+    let b = Table { schema: "one",name: "two.three" }
+    let g = DiagramGraph {}
+    let empty = diagram_edge(a,b,"empty")
+    empty.columns.clear()
+    g.merge(Neighborhood { table: a.clone(),columns: [Column { name: "label" },Column { name: "id",primary_key: true }],
+        edges: [diagram_edge(a,b,"ab"),diagram_edge(b,a,"ba"),diagram_edge(a,a,"aa"),diagram_edge(b,b,"bb"),empty] })
+    assert g.nodes.len() == 2 && g.edges.len() == 3 && !g.nodes[1].inspected
+    assert g.nodes[0].fields[0].primary && g.nodes[0].fields[1].foreign
+    for c in g.nodes[1].fields { assert !c.primary && c.kind.is_empty() }
+    g.merge(Neighborhood { table: b.clone(),columns: [Column { name: "id",primary_key: true,data_type: "int" }],
+        edges: [diagram_edge(a,b,"ab"),diagram_edge(b,a,"ba")] })
+    assert g.edges.len() == 3 && g.nodes[1].inspected && g.nodes[1].fields[0].primary
+    assert g.nodes[1].fields[0].kind == "int" && g.nodes[1].table.quoted() != g.nodes[0].table.quoted()
+    let view = RelationView { session: SessionOwner { id: 1,generation: 7,host_epoch: 0 },serial: 1 }
+    let f = Diagram { tab: 2,owner: "demo",view,table: a,graph: move g }
+    for _ in 0..18 { f.camera.scale(true) }
+    assert f.camera.zoom == 1.5
+    for _ in 0..18 { f.camera.scale(false) }
+    assert f.camera.zoom == 0.5
+    f.camera.pan(40000.0,-40000.0)
+    assert f.camera.x == 10000.0 && f.camera.y == -10000.0
+    f.select(1,true)
+    let r = f.camera.card(1)
+    assert r.x == 26.0 && r.y == 26.0
+}
+
+test "diagram bounds never leave dangling edges" {
+    let root = Table { schema: "public",name: "ref" }
+    for loopback in [true,false] {
+        let g = DiagramGraph {}
+        let n = Neighborhood { table: root.clone() }
+        for i in 0..100 {
+            if loopback { n.edges.push(diagram_edge(root,root,"fk$i")) }
+            else { n.edges.push(diagram_edge(root,Table { schema: "public",name: "t$i" },"fk$i")) }
+        }
+        g.merge(move n)
+        assert g.limited
+        if loopback { assert g.edges.len() == 64 && g.nodes.len() == 1 }
+        else { assert g.nodes.len() == 24 && g.edges.len() == 23 }
+        for edge in g.edges { assert g.index(edge.source).is_some() && g.index(edge.referenced).is_some() }
+    }
+}
+
+test "bounded SQLite diagram reads outgoing keys first and labels incomplete incoming scans" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-diagram")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("diagram")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE parent(id INTEGER PRIMARY KEY)")?
+            let _ = select_sql("CREATE TABLE target(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parent)")?
+            for i in 0..36 { let _ = select_sql("CREATE TABLE child$i(id INTEGER REFERENCES target)")? }
+            let table = Table { schema: "main",name: "target" }
+            let n = neighborhood(table)?
+            assert n.edges.len() == 33 && n.edges[0].referenced.name == "parent"
+            assert n.warnings.len() == 1 && n.warnings[0].contains("32 of 37")
+            let all = neighborhood(table,false)?
+            assert all.edges.len() == 37 && all.warnings.is_empty()
+            assert Database.transaction() is .Idle
+        }
+    }
+}

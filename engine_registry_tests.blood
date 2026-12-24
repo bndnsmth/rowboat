@@ -1,0 +1,139 @@
+namespace rowboat
+
+/// Window redraws and live SQL admission repeatedly query these pure
+/// policies. Keep budget instrumentation outside their production paths.
+@budget(max_heap_allocs: 0,max_buffer_copies: 0)
+priv fn check_hot_policies(e: Engine,feature: Capability,columns: Vec<Column>) -> bool fails { Error } {
+    let d = e.descriptor()
+    e.check_projection(columns)?
+    d.permits_tls(d.default_tls_mode()) && d.supports(feature) == e.supports(feature)
+}
+
+test "registry lookup, TLS admission and short projection checks borrow their inputs" {
+    let columns: Vec<Column> = [Column { name: "id" },Column { name: "first_name" },
+        Column { name: "order_日期" },Column { name: "a label longer than the inline string buffer" }]
+    for engine in engines() {
+        for feature in [Capability.ConnectionUrl,.Roles,.Objects,.Compare,.Analyze,.BackupClient,.AlterColumn,.Ssh] {
+            assert check_hot_policies(engine,feature,columns)?
+        }
+    }
+}
+
+/// The derive sees every enum member, including a newly added engine whose
+/// author forgot the connection chooser or the persisted identity.
+test "the executable registry and derived CLI engine choices are one-to-one" {
+    let choices = cli.Value.choices<Engine>()
+    let registered = engines()
+    assert choices.len() == registered.len()
+    let wires = Set.new<str>()
+    let labels = Set.new<str>()
+    let keys = Set.new<str>()
+    for i in 0..choices.len() {
+        let e = cli.Value.read<Engine>([choices[i].clone()])?
+        assert registered[i] == e && e.descriptor().profile.executable()? == e
+        assert !e.wire().is_empty() && !e.label().is_empty() && !e.schema().is_empty()
+        assert wires.insert(e.wire()) && labels.insert(e.label())
+        let info = e.info()
+        assert info.primary_url == (e == URL_ENGINE)
+        assert !info.key.is_empty() && keys.insert(move info.key)
+        assert Engine.from_wire(e.wire())? == e
+        assert std.json.encode(e.descriptor().profile) == std.json.encode(e.wire())
+        let _ = e.syntax()?
+        let d = e.descriptor()
+        d.names.validate(e.schema())?
+        assert d.bind_limit() > 0 && d.permits_tls(d.default_tls_mode())
+        assert d.tls_modes().contains(d.default_tls_mode())
+        assert !d.permits_tls("") && !d.permits_tls("bogus")
+        if d.connection is .File {
+            assert d.default_port().is_none() && !e.supports(.ConnectionUrl)
+            assert !e.supports(.Ssh) && !e.supports(.Tls) && !e.supports(.Credentials)
+        } else { assert d.default_port().is_some() }
+        if d.tools.roles.is_some() || d.tools.objects.is_some() || d.tools.metrics.is_some() ||
+            d.tools.comparison.is_some() { assert d.origin.is_some() }
+    }
+    assert wires.contains(FILE_ENGINE.wire()) && wires.contains(URL_ENGINE.wire())
+    assert FILE_ENGINE.descriptor().connection is .File && URL_ENGINE.supports(.ConnectionUrl)
+    assert (try Engine.from_wire(ProfileEngine.Unsupported.wire())).is_err()
+    assert (try cli.Value.read<Engine>(["mysql"])).is_err()
+    assert !ProfileEngine.Unsupported.supports(.Compare)
+}
+
+test "optional tools require exactly their own provider and any necessary session proof" {
+    for bits in 0..64 {
+        let d = Engine.PostgreSQL.descriptor()
+        let origin = bits & 1 != 0
+        if !origin { d.origin = .None }
+        if bits & 2 == 0 { d.tools.inspection = .None }
+        if bits & 4 == 0 { d.tools.roles = .None }
+        if bits & 8 == 0 { d.tools.metrics = .None }
+        if bits & 16 == 0 { d.tools.objects = .None }
+        if bits & 32 == 0 { d.tools.comparison = .None }
+        assert d.supports(.InspectServer) == (bits & 2 != 0)
+        assert d.supports(.Roles) == (origin && bits & 4 != 0)
+        assert d.supports(.Metrics) == (origin && bits & 8 != 0)
+        assert d.supports(.Objects) == (origin && bits & 16 != 0)
+        assert d.supports(.Compare) == (origin && bits & 32 != 0)
+        assert (d.comparison_support(.None,.None) is .Plan) == d.supports(.Compare)
+        assert (d.comparison_support(.Some(.View),.Some(.ViewQuery)) is .Plan) ==
+            (d.supports(.Objects) && d.supports(.Compare))
+        assert d.supports(.ConnectionUrl) && d.supports(.SwitchDatabase) && d.supports(.Analyze)
+    }
+}
+
+test "object discovery covers all registered kinds while roles remain separate" {
+    let kinds = cli.Value.choices<ObjectKind>()
+    let discovery = discover_object_kinds()
+    for text in kinds {
+        let k = cli.Value.read<ObjectKind>([text.clone()])?
+        let any = false
+        for engine in engines() {
+            let enabled = engine.descriptor().has_object(k)
+            assert engine.object_kinds().contains(k) == enabled
+            assert (try engine.object_provider(k)).is_ok() == enabled
+            let listing = if k is .Role { engine.descriptor().has_role(.Directory) } else { enabled }
+            assert (try engine.admit_listing(k)).is_ok() == listing
+            if enabled { any = true }
+        }
+        assert discovery.contains(k) == any
+    }
+    assert !discovery.contains(.Role)
+    let selector = ObjectArgs { name: "f",kind: .Function,schema: .None,signature: .Some(""),table: .None }
+    let id = selector.bind(.PostgreSQL)?
+    assert id.schema == Engine.PostgreSQL.schema() && id.engine == Engine.PostgreSQL.wire()
+    assert (try id.provider(.SQLite)) is .Err(.Conflict(_))
+    assert (try selector.bind(.SQLite)) is .Err(.Unsupported(_))
+}
+
+test "live identities reject truncation by UTF-8 byte count without limiting offline archives or other providers" {
+    let full = "雪".repeat(21)
+    let exact = Table { schema: full.clone(),name: full.clone() }
+    exact.check_for(.PostgreSQL)?
+    for table in [Table { schema: "public",name: "${full}x" },Table { schema: "${full}x",name: "orders" }] {
+        table.check()?
+        table.check_for(.SQLite)?
+        assert (try table.check_for(.PostgreSQL)) is .Err(.Input(_))
+        assert (try page_sql(.PostgreSQL,table,[Column { name: "id" }],Page {})) is .Err(.Input(_))
+    }
+    let invalid = Table { schema: "main",name: "a\0b" }
+    for e in engines() { assert (try invalid.check_for(e)).is_err() }
+}
+
+test "all comparisons require matching evidence and reject unavailable endpoints before surveying" {
+    let mapping = NamespaceMapping { source: "s",destination: "d" }
+    let spec = ComparisonRequest { mapping }
+    for a in engines() {
+        for b in engines() {
+            assert (try spec.admit_pair(a,b)).is_ok() == a.comparable(b)
+        }
+    }
+    let a = test_schema("s",["id"])?
+    let b = test_schema("d",["id"])?
+    let wrong = ComparisonRequest { mapping: NamespaceMapping { source: "d",destination: "s" } }
+    assert (try compare_surveys(wrong,.Schema(a.clone()),.Schema(b.clone()))) is .Err(.Conflict(_))
+    b.engine = Engine.SQLite.wire()
+    assert (try compare_surveys(spec,.Schema(a.clone()),.Schema(b.clone()))) is .Err(.Unsupported(_))
+    b.engine = "unregistered"
+    assert (try compare_surveys(spec,.Schema(a),.Schema(b))) is .Err(.Unsupported(_))
+    assert (try Engine.SQLite.mapped_view("SELECT 1","s","d",.None,[],["one"])).is_err()
+    assert (try Engine.SQLite.mapped_routine("SELECT 1","sql",[],0)).is_err()
+}

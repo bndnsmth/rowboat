@@ -1,0 +1,629 @@
+namespace rowboat
+
+test "identity projection delivers and snapshots 100000 rows without allocating indices" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "v" }] })
+    let count = 100000u64
+    // Exclude both the producer's cells and the destination's row storage.
+    sh.source.rows.reserve(count)
+    let rows = Vec.with_capacity<Vec<Cell>>(count)
+    for _ in 0..count { rows.push([.Text("ok")]) }
+    let before = std.perf.heap_bytes()
+    let allocs = std.perf.heap_allocs()
+    sh.receive(move rows,16*MIB)?
+    let order = sh.visible.clone()
+    assert order == .Identity(count) && order.at(99999) == 99999
+    assert std.perf.heap_allocs() == allocs && std.perf.heap_bytes() == before
+    // Same source ordinals using the previous per-row push strategy.
+    let explicit: Vec<u64> = []
+    for i in 0..count { explicit.push(i) }
+    assert explicit.len() == order.len() && explicit[99999] == order.at(99999)
+    assert std.perf.heap_bytes()-before >= count*8
+    sh.search("missing")
+    assert sh.visible == .Indexed([])
+    sh.receive([[.Text("missing")],[.Null]],MIB)?
+    assert sh.visible == .Indexed([count])
+    sh.search("")
+    assert sh.visible == .Identity(count+2)
+}
+
+test "sorted delivery reuses the projection and Find scans retained values without per-cell allocations" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "id" },Column { name: "note" },Column { name: "payload" }] })
+    sh.order(0,false)
+    let batches = Vec.new<Vec<Vec<Cell>>>()
+    for b in 0..64 {
+        let rows = Vec.with_capacity<Vec<Cell>>(512)
+        for j in 0..512 {
+            let id = 100000+b*512+j
+            let tag = if j == 0 { "Reviewed" } else { "Pending" }
+            rows.push([.Text("$id"),.Text("Shipment $id awaiting customer confirmation: $tag"),
+                .Binary(std.bytes.of_str("payload for shipment $id"))])
+        }
+        batches.push(move rows)
+    }
+    // Count only delivery: the worker already owns all 64 batches. Allow
+    // vector growth, but not a fresh copy of every earlier batch.
+    let before = std.perf.heap_bytes()
+    for rows in move batches { sh.receive(move rows,MIB)? }
+    assert std.perf.heap_bytes()-before < 4*MIB
+    assert sh.visible.len() == 32768 && sh.visible.at(32767) == 32767
+    assert sh.retained == sh.source.retained()
+    let generation = sh.projection
+    sh.select(Point { row: 4 },false)
+    let _ = sh.assigned.put(sh.cell_index(4,1),.Text("Reviewed"))
+    let allocations = std.perf.heap_allocs()
+    sh.search("rEVieWED")
+    assert std.perf.heap_allocs() == allocations
+    assert !sh.selected && sh.projection == generation+1 && sh.visible.len() == 64
+    for i in 0..64 { assert sh.visible.at(i) == i*512 }
+    let binary_start = std.perf.heap_allocs()
+    sh.search("0X7061796C6F6164")
+    assert std.perf.heap_allocs() == binary_start && sh.visible.len() == 32768
+    let anywhere = std.perf.heap_allocs()
+    sh.search("7061796C6F6164")
+    assert std.perf.heap_allocs()-anywhere <= 2 && sh.visible.len() == 32768
+    sh.search("")
+    assert sh.visible.len() == 32768 && sh.source.rows[4][1] is .Text(original) && original.ends_with("Pending")
+}
+
+test "binary Find respects odd nibbles, display prefix and cell bounds without expanding the entire blob" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "data" }],rows: [
+        [.Binary(Vec.filled<u8>(MIB,171u8))],[.Binary([171])],[.Binary([])],[.Null]] })
+    let before = std.perf.heap_bytes()
+    sh.search("0xABA")
+    assert std.perf.heap_bytes()-before < 1024 && sh.visible == .Indexed([0u64])
+    sh.search("XaB")
+    assert sh.visible == .Indexed([0u64,1])
+    sh.search("0X")
+    assert sh.visible == .Indexed([0u64,1,2])
+    sh.search("bAb")
+    assert sh.visible == .Indexed([0u64])
+    sh.search("00x")
+    assert sh.visible.is_empty()
+}
+
+test "Find follows full lowercase display matching for text, SQL null and every hex position" {
+    let sheet = Sheet.new(Grid { columns: [Column { name: "word" }],rows: [[.Text("UPPER")],[.Text("lower")]] })
+    sheet.search("UPPER")
+    assert sheet.visible == .Indexed([0u64])
+    let cells: Vec<Cell> = [.Null,.Text(""),.Text("AB\0Cd"),.Text("ΟΣ"),.Text("ΟΣΑ"),.Text("İSTANBUL"),
+        .Text("Kelvin"),.Text("test Straße"),.Text("Ω".repeat(512)),.Text("Z".repeat(128)),
+        .Binary([]),.Binary([0,171,205,239]),.Binary(std.bytes.of_str("abc".repeat(100))),.Binary([255])]
+    for raw in ["","0","0x","x","0x0","x00a","0aB","bc","xx","ff","fx","0xf","001122","Null","Nul","\0c",
+        "ος","οσ","i\u{307}","k","ß","ss","ω","z","ZZZZZZ","aa","bcdEf","63616","🌍"] {
+        let needle = search_key(raw)
+        let search = RowSearch.new(needle)
+        for cell in cells {
+            let expected = search_key(cell.display()).contains(needle)
+            let row: Vec<Cell> = [cell.clone()]
+            assert search.matches(row) == expected
+        }
+    }
+}
+
+test "rejected batches preserve sorted selection and accepted batches keep source identity across ties" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "tag" }],rows: [[.Text("b")],[.Text("d")],[.Text("f")]] })
+    sh.order(0,false)
+    sh.select(Point { row: 2 },false,.Row)
+    sh.select(Point { row: 1 },true,.Row)
+    sh.drag = .Resize { column: 0,start: 120.0,width: 112.0 }
+    let generation = sh.projection
+    let retained = sh.retained
+    let batch: Vec<Vec<Cell>> = [[.Text("f")],[.Text("a")],[.Text("b")]]
+    let cost = 0u64
+    for row in batch { cost += row_cost(row) }
+    assert (try sh.receive(batch.clone(),cost-1)) is .Err(.Limit(_))
+    assert (try sh.receive([[.Text("a")],[.Null,.Null]],MIB)) is .Err(.Conflict(_))
+    assert sh.projection == generation && sh.retained == retained && sh.visible == .Indexed([0u64,1,2])
+    assert sh.drag is .Resize { .. }
+    assert sh.selected && sh.whole_rows && sh.focus.row == 1 && sh.anchor.row == 2
+    sh.receive(move batch,cost)?
+    assert sh.retained == retained+cost && sh.retained == sh.source.retained() && sh.projection == generation+1
+    assert sh.drag is .None
+    assert sh.visible == .Indexed([4u64,0,5,1,2,3]) && sh.selected && sh.whole_rows && sh.focus.row == 3 && sh.anchor.row == 4
+    assert sh.selected_point() == .Some(Point { row: 1 })
+    sh.receive([[.Text("e")]],MIB)?
+    assert !sh.selected && !sh.whole_rows && sh.drag is .None && sh.projection == generation+2
+    assert sh.source.rows[0][0] == .Text("b") && sh.source.rows[6][0] == .Text("e")
+}
+
+fn input_at(kind: ui.InputKind,x: f32,y: f32) -> ui.InputEvent {
+    ui.InputEvent { kind: kind.clone(),x,y,rect: ui.Rect.new(0.0,0.0,491.0,330.0),mods: ui.Mods {},time_ns: 0 }
+}
+
+fn Sheet.press_at(sh: Sheet,x: f32,y: f32,button: ui.Button = .Left) -> ui.InputEvent {
+    let e = input_at(.Down { button,clicks: 1,layout: sh.press_layout(sh.area()) },x,y)
+    e.rect = ui.Rect.new(0.0,0.0,sh.width,sh.height)
+    e
+}
+
+test "read-only presses cannot follow a sort, hidden column, automatic width change or new row" {
+    for pinned in [false,true] {
+        let sh = Sheet.new(Grid { columns: [Column { name: "id" },Column { name: "name" }],
+            rows: [[.Text("2"),.Text("red")],[.Text("1"),.Text("blue")]] })
+        let id = ui.key("output")
+        for change in 0..4 {
+            let before = sh.grid_id(id)
+            let e = sh.press_at(174.0,57.0)
+            match change {
+                0 => sh.receive([[.Text("a wider column"),.Text("lime")]],MIB)?
+                1 => sh.receive([[.Text("4"),.Text("teal")]],MIB)?
+                2 => sh.order(0,false)
+                _ => sh.column_action(.Column(1,true))?
+            }
+            assert (sh.grid_id(id) != before) == (change >= 2)
+            sh.select(Point { row: 1 },false)
+            if pinned { sh.pin_grid(e) } else { sh.readonly_input(e) }
+            assert !sh.selected && sh.drag is .None
+            let current = sh.press_at(90.0,57.0)
+            if pinned { sh.pin_grid(current) } else { sh.readonly_input(current) }
+            assert sh.selected && sh.focus == Point {}
+        }
+    }
+}
+
+test "a literal NULL, empty text, quotes and SQL NULL are distinct in the grid" {
+    assert grid_preview(.Null,12) == "NULL"
+    assert grid_preview(.Text(""),12) == "\"\""
+    assert grid_preview(.Text("NULL"),12) == "\"NULL\""
+    assert grid_preview(.Text("\"\""),12) == "\"\\\"\\\"\""
+    assert grid_preview(.Text("a\nb"),12) == "a\\nb"
+}
+
+test "live Copy cell and row retain the selected display rows, visible columns, staged values and chosen dialect" {
+    let d = Desk.new(9,Profile.offline(),Explorer {},true)
+    let g = Grid { complete: true,columns: [Column { name: "memo" },Column { name: "hide" },
+        Column { name: "id",data_type: "INTEGER",primary_key: true },Column { name: "tag" }],
+        rows: [[.Text("keep 10"),.Text("secret"),.Text("10"),.Null],
+               [.Text("keep 2"),.Text("secret"),.Text("2"),.Binary([0u8,255])],
+               [.Text("other"),.Text("secret"),.Text("3"),.Null]] }
+    d.tabs[0].store(Report { results: [g.clone(),move g] })
+    assert d.tabs[0].index == 0
+    d.result_action(d.result_target(),.Select(1))
+    let sh = d.tabs[0].results[1]
+    let _ = sh.hidden.insert(1)
+    sh.freeze = true
+    sh.arrange()
+    sh.search("keep")
+    sh.order(2,false)
+    let _ = sh.assigned.put(sh.cell_index(0,0),.Text("\\N"))
+    let _ = sh.assigned.put(sh.cell_index(1,0),.Text("draft\t\"雪\""))
+    sh.select(Point { row: 1,col: 1 },false)
+    sh.select(Point { col: 1 },true)
+    assert sh.visible == .Indexed([1u64,0]) && sh.columns == [2u64,0,3]
+    assert shortcut_action(.Copy) is .Desk(.Copy(.TSV))
+    assert clipboard_grid(sh.project(.Selection)?,.TSV)? == "\"draft\t\"\"雪\"\"\"\n\\N"
+    assert clipboard_grid(sh.project(.SelectedRows)?,.Headers,true)? ==
+        "id\tmemo\ttag\n2\t\"draft\t\"\"雪\"\"\"\t\\x00ff\n10\t\\\\N\t\\N"
+    assert sh.source.rows[0][0] == Cell.Text("keep 10")
+    let s = Workbench { browser: false,spaces: [move d] }
+    for action in [DeskMsg.Copy(.TSV),.Copy(.JSON),.CopyRow,.SelectRow,.Inspect,.FocusGrid,.OpenFind] {
+        let event = s.message(0,9,.Desk(action.clone()))
+        assert s.current_message(event)
+        s.spaces[0].tabs[0].index = 0
+        assert !s.current_message(event)
+        s.spaces[0].tabs[0].index = 1
+        s.spaces[0].tabs[0].execution += 1
+        assert !s.current_message(event)
+    }
+}
+
+test "clipboard limits count raw values, repeated headers and encoded bytes independently" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "value" }],rows: [[.Text("a".repeat(CLIPBOARD_BYTES))],[.Text("b")]] })
+    sh.select(Point {},false)
+    assert clipboard_grid(sh.project(.Selection)?,.TSV)?.len() == CLIPBOARD_BYTES
+    assert (try clipboard_grid(sh.project(.Selection)?,.Headers)) is .Err(.Limit(_))
+    sh.select(Point { row: 1 },true)
+    assert (try sh.project(.Selection)) is .Err(.Limit(_))
+    let _ = sh.assigned.put(0,.Text("short"))
+    assert clipboard_grid(sh.project(.SelectedRows)?,.TSV)? == "short\nb"
+    assert (try sh.project(.Visible)) is .Err(.Limit(_))
+    sh.source.rows[0][0] = .Null
+    sh.clear_drafts()
+    sh.source.columns[0].name = "x".repeat(CLIPBOARD_BYTES/2+1)
+    assert (try clipboard_grid(sh.project(.Selection)?,.JSON)) is .Err(.Limit(_))
+    sh.source.columns[0].name = "x".repeat(CLIPBOARD_BYTES+1)
+    assert (try sh.project(.Selection)) is .Err(.Limit(_))
+    sh.source.columns[0].name = "x"
+    sh.source.rows[0][0] = .Binary(std.bytes.of_str("a".repeat(CLIPBOARD_BYTES/2)))
+    sh.select(Point {},false)
+    assert (try clipboard_grid(sh.project(.Selection)?,.TSV,true)) is .Err(.Limit(_))
+    assert (try sh.pin_text(.TSV,false)) is .Err(.Limit(_))
+    sh.source.rows[0][0] = .Text("\"".repeat(CLIPBOARD_BYTES/2))
+    assert (try clipboard_grid(sh.project(.Selection)?,.TSV)) is .Err(.Limit(_))
+}
+
+test "projection rejects stale row and column indices, ragged data and oversized shapes before materialization" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "x" }],rows: [[.Text("")]] })
+    sh.select(Point {},false)
+    sh.visible = .Indexed([1])
+    assert (try sh.project(.Selection)) is .Err(.Conflict(_))
+    sh.visible = .Identity(1)
+    sh.columns[0] = 1
+    assert (try sh.project(.SelectedRows)) is .Err(.Conflict(_))
+    sh.columns[0] = 0
+    sh.source.rows[0].clear()
+    assert (try sh.project(.Selection)) is .Err(.Conflict(_))
+    sh.visible = .Indexed(Vec.filled<u64>(1001,0))
+    for _ in 0..1000 { sh.columns.push(0) }
+    assert (try sh.project(.Visible)) is .Err(.Limit(_))
+    sh.columns.truncate(1000)
+    assert (try sh.project(.Visible)) is .Err(.Limit(_))
+    sh.columns.truncate(1)
+    sh.visible = .Indexed(Vec.filled<u64>(10001,0))
+    assert (try sh.project(.Visible)) is .Err(.Limit(_))
+}
+
+test "page movement overlaps one complete visible row, Shift extends filtered rows and Escape releases only the inspector first" {
+    let g = Grid { columns: [Column { name: "id" },Column { name: "tag" },Column { name: "price" }] }
+    for i in 0..64 { g.rows.push([.Text("$i"),.Text(if i%2 == 1 { "keep" } else { "skip" }),.Null]) }
+    let sh = Sheet.new(move g)
+    sh.search("keep")
+    sh.focus_grid()
+    let shift = ui.Mods { shift: true }
+    let e = input_at(.Key { key: .Space,repeat: false },0.0,0.0)
+    e.mods = shift
+    let _ = sh.handle(e)
+    let rows = positive((sh.area().bottom-sh.header_h)/sh.row_h)
+    assert sh.whole_rows && rows > 2
+    e.kind = .Key { key: .PageDown,repeat: false }
+    let _ = sh.handle(e)
+    assert sh.whole_rows && sh.region()?.height() == rows && sh.region()?.width() == 3
+    let selected = sh.project(.SelectedRows)?
+    for n in 0..rows { assert selected.rows[n][0] == Cell.Text("${n*2+1}") }
+    let _ = sh.handle(e)
+    assert sh.focus.row == 2*(rows-1) && sh.region()?.height() == 2*rows-1
+    e.mods.cmd = true
+    e.kind = .Key { key: .End,repeat: false }
+    let _ = sh.handle(e)
+    assert sh.selected_point() == .Some(Point { row: 63,col: 2 }) && sh.region()?.height() == 32
+    assert sh.whole_rows && sh.scroll_y == sh.area().y.maximum
+    sh.show_record(true)
+    let escape = input_at(.Key { key: .Escape,repeat: false },0.0,0.0)
+    let _ = sh.handle(escape)
+    assert !sh.inspect && sh.whole_rows && sh.selected && sh.focus.row == 31
+    let _ = sh.handle(escape)
+    assert !sh.selected && !sh.whole_rows
+    sh.search("skip")
+    sh.focus_grid()
+    assert sh.selected_point() == .Some(Point {}) && sh.scroll_y == 0.0
+}
+
+test "Shift only extends a selection of the same kind across the filtered grid" {
+    let g = Grid { columns: [Column { name: "id" },Column { name: "tag" },Column { name: "note" }] }
+    for i in 0..10 { g.rows.push([.Text("$i"),.Text(if i%2 == 0 { "keep" } else { "skip" }),.Text("v$i")]) }
+    let sh = Sheet.new(move g)
+    sh.search("keep")
+    let down = ui.InputKind.Down { button: .Left,clicks: 1 }
+    let e = input_at(down,sh.gutter+130.0,sh.header_h+5.0)
+    let _ = sh.handle(e)
+    let space = input_at(.Key { key: .Space,repeat: false },0.0,0.0)
+    let _ = sh.handle(space)
+    assert !sh.whole_rows && sh.region()?.width() == 1 && sh.focus.col == 1
+    e.mods.shift = true
+    e.x = 4.0
+    e.y += 2.0*sh.row_h
+    let _ = sh.handle(e)
+    assert sh.whole_rows && sh.region()?.height() == 1 && sh.selected_point() == .Some(Point { row: 4,col: 2 })
+    e.y -= 2.0*sh.row_h
+    let _ = sh.handle(e)
+    assert clipboard_grid(sh.project(.Selection)?,.TSV)? == "0\tkeep\tv0\n2\tkeep\tv2\n4\tkeep\tv4"
+    e.x = sh.gutter+130.0
+    e.y += sh.row_h
+    let _ = sh.handle(e)
+    assert !sh.whole_rows && sh.region()?.height() == 1 && sh.region()?.width() == 1
+    assert sh.selected_point() == .Some(Point { row: 2,col: 1 })
+    space.mods.shift = true
+    let _ = sh.handle(space)
+    assert sh.whole_rows && clipboard_grid(sh.project(.Selection)?,.TSV)? == "2\tkeep\tv2"
+    e.kind = .Key { key: .Left,repeat: false }
+    let _ = sh.handle(e)
+    assert !sh.whole_rows && clipboard_grid(sh.project(.Selection)?,.TSV)? == "keep"
+}
+
+test "grid activation uses the focus cell, Shift+Enter preserves a range and modified keys pass through" {
+    let d = Desk.new(1,Profile.offline(),Explorer {},false)
+    let target = d.result_target()
+    let sh = Sheet.new(Grid { columns: [Column { name: "id" },Column { name: "color" }],
+        rows: [[.Text("1"),.Text("red")],[.Text("2"),.Text("blue")]] })
+    sh.select(Point { col: 1 },false)
+    sh.select(Point { row: 1,col: 1 },true)
+    let e = input_at(.Key { key: .Enter,repeat: false },0.0,0.0)
+    for mods in [ui.Mods { cmd: true },ui.Mods { opt: true },ui.Mods { ctrl: true },ui.Mods { cmd: true,shift: true }] {
+        e.mods = mods
+        for key in [ui.KeyIn.Up,.Left,.PageUp,.Enter,.Space] {
+            e.kind = .Key { key,repeat: false }
+            if key is .Enter && mods.cmd { assert sheet_reply(e.clone(),target) is .Take }
+            else { assert sheet_reply(e.clone(),target) is .Pass }
+            assert readonly_reply(e.clone(),.Catalog) is .Pass
+            let _ = sh.handle(e)
+            assert !sh.activated(e) && !sh.whole_rows
+            assert sh.focus == Point { row: 1,col: 1 } && sh.region()?.height() == 2
+        }
+    }
+    e.kind = .Key { key: .Enter,repeat: false }
+    for shift in [true,false] {
+        e.mods = ui.Mods { shift }
+        let _ = sh.handle(e)
+        assert sh.activated(e) && sh.region()?.width() == 1
+        assert clipboard_grid(sh.project(.Selection)?,.TSV)? == if shift { "red\nblue" } else { "blue" }
+    }
+    let hits: Vec<(f32,f32,bool)> = [(55.0,8.0,false),(7.0,65.0,false),(489.0,51.0,false),(245.0,329.0,false),
+                                     (60.0,51.0,true),(220.0,310.0,false)]
+    for (x,y,cell) in hits {
+        let click = input_at(.Down { button: .Left,clicks: 2 },x,y)
+        let _ = sh.handle(click)
+        assert sh.activated(click) == cell
+    }
+}
+
+test "vertical wheel stays in rows and native or normalized Shift-wheel stays in columns" {
+    let g = Grid { columns: [Column { name: "id" },Column { name: "tag" }] }
+    for i in 0..100 { g.rows.push([.Text("$i"),.Null]) }
+    let sh = Sheet.new(move g)
+    sh.widths = [400.0,600.0]
+    sh.select(Point { row: 2 },false)
+    let e = input_at(.Wheel { dy: 50.0,dx: 0.0,precise: false },100.0,300.0)
+    let _ = sh.handle(e)
+    e.y = 10.0
+    let _ = sh.handle(e)
+    assert sh.scroll_x == 0.0 && sh.scroll_y == 100.0
+    e.mods.shift = true
+    let _ = sh.handle(e)
+    assert sh.scroll_x == 50.0 && sh.scroll_y == 100.0
+    for precise in [false,true] {
+        e.kind = .Wheel { dx: 50.0,dy: 0.0,precise }
+        e.mods.shift = !precise
+        let _ = sh.handle(e)
+    }
+    assert sh.scroll_x == 150.0 && sh.scroll_y == 100.0 && sh.focus == Point { row: 2 }
+}
+
+test "frozen prefix, scroll tracks, drag selection, fit and resizing use the same projected coordinates" {
+    let g = Grid { columns: [Column { name: "value" },Column { name: "id",primary_key: true },
+        Column { name: "color" },Column { name: "order" }] }
+    for i in 0..100 { g.rows.push([.Text("long value $i"),.Text("$i"),.Text("blue"),.Null]) }
+    let sh = Sheet.new(move g)
+    sh.widths = [180.0,112.0,153.0,224.0]
+    sh.column_action(.Freeze)?
+    let _ = sh.resize_view(491.0,330.0)
+    let a = sh.area()
+    assert a.left == 160.0 && a.frozen == 1 && a.x.maximum == 238.0 && a.y.maximum == 2628.0
+    sh.select(Point { row: 99,col: 3 },false)
+    assert sh.scroll_x == a.x.maximum && sh.scroll_y == a.y.maximum
+    assert sh.column_at(120.0,a) == 0 && sh.column_at(162.0,a) == 2 && sh.column_at(367.0,a) == 3
+    sh.select(Point {},false)
+    assert sh.scroll_x == a.x.maximum && sh.scroll_y == 0.0
+    let down = ui.InputKind.Down { button: .Left,clicks: 1 }
+    let up = ui.InputKind.Up { button: .Left }
+    assert sh.handle(input_at(down,159.0,20.0)).is_none()
+    let _ = sh.handle(input_at(.Move,200.0,20.0))
+    let _ = sh.handle(input_at(up,200.0,20.0))
+    assert sh.widths[1] == 153.0 && sh.area().left == 201.0 && sh.drag is .None
+    let _ = sh.handle(input_at(down,201.0,20.0))
+    let _ = sh.handle(input_at(.Move,1020.0,80.0))
+    let _ = sh.handle(input_at(.Cancel,0.0,0.0))
+    assert sh.widths[1] == 800.0 && sh.area().frozen == 0
+    sh.fit(1)
+    assert sh.widths[1] < 150.0 && sh.area().frozen == 1
+    let _ = sh.handle(input_at(down,486.0,51.0))
+    let _ = sh.handle(input_at(.Move,484.0,330.0))
+    let _ = sh.handle(input_at(up,484.0,330.0))
+    assert sh.scroll_y == a.y.maximum
+    let _ = sh.handle(input_at(down,454.0,325.0))
+    let _ = sh.handle(input_at(.Move,0.0,325.0))
+    let _ = sh.handle(input_at(up,0.0,325.0))
+    assert sh.scroll_x == 0.0
+    sh.scroll(0.0,-5000.0)
+    let _ = sh.handle(input_at(down,77.0,58.0))
+    let _ = sh.handle(input_at(.Move,214.0,85.0))
+    let _ = sh.handle(input_at(up,214.0,85.0))
+    assert sh.region()?.width() == 2 && sh.region()?.height() == 2
+    assert sh.project(.Selection)?.rows[1] == [Cell.Text("1"),Cell.Text("long value 1")]
+    assert sh.handle(input_at(down,60.0,21.0)) == .Some(1)
+}
+
+test "Review fits only the automatic last column and saves the uncompressed layout across sessions" {
+    let g = Grid { columns: [Column { name: "id",primary_key: true },Column { name: "status" },Column { name: "memo" }] }
+    for i in 0..11 { g.rows.push([.Text("$i"),.Text("ok"),.Null]) }
+    let sh = Sheet.new(g.clone())
+    sh.widths = [112.0,175.0,256.0]
+    sh.column_action(.Freeze)?
+    let view = TableView.new(digest_text("db"),Table { schema: "main",name: "items" },3,column_digest(g.columns))
+    assert sh.resize_view(491.0,330.0)
+    sh.scroll(200.0,0.0)
+    assert sh.scroll_x == 112.0 && sh.area().last_width.is_none()
+    assert sh.resize_view(491.0,330.0,.Some(true))
+    let a = sh.area()
+    assert a.frozen == 1 && a.left == 160.0 && a.right == 479.0 && a.bottom == 330.0
+    assert sh.scroll_x == 0.0 && a.x.maximum == 0.0 && a.last_width == .Some(144.0)
+    assert sh.column_x(2,a) == 335.0 && sh.column_at(478.0,a) == 2 && sh.grip_at(478.0,a) == .Some(2)
+    sh.remember(mut view)
+    assert view.auto_last && view.widths == [112u16,175,256]
+    let restored = Sheet.new(g.clone())
+    restored.restore_layout(view)
+    assert restored.auto_last() && restored.resize_view(491.0,330.0,.Some(true))
+    assert restored.area().last_width == .Some(144.0)
+    assert restored.resize_view(491.0,330.0,.Some(false)) && restored.area().x.maximum == 112.0
+    assert restored.resize_view(450.0,330.0,.Some(true)) && restored.area().last_width.is_none()
+    assert restored.area().x.maximum == 153.0
+    sh.column_action(.Column(2,true))?
+    assert sh.area().last_width.is_none() && sh.widths[1] == 175.0
+    sh.column_action(.ResetColumns)?
+    let _ = sh.handle(input_at(.Down { button: .Left,clicks: 1 },478.0,20.0))
+    let _ = sh.handle(input_at(.Move,430.0,20.0))
+    let _ = sh.handle(input_at(.Up { button: .Left },430.0,20.0))
+    assert !sh.auto_last() && sh.widths[2] == 96.0 && sh.area().last_width.is_none()
+    sh.remember(mut view)
+    assert !view.auto_last && view.widths == [112u16,175,96]
+    restored.restore_layout(view)
+    assert !restored.auto_last() && restored.widths[2] == 96.0
+    restored.fit(1)
+    let fit = restored.widths[1]
+    restored.receive([[.Text("42"),.Text("a later streaming batch"),.Text("more content than fits")]],MIB)?
+    assert restored.widths[2] == 96.0 && restored.widths[1] == fit
+}
+
+test "a fitted Review column can remove both scroll tracks without widening short data" {
+    let g = Grid { columns: [Column { name: "name" },Column { name: "note" }] }
+    for i in 0..9 { g.rows.push([.Text("$i"),.Text("entry $i")]) }
+    let sh = Sheet.new(move g)
+    sh.widths = [186.0,292.0]
+    assert sh.resize_view(440.0,310.0)
+    assert sh.area().x.maximum > 0.0 && sh.area().y.maximum > 0.0
+    assert sh.resize_view(440.0,310.0,.Some(true))
+    assert sh.area().last_width == .Some(206.0) && sh.area().x.maximum == 0.0 && sh.area().y.maximum == 0.0
+    assert sh.resize_view(757.0,310.0)
+    assert sh.area().last_width.is_none() && sh.display_width(1,sh.area()) == 292.0
+}
+
+test "shift sort changes a key in place and keeps the server and local ordering in sync" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "n",data_type: "INTEGER" },Column { name: "name" }],
+        rows: [[.Text("10"),.Text("Z")],[.Text("2"),.Text("A")],[.Text("2"),.Text("B")]] })
+    let page = Page { offset: 100 }
+    for key in [0u64,1u64,0u64,1u64] {
+        sh.order(key,true)
+        order_page(mut page,sh.source.columns[key].name,true)
+    }
+    assert sh.visible == .Indexed([0u64,2u64,1u64]) && sh.sort.len() == 2 && sh.sort[0].col == 0 && !sh.sort[0].asc
+    assert page.sort[0].column == "n" && !page.sort[0].ascending && !page.sort[1].ascending && page.offset == 0
+    sh.order(0,false)
+    assert sh.visible == .Indexed([1u64,2u64,0u64]) && sh.sort.len() == 1 && sh.sort[0].asc
+}
+
+test "held edge selection ticks without more motion, respects the gutter and stops on release, blur or a covered sheet" {
+    let g = Grid { complete: true }
+    for j in 0..12 { g.columns.push(Column { name: "c$j",primary_key: j == 0 }) }
+    for i in 0..100 {
+        let row: Vec<Cell> = []
+        for j in 0..12 { row.push(.Text("$i:$j")) }
+        g.rows.push(move row)
+    }
+    let sh = Sheet.new(move g)
+    sh.column_action(.Freeze)?
+    let _ = sh.resize_view(491.0,330.0)
+    let down = ui.InputKind.Down { button: .Left,clicks: 1 }
+    let _ = sh.handle(input_at(down,476.0,310.0))
+    let _ = sh.handle(input_at(.Move,478.0,311.0))
+    assert !sh.scrolling() && !sh.autoscroll(0)
+    let _ = sh.handle(input_at(.Cancel,478.0,311.0))
+    sh.scroll(-5000.0,-5000.0)
+    let _ = sh.handle(input_at(down,77.0,58.0))
+    let _ = sh.handle(input_at(.Move,477.0,315.0))
+    assert sh.scrolling() && sh.autoscroll(0)
+    assert sh.scroll_x == 18.0 && sh.scroll_y == 0.65*sh.row_h
+    assert !sh.autoscroll(15000000)
+    for n in 1..30 { assert sh.autoscroll(n*16000000) }
+    assert sh.anchor == Point {} && sh.focus.row >= 28 && sh.focus.col >= 8
+    let rect = sh.project(.Selection)?
+    assert rect.rows[0][0] == .Text("0:0")
+    assert rect.rows[sh.focus.row][sh.focus.col] == .Text("${sh.focus.row}:${sh.focus.col}")
+    let _ = sh.handle(input_at(.Move,-80.0,-300.0))
+    for n in 30..65 { let _ = sh.autoscroll(n*16000000) }
+    assert sh.scroll_x == 0.0 && sh.scroll_y == 0.0 && !sh.scrolling() && sh.focus == Point {}
+    let _ = sh.handle(input_at(.Up { button: .Left },0.0,0.0))
+    let _ = sh.handle(input_at(.Move,490.0,326.0))
+    assert !sh.autoscroll(2000000000)
+    let _ = sh.handle(input_at(down,24.0,58.0))
+    let _ = sh.handle(input_at(.Move,490.0,326.0))
+    assert sh.autoscroll(0) && sh.scroll_x == 0.0 && sh.region()?.width() == 12
+    let _ = sh.handle(input_at(.Blur,0.0,0.0))
+    assert sh.drag is .None
+    let _ = sh.handle(input_at(down,77.0,58.0))
+    let _ = sh.handle(input_at(.Move,478.0,315.0))
+    let d = Desk.new(12,Profile.offline(),Explorer {},true)
+    d.tabs[0].results.push(move sh)
+    d.grid_focus = true
+    assert d.scrolling() && d.tick_grid(0,.Presented)
+    d.panel = .Tools
+    assert !d.tick_grid(20000000,.Presented)
+    d.panel = .None
+    assert !d.scrolling() && d.tabs[0].results[0].drag is .None
+}
+
+test "Find belongs to one query result and rejects input after a switch, rerun, or session change" {
+    let d = Desk.new(8,Profile.offline(),Explorer {},true)
+    let g = Grid { columns: [Column { name: "status" }],rows: [[.Text("open")],[.Text("paid")]],complete: true }
+    d.tabs[0].store(Report { results: [g.clone(),g.clone(),Grid { affected: 2,complete: true }] })
+    let first = d.result_target()
+    d.result_action(first,.Find("OPEN"))
+    assert d.show_find && d.tabs[0].results[0].visible == .Indexed([0u64])
+    d.result_action(first,.Select(1))
+    let second = d.result_target()
+    d.result_action(first,.Find("paid"))
+    assert !d.show_find && d.tabs[0].results[1].visible == .Identity(2)
+    d.result_action(second,.Select(0))
+    assert d.show_find && d.tabs[0].results[0].find == "OPEN"
+    d.result_action(first,.CloseFind)
+    assert !d.show_find && d.initial_key() == d.grid_id() && d.tabs[0].results[0].visible.len() == 2
+    d.result_action(first,.Find("none"))
+    d.result_action(first,.Select(1))
+    d.open_find()
+    assert d.tabs[0].results[0].find.is_empty() && d.tabs[0].results[0].visible.len() == 2
+    d.result_action(second,.Select(2))
+    d.open_find()
+    assert !d.show_find && !d.tabs[0].has_grid()
+    d.tabs[0].store(Report { results: [g.clone(),move g] })
+    assert d.tabs[0].index == 0
+    d.result_action(d.result_target(),.Select(1))
+    d.result_action(second,.Find("stale"))
+    assert d.tabs[0].results[1].find.is_empty()
+    let before = d.result_target()
+    d.generation += 1
+    d.result_action(before,.Select(0))
+    assert d.tabs[0].index == 1
+}
+
+test "a streaming projection preserves exact selection and never silently includes new rows" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "price",data_type: "NUMERIC" },Column { name: "state" }],
+        rows: [[.Text("3"),.Text("OPEN")],[.Text("5"),.Text("Open")],[.Text("0"),.Text("paid")]] })
+    let _ = sh.hidden.insert(1)
+    sh.arrange()
+    sh.search("open")
+    sh.order(0,false)
+    assert sh.visible == .Indexed([0u64,1u64])
+    sh.select(Point { row: 1 },false)
+    sh.select(Point {},true)
+    sh.receive([[.Text("1"),.Text("open")],[.Text("2"),.Null]],MIB)?
+    assert sh.selected && sh.focus.row == 1 && sh.anchor.row == 2
+    assert sh.project(.Selection)?.rows == [[Cell.Text("3")],[Cell.Text("5")]]
+    sh.receive([[.Text("4"),.Text("open")]],MIB)?
+    assert !sh.selected && (try sh.region()).is_err()
+    assert sh.visible == .Indexed([3u64,0u64,5u64,1u64])
+}
+
+test "incremental grid order and Find match a full rebuild across random batch boundaries" {
+    verify.property(name: "stream_projection",seed: 0x67521u64,trials: 300u64,shrink_replays: 64u64) { mut t =>
+        let sh = Sheet.new(Grid { columns: [Column { name: "id",data_type: "INTEGER" },Column { name: "tag" }] })
+        let names = ["open","Open","closed","paid","秋","ÉTÉ"]
+        let terms = ["","open","é","1","秋","no match"]
+        sh.search(terms[t.pick(terms.len())].clone())
+        let order = t.pick(4)
+        if order > 0 { sh.order(0,false) }
+        if order > 1 { sh.order(0,true) }
+        if order > 2 { sh.order(1,true) }
+        let ok = true
+        for _ in 0..t.pick(8)+1 {
+            match t.pick(6) {
+                0 => sh.search(terms[t.pick(terms.len())].clone())
+                1 => sh.order(t.pick(2),false)
+                2 => { sh.sort.clear(); sh.rebuild() }
+                3 => { sh.sort.clear(); sh.find = ""; sh.rebuild() }
+                _ => {}
+            }
+            let rows: Vec<Vec<Cell>> = []
+            for _ in 0..t.pick(12) {
+                let n = t.pick(14)
+                let tag = names[t.pick(names.len())]
+                rows.push([if n == 0 { .Null } else { .Text("$n") },.Text(tag.clone())])
+            }
+            if (try sh.receive(move rows,MIB)).is_err() { ok = false; break }
+            let all = sh.clone()
+            all.rebuild()
+            if sh.visible != all.visible { ok = false; break }
+            if sh.find.is_empty() && sh.sort.is_empty() {
+                if sh.visible != .Identity(sh.source.rows.len()) { ok = false; break }
+            } else if !(sh.visible is .Indexed(_)) { ok = false; break }
+        }
+        ok
+    }
+}

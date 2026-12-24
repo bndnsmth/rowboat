@@ -1,0 +1,264 @@
+namespace rowboat
+
+test "local suggestions use Unicode scalar triggers and suppress unfinished SQL tokens" {
+    for t in ["a","9","_","é","界","١","."] { assert suggestion_trigger(t) }
+    for t in ["","\n"," ","id","🎶",";","é"] { assert !suggestion_trigger(t) }
+    for text in ["-- text */","/* outer /* inner */","SELECT 'end''","SELECT E'escaped\\'",
+        "SELECT $$body$$","SELECT $$$$begun$$","SELECT 'a'\n'unfinished","-- SELECT"] {
+        let s = local_suggestions(.PostgreSQL,text,text.len())?
+        assert s.context == "Suppressed" && s.items.is_empty()
+    }
+    for text in ["/* note */sel","-- note\nsel","SELECT 'a';sel","SELECT $$tag$$end$$tag$$;sel"] {
+        let s = local_suggestions(.PostgreSQL,text,text.len())?
+        assert s.items.len() == 1 && s.items[0].label == "SELECT"
+    }
+    let sql = "WITH q(x) AS (SELECT 1) SELECT q. FROM q"
+    let cte = local_suggestions(.SQLite,sql,sql.find(" FROM q")?)?
+    assert cte.items.len() == 1 && cte.items[0].insert_text == "\"x\""
+}
+
+test "both automatic and explicit SQL suggestions stay local outside verified autocommit" {
+    let pool = Workers.new()
+    defer pool.close()
+    let d = Desk.new(1,Profile.offline("Local"),Explorer {},false)
+    d.tabs[0].editor.replace("sel",.SQLite)
+    for i in 0..6 {
+        d.online = i > 0
+        d.transaction = match i { 1 => .Active, 2 => .Failed, 3 => .Unknown, _ => .Idle }
+        d.unverified = if i == 4 { "Verify first" } else { "" }
+        for request in [CompletionMode.Automatic,.Manual,.Refresh] {
+            let explicit = !(request is .Automatic)
+            d.completions(pool,request)?
+            let job = pool.inputs[1].try_recv()?
+            assert job.work is .Complete { local,mode,.. } && local.is_none() == (i == 5) && mode == request
+            assert d.running == 0 && d.suggesting == job.key.serial
+            let ed = d.tabs[0].editor.text.clone()
+            let found = local_suggestions(d.engine,ed,ed.len())?
+            if explicit { d.tabs[0].editor.select(0,0); d.tabs[0].editor.select(3,3) }
+            d.deliver(0,move found)
+            assert d.tabs[0].editor.completion.is_none() == explicit
+            d.suggesting = 0
+            retire(job.key.serial,pool.gate)
+        }
+    }
+    d.explorer_focus = true
+    d.completions(pool,.Manual)?
+    assert d.suggesting == 0 && pool.inputs[1].try_recv().is_err()
+}
+
+test "live completion caches a catalog failure and rechecks only on request" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("suggestions")?
+        defer dir.close_quiet()
+        let profile = file_profile(dir.join("work.db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let session = Session.open(profile,"",t)?
+        defer session.close()
+        provide { Connected(session,t) } {
+            let cache = CompletionCache {}
+            let _ = select_sql("CREATE TABLE orders(id INTEGER)")?
+            let suppressed = cache.suggest("/* hi",5,"missing",false)?
+            assert suppressed.context == "Suppressed" && !cache.unavailable && cache.index.is_empty()
+            let _ = select_sql("BEGIN")?
+            let local = cache.suggest("sel",3,"missing",true)?
+            assert local.items[0].label == "SELECT" && cache.index.is_empty() && !cache.unavailable
+            assert Database.transaction() is .Active
+            Database.finish(false)?
+            let s = cache.suggest("sel",3,"missing",false)?
+            assert s.items[0].label == "SELECT" && cache.unavailable
+            let sql = "SELECT * FROM ord"
+            assert cache.suggest(sql,sql.len(),"main",false)?.items.is_empty()
+            let live = cache.suggest(sql,sql.len(),"main",true)?
+            assert live.items[0].label == "main.orders" && !cache.unavailable
+        }
+    }
+}
+
+test "loss of the physical session during background discovery disables execution until explicit reconnect" {
+    provide { std.sys.Host } {
+        let state = State {}
+        let pool = Workers.new()
+        defer pool.close()
+        for index in [true,false] {
+            let d = Desk.new(1,Profile.offline("Workspace"),Explorer {},true)
+            if index { d.indexing = 11 } else { d.suggesting = 11 }
+            for id in [10u64,11u64] {
+                let key = TaskKey { workspace: 1,serial: id }
+                let done = Finished { key,transaction: .Unknown,answer: .Failed(.Query("retired")) }
+                assert !d.finish(move done,mut state)
+                assert (d.transaction is .Unknown) == (id == 11)
+            }
+            assert !d.unverified.is_empty() && d.suggesting == 0 && d.indexing == 0
+            assert (try d.queue(pool,.Begin,"Start")).is_err()
+            assert pool.inputs[1].try_recv().is_err()
+        }
+    }
+}
+
+test "incremental editor completion bounds lookups without discarding prior columns or table names" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("column-cache")?
+        defer dir.close_quiet()
+        let profile = file_profile(dir.join("test.sqlite")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let session = Session.open(profile,"",t)?
+        defer session.close()
+        provide { Connected(session,t) } {
+            let cache = CompletionCache {}
+            for i in 0..33 { let _ = select_sql("CREATE TABLE t$i (item$i INTEGER)")? }
+            let from = "SELECT * FROM t"
+            assert cache.suggest(from,from.len(),"main",false)?.items.len() == 33
+            assert cache.index[0].loaded.is_empty()
+            for i in 0..32 {
+                let sql = "SELECT q. FROM t$i q"
+                let result = cache.suggest(sql,9,"main",false)?
+                assert result.items.len() == 1 && result.items[0].label == "item$i"
+            }
+            let missing = cache.suggest("SELECT q. FROM t32 q",9,"main",false)?
+            assert missing.items.is_empty() && missing.reason.is_some() && !cache.unavailable
+            assert cache.index[0].loaded.len() == 32
+            assert cache.suggest("SELECT q. FROM t0 q",9,"main",false)?.items[0].label == "item0"
+            assert cache.suggest(from,from.len(),"main",false)?.items.len() == 33
+            assert cache.suggest("SELECT q. FROM t32 q",9,"main",true)?.items[0].label == "item32"
+            assert cache.index[0].loaded.len() == 1
+        }
+    }
+}
+
+/// Withdraw while the first real statement is in progress. The inner
+/// database still owns that read and may return a complete result.
+layer LastSuggestionRead(pool: Workers,serial: u64): Database needs { Database } {
+    fn execute(text: str,params: [sql.Val],options: Options) -> Report {
+        pool.withdraw_suggestions(serial)
+        Database.execute(text,params,options)
+    }
+    ..
+}
+
+priv fn interrupted_offer(mut cache: CompletionCache,pool: Workers,serial: u64,sql: str) -> Suggestions
+    needs { Database } fails { Error } {
+    provide { LastSuggestionRead(pool,serial),SuggestionReads(pool.gate,serial) } {
+        cache.suggest(sql,9,"main",false)?
+    }
+}
+
+test "superseded autocompletion drains one catalog statement and never cancels a physical database operation" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-suggest-yield")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            for name in ["alpha","beta","gamma"] { let _ = select_sql("CREATE TABLE $name(item INTEGER)")? }
+            let sql = "SELECT x. FROM alpha x, beta y, gamma z"
+            for cold in [true,false] {
+                let cache = CompletionCache {}
+                if !cold {
+                    let relation = "SELECT * FROM al"
+                    assert cache.suggest(relation,relation.len(),"main",false)?.items[0].label == "main.alpha"
+                }
+                let key = pool.reserve(1,1)
+                t.register(key.serial,pool.gate)
+                let answer = try interrupted_offer(mut cache,pool,key.serial,sql)
+                assert answer is .Err(Error.Cancelled(_)) && !cache.unavailable
+                if cold { assert cache.index.is_empty() }
+                else { assert cache.index[0].loaded.len() == 1 }
+                t.check()?
+                retire(key.serial,pool.gate)
+                pool.withdraw_suggestions(key.serial)
+                assert pool.gate.with { mut g => g.stopped.is_empty() && g.current.is_empty() }
+                assert cache.suggest(sql,9,"main",false)?.items[0].label == "item"
+                assert cache.index[0].loaded.len() == 3
+            }
+            assert scalar("SELECT 1")? == "1" && Database.transaction() is .Idle
+        }
+    }
+}
+
+test "an obsolete queued completion yields to typing, hiding, explicit refresh or Run without dropping the next job" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        for reason in ["typing","covered","refresh","run"] {
+            let d = Desk.new(1,Profile.offline("Local"),Explorer {},true)
+            d.tabs[0].editor.replace("select 123",d.engine)
+            d.act(.Complete(.Manual),pool,State {},0)?
+            let first = pool.inputs[1].try_recv()?
+            assert first.work is .Complete { mode: .Manual,.. }
+            let serial = first.key.serial
+            if reason == "typing" { d.tabs[0].editor.replace("4",d.engine) }
+            if reason == "refresh" { d.act(.Complete(.Refresh),pool,State {},0)? }
+            if reason == "run" { d.run(pool,Preferences {},Intent { scope: .All })? }
+            if reason == "covered" || reason == "typing" {
+                assert d.check_suggestions(pool,reason != "covered") == (reason == "typing")
+                assert d.suggesting == serial
+            }
+            let t = Ticket.new(5000)?
+            defer t.close()
+            t.register(serial,pool.gate)
+            assert (try t.check()) is .Err(Error.Cancelled(_))
+            retire(serial,pool.gate)
+            if reason == "refresh" || reason == "run" {
+                let next = pool.inputs[1].try_recv()?
+                assert next.key.serial > serial
+                if reason == "refresh" { assert next.work is .Complete { mode: .Refresh,.. } && d.suggesting == next.key.serial }
+                else { assert next.work is .Run { text,.. } && text == "select 123" && d.running == next.key.serial }
+                assert pool.gate.with { mut g => g.stopped.is_empty() && g.waiting.contains(next.key.serial) }
+                retire(next.key.serial,pool.gate)
+            }
+            assert pool.inputs[1].try_recv().is_err()
+        }
+    }
+}
+
+test "SQL menu anchors to the scrolled active pane, flips above and stays inside the window" {
+    let ed = Editor.new("a\nbc\nname",.SQLite)
+    ed.select(9,9)
+    let vp = ui.Size { w: 760.0,h: 540.0 }
+    let r = ui.Rect.new(250.0,132.0,500.0,240.0)
+    let first = suggestion_frame(ed,r,vp,9.0,23.0,360.0,240.0) ?? fail Error.Input("Expected first pane")
+    assert first.x == 335.0 && first.y == 216.0
+    ed.right.session.selection = ui.doc.Selection { anchor: 4,caret: 4 }
+    ed.right.session.scroll_y = 20.0
+    ed.right.scroll_x = 5.0
+    ed.second = true
+    let next = suggestion_frame(ed,ui.Rect.new(500.0,371.0,250.0,120.0),vp,9.0,23.0,360.0,240.0) ?? fail Error.Input("Expected mirrored pane")
+    assert next.x == 394.0 && next.y == 143.0
+    ed.right.session.scroll_y = 100.0
+    assert suggestion_frame(ed,r,vp,9.0,23.0,360.0,240.0).is_none()
+}
+
+test "a mouse choice names the original offer and cannot replace an active selection" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(1,Profile.offline("Local"),Explorer {},false)
+        d.tabs[0].editor.replace("sel",d.engine)
+        d.tabs[0].editor.select(0,3)
+        d.completions(pool,.Manual)?
+        assert pool.inputs[1].try_recv().is_err() && d.suggesting == 0
+        d.tabs[0].editor.select(3,3)
+        let state = State {}
+        let stale: u64 = 0
+        for i in 0..2 {
+            d.completions(pool,.Manual)?
+            let job = pool.inputs[1].try_recv()?
+            let _ = d.finish(Finished { key: job.key,answer: .Suggestions(local_suggestions(d.engine,"sel",3)?) },mut state)
+            assert d.tabs[0].editor.completion.is_some()
+            if i == 0 { stale = job.key.serial }
+            retire(job.key.serial,pool.gate)
+        }
+        d.act(.Accept(stale,0),pool,state,0)?
+        assert d.tabs[0].editor.text == "sel"
+        let fresh = d.tabs[0].editor.offer
+        d.act(.Accept(fresh,0),pool,state,0)?
+        assert d.tabs[0].editor.text == "SELECT" && d.tabs[0].editor.completion.is_none()
+    }
+}

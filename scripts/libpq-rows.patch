@@ -1,0 +1,86 @@
+--- a/src/interfaces/libpq/libpq-fe.h
++++ b/src/interfaces/libpq/libpq-fe.h
+@@ -50,6 +50,8 @@
+ #define LIBPQ_HAS_CHANGE_PASSWORD 1
+ /* Indicates presence of PQsetChunkedRowsMode, PGRES_TUPLES_CHUNK */
+ #define LIBPQ_HAS_CHUNK_MODE 1
++/* Flush a partial chunk before waiting for input or parsing a non-row. */
++#define LIBPQ_HAS_EAGER_CHUNKS 1
+ /* Indicates presence of PQclosePrepared, PQclosePortal, etc */
+ #define LIBPQ_HAS_CLOSE_PREPARED 1
+ /* Indicates presence of PQsendPipelineSync */
+--- a/src/interfaces/libpq/fe-protocol3.c
++++ b/src/interfaces/libpq/fe-protocol3.c
+@@ -79,14 +79,35 @@
+ 	 */
+ 	for (;;)
+ 	{
++		bool		header;
++
++		/* PQgetResult may parse again after PQisBusy reported readiness. */
++		if (conn->asyncStatus == PGASYNC_READY_MORE && !conn->singleRowMode)
++			return;
++
+ 		/*
+ 		 * Try to read a message.  First get the type code and length. Return
+ 		 * if not enough data.
+ 		 */
+ 		conn->inCursor = conn->inStart;
+-		if (pqGetc(&id, conn))
+-			return;
+-		if (pqGetInt(&msgLength, 4, conn))
++		header = !pqGetc(&id, conn) && !pqGetInt(&msgLength, 4, conn);
++
++		/*
++		 * Group only adjacent, already buffered DataRows. Hand off any
++		 * pending rows before a pause, error, large row or command boundary.
++		 * Leave inStart untouched: the next call processes the same header
++		 * through the normal validation, tracing and decoding paths.
++		 */
++		if (conn->asyncStatus == PGASYNC_BUSY && conn->saved_result &&
++			conn->result && conn->result->resultStatus == PGRES_TUPLES_CHUNK &&
++			(!header || id != PqMsg_DataRow || msgLength < 6 ||
++			 msgLength > 16384 || msgLength - 4 > conn->inEnd - conn->inCursor ||
++			 conn->result->memorySize >= 16384))
++		{
++			conn->asyncStatus = PGASYNC_READY_MORE;
++			return;
++		}
++		if (!header)
+ 			return;
+ 
+ 		/*
+@@ -845,15 +866,33 @@
+ 		}
+ 	}
+ 
++	/* Check the frame before appending, while the prefix is still intact. */
++	if (conn->inCursor != conn->inStart + 5 + msgLength)
++	{
++		errmsg = libpq_gettext("message contents do not agree with length in \"D\" message");
++		goto advance_and_error;
++	}
++
+ 	/* Process the collected row */
+ 	errmsg = NULL;
+ 	if (pqRowProcessor(conn, &errmsg))
+ 		return 0;				/* normal, successful exit */
+ 
+ 	/* pqRowProcessor failed, fall through to report it */
+ 
+ advance_and_error:
+ 
++	/*
++	 * A decode or allocation error must not erase completed rows. Leave
++	 * this frame unconsumed and process it against the empty saved result
++	 * after the caller has received the prefix. No query is reissued.
++	 */
++	if (result->resultStatus == PGRES_TUPLES_CHUNK && result->ntups > 0)
++	{
++		conn->asyncStatus = PGASYNC_READY_MORE;
++		return 1;
++	}
++
+ 	/*
+ 	 * Replace partially constructed result with an error result. First
+ 	 * discard the old result to try to win back some memory.

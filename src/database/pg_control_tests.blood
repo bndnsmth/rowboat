@@ -1,0 +1,120 @@
+namespace rowboat
+
+test "PostgreSQL control replies require a complete ordered receipt and no surplus results" {
+    for n in 0..4 {
+        let receipt = PgReceipt.Begin(n.to_u8())
+        for i in 0..=n {
+            assert !(receipt is .Complete)
+            let tag = if i == 0 { "BEGIN" } else { "SET" }
+            for status in [-1i32,0,2,3,4,5,6,7,8,9,10,11,12,13] { assert receipt.accept(pg_status(status),tag) is .Invalid }
+            assert receipt.accept(.Command,if i == 0 { "SET" } else { "BEGIN" }) is .Invalid
+            receipt = receipt.accept(.Command,tag)
+        }
+        assert receipt is .Complete && receipt.accept(.Command,"SET") is .Invalid
+    }
+    let config = PgReceipt.ConfigRow(.Transaction)
+    assert config.accept(.Chunk,"") is .Invalid
+    assert config.accept(.Tuples,"SELECT 1") is .Invalid
+    assert config.accept(.Single,"").accept(.Single,"") is .Invalid
+    assert config.accept(.Single,"").accept(.Tuples,"SELECT 0") is .Invalid
+    assert config.accept(.Single,"").accept(.Tuples,"SELECT 1") is .Complete
+    assert config.accept(.Single,"").accept(.Command,"SELECT 1") is .Invalid
+    assert PgReceipt.Invalid.accept(.Command,"COMMIT") is .Invalid
+    let name = "release\"; COMMIT; --"
+    for e in engines() {
+        assert TransactionControl.Savepoint(name.clone()).sql(e) == "SAVEPOINT \"release\"\"; COMMIT; --\""
+        assert TransactionControl.Release(name.clone()).sql(e) == "RELEASE SAVEPOINT \"release\"\"; COMMIT; --\""
+    }
+    assert TransactionControl.RollbackTo(name).receipt() == PgReceipt.RollbackTo
+    assert TransactionControl.Commit.receipt().accept(.Command,"ROLLBACK") is .Invalid
+}
+
+test "PostgreSQL command tags must agree with the final transaction state" {
+    for state in [Transaction.Idle,.Active,.Failed,.Unknown] {
+        for op in [PgReceipt.Commit,.Rollback,.ConfigRow(.Session)] { assert op.ready(state) == (state is .Idle) }
+        for op in [PgReceipt.Begin(0),.Begin(3),.Savepoint,.RollbackTo,.Release,.ConfigRow(.Transaction)] {
+            assert op.ready(state) == (state is .Active)
+        }
+        for op in [PgReceipt.Complete,.Invalid,.Settings(2),.ConfigEnd] { assert !op.ready(state) }
+    }
+    assert PgReceipt.RollbackTo.accept(.Command,"ROLLBACK") is .Complete
+    assert PgReceipt.RollbackTo.accept(.Command,"RELEASE") is .Invalid
+}
+
+test "read-only SQL controls reject unsupported transactions before returning a batch" {
+    let d = Engine.PostgreSQL.descriptor()
+    d.transactions.savepoints = .Unsupported
+    for failure in [TransactionFailure.Transaction,.Statement] {
+        d.transactions.failure = failure
+        for sql in ["BEGIN","START TRANSACTION READ ONLY","COMMIT AND CHAIN","END WORK AND CHAIN",
+                    "ROLLBACK TRANSACTION AND CHAIN","ABORT AND CHAIN"] {
+            let batch = try d.read_batch("SELECT 1; $sql; SELECT 2",.Editor)
+            if failure is .Transaction { assert batch is .Err(.Unsupported(_)) }
+            else { assert batch is .Ok(parts) && parts.len() == 3 }
+        }
+        for sql in ["SAVEPOINT s","RELEASE SAVEPOINT s","ROLLBACK TO s","ABORT WORK TO SAVEPOINT \"s\""] {
+            assert (try d.read_batch("SELECT 1; $sql",.Editor)) is .Err(.Unsupported(_))
+        }
+        let safe = d.read_batch("SELECT 'BEGIN; SAVEPOINT s'; /* AND CHAIN */ ROLLBACK; END AND NO CHAIN",.Editor)?
+        assert safe.len() == 3 && safe[1].text == "ROLLBACK" && safe[2].text == "COMMIT"
+        assert (try d.read_batch("BEGIN READ WRITE",.Editor)) is .Err(.Input(_))
+        assert (try d.read_batch("BEGIN",.Sample)) is .Err(.Input(_))
+    }
+    for e in [Engine.SQLite,.PostgreSQL] {
+        assert read_statements("BEGIN; SAVEPOINT s; ROLLBACK TO s; RELEASE s; END AND CHAIN; ROLLBACK",e,.Editor)?.len() == 6
+    }
+}
+
+test "read-only SQL controls retain exact native command intent after canonicalization" {
+    let batch = read_statements("START TRANSACTION; SAVEPOINT \"release\"; ABORT TO \"release\"; RELEASE \"release\"; END AND CHAIN; ABORT",.PostgreSQL,.Editor)?
+    let commands = [PgReceipt.Begin(0),.Savepoint,.RollbackTo,.Release,.Commit,.Rollback]
+    assert batch.len() == commands.len()
+    for i in 0..batch.len() { assert batch[i].kind.pg_receipt() == commands[i] }
+    assert batch[4].kind is .End { commit,chain } && commit && chain
+    let reads = read_statements(" /*show*/select 1; WITH a AS (SELECT 1) TABLE a; Table t; VALUES(42); SHOW ALL; explain select 1",.PostgreSQL,.Editor)?
+    let expected = [ReadKind.Select,.Select,.Select,.Select,.Show,.Explain]
+    assert reads.len() == expected.len()
+    for i in 0..reads.len() {
+        assert reads[i].kind == Action.Read(expected[i]) && reads[i].kind.pg_receipt() is .Invalid
+    }
+}
+
+@budget(max_heap_allocs: 0,max_buffer_copies: 0)
+priv fn check_read_tag(tag: str,seen: u64) -> bool {
+    ReadKind.Select.pg_affected(tag,seen) == .Some(seen)
+}
+
+test "only a canonical completion tag for the full DataRow count can finish a PostgreSQL read" {
+    for tag in ["","SELECT","SELECT ","SELECT 00","SELECT +0","SELECT 0 ","SELECT -1","SELECT 1",
+                "SELECT 18446744073709551616","SHOW","EXPLAIN","INSERT 0 0","ROLLBACK"] {
+        assert !check_read_tag(tag,0)
+    }
+    assert check_read_tag("SELECT 0",0) && check_read_tag("SELECT 100000",100000)
+    assert ReadKind.Show.pg_affected("SHOW",131) == .Some(0)
+    assert ReadKind.Explain.pg_affected("EXPLAIN",2) == .Some(0)
+    assert ReadKind.Explain.pg_affected("SHOW",1).is_none()
+    verify.property(seed: 7851,trials: 512) { mut tape =>
+        let n = tape.pick(1000000000)
+        let tag = "SELECT $n"
+        check_read_tag(tag,n) && !check_read_tag(tag,n+1)
+    }
+}
+
+test "a control command cannot be acknowledged by an unrelated result sequence" {
+    verify.property(seed: 11788,trials: 2048) { mut tape =>
+        let commands = [PgReceipt.Commit,.Rollback,.Savepoint,.Release,.Begin(0),.Begin(1),.Begin(2),.Begin(3)]
+        let tags = ["COMMIT","ROLLBACK","SAVEPOINT","RELEASE","BEGIN","SET","SELECT 1",""]
+        let which = tape.pick(8)
+        let receipt = commands[which]
+        let count = tape.pick(6)
+        let valid = count == (if which < 5 { 1u64 } else { which-3 })
+        for i in 0..count {
+            let wanted = if i > 0 { 5u64 } else { std.num.min(which,4u64) }
+            let index = if tape.pick(3) == 0 { tape.pick(8) } else { wanted }
+            let status = if tape.pick(4) == 0 { tape.pick(14).to_i32() } else { 1i32 }
+            valid = valid && index == wanted && status == 1
+            receipt = receipt.accept(pg_status(status),tags[index])
+        }
+        (receipt is .Complete) == valid
+    }
+}

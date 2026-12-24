@@ -1,0 +1,143 @@
+namespace rowboat
+
+/// Resolve names under the write reservation. Keep the exact catalog identity,
+/// column order and type modifiers for binding all rows in this transaction.
+priv struct InsertPlan {
+    prefix: str
+    names: Vec<str>
+    bindings: Vec<ValueBinding>
+}
+
+priv fn plan_inserts(requested: Table,names: Vec<str>,mode: ImportMode,expected_shape: str = "",
+    before: Option<EditTarget> = .None) -> InsertPlan
+    needs { Database } fails { Error } {
+    requested.check_for(Database.engine())?
+    validate_names(names,mode)?
+    let engine = Database.engine()
+    let adapter = engine.descriptor()
+    let target = adapter.edits.reserve_import(requested,mode,before)?
+    if !expected_shape.is_empty() && column_digest(target.columns) != expected_shape {
+        fail .Conflict("The import target changed. Refresh the table and preview again.")
+    }
+    if names.len() > adapter.bind_limit() { fail .Limit("Too many insert columns") }
+    let bindings = Vec.with_capacity<ValueBinding>(names.len())
+    for name in names {
+        let i = column_position(target.columns,name)?
+        if !target.writable.is_empty() && !target.writable[i] { fail .Input("Cannot insert into a generated column") }
+        bindings.push(adapter.values.binding(target.columns[i].data_type))
+    }
+    let op = adapter.edits.insert_op(mode)
+    let fields = std.text.join(names.map { name => engine.quote(name) },", ")
+    let values = if names.is_empty() { "DEFAULT VALUES" } else { "($fields) VALUES " }
+    InsertPlan { prefix: "$op INTO ${target.table.sql_name(engine)} $values",names: names.clone(),bindings }
+}
+
+priv fn InsertPlan.write(plan: InsertPlan,rows: Vec<Vec<Cell>>,offset: u64 = 0) needs { Database } fails { Error } {
+    let width = plan.names.len()
+    // Batch limits bound the decoder. Each input row is its own INSERT so
+    // immediate foreign keys cannot be satisfied by a later row in a batch.
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.len() != width { fail .Input("Unexpected row length") }
+        let b = sql.begin(width,plan.prefix.len()+width*4)
+        b.lit(plan.prefix)
+        if width != 0 {
+            b.lit("(")
+            for j in 0..width {
+                if j > 0 { b.lit(",") }
+                plan.bindings[j].push(mut b,row[j])
+            }
+            b.lit(")")
+        }
+        let result = try { select_query(b.finish())? } catch {
+            Error.Query(detail) => fail .Query("Importing row ${offset+i+1}: $detail")
+            _ => ?
+        }
+        if result.affected != 1 { fail .Conflict("Import row ${offset+i+1} affected ${result.affected} rows, expected one") }
+    }
+}
+
+priv layer InsertRows(plan: InsertPlan): ImportRows needs { Database } {
+    fn batch(offset: u64, columns: Vec<str>, rows: Vec<Vec<Cell>>) fails { Error } {
+        if columns != plan.names { fail .Conflict("Import header changed since preview") }
+        plan.write(rows,offset)?
+    }
+}
+
+/// Both import modes own the whole transaction. A failed scan or rejected
+/// COMMIT can leave it open; a lost COMMIT reply must stay unconfirmed.
+@inline
+priv fn atomic_import(body: || -> Result<(),Error> from { body }) needs { Database } fails { Error } {
+    Database.begin(.Write)?
+    try {
+        let result = body()
+        if move result is .Err(problem) { fail problem }
+        Database.finish(true)?
+    } catch { e => {
+        if e is .Unconfirmed(_) { fail e }
+        if Database.transaction() is .Unknown || (try Database.finish(false)).is_err() {
+            fail .Unconfirmed("Import rollback is unconfirmed. Verify the database before retrying.")
+        }
+        fail e
+    } }
+}
+
+priv fn commit_inserts(doc: Inserts,table: Table,unqualified: bool = false) needs { Database } fails { Error } {
+    if Database.read_only() { fail .Input("Read-only connections cannot import") }
+    if doc.rows.is_empty() { return }
+    atomic_import() {
+        try {
+            let plan = plan_inserts(table,doc.columns,.Changes)?
+            if unqualified { Database.engine().descriptor().edits.check_visible_import(table)? }
+            plan.write(doc.rows)?
+        }
+    }?
+}
+
+fn apply_import(table: Table, preview: ImportPreview, t: Ticket, expected_shape: str = "")
+    needs { Database, Native, std.sys.Fs, Progress } fails { Error } {
+    if Database.read_only() { fail .Input("Read-only connections cannot import") }
+    if !(Database.transaction() is .Idle) { fail .Conflict("Finish the current transaction before importing") }
+    table.check_for(Database.engine())?
+    let before = Database.engine().descriptor().edits.inspect_import(table)?
+    atomic_import() {
+        try {
+            let plan = plan_inserts(table,preview.columns,.Stream,expected_shape,before)?
+            provide { InsertRows(plan) } {
+                replay_import(preview,t)?
+            }
+            Progress.update(ProgressInfo { phase: .Committing, done: preview.stamp.len, total: preview.stamp.len, rows: preview.rows })
+        }
+    }?
+}
+
+@derive(Copy)
+enum ImportInput { File(ImportFormat), Stream(StreamImportFormat) }
+
+fn import_command(spec: ImportArgs, input: ImportInput, t: Ticket)
+    needs { Database, Native, std.sys.Fs, std.sys.Stdio, Progress } fails { Error } {
+    let format: Format = match input {
+        .File(.Csv) | .Stream(.Csv) => .Csv
+        .File(.Json) => .Json
+        .Stream(.Jsonl) => .Jsonl
+        .Stream(.JsonArray) => .JsonArray
+    }
+    if input is .File(_) {
+        let rows = parse_inserts(read_document(spec.file)?,format)?
+        t.check()?
+        if spec.apply {
+            let unqualified = spec.relation.schema is .Some(name) && name.is_empty()
+            commit_inserts(rows,spec.relation.resolve()?,unqualified)?
+            std.sys.Stdio.eprintln("Imported ${rows.rows.len()} rows")
+        } else { stdout(preview_inserts(rows,spec.relation.target(Database.engine()),Database.engine())?)? }
+        return
+    }
+    let preview = preview_import_os(spec.file,format,t)?
+    if spec.apply {
+        apply_import(spec.relation.resolve()?,preview,t)?
+        std.sys.Stdio.eprintln("Committed ${preview.rows} imported rows / ${preview.stamp.len} bytes")
+    } else {
+        out_line(preview.json())?
+        std.sys.Stdio.eprintln("Preview only: full file scanned, bounded sample shown. Use --apply to import in one transaction.")
+    }
+}

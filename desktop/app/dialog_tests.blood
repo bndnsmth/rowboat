@@ -1,0 +1,138 @@
+namespace rowboat
+
+fn dialog_drag(kind: ui.DragKind,dx: f32,dy: f32) -> DialogMsg {
+    .Drag(ui.DragEvent { kind,x: 730.0+dx,y: 560.0+dy,start_x: 730.0,start_y: 560.0,dx,dy,rect: ui.Rect.zero() })
+}
+
+test "dialog drag uses its presented origin, keyboard repeats accumulate, maximize restores by window and kind" {
+    let book = DialogBook {}
+    let vp = ui.Size { w: 1280.0,h: 800.0 }
+    let first = book.frame(0,.Settings,vp)
+    assert first.size == ui.Size { w: 866.0,h: 734.0 }
+    book.edit(0,first,dialog_drag(.Start,0.0,0.0))
+    book.edit(0,first,dialog_drag(.Move,-50.0,-108.0))
+    let changed = book.frame(0,.Settings,vp)
+    assert changed.size == ui.Size { w: 766.0,h: 518.0 }
+    book.edit(0,changed,dialog_drag(.End,-55.0,-120.0))
+    book.edit(0,changed,dialog_drag(.Move,-100.0,-100.0))
+    assert book.frame(0,.Settings,vp).size == ui.Size { w: 756.0,h: 494.0 }
+    book.edit(0,changed,.Step(-32.0,0.0))
+    book.edit(0,changed,.Step(-32.0,0.0))
+    book.edit(0,changed,.Step(0.0,8.0))
+    let custom = book.frame(0,.Settings,vp)
+    assert custom.size == ui.Size { w: 692.0,h: 502.0 }
+    book.edit(0,custom,.Zoom)
+    let full = book.frame(0,.Settings,vp)
+    assert full.maximized && full.size == ui.Size { w: 1248.0,h: 768.0 }
+    assert book.frame(1,.Settings,vp) == first
+    assert book.frame(0,.Parameters,vp).size.w == 774.0
+    book.edit(0,full,.Zoom)
+    assert book.frame(0,.Settings,vp) == custom
+    let narrow = ui.Size { w: 500.0,h: 360.0 }
+    let small = book.frame(0,.Settings,narrow)
+    assert small.size == ui.Size { w: 468.0,h: 328.0 }
+    assert small.content.w > small.size.w && small.content.h > small.size.h
+    book.edit(0,small,.Pan(true))
+    assert book.frame(0,.Settings,narrow).pan == small.content.w-small.size.w
+    assert book.frame(0,.Settings,vp) == custom
+    book.edit(0,custom,.Step(-999.0,-999.0))
+    assert book.frame(0,.Settings,vp).size == ui.Size { w: 420.0,h: 240.0 }
+}
+
+test "stale dialog drag cannot follow a changed page or a closed detached window" {
+    let s = Workbench {}
+    let vp = ui.Size { w: 1100.0,h: 720.0 }
+    let settings = s.dialogs.frame(0,.Settings,vp)
+    s.options = .Some(Settings.new(Preferences {},.Appearance))
+    s.dialogs.edit(0,settings,dialog_drag(.Start,0.0,0.0))
+    s.prune_dialogs()
+    assert s.dialogs.entries[0].drag.is_some()
+    s.options = .None
+    s.prune_dialogs()
+    s.dialogs.edit(0,settings,dialog_drag(.Move,32.0,32.0))
+    assert s.dialogs.frame(0,.Settings,vp) == settings
+    s.spaces.push(Desk.new(7,Profile.offline("Draft"),Explorer {},false))
+    s.spaces[0].separate = true
+    s.spaces[0].panel = .Settings(Settings.new(Preferences {},.Results))
+    assert s.dialog_kind(7,7) == .Some(.Settings) && s.dialog_kind(0,7).is_none()
+    s.dialogs.edit(7,settings,.Zoom)
+    assert s.dialogs.frame(7,.Settings,vp).maximized
+    assert !s.dialogs.frame(0,.Settings,vp).maximized
+    s.toggle_window(0)
+    s.prune_dialogs()
+    assert s.dialogs.entries.len() == 1 && !s.dialogs.frame(7,.Settings,vp).maximized
+    assert s.dialog_kind(7,7).is_none() && s.dialog_kind(0,7) == .Some(.Settings)
+}
+
+test "moving back through the satellite palette owns main focus and rejects trailing satellite input" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let store = Store { path: "" }
+        for main in [false,true] {
+            let s = Workbench { browser: false }
+            s.spaces.push(Desk.new(7,Profile.offline("Draft"),Explorer {},false))
+            if main { s.spaces.push(Desk.new(9,Profile.offline("Other"),Explorer {},false)) }
+            s.toggle_window(0)
+            assert s.browser != main && s.spaces[0].separate
+            let actions: Vec<Msg> = [.Picker(.Show(.Commands)),.Picker(.Text("move to main window")),.Picker(.Choose(.None,false))]
+            for action in move actions {
+                let m = s.message(7,7,move action)
+                assert m.host_epoch == 1 && m.source is .Document(_)
+                s.route(move m,pool,store,w,0)?
+            }
+            assert !s.browser && s.active == 0 && !s.spaces[0].separate && s.spaces[0].panel is .None
+            let targets = s.focus_targets()
+            assert targets.len() == 1 && targets[0].window == 0 && targets[0].workspace == 7
+            assert targets[0].key == workspace_id(7).child("editors").child("left").index(1)
+            s.route(WindowMessage { window: 7,workspace: 7,action: .CloseWorkspace },pool,store,w,0)?
+            s.route(WindowMessage { window: 7,workspace: 7,action: .Desk(.New) },pool,store,w,0)?
+            assert s.spaces[0].id == 7 && s.spaces[0].tabs.len() == 1 && s.closing.is_none()
+            s.spaces[0].renew(Profile.offline("Draft"),Explorer {},s.state,.None)
+            assert s.focus_targets()[0].request > targets[0].request
+        }
+    }
+}
+
+test "window switches use retained ids and leave history, SQL, transactions and connection forms with their owners" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let s = Workbench { browser: false,last: 93,state: State { connections: [p.clone()] } }
+        s.spaces.push(Desk.new(17,Profile.offline(),Explorer {},false))
+        s.spaces.push(Desk.new(93,p.clone(),Explorer {},true))
+        s.spaces[1].transaction = .Active
+        s.spaces[1].generation = 5
+        s.toggle_window(1)
+        s.route(WindowMessage { window: 0,workspace: 17,action: .Activate(1) },pool,store,w,0)?
+        assert s.activation.is_none() && s.active == 0
+        for separate in [false,true] {
+            let choice = s.navigate(.Connection(p.id.clone(),separate),false,pool)?
+            assert choice is .Some(.Activate(93))
+        }
+        s.open_saved(pool,Request { profile: p.clone() })?
+        assert s.activation == .Some(93) && s.active == 0 && s.pending == 0
+        s.route(WindowMessage { window: 93,workspace: 93,host_epoch: 1,action: .Activate(17) },pool,store,w,0)?
+        assert s.activation == .Some(0) && !s.browser && s.active == 0 && s.spaces[1].separate
+        s.state.history.push(HistoryEntry { id: "old",connection_id: p.id.clone(),sql: "select 74" })
+        s.open_history("old")?
+        assert s.activation == .Some(93) && s.active == 0 && s.spaces[1].separate
+        assert s.spaces[1].tabs[1].editor.text == "select 74" && s.spaces[1].running == 0
+        s.route(WindowMessage { window: 93,workspace: 93,host_epoch: 1,action: .Browser },pool,store,w,0)?
+        assert s.browser && s.activation == .Some(0) && s.active == 0 && s.spaces[1].separate
+        s.new_form(.PostgreSQL,.General)
+        s.draft.name = "Unsaved form"
+        for action in [Msg.MoveWindow,.Activate(17),.Browser] {
+            s.route(WindowMessage { window: 93,workspace: 93,host_epoch: 1,action: action.clone() },pool,store,w,0)?
+            assert s.spaces[1].separate && s.active == 0 && s.browser && s.draft.name == "Unsaved form"
+        }
+        assert s.spaces[1].generation == 5 && s.spaces[1].transaction is .Active && s.pending == 0
+        assert s.spaces[0].tabs.len() == 1 && s.spaces[1].tabs.len() == 2
+    }
+}

@@ -1,0 +1,198 @@
+namespace rowboat
+
+test "URL adapters keep password, SSH and TLS capabilities independent" {
+    provide { std.sys.Host } {
+        let d = URL_ENGINE.descriptor()
+        for tls in [false,true] {
+            for credentials in [false,true] {
+                for ssh in [false,true] {
+                    d.transport = ConnectionFeatures { url: URL_ENGINE.descriptor().transport.url,
+                        tls: if tls { .Some(.PgModes) } else { .None },credentials,ssh }
+                    let r = d.parse_connection_url("postgres://u%3Aname@[::1]/db")?
+                    assert r.profile.engine == d.profile && r.profile.port == 5432 && r.profile.username == "u:name"
+                    assert r.password.is_none() && r.profile.ssh.is_none()
+                    assert r.profile.ssl_mode == (if tls { "prefer" } else { "disable" })
+                    let suffix = if tls { "?sslmode=prefer" } else { "" }
+                    let url = d.connection_url(r.profile)?
+                    assert url == "postgresql://u%3Aname@[::1]:5432/db$suffix"
+                    assert d.parse_connection_url(url)?.profile.same_login(r.profile)
+                    for secret in ["","private%23value"] {
+                        let parsed = try d.parse_connection_url("postgres://user:$secret@host:6333/db")
+                        if credentials {
+                            let .Ok(login) = parsed else { fail Error.Input("Expected URL password support") }
+                            assert login.password == .Some(if secret.is_empty() { "" } else { "private#value" })
+                            assert d.connection_url(login.profile)? == "postgresql://user@host:6333/db$suffix"
+                        } else {
+                            assert parsed is .Err(.Input(message)) && !message.contains("private")
+                        }
+                    }
+                    // The grammar has no tunnel syntax even on a registration that supports SSH.
+                    assert (try d.parse_connection_url("postgres://u@host/db?ssh=jump")).is_err()
+                    let tunneled = r.profile.clone()
+                    tunneled.ssh = .Some(Tunnel { host: "jump",port: 22,username: "reader" })
+                    let original = tunneled.clone()
+                    let result = try d.connection_url(tunneled)
+                    assert result is .Err(.Input(message)) && message.contains("cannot preserve SSH") == ssh
+                    assert tunneled == original
+                }
+            }
+        }
+    }
+}
+
+test "a URL adapter without TLS refuses explicit settings and never rewrites a saved profile" {
+    provide { std.sys.Host } {
+        let d = URL_ENGINE.descriptor()
+        d.transport = ConnectionFeatures { url: URL_ENGINE.descriptor().transport.url }
+        for option in ["sslmode=disable","sslmode=require","%73slmode=verify-full","sslrootcert=/ca","sslcert=/cert","sslkey=/key","password=private"] {
+            assert (try d.parse_connection_url("postgres://user@host/db?$option")) is .Err(.Input(_))
+        }
+        let base = d.parse_connection_url("postgres://user@host/db")?.profile
+        assert base.port == 5432 && d.connection_url(base)? == "postgresql://user@host:5432/db"
+        for field in ["mode","ca","cert","key","policy"] {
+            let p = base.clone()
+            match field {
+                "mode" => p.ssl_mode = "verify-full"
+                "ca" => p.ssl_ca = .Some("/ca")
+                "cert" => p.ssl_cert = .Some("/cert")
+                "key" => p.ssl_key = .Some("/key")
+                _ => p.read_only = true
+            }
+            let original = p.clone()
+            assert (try d.connection_url(p)) is .Err(.Input(_))
+            assert p == original
+        }
+        d.transport.tls = .Some(.PgModes)
+        let secured = d.parse_connection_url("postgres://user@host/db?sslmode=verify-full&sslrootcert=/ca&sslcert=/cert&sslkey=/key")?
+        assert d.parse_connection_url(d.connection_url(secured.profile)?)?.profile.same_login(secured.profile)
+    }
+}
+
+test "standalone URL defaults and explicit adapter admission preserve registered behavior" {
+    provide { std.sys.Host } {
+        let d = URL_ENGINE.descriptor()
+        let file = FILE_ENGINE.descriptor()
+        assert file.default_port().is_none() && file.port_hint().is_empty()
+        assert d.default_port() == .Some(5432) && d.port_hint() == "5432"
+        assert URL_ENGINE.connection_example() == "postgresql://user@host:5432/database"
+        let input = "postgres://user@host/db"
+        assert (try d.parse_connection_url("private")) is .Err(.Input(message)) &&
+            message == "Expected a PostgreSQL connection URL"
+        let p = parse_url(input)?.profile
+        assert p.url()? == "postgresql://user@host:5432/db?sslmode=prefer"
+        assert (try FILE_ENGINE.parse_connection_url(input)) is .Err(.Unsupported(_))
+        assert (try file.connection_url(p)).is_err()
+        d.transport.url = .None
+        assert (try d.parse_connection_url(input)) is .Err(.Unsupported(_))
+        assert (try d.connection_url(p)) is .Err(.Unsupported(_))
+    }
+}
+
+test "standalone scheme resolution ignores unavailable registrations and rejects shared grammar ambiguity" {
+    let server = URL_ENGINE.descriptor()
+    let disabled = server.clone()
+    disabled.transport.url = .None
+    let retired = server.clone()
+    retired.profile = .Unsupported
+    let file = FILE_ENGINE.descriptor()
+    file.transport = server.transport.clone()
+    for capability in [Capability.Tls,.Credentials,.ConnectionUrl,.Ssh] { assert !file.supports(capability) }
+    let restricted = server.clone()
+    restricted.connection = .Network(NetworkDefaults { port: 6543,database: "books",username: "reader",tls_mode: "require" })
+    restricted.transport = ConnectionFeatures { url: server.transport.url.clone() }
+    provide { std.sys.Host } {
+        for scheme in ["POSTGRES","PostgreSQL"] {
+            let plain = "$scheme://u@host/db"
+            let candidates = [disabled.clone(),file.clone(),retired.clone(),restricted.clone()]
+            assert parse_registered_url(plain,candidates[0..4])?.profile.ssl_mode == "disable"
+            candidates[3] = server.clone()
+            assert parse_registered_url(plain,candidates[0..4])?.profile.ssl_mode == "prefer"
+            assert (try parse_registered_url(plain,candidates[0..3])) is .Err(.Input(_))
+            let input = "$scheme://u:private@host/db?sslmode=require"
+            for pair in [[server.clone(),restricted.clone()],[restricted.clone(),server.clone()]] {
+                assert (try parse_registered_url(input,pair)) is .Err(.Input(message)) && message.contains("Ambiguous") && !message.contains("private")
+            }
+            assert parse_url(input)?.profile.engine == server.profile
+            assert (try restricted.parse_connection_url(input)) is .Err(.Input(message)) && !message.contains("private")
+            let selected = restricted.parse_connection_url(plain)?.profile
+            assert selected.ssl_mode == "disable" && selected.port == 6543 && selected.engine == restricted.profile
+            assert restricted.connection_url(selected)? == "postgresql://u@host:6543/db"
+            assert restricted.parse_connection_url("$scheme://u@host:6432/db")?.profile.port == 6432
+        }
+        for bad in ["private://u@host/db","postgresqlx://u:private@host/db","private"] {
+            assert (try parse_url(bad)) is .Err(.Input(message)) && !message.contains("private")
+            assert (try server.parse_connection_url(bad)) is .Err(.Input(message)) && !message.contains("private")
+        }
+    }
+}
+
+test "a compatible URL grammar can use another scheme without taking over PostgreSQL or its credentials" {
+    let server = URL_ENGINE.descriptor()
+    let alternate = server.clone()
+    alternate.connection = .Network(NetworkDefaults { port: 6459,database: "ledger",username: "reader",tls_mode: "require" })
+    alternate.transport = ConnectionFeatures { url: .Some(UrlRegistration { parser: .PgUrl,scheme: "warehouse" }) }
+    provide { std.sys.Host } {
+        for pair in [[server.clone(),alternate.clone()],[alternate.clone(),server.clone()]] {
+            for scheme in ["POSTGRES","postgresql"] {
+                let request = parse_registered_url("$scheme://user:secret@host/db",pair)?
+                assert request.profile.port == 5432 && request.password == .Some("secret")
+                assert request.profile.ssl_mode == "prefer"
+            }
+            let request = parse_registered_url("WAREHOUSE://user@host/db",pair)?
+            assert request.profile.port == 6459 && request.profile.ssl_mode == "disable"
+            assert alternate.connection_url(request.profile)? == "warehouse://user@host:6459/db"
+            assert (try parse_registered_url("warehouse://user:secret@host/db",pair)) is .Err(.Input(message)) && !message.contains("secret")
+            assert (try parse_registered_url("://user@host/db",pair)).is_err()
+        }
+        assert (try alternate.parse_connection_url("postgres://user@host/db")).is_err()
+        assert (try server.parse_connection_url("warehouse://user@host/db")).is_err()
+        alternate.transport.tls = .Some(.PgModes)
+        assert alternate.port_hint() == "6459" && alternate.initial_login() == ("ledger","reader")
+        let parsed = alternate.parse_connection_url("warehouse://user@host/db")?
+        assert parsed.password.is_none() && parsed.profile.ssl_mode == "require"
+        assert alternate.connection_url(parsed.profile)? == "warehouse://user@host:6459/db?sslmode=require"
+        let explicit = "warehouse://other@host:6000/books?sslmode=disable"
+        assert alternate.connection_url(alternate.parse_connection_url(explicit)?.profile)? == explicit
+        for bad in ["host/db","@host/db","user@host","user@host/","user@host:/db","user@host/db?sslmode="] {
+            assert (try alternate.parse_connection_url("warehouse://$bad")) is .Err(.Input(_))
+        }
+    }
+}
+
+test "registered URL spellings remain unambiguous for standalone entry and export" {
+    let seen = Set.new<str>()
+    provide { std.sys.Host } {
+        for e in engines() {
+            let .Some(route) = e.descriptor().transport.url else { continue }
+            assert !route.scheme.is_empty() && route.scheme == lower(route.scheme)
+            for scheme in [route.scheme.clone(),route.alias.clone()] {
+                if scheme.is_empty() { continue }
+                assert seen.insert(lower(scheme))
+                let p = parse_url("$scheme://user@host/db")?.profile
+                assert p.engine == e.descriptor().profile
+                assert p.url()?.starts_with("${route.scheme}://")
+            }
+        }
+        assert seen.contains("postgresql") && seen.contains("postgres")
+    }
+}
+
+test "driver selection does not supply defaults, paths, URL grammar or TLS choices" {
+    provide { std.sys.Host } {
+        let file = FILE_ENGINE.descriptor()
+        let server = URL_ENGINE.descriptor()
+        file.driver = .Libpq
+        server.driver = .Sqlite3
+        file.validate_path("ledger.db")?
+        for invalid in [":MEMORY:","file:db","SQLITE:db","x".repeat(4097)] {
+            assert (try file.validate_path(invalid)) is .Err(.Input(_))
+        }
+        assert (try server.validate_path("ledger.db")) is .Err(.Unsupported(_))
+        assert file.port_hint().is_empty() && file.tls_modes() == ["disable"]
+        assert server.port_hint() == "5432" && server.initial_login() == ("postgres","postgres")
+        assert server.tls_modes() == ["disable","prefer","require","verify-ca","verify-full"]
+        for mode in server.tls_modes() { assert server.permits_tls(mode) }
+        let p = server.parse_connection_url("postgres://u@host/db")?.profile
+        assert server.connection_url(p)? == "postgresql://u@host:5432/db?sslmode=prefer"
+    }
+}

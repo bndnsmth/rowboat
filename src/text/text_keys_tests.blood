@@ -1,0 +1,18 @@
+namespace rowboat
+
+test "search keys implement full lowercase without changing SQL identifier semantics" {
+    assert search_key("CAFÉ.Étiquette İsim ΩΣ Σ Σίγμα") == "café.étiquette i\u{307}sim ως σ σίγμα"
+    assert search_key("Α.Σ ΑΣ.Β ΙΣ\u{301} Ι\u{301}Σ ΣΣΣ") == "α.ς ασ.β ις\u{301} ι\u{301}ς σσς"
+    assert search_key("Α${"\u{301}".repeat(8192)}Σ") == "α${"\u{301}".repeat(8192)}ς"
+    assert search_key("Straße") != search_key("STRASSE")
+    assert search_key("İ") != "i" && search_key("A") == "a" && search_key("").is_empty()
+    assert lower("ÉΤÉ") == "ÉΤÉ" && lower("CASE") == "case"
+}
+
+test "plan tree escapes terminal controls and leading marks without splitting combined accents" {
+    assert plan_label("\u{301}a\u{301}\t\r\n") == "\\u{301}a\u{301}\\t\\r\\n"
+    assert plan_label("O'Brien \"test\" \\") == "O\\'Brien \\\"test\\\" \\\\"
+    assert plan_label("\0\u{1b}雪\u{a0}\u{202e}\u{2066}\u{e000}") == "\\0\\u{1b}雪\\u{a0}\\u{202e}\\u{2066}\\u{e000}"
+    assert plan_label("☃\u{fe0f}\u{34f}\u{115f}\u{3164}\u{e0100}") == "☃\\u{fe0f}\\u{34f}\\u{115f}\\u{3164}\\u{e0100}"
+    assert plan_label("\u{ff9e}\u{ff9f}") == "\u{ff9e}\u{ff9f}"
+}

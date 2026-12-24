@@ -1,0 +1,334 @@
+namespace rowboat
+
+const PICK_HEIGHT: f32 = 43.0
+
+/// Uniform rows use Blood's virtual list layout with an exact anchor, even
+/// for a catalog or an installed-font list with thousands of names.
+@derive(Copy)
+struct PickerView {
+    stride: f32 = PICK_HEIGHT
+    offset: f32 = 0.0
+    height: f32 = 430.0
+    reveal: bool = true
+}
+
+fn PickerView.contains(view: PickerView,n: u64) -> bool {
+    let y = n.to_f32()*view.stride
+    y >= view.offset-0.5 && y+view.stride <= view.offset+view.height+0.5
+}
+
+fn PickerView.shown(view: PickerView,count: u64) -> ui.ListAt {
+    if count == 0 { return ui.ListAt.none() }
+    let anchor = std.num.min(count-1,positive(view.offset/view.stride))
+    let extra = positive(view.height/view.stride)+6
+    ui.ListAt { count,anchor,first: std.u64.saturating_sub(anchor,4),end: std.num.min(count,anchor+extra),
+        top: anchor.to_f32()*view.stride,sticky: .None }
+}
+
+fn Desk.picker_key(d: Desk) -> str { "choices:${d.id}:${d.picker_serial}" }
+
+/// The native Scroll owns wheel and thumb movement. Reveal a keyboard
+/// choice once, then leave the user's manual scroll untouched until the
+/// selection, search or viewport changes.
+fn PickerView.measure(mut view: PickerView,mut scene: ui.Scene<WindowMessage>,id: ui.Id,count: u64,selected: Option<u64>) -> bool {
+    let rect = scene.rect_of(id) ?? return false
+    if rect.h < 1.0 { return false }
+    let most = std.num.max(0.0,count.to_f32()*view.stride-rect.h)
+    let offset = scene.scroll_of(id)
+    let to = std.num.min(offset,most)
+    let resized = view.height != rect.h
+    if resized || view.reveal {
+        let y = (selected ?? 0).to_f32()*view.stride
+        if selected.is_none() || y < to { to = y }
+        else if y+view.stride > to+rect.h { to = std.num.min(y,y+view.stride-rect.h) }
+    }
+    if to != offset {
+        let now = scene.now_ns
+        let _ = scene.eph.scroll_by(id,to-offset,most,now)
+    }
+    let actual = scene.scroll_of(id)
+    let changed = resized || actual != view.offset || actual != offset
+    view.offset = actual
+    view.height = rect.h
+    view.reveal = false
+    changed
+}
+
+fn Desk.measure_picker(mut d: Desk,mut scene: ui.Scene<WindowMessage>) -> bool {
+    if !(d.panel is .Picker(_)) { return false }
+    let id = field_target("picker").child(d.picker_key())
+    let .Picker(f) = std.mem.replace(mut d.panel,.None) else { return false }
+    defer d.panel = .Picker(move f)
+    f.view.measure(mut scene,id,f.items.len(),f.selected)
+}
+
+fn Picker.title(f: Picker) -> str {
+    match f.mode {
+        .Quick => "Quick Open"
+        .Commands => "Command Palette"
+        .Tables => "Open table"
+        .Columns => "Columns"
+        .Workspaces => "Switch workspace"
+        .Themes => "Change theme"
+        .Results => "Switch result"
+        .Databases => "Switch database"
+        .Namespaces => "Choose Explorer namespace"
+        .Documents => "All documents"
+        .Export => "Export results"
+    }
+}
+
+fn Picker.subtitle(f: Picker,d: Desk) -> str {
+    if f.review is .Some(r) { return "Reviewing change ${r.form.index+1}  ·  Esc returns to the same change" }
+    if f.mode is .Tables || f.mode is .Quick {
+        if d.indexing != 0 { return "Searching this schema while loading other schemas…" }
+        if d.online && d.indexed && d.transaction is .Idle { return "${d.relations.len()} tables and views across schemas · ${d.profile.name}" }
+        if d.online && d.partial { return "All-schema search unavailable · current scope only · reopen to retry" }
+        if d.online { return "Current schema only · ${d.explorer.selected}" }
+        return "Offline · search tabs, saved SQL, connections and snippets"
+    }
+    if f.mode is .Commands { return "Search actions by name or keyword. Unavailable actions show what they need." }
+    if f.mode is .Documents { return "Open tabs in this workspace  ·  Current table pages keep their selection." }
+    if f.mode is .Export { return "Choose a format or scope. Review the source and file before exporting." }
+    if f.mode is .Columns { return "Jump to a column, hide it, or change the layout of this result." }
+    if f.mode is .Themes { return "Select a palette to preview it before saving." }
+    if f.mode is .Results {
+        let tab = d.tabs[d.active]
+        return "${tab.results.len()} results · showing ${tab.index+1} · search by number, column or status"
+    }
+    if f.mode is .Databases {
+        if d.running != 0 { return "Reading accessible databases…" }
+        return ExplorerScope.Connection.hint(d.explorer.schema)
+    }
+    if f.mode is .Namespaces {
+        return ExplorerScope.for_adapter(d.engine.descriptor()).hint(d.explorer.schema)
+    }
+    d.profile.name.clone()
+}
+
+fn picker_panel(mut v: ui.View<Msg>,d: Desk,f: Picker,p: Palette,frame: DialogFrame) {
+    panel(mut v,frame,f.title(),f.subtitle(d),p,panel_problem(d)) { mut v,footer =>
+        if footer {
+            if f.parent.is_some() { chip(mut v,"back","‹   Back",.Picker(.Back),p) }
+            else { chip(mut v,"cancel","Cancel",.Dismiss,p) }
+            if f.review.is_none() && f.parent.is_none() && (f.mode is .Quick || f.mode is .Commands) {
+                chip(mut v,"switch",if f.mode is .Quick { "Commands" } else { "Quick Open" },.Picker(.Switch),p)
+            }
+            if frame.size.w > 680.0 { p.label(mut v,"move","↑ ↓  Navigate    Enter  Choose",p.muted,12.0) }
+            v.space()
+            if f.selected is .Some(i) && i < f.items.len() {
+                p.label(mut v,"count","${i+1} of ${f.items.len()}",p.muted,12.0)
+                let target = f.items[i].target
+                if target is .Relation(_) { chip(mut v,"preview","Preview",.Picker(.Confirm(target.clone(),true)),p) }
+                if f.mode is .Databases { chip(mut v,"workspace","New workspace",.Picker(.Confirm(target.clone(),true)),p) }
+                action(mut v,"go",if f.mode is .Databases { "Switch" } else if f.mode is .Namespaces { "Select" } else { "Open" },.Picker(.Confirm(target.clone(),false)),p,true)
+            }
+        } else { picker_rows(mut v,f,p,frame.content,d.picker_key()) }
+    }
+}
+
+fn picker_rows(mut v: ui.View<Msg>,f: Picker,p: Palette,size: ui.Size,key: str) {
+    let names = f.mode is .Databases || f.mode is .Namespaces
+    let hint = if f.mode is .Quick { "Search tabs, tables, saved SQL, connections…   or > for commands" }
+        else if names { "Search database / schema…" } else { "Search…" }
+    let count = std.num.max(1u64,positive(f.view.height/PICK_HEIGHT))
+    light_field(mut v,"filter${ui.Choice.index(f.mode)}",hint,f.text,p,.Fill) { move t => .Picker(.Text(move t)) }
+    v.on_key(.Down,ui.Mods {},.Picker(.Step(.Next)))
+    v.on_key(.Up,ui.Mods {},.Picker(.Step(.Previous)))
+    v.on_key(.PageDown,ui.Mods {},.Picker(.Page(true,count)))
+    v.on_key(.PageUp,ui.Mods {},.Picker(.Page(false,count)))
+    v.on_key(.Home,ui.Mods {},.Picker(.Step(.First)))
+    v.on_key(.End,ui.Mods {},.Picker(.Step(.Last)))
+    v.on_key(.Enter,ui.Mods {},.Picker(.Choose(.None,false)))
+    v.on_key(.Enter,ui.Mods { opt: true },.Picker(.Choose(.None,true)))
+    v.on_key(.Escape,ui.Mods {},.Picker(.Back))
+    if f.parent.is_some() && f.text.is_empty() { v.on_key(.Backspace,ui.Mods {},.Picker(.Back)) }
+    v.scroll(key,ui.Box { h: .Fill }) { mut v =>
+        if f.items.is_empty() { p.label(mut v,"empty","No matches",p.muted,14.0); return }
+        let at = f.view.shown(f.items.len())
+        v.list("list",ui.Box { h: .Fixed(f.items.len().to_f32()*PICK_HEIGHT) },at) { mut v =>
+            for i in at.first..at.end {
+                picker_row(mut v,f,i,p,size.w)
+            }
+        }
+    }
+    if f.items.len() > count {
+        v.row("pages",ui.Box.row(6.0)) { mut v =>
+            chip(mut v,"up","↑  Previous",.Picker(.Page(false,count)),p)
+            chip(mut v,"down","↓  Next",.Picker(.Page(true,count)),p)
+            v.space()
+            if !names && !(f.mode is .Results || f.mode is .Documents) && f.items.len() == 80 && size.w > 630.0 {
+                p.label(mut v,"hint","First 80 matches · narrow your search for more",p.muted,12.0)
+            }
+        }
+    }
+}
+
+fn picker_row(mut v: ui.View<Msg>,f: Picker,i: u64,p: Palette,width: f32) {
+    let item = f.items[i]
+    let selected = f.selected == .Some(i)
+    let available = item.disabled.is_empty()
+    let bg = v.style(ui.Style { bg: if selected { .Some(rgb(p.active)) } else { .None },hover_bg: .Some(rgb(p.hover)),radius: 6.0 })
+    // The option-click preview also routes through a raw input handler.
+    let key = if item.target is .Relation(t) { relation_index(ui.key("preview").index(i),t) } else { i }
+    v.row_at("item",key,ui.Box { h: .Fixed(PICK_HEIGHT),align: .Center,gap: 10.0,pad: ui.Insets.xy(10.0,0.0),style: bg }) { mut v =>
+        if available { v.on_click(.Picker(.Choose(.Some(item.target.clone()),false))) }
+        let flags = if !available { ui.DISABLED } else if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+        let detail = if available { item.detail.clone() } else { item.disabled.clone() }
+        let label = if detail.is_empty() { item.title.clone() } else { "${item.title} · $detail" }
+        v.describe(flags,if item.keys.is_empty() { label } else { "$label · ${item.keys}" })
+        let room = width-86.0
+        if item.target is .Relation(_) || item.target is .OpenDocument(t) && t.table.is_some() {
+            table_icon(mut v,"icon",if selected { p.accent } else { p.muted })
+            room -= 28.0
+        }
+        let keys = !item.keys.is_empty() && (selected || item.target is .Command(_)) && (available || width >= 550.0)
+        if keys {
+            let key_w = v.measure_text(item.keys,p.font(12.0,ui.FACE_MONO))+10.0
+            keys = key_w < room*0.48
+            if keys { room -= key_w }
+        }
+        let hint = if !available || width >= 550.0 { short_text(detail,positive(room/(p.base_size*1.4))) } else { "" }
+        if !hint.is_empty() { room -= v.measure_text(hint,p.font(12.0,ui.FACE_REGULAR))+10.0 }
+        let cap = std.num.min(90u64,positive(room/(p.base_size*0.4)))
+        let title = short_text(item.title,cap)
+        let font = p.font(14.0,ui.FACE_MEDIUM)
+        while cap > 2 && v.measure_text(title,font) > room {
+            cap -= std.num.max(1u64,cap/8)
+            title = short_text(item.title,cap)
+        }
+        let color = if !available { p.muted } else if selected { p.accent } else { p.text }
+        p.label(mut v,"title",title,color,14.0,ui.FACE_MEDIUM)
+        v.space()
+        if !hint.is_empty() { p.label(mut v,"detail",hint,if available { p.muted } else { p.amber },12.0) }
+        if keys { p.label(mut v,"keys",item.keys,p.body,12.0,ui.FACE_MONO) }
+    }
+    if available && item.target is .Relation(_) {
+        v.on_input { move e =>
+            if e.kind is .Down { button: .Left,.. } && (e.mods == ui.Mods { opt: true }) {
+                .Send(.Picker(.Choose(.Some(item.target.clone()),true)))
+            } else { .Pass }
+        }
+    }
+}
+
+@derive(Copy)
+enum DefinitionTarget { Editor, Plan, Node(u64) }
+
+struct DefinitionView {
+    session: SessionOwner
+    plan: bool
+    requested: Option<Table> = .None
+    table: Option<Table> = .None
+    info: Option<Structure> = .None
+    names: Vec<Table> = []
+    search: str = ""
+}
+
+priv fn reference_label(t: Table) -> str { if t.schema.is_empty() { quote(t.name) } else { t.quoted() } }
+
+fn DefinitionView.offers(f: DefinitionView,t: Table) -> bool {
+    f.requested.is_none() && f.info.is_none() && f.names.contains(t) &&
+        search_key(reference_label(t)).contains(search_key(f.search))
+}
+
+fn DefinitionView.matches(f: DefinitionView,table: Table,engine: Engine) -> bool {
+    let .Some(t) = f.requested else { return false }
+    !table.schema.is_empty() && catalog_name(t.name,engine) == catalog_name(table.name,engine) &&
+        (t.schema.is_empty() || catalog_name(t.schema,engine) == catalog_name(table.schema,engine))
+}
+
+fn Desk.receive_definition(mut d: Desk,move answer: Answer) {
+    let .Definition(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if f.session != d.session_owner() { d.notice("The definition belongs to an earlier session.",true); return }
+    match move answer {
+        .Definition(table,info) => {
+            if f.matches(table,d.engine) && !info.columns.is_empty() {
+                f.info = .Some(move info)
+                f.table = .Some(move table)
+                f.names.clear()
+                d.notice("Structure loaded · metadata only")
+            } else { d.notice("The structure reply did not match the selected table.",true) }
+        }
+        .Failed(e) => d.notice(e.message(),true)
+        _ => d.notice("Missing table definition",true)
+    }
+    f.requested = .None
+    d.panel = .Definition(move f)
+}
+
+fn Desk.inspect_source(mut d: Desk,pool: Workers,target: DefinitionTarget) needs { std.sys.Clock } fails { Error } {
+    if !(d.panel is .None) || d.approval.is_some() || d.tab_close.is_some() { return }
+    let reason = d.management_reason(.Inspect)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    let tab = d.tabs[d.active]
+    if !(tab.mode is .SQL) { fail .Input("Open a SQL tab") }
+    let view = DefinitionView { session: d.session_owner(),plan: !(target is .Editor) }
+    let table = if target is .Editor {
+        if tab.editor.composing() { return }
+        let range = tab.editor.run_span(.Current)?
+        let at = std.num.min(range.end-range.start,std.u64.saturating_sub(tab.editor.caret(),range.start))
+        let refs = definition_references(tab.editor.text[range.start..range.end],d.engine,.Some(at))?
+        refs[0].table.clone()
+    } else {
+        if !tab.display_plan || tab.plan.is_none() { fail .Input("Open an execution plan first") }
+        let .Some(source) = tab.plan_source else { fail .Conflict("No captured statement") }
+        if !source.current(d) { fail .Conflict("The plan target changed. Capture a fresh plan first.") }
+        let out = tab.outline
+        if target is .Node(n) {
+            if !out.shown(n) { return }
+            let .Some(i) = out.entries[n].reference else { return }
+            out.references[i].table.clone()
+        } else {
+            for r in out.references {
+                if !view.names.contains(r.table) { view.names.push(r.table.clone()) }
+            }
+            if view.names.is_empty() { return }
+            if view.names.len() > 1 {
+                d.dismiss_suggestions()
+                d.open_tool(.Definition(move view))
+                d.notice("Choose a source from the captured SQL")
+                return
+            }
+            view.names.pop() ?? return
+        }
+    }
+    view.requested = .Some(table.clone())
+    d.read_tool(pool,.LookupName(move table),"Reading structure",.Definition(move view))?
+    d.dismiss_suggestions()
+}
+
+fn definition_panel(mut v: ui.View<Msg>,d: Desk,f: DefinitionView,p: Palette,frame: DialogFrame) {
+    let name = if f.table is .Some(t) { t.quoted() } else { "Table structure" }
+    let detail = if reconstructed_ddl(d.engine) { "Reconstructed from the catalog · definition may be incomplete" } else { "${d.engine.label()} catalog · metadata only" }
+    panel(mut v,frame,short_text(name,60),detail,p,panel_problem(d)) { mut v,footer =>
+        if footer {
+            chip(mut v,"back",if f.plan { "‹   Back to plan" } else { "‹   Back to SQL" },.Dismiss,p)
+            v.space()
+            if d.running != 0 { action(mut v,"stop","Cancel",.Desk(.Stop),p) }
+            if f.info is .Some(info) && !info.definition.is_empty() { action(mut v,"copy","Copy definition",.Desk(.CopyDefinition),p) }
+        } else {
+            let hint = if d.running == 0 && !f.names.is_empty() { "Search captured tables…" } else { "Search columns, keys and indexes…" }
+            light_field(mut v,"search",hint,f.search,p,.Fill) { move t => .Desk(.DefinitionSearch(move t)) }
+            if d.running != 0 { p.label(mut v,"busy","Reading catalog metadata…",p.muted) }
+            else if f.info is .Some(info) {
+                let layout = StructureDisplay { room: frame.content.w-40.0,engine: d.engine }
+                definition_contents(mut v,info,search_key(trim_space(f.search)),layout,p)
+            }
+            else { definition_names(mut v,f,p) }
+        }
+    }
+}
+
+fn definition_names(mut v: ui.View<Msg>,f: DefinitionView,p: Palette) {
+    if f.names.is_empty() { return }
+    p.label(mut v,"hint","Choose a table referenced by the captured plan SQL",p.body,14.0)
+    let needle = search_key(f.search)
+    v.scroll("names",ui.Box { h: .Fill,gap: 6.0 }) { mut v =>
+        for i in 0..f.names.len() {
+            let t = f.names[i]
+            let title = reference_label(t)
+            if search_key(title).contains(needle) { action(mut v,"ref$i",title,.Desk(.DefinitionSource(t.clone())),p,false,.Fill) }
+        }
+    }
+}

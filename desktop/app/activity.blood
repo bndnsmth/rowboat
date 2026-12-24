@@ -1,0 +1,350 @@
+namespace rowboat
+
+/// Diagnostics are built from typed operations and outcomes. SQL, profile
+/// names, paths, status text and client diagnostics have no field here.
+@derive(Copy,Eq,Show)
+enum JobKind {
+    SQL, Browse, Metadata, Refresh, Explain, Analyze, EditCapture, ApplyRows, Recheck, Transaction,
+    Connect, Disconnect, Compare, ChooseFile, Preview, Export, Import, Review, Backup, Restore, Metrics, CustomSample,
+    ReviewChange, ApplyChange, CompareLive, ApplyLive, OpenFile, SaveFile, CheckFile
+}
+
+fn JobKind.editor_sql(kind: JobKind) -> bool { kind is .SQL || kind is .EditCapture || kind is .Analyze }
+
+@derive(Copy,Eq,Show)
+enum JobOutcome { Completed, Stopped, Cancelled, TimedOut, Rejected, NotSubmitted, Committed, Pending, RolledBack, Unknown }
+
+fn JobKind.label(kind: JobKind) -> str {
+    match kind {
+        .SQL => "SQL query", .Browse => "Read table", .Metadata | .Refresh => "Catalog", .Explain => "Explain", .Analyze => "Analyze",
+        .EditCapture => "Run for editing", .ApplyRows => "Apply edits", .Recheck => "Check originals", .Transaction => "Transaction",
+        .Connect => "Connect", .Disconnect => "Disconnect", .Compare => "Compare results", .ChooseFile => "Choose file",
+        .Preview => "Preview import", .Export => "Export", .Import => "Import", .Review => "Review backup",
+        .Backup => "Backup", .Restore => "Restore", .Metrics => "Server metrics", .CustomSample => "Custom metric"
+        .ReviewChange => "Review SQL", .ApplyChange => "Apply reviewed change"
+        .CompareLive => "Compare schemas", .ApplyLive => "Apply schema comparison"
+        .OpenFile => "Open SQL file", .SaveFile => "Save SQL file", .CheckFile => "Check SQL file"
+    }
+}
+
+fn JobOutcome.label(outcome: JobOutcome) -> str {
+    match outcome {
+        .Completed => "Completed", .Stopped => "Stopped", .Cancelled => "Cancelled", .TimedOut => "Timed out",
+        .Rejected => "Rejected", .NotSubmitted => "Not submitted", .Committed => "Committed", .Pending => "Pending commit", .RolledBack => "Rolled back",
+        .Unknown => "Outcome unknown"
+    }
+}
+
+fn transaction_label(tx: Transaction) -> str {
+    match tx { .Idle => "Autocommit",.Active => "In transaction",.Failed => "Failed transaction",.Unknown => "Unknown outcome" }
+}
+
+@derive(Copy)
+struct JobRecord { generation: u64, kind: JobKind, outcome: JobOutcome, ms: u64, cancel_requested: bool = false }
+
+fn JobRecord.description(record: JobRecord) -> str {
+    if record.kind is .ApplyRows &&
+        (record.outcome is .Rejected || record.outcome is .TimedOut || record.outcome is .Cancelled) {
+        return "${record.outcome.label()} · Not submitted"
+    }
+    if record.cancel_requested && (record.kind is .Backup || record.kind is .Restore) {
+        if record.outcome is .Unknown { return "Stopped after cancel request · Outcome unknown" }
+        if record.outcome is .Cancelled { return "Stopped after cancel request" }
+    }
+    record.outcome.label()
+}
+
+/// An automatic read after a write is a different operation. Its result
+/// must leave the original outcome visible, including on Stop or failure.
+struct PrimaryOutcome { message: str,problem: bool }
+
+fn Desk.outcome(d: Desk) -> PrimaryOutcome { PrimaryOutcome { message: d.status.clone(),problem: d.problem } }
+
+fn Desk.refreshing(mut d: Desk,move prior: PrimaryOutcome) {
+    if prior.problem { d.notice(prior.message.clone(),true) }
+    else { d.notice("${prior.message}  ·  Refreshing table…") }
+    d.jobs.follow_up = .Some(move prior)
+}
+
+struct ActivityLog {
+    kind: JobKind = .Metadata
+    generation: u64 = 0
+    tool: Option<ToolRequest> = .None
+    table: Option<TableRequest> = .None
+    follow_up: Option<PrimaryOutcome> = .None
+    progress: Option<ProgressInfo> = .None
+    seconds: u64 = 0
+    cancelling: bool = false
+    recent: Vec<JobRecord> = []
+}
+
+fn operation_kind(work: Work) -> JobKind {
+    match work {
+        .Open { .. } => .Connect
+        .Close | .Disconnect => .Disconnect
+        .Begin | .Finish(_) => .Transaction
+        .Refresh(_) => .Refresh
+        .Run { .. } => .SQL
+        .Capture { .. } => .EditCapture
+        .ApplyRows(_) => .ApplyRows
+        .PrepareChange(_) => .ReviewChange
+        .ApplyChange(_) => .ApplyChange
+        .CheckRow(_,_) | .ValidateRows(_) => .Recheck
+        .Browse { .. } | .LoadSaved(_,_) => .Browse
+        .Explain { intent,.. } => if intent is .Analyze { .Analyze } else { .Explain }
+        .Compare(_) => .Compare
+        .LiveSource(_) | .LiveDestination(_) => .CompareLive
+        .RecheckSource(_) => .ApplyLive
+        .Sample(.Builtin) => .Metrics
+        .Sample(.Once(_)) => .CustomSample
+        .ChooseFile(_) => .ChooseFile
+        .Document(.Open(_)) => .OpenFile
+        .Document(.Check(_)) => .CheckFile
+        .Document(_) => .SaveFile
+        .ExportLoaded(_) => .Export
+        .CheckRestore(_) => .Restore
+        .Transfer(task) => match task {
+            .Preview(_,_) => .Preview
+            .Import(_,_,_) => .Import
+            .Review(_) => .Review
+            .Backup(_,_,_) => .Backup
+            .Restore(_,_,_,_) => .Restore
+            _ => .Export
+        }
+        _ => .Metadata
+    }
+}
+
+fn job_issue(e: Error) -> JobOutcome {
+    match e {
+        .Cancelled(_) => .Cancelled
+        .Deadline | .SetupTimeout => .TimedOut
+        .Unconfirmed(_) => .Unknown
+        .Input(_) | .Conflict(_) | .Unsupported(_) => .Rejected
+        _ => .Stopped
+    }
+}
+
+/// Losing a connection before sending the first row change can leave the
+/// *caller* transaction unknown. The edit itself was never submitted.
+fn before_edit(e: Error) -> JobOutcome {
+    let issue = job_issue(e)
+    if issue is .Rejected || issue is .TimedOut || issue is .Cancelled { issue } else { .NotSubmitted }
+}
+
+fn job_result(a: Answer) -> JobOutcome {
+    match a {
+        .Failed(e) => job_issue(e)
+        .Changed(.Committed) => .Committed
+        .Changed(.RolledBack) => .RolledBack
+        .Executed(r) => if r.server_timeout { .TimedOut } else if r.error is .Some(e) { job_issue(e) } else { .Completed }
+        .Published(_,.Err(e)) | .Compared(_,.Err(e)) => job_issue(e)
+        .Transferred(.Restored(.Err(_))) => .Unknown
+        .Transferred(.Imported(_)) => .Committed
+        .AppliedChange(out) => match out.status {
+            .Committed => .Committed, .Rejected | .Stale => .Rejected, .Failed => .Stopped, .RolledBack => .RolledBack, .Unknown => .Unknown
+        }
+        .Applied(r) => match r.state {
+            .Committed => .Committed
+            .NotSubmitted => if r.error is .Some(e) { before_edit(e) } else { .NotSubmitted }
+            .InTransaction => .Pending
+            .RolledBack => .RolledBack
+            .Unknown => .Unknown
+        }
+        _ => .Completed
+    }
+}
+
+fn JobKind.outcome(kind: JobKind,done: Finished) -> JobOutcome {
+    if done.timing is .Some(t) && t.submission is .ProofRejected { return .NotSubmitted }
+    if kind is .Transaction && done.transaction is .Unknown && done.answer is .Failed(_) { return .Unknown }
+    // An error while checking the file identity or preparing the ticket
+    // precedes ApplyReport. After the first write only .Applied can answer.
+    let outcome = if kind is .ApplyRows && done.answer is .Failed(e) { before_edit(e) }
+        else { job_result(done.answer) }
+    if kind is .ApplyRows && done.transaction is .Unknown && outcome is .Rejected { .NotSubmitted }
+    else { outcome }
+}
+
+fn Desk.begin_job(mut d: Desk,serial: u64,kind: JobKind,label: str,queued: u64 = 0) needs { std.sys.Clock } {
+    d.suggest_at = 0
+    if !(kind is .CompareLive || kind is .ApplyLive) { d.activity = serial }
+    d.running = serial
+    d.started = if queued == 0 { std.sys.Clock.now() } else { queued }
+    d.jobs.kind = kind
+    d.jobs.generation = d.generation
+    d.jobs.tool = .None
+    d.jobs.table = .None
+    d.jobs.follow_up = .None
+    d.jobs.progress = .None
+    d.jobs.seconds = 0
+    d.jobs.cancelling = false
+    d.operation = label.clone()
+    d.notice("$label…")
+}
+
+fn Desk.job_progress(mut d: Desk,gate: std.sync.Mutex<Interrupts>,now: u64) -> bool {
+    if d.running == 0 { return false }
+    let id = d.running
+    let seconds = std.u64.saturating_sub(now,d.started)/1000000000
+    let changed = seconds != d.jobs.seconds
+    d.jobs.seconds = seconds
+    let value = gate.with { mut g => g.progress.remove(id) }
+    if value.is_some() && d.jobs.progress != value { d.jobs.progress = value; changed = true }
+    changed
+}
+
+fn Desk.record_job(mut d: Desk,outcome: JobOutcome,ms: u64) {
+    let item = JobRecord { generation: d.jobs.generation,kind: d.jobs.kind,outcome,ms,cancel_requested: d.jobs.cancelling }
+    d.jobs.recent.insert(0,item) ?? return
+    d.jobs.recent.truncate(12)
+    d.jobs.cancelling = false
+    d.jobs.progress = .None
+    d.jobs.table = .None
+}
+
+fn Desk.committing_import(d: Desk) -> bool {
+    d.running != 0 && d.jobs.kind is .Import && d.jobs.progress is .Some(info) && info.phase is .Committing
+}
+
+fn Desk.stop_reason(d: Desk) -> str {
+    if d.running == 0 { return "No operation in progress" }
+    if d.verifying() { return "Verifying session" }
+    if d.committing_import() { return "Waiting for commit confirmation" }
+    if d.writing_sql() { return "Saving SQL file" }
+    if d.jobs.cancelling { return "Waiting for cleanup" }
+    ""
+}
+
+fn Desk.job_label(d: Desk) -> str {
+    if d.running == 0 { return "Idle" }
+    if d.verifying() { return "Verifying session" }
+    if d.committing_import() { return "Committing import" }
+    if d.jobs.cancelling { return "Stopping  ·  ${d.jobs.kind.label()}" }
+    "${d.jobs.kind.label()} in progress"
+}
+
+fn Desk.diagnostic_engine(d: Desk) -> str {
+    if d.profile.id.is_empty() { "unassigned" } else if d.missing_owner() { "unavailable" } else { d.engine.label() }
+}
+
+fn Desk.diagnostics(d: Desk,arch: Option<std.os.CpuArch>) -> str {
+    let cpu = match arch { .Some(.Aarch64) => "aarch64",.Some(.X86_64) => "x86_64",_ => "unknown" }
+    let os = if std.os.linux() { "Linux" } else { "macOS" }
+    let status = d.session_status()
+    let text = "Rowboat $ROWBOAT_VERSION · $os $cpu\nEngine: ${d.diagnostic_engine()} · connected: ${status.connected()} · ${transaction_label(d.transaction)}"
+    if status is .Unverified { text.push(" · Context unverified") }
+    text.push("\nSession: ${d.generation} · ${d.job_label()}")
+    for j in d.jobs.recent { text.push("\nSession ${j.generation} · ${j.kind.label()} · ${j.description()} · ${j.ms} ms") }
+    text
+}
+
+/// Indeterminate work is a paint-only canvas. Removing the node disarms the
+/// display link; neither frames nor inactivity enqueue application messages.
+fn activity_signal(mut v: ui.View<Msg>,p: Palette,width: f32 = 30.0) {
+    let from = ui.canvas.Pt.new(1.5,6.0)
+    let to = ui.canvas.Pt.new(width-1.5,6.0)
+    let drift: ui.canvas.Drift = if p.reduced { .Still } else { .Slide { period_ns: 2100000000u64 } }
+    v.canvas("activity",ui.Size { w: width,h: 12.0 }) { mut c,_ =>
+        c.line(from,to,ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(p.accent,0.2),width: 3.0,caps: ui.CAP_ROUND })
+        c.line(from,to,ui.canvas.StrokeStyle { ink: rgb(p.accent),width: 3.0,caps: ui.CAP_ROUND,
+            s0: 0.32,s1: 0.68,drift })
+    }
+}
+
+fn draw_progress(mut v: ui.View<Msg>,d: Desk,p: Palette,area: f32) {
+    let bg = box_style(mut v,p.panel,p.line,8.0)
+    v.col("current",ui.Box { style: bg,pad: ui.Insets.all(15.0),gap: 10.0 }) { mut v =>
+        v.row("job",ui.Box.row(9.0)) { mut v =>
+            p.label(mut v,"title",d.job_label(),p.text,15.0,ui.FACE_SEMIBOLD)
+            v.space()
+            if d.running != 0 {
+                activity_signal(mut v,p)
+                p.label(mut v,"elapsed","${d.jobs.seconds} s",p.accent,13.0,ui.FACE_MONO)
+            }
+        }
+        if d.jobs.progress is .Some(info) && d.running != 0 {
+            let phase = match info.phase {
+                .Checking => "Checking", .Reading => "Reading", .Writing => "Writing",
+                .Scanning => "Scanning", .Applying => "Applying", .Committing => "Finalizing"
+            }
+            let database = d.jobs.kind is .Backup || d.jobs.kind is .Restore
+            let provider = d.engine.descriptor().backup
+            let unit = if database { provider.progress_unit(info.phase) } else { "byte" }
+            let total = if info.total == 0 { quantity(info.done,unit) } else { "${info.done} of ${quantity(info.total,unit)}" }
+            let rows = if info.rows == 0 { "" } else { "   ·   ${row_label(info.rows)}" }
+            let detail = if database { provider.progress_detail(info,d.jobs.kind is .Restore,total,phase) }
+                else { "$phase   ·   $total$rows" }
+            p.label(mut v,"counts",detail,p.body)
+            if info.total != 0 {
+                let rail = fill(mut v,p.line)
+                let width = area-70.0
+                v.col("rail",ui.Box { w: .Fixed(width),h: .Fixed(4.0),style: rail }) { mut v =>
+                    ink(mut v,0.0,0.0,width*std.num.min(1.0,info.done.to_f32()/info.total.to_f32()),4.0,p.accent)
+                }
+            }
+        }
+        if d.running != 0 && d.jobs.progress.is_none() { p.label(mut v,"status",short_text(d.status,positive((area-70.0)/7.6)),p.muted,13.0) }
+    }
+}
+
+fn jobs_panel(mut v: ui.View<Msg>,d: Desk,p: Palette,frame: DialogFrame) {
+    let description = "Session ${d.generation}  ·  ${d.diagnostic_engine()}  ·  ${d.session_status().label()}  ·  ${transaction_label(d.transaction)}"
+    let notice = if d.problem || d.status.starts_with("Copied") { d.status.clone() } else { "" }
+    panel(mut v,frame,"Jobs and diagnostics",description,p,notice) { mut v,footer =>
+        if footer {
+            chip(mut v,"back","Close",.Dismiss,p)
+            v.space()
+            if d.stop_reason().is_empty() { action(mut v,"cancel","Cancel operation",.Desk(.Stop),p) }
+            action(mut v,"copy","Copy diagnostics",.Transfer(.Diagnostics),p,true)
+        } else { recent_jobs(mut v,d,p,frame.content.w) }
+    }
+}
+
+fn recent_jobs(mut v: ui.View<Msg>,d: Desk,p: Palette,width: f32) {
+    draw_progress(mut v,d,p,width)
+    let notes = "CLI and agent calls use separate sessions. They cannot see this transaction or its temporary tables. Diagnostics cover up to 12 jobs and omit SQL, data, paths, profile names and error details."
+    let lines = label_lines(mut v,notes,width-48.0,p.font(12.0),8)
+    v.col("info",ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..lines.len() { p.label(mut v,"line$i",lines[i],p.muted,12.0) }
+    }
+    v.scroll("entries",ui.Box { h: .Fill,gap: 5.0 }) { mut v =>
+        if d.jobs.recent.is_empty() { p.label(mut v,"empty","No completed operations yet",p.body) }
+        for i in 0..d.jobs.recent.len() {
+            let j = d.jobs.recent[i]
+            let good = j.outcome is .Completed || j.outcome is .Committed
+            let session = "Session ${j.generation}"
+            let kind = j.kind.label()
+            let outcome = j.description()
+            let time = "${j.ms} ms"
+            let tint = if good { p.green } else { p.amber }
+            let font = p.font(12.0)
+            let used = v.measure_text(session,font)+v.measure_text(kind,p.font(13.0,ui.FACE_MEDIUM))+
+                v.measure_text(outcome,font)+v.measure_text(time,p.font(12.0,ui.FACE_MONO))
+            if used+122.0 <= width {
+                let style = bar(mut v,p.panel,32.0,15.0)
+                v.row("job$i",style) { mut v =>
+                    p.label(mut v,"session",session,p.muted,12.0)
+                    p.label(mut v,"kind",kind,p.text,13.0,ui.FACE_MEDIUM)
+                    v.space()
+                    p.label(mut v,"outcome",outcome,tint,12.0)
+                    p.label(mut v,"time",time,p.body,12.0,ui.FACE_MONO)
+                }
+            } else {
+                let style = fill(mut v,p.panel)
+                v.col("job$i",ui.Box { pad: ui.Insets.xy(11.0,6.0),gap: 3.0,style }) { mut v =>
+                    v.row("head",ui.Box.row(8.0)) { mut v =>
+                        p.label(mut v,"kind",kind,p.text,13.0,ui.FACE_MEDIUM)
+                        v.space()
+                        p.label(mut v,"time",time,p.body,12.0,ui.FACE_MONO)
+                    }
+                    v.row("detail",ui.Box.row(8.0)) { mut v =>
+                        p.label(mut v,"session",session,p.muted,12.0)
+                        v.space()
+                        p.label(mut v,"outcome",outcome,tint,12.0)
+                    }
+                }
+            }
+        }
+    }
+}

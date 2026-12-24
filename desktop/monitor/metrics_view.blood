@@ -1,0 +1,382 @@
+namespace rowboat
+
+fn sample_time(ms: u64) -> str {
+    if ms > std.i64.MAX.to_u64()/1000000 { return "$ms ms UTC" }
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: ms.to_i64()*1000000 })
+    "${stamp[0..10]} ${stamp[11..19]} UTC"
+}
+
+fn metrics_panel(mut v: ui.View<Msg>,d: Desk,f: MetricPanel,state: State,p: Palette,frame: DialogFrame) {
+    let title = match f.page {
+        .Cards => if f.board is .Some(board) { short_text(board.name,48) } else { "Dashboards" }
+        .Raw => "Server metrics"
+        .Boards => "Saved dashboards"
+        .Metrics => "Custom SQL metrics"
+        .Edit => if f.creating { "New dashboard" } else { "Edit dashboard" }
+        .Define => if f.creating { "New custom SQL metric" } else { "Edit custom SQL metric" }
+    }
+    let subtitle = "${d.profile.name}  ·  ${d.engine.label()}  ·  ${d.explorer.database}  ·  Samples stay in this session"
+    let problem = panel_problem(d)
+    if f.page is .Cards || f.page is .Raw {
+        if d.monitor.latest is .Some(data) {
+            subtitle.push("  ·  Last server sample: ${sample_time(data.sample.sampled_at_unix_ms)}")
+        }
+        if problem.is_empty() && d.running == 0 { problem = d.monitor.refresh_error.clone() }
+    }
+    if problem.is_empty() && d.monitor.delta is .Some(delta) && !delta.warnings.is_empty() && f.page is .Cards {
+        problem = delta.warnings[0].clone()
+    }
+    panel(mut v,frame,title,subtitle,p,problem) { mut v,footer =>
+        if footer { metric_footer(mut v,d,f,p,frame.size.w) }
+        else if f.deleting {
+            let metric = f.page is .Define
+            let name = if metric && f.original is .Some(m) { m.name.clone() }
+                else if f.board is .Some(b) { b.name.clone() } else { "" }
+            let text = if metric { "Remove this metric and its cards from all dashboards?" } else { "Remove this dashboard and its layout?" }
+            let detail = if metric && f.original is .Some(m) { m.sql.clone() } else { "" }
+            removal_body(mut v,text,name,detail,p,frame.content.w)
+        }
+        else if f.page is .Edit { board_editor(mut v,f,state,p) }
+        else if f.page is .Define { metric_editor(mut v,f,p,frame.content.h-if problem.is_empty() { 0.0 } else { 36.0 }) }
+        else {
+            metric_navigation(mut v,f,p)
+            match f.page {
+                .Raw => raw_metrics(mut v,d.monitor,p)
+                .Cards => metric_cards(mut v,d.monitor,f,state,p,frame.content.w-50.0)
+                .Metrics => metric_list(mut v,d.monitor,f,state,p,frame.content.w-50.0)
+                .Boards => board_list(mut v,f,state,p)
+                _ => ()
+            }
+        }
+    }
+    if d.running == 0 {
+        if (f.page is .Edit || f.page is .Define) && !f.deleting { v.key(.Enter,ui.Mods { cmd: true },.Metrics(.Save)) }
+        if f.page is .Raw || f.page is .Cards && f.board.is_some() { v.key(.Enter,ui.Mods { cmd: true },.Metrics(.Sample)) }
+    }
+}
+
+fn metric_navigation(mut v: ui.View<Msg>,f: MetricPanel,p: Palette) {
+    v.row("navigation",ui.Box.row(6.0)) { mut v =>
+        chip(mut v,"cards","Dashboard",.Metrics(.Page(.Cards)),p,f.page is .Cards)
+        chip(mut v,"list","Saved",.Metrics(.Page(.Boards)),p,f.page is .Boards)
+        chip(mut v,"custom","Custom SQL",.Metrics(.Page(.Metrics)),p,f.page is .Metrics)
+        chip(mut v,"raw","Counters",.Metrics(.Page(.Raw)),p,f.page is .Raw)
+        v.space()
+        if f.page is .Cards && f.board.is_some() { chip(mut v,"edit","Edit layout",.Metrics(.Edit(false)),p) }
+        if f.page is .Cards || f.page is .Boards { chip(mut v,"new","＋ Dashboard",.Metrics(.Edit(true)),p,true) }
+        if f.page is .Metrics { chip(mut v,"new","＋ SQL metric",.Metrics(.Define("")),p,true) }
+    }
+}
+
+fn metric_footer(mut v: ui.View<Msg>,d: Desk,f: MetricPanel,p: Palette,width: f32) {
+    if d.running != 0 {
+        chip(mut v,"cancel","Stop",.Desk(.Stop),p,true)
+        p.label(mut v,"busy","${d.operation}…",p.muted)
+    } else if f.page is .Edit || f.page is .Define {
+        let metric = f.page is .Define
+        if f.deleting {
+            chip(mut v,"back","Cancel",.Metrics(.Delete(false)),p)
+            v.space()
+            action(mut v,"delete","Confirm removal",.Metrics(.Remove),p,true)
+        } else {
+            chip(mut v,"back","Cancel",.Metrics(.Page(if metric { .Metrics } else { .Cards })),p)
+            if !f.creating { chip(mut v,"delete","Remove…",.Metrics(.Delete(true)),p) }
+            v.space()
+            action(mut v,"save",if metric { "Save metric" } else { "Save dashboard" },.Metrics(.Save),p,true)
+        }
+    } else {
+        chip(mut v,"close","Close",.Dismiss,p)
+        if f.page is .Cards && f.board.is_some() && width >= 925.0 {
+            p.label(mut v,"legend","120 points  ·  Time →  ·  Each chart scales independently",p.muted,12.0)
+        }
+        v.space()
+        if f.page is .Cards && f.board is .Some(b) {
+            let seconds = b.refresh_interval_secs
+            let label = if f.automatic { "Pause  ·  every ${seconds}s" } else { "Auto refresh  ·  ${seconds}s" }
+            chip(mut v,"poll",label,.Metrics(.Automatic),p,f.automatic)
+            action(mut v,"sample","Sample now",.Metrics(.Sample),p,true)
+        } else if f.page is .Raw {
+            if d.monitor.latest.is_some() { chip(mut v,"copy","Copy JSON",.Metrics(.Copy),p) }
+            action(mut v,"sample","Sample now",.Metrics(.Sample),p,true)
+        } else if f.page is .Metrics {
+            p.label(mut v,"manual","Custom SQL runs only when you choose Sample once.",p.muted,12.0)
+        }
+    }
+}
+
+fn board_editor(mut v: ui.View<Msg>,f: MetricPanel,state: State,p: Palette) {
+    v.row("meta",ui.Box { gap: 14.0,align: .Center }) { mut v =>
+        panel_field(mut v,"name",FieldLabel { title: "Dashboard name",hint: "Server overview" },f.name,p) { move text => .Metrics(.Name(move text)) }
+        v.col("period",ui.Box { w: .Fixed(152.0) }) { mut v =>
+            panel_field(mut v,"seconds",FieldLabel { title: "Seconds  ·  2–3600",hint: "5" },f.interval,p) { move text => .Metrics(.Interval(move text)) }
+        }
+        v.col("layout",ui.Box { w: .Hug,gap: 7.0 }) { mut v =>
+            p.label(mut v,"title","Columns",p.body,13.0,ui.FACE_MEDIUM)
+            v.row("choices",ui.Box.row(4.0)) { mut v =>
+                for n in 1..5 { chip(mut v,"n$n","$n",.Metrics(.Columns(n.to_u8())),p,f.columns == n.to_u8(),.Fixed(32.0)) }
+            }
+        }
+    }
+    rule(mut v,"sep",p)
+    p.label(mut v,"hint","${f.cards.len()} / 32 cards  ·  Fewer columns move or narrow cards that no longer fit.",p.muted,12.0)
+    let keys = f.provider.builtins()
+    let names: Vec<str> = []
+    for k in keys { names.push(f.provider.title(k)) }
+    for m in state.custom_metrics {
+        if m.connection_id != f.owner { continue }
+        keys.push(m.key())
+        names.push("${m.name}  ·  manual")
+    }
+    v.scroll("metrics",ui.Box { h: .Fill,gap: 6.0 }) { mut v =>
+        for i in 0..f.cards.len() {
+            let card = f.cards[i]
+            v.row("card$i",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+                p.label(mut v,"position","Row ${card.row+1}  ·  Column ${card.column+1}  ·  Span ${card.column_span}",p.muted,12.0)
+                p.label(mut v,"title",short_text(card.title,32),p.body)
+                v.space()
+                chip(mut v,"remove","Remove",.Metrics(.DropCard(card.id.clone())),p)
+            }
+        }
+        p.label(mut v,"add","Add a card  ·  Custom SQL always runs manually.",p.muted,12.0)
+        for row in 0..(keys.len()+1)/2 {
+            v.row("r$row",ui.Box.row(8.0)) { mut v =>
+                for j in 0..2 {
+                    let i = row*2+j
+                    if i >= keys.len() { v.space(); break }
+                    chip(mut v,"m$i",short_text("＋ ${names[i]}",40),.Metrics(.ChooseCard(keys[i].clone())),p,false,.Fill,34.0)
+                }
+            }
+        }
+    }
+}
+
+fn metric_editor(mut v: ui.View<Msg>,f: MetricPanel,p: Palette,h: f32) {
+    v.row("meta",ui.Box { gap: 16.0,align: .Center }) { mut v =>
+        panel_field(mut v,"name",FieldLabel { title: "Card name",hint: "Custom scalar" },f.name,p) { move text => .Metrics(.Name(move text)) }
+        chip(mut v,"enabled",if f.enabled { "✓  Enabled" } else { "Disabled  ·  Enable" },.Metrics(.Enable),p,f.enabled)
+    }
+    p.label(mut v,"hint","One SELECT returning a decimal  ·  16 KiB SQL  ·  5 seconds  ·  64 KiB output",p.muted,12.0)
+    let height = std.num.max(90.0,h-393.0)
+    panel_editor(mut v,"sql",f.sql,p,height) { move event,w,h => .Metrics(.SQL(move event,w,h)) }
+    p.label(mut v,"privacy","SQL is saved with this connection. Values stay in memory. Sampling uses a read-only transaction.",p.body,12.0)
+    p.label(mut v,"warning","Use trusted functions only. A read-only transaction cannot prevent external side effects.",p.amber,12.0)
+}
+
+fn metric_unit(metric: Metric) -> str {
+    if metric.unit == "count" { return "${metric.value}" }
+    if metric.value == 1 && metric.unit == "connections" { return "1 connection" }
+    if metric.value == 1 && metric.unit == "bytes" { return "1 byte" }
+    "${metric.value} ${metric.unit}"
+}
+
+fn raw_metrics(mut v: ui.View<Msg>,m: Monitor,p: Palette) {
+    let .Some(data) = m.latest else { p.label(mut v,"empty","Choose Sample now to load current database counters.",p.body); return }
+    let reset = data.sample.counters_reset_at.clone() ?? "Unavailable"
+    p.label(mut v,"scope","${data.sample.scope}  ·  Last reset: $reset",p.muted,12.0)
+    v.scroll("values",ui.Box { h: .Fill,gap: 2.0 }) { mut v =>
+        for i in 0..data.sample.metrics.len() {
+            let counter = data.sample.metrics[i]
+            let style = if i%2 == 0 { p.panel } else { p.side }
+            let row = bar(mut v,style,31.0,15.0)
+            v.row("m$i",row) { mut v =>
+                p.label(mut v,"name",counter.name,p.text,13.0,ui.FACE_MONO)
+                v.space()
+                p.label(mut v,"type",if counter.kind is .Gauge { "Gauge" } else { "Counter" },p.muted,12.0)
+                p.label(mut v,"value",metric_unit(counter),p.accent,13.0,ui.FACE_MONO)
+            }
+        }
+    }
+}
+
+fn board_list(mut v: ui.View<Msg>,f: MetricPanel,state: State,p: Palette) {
+    v.scroll("boards",ui.Box { h: .Fill,gap: 9.0 }) { mut v =>
+        let count: u64 = 0
+        for b in state.dashboards {
+            if b.connection_id != f.owner { continue }
+            let selected = f.board is .Some(board) && board.id == b.id
+            let title = "${short_text(b.name,34)}    ·    ${quantity(b.cards.len(),"card")}    ·    ${quantity(b.columns.to_u64(),"column")}    ·    ${b.refresh_interval_secs}s"
+            chip(mut v,"board$count",title,.Metrics(.Choose(b.id.clone())),p,selected,.Fill,42.0)
+            count += 1
+        }
+        if count == 0 { p.label(mut v,"none","No dashboards saved for this connection.",p.muted) }
+    }
+}
+
+fn metric_list(mut v: ui.View<Msg>,m: Monitor,f: MetricPanel,state: State,p: Palette,width: f32) {
+    v.scroll("list",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+        let count: u64 = 0
+        for definition in state.custom_metrics {
+            if definition.connection_id != f.owner { continue }
+            manual_card(mut v,"m$count",definition.name,definition,m,f,p,width)
+            count += 1
+        }
+        if count == 0 {
+            p.label(mut v,"none","No custom SQL metrics yet.",p.body,16.0,ui.FACE_MEDIUM)
+            p.label(mut v,"tip","Save a single SELECT, then choose Sample once to measure it. Custom SQL never runs on a timer.",p.muted)
+        }
+    }
+}
+
+fn manual_card(mut v: ui.View<Msg>,key: str,title: str,definition: CustomMetric,m: Monitor,f: MetricPanel,p: Palette,width: f32) {
+    let text = if definition.enabled { "No sample" } else { "Disabled" }
+    let color = p.muted
+    let at = ""
+    let ok = false
+    if f.pending is .Some(active) && active == definition { text = "Sampling…" }
+    else if m.reading(definition) is .Some(i) {
+        match m.manual[i].result {
+            .Err(why) => { text = "Sample failed · $why"; color = p.amber }
+            .Ok(value) => {
+                at = sample_time(value.sampled_at_unix_ms)
+                match value.state {
+                    .Value(n) => { text = n.clone(); color = p.green; ok = true }
+                    .Empty => text = "No rows"
+                    .Invalid(reason) => { text = reason.clone(); color = p.amber }
+                }
+            }
+        }
+    }
+    let box = box_style(mut v,p.panel,p.line,9.0)
+    let chars = positive((width-30.0)/8.0)
+    let large = ok && v.measure_text(text,p.font(19.0,ui.FACE_MONO)) <= width-28.0
+    v.col(key,ui.Box { style: box,w: .Fixed(width),h: .Fixed(165.0),gap: 5.0,pad: ui.Insets.all(14.0) }) { mut v =>
+        p.label(mut v,"name",short_text(title,chars),p.text,14.0,ui.FACE_MEDIUM)
+        p.label(mut v,"value",short_text(text,chars),color,if large { 19.0 } else { 13.0 },ui.FACE_MONO)
+        let query = definition.sql.replace("\n"," ").replace("\r"," ")
+        p.label(mut v,"query",short_text(query,chars),p.muted,12.0,ui.FACE_MONO)
+        if !at.is_empty() { p.label(mut v,"stamp",at,p.muted,11.0) }
+        v.space()
+        v.row("manual",ui.Box.row(5.0)) { mut v =>
+            chip(mut v,"edit","Edit",.Metrics(.Define(definition.id.clone())),p)
+            v.space()
+            if definition.enabled { chip(mut v,"sample","Sample once",.Metrics(.Once(definition.clone())),p,true) }
+            else { p.label(mut v,"disabled","Manual only",p.muted,12.0) }
+        }
+    }
+}
+
+/// Respect saved row and column spans where space permits. In a narrow
+/// window, stack the same cards in reading order with their controls intact.
+fn metric_cards(mut v: ui.View<Msg>,m: Monitor,f: MetricPanel,state: State,p: Palette,width: f32) {
+    let .Some(b) = f.board else {
+        v.space()
+        p.label(mut v,"headline","Build a dashboard for this database",p.text,19.0,ui.FACE_SEMIBOLD)
+        p.label(mut v,"tip","Choose server gauges and rates, or add a custom SQL metric that you run manually.",p.body)
+        action(mut v,"start","Create dashboard",.Metrics(.Edit(true)),p,true)
+        v.space()
+        return
+    }
+    let columns = b.columns.to_u64()
+    if columns == 0 || columns > 4 { return }
+    let w = (width+10.0)/columns.to_f32()-10.0
+    if b.cards.is_empty() { p.label(mut v,"empty","Choose Edit layout to add cards.",p.muted); return }
+    v.scroll("cards${b.id}",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+        for row in 0..64 {
+            let indices: Vec<u64> = []
+            for i in 0..b.cards.len() { if b.cards[i].row.to_u64() == row { indices.push(i) } }
+            if indices.is_empty() { continue }
+            if w < 215.0 {
+                for col in 0..columns {
+                    for i in indices {
+                        if b.cards[i].column.to_u64() == col { metric_card(mut v,"c$i",b.cards[i],state,f,m,width,p) }
+                    }
+                }
+            } else { board_row(mut v,row,b,indices,state,f,m,w,p) }
+        }
+    }
+}
+
+fn board_row(mut v: ui.View<Msg>,row: u64,b: Dashboard,indices: Vec<u64>,state: State,f: MetricPanel,m: Monitor,w: f32,p: Palette) {
+    v.row("r$row",ui.Box { gap: 10.0,h: .Fixed(165.0) }) { mut v =>
+        let col: u64 = 0
+        while col < b.columns.to_u64() {
+            for i in indices {
+                let card = b.cards[i]
+                if card.column.to_u64() != col { continue }
+                let span = std.num.max(card.column_span.to_u64(),1u64)
+                metric_card(mut v,"c$i",card,state,f,m,(w+10.0)*span.to_f32()-10.0,p)
+                col += span
+                break
+            } else { v.rect("gap$col",ui.Box.fixed(w,1.0)); col += 1 }
+        }
+    }
+}
+
+fn metric_card(mut v: ui.View<Msg>,key: str,card: DashboardCard,state: State,f: MetricPanel,m: Monitor,w: f32,p: Palette) {
+    if card.metric.starts_with("custom:") {
+        if state.metric_definition(f.owner,card.metric[7..card.metric.len()]) is .Some(definition) {
+            manual_card(mut v,key,card.title,definition,m,f,p,w)
+        }
+        return
+    }
+    let box = box_style(mut v,p.panel,p.line,9.0)
+    let i = m.lines.len()
+    for j in 0..m.lines.len() { if m.lines[j].name == card.metric { i = j; break } }
+    let value = "No sample"
+    let note = "Choose Sample now"
+    let color = p.muted
+    if m.latest is .Some(data) && i < data.sample.metrics.len() {
+        let metric = data.sample.metrics[i]
+        let points = m.lines[i].points.len()
+        note = "Total  ·  ${metric_unit(metric)}  ·  $points pts"
+        if metric.kind is .Gauge {
+            note = "Gauge  ·  $points pts"
+            value = metric_unit(metric)
+            color = p.green
+        } else if m.delta is .Some(delta) {
+            match delta.states[i] {
+                .Counter(n) => { value = metric_rate(n,delta.elapsed_ms); color = p.accent }
+                .Reset => value = "Counter reset"
+                .MissingPrevious => value = "Awaiting next sample"
+                .InvalidInterval => value = "Invalid interval"
+                _ => value = "Source changed"
+            }
+        } else { value = "Awaiting second sample" }
+    }
+    let font = if v.measure_text(value,p.font(20.0,ui.FACE_SEMIBOLD)) < w-28.0 { 20.0f32 } else { 14.0f32 }
+    let title = short_text(card.title,positive((w-28.0)/7.6))
+    v.col(key,ui.Box { style: box,w: .Fixed(w),h: .Fixed(165.0),gap: 4.0,pad: ui.Insets.all(14.0) }) { mut v =>
+        p.label(mut v,"name",title,p.text,14.0,ui.FACE_MEDIUM)
+        p.label(mut v,"value",value,color,font,ui.FACE_SEMIBOLD)
+        v.space()
+        if i < m.lines.len() { metric_chart(mut v,m.lines[i],w-28.0,color,p) }
+        p.label(mut v,"note",short_text(note,positive((w-26.0)/6.5)),p.muted,11.0)
+    }
+}
+
+fn metric_chart(mut v: ui.View<Msg>,series: Series,w: f32,color: u32,p: Palette) {
+    v.canvas_static("trend",ui.Size { w,h: 61.0 }) { mut c =>
+        let hair = ui.canvas.StrokeStyle.plain(rgb(p.line))
+        for y in [6.0f32,30.0f32,54.0f32] { c.line(ui.canvas.Pt.new(0.0,y),ui.canvas.Pt.new(w,y),hair) }
+        draw_series(mut c,series,w,color)
+    }
+}
+
+fn draw_series(mut c: ui.canvas.Ctx,series: Series,w: f32,color: u32) {
+    let pts = series.points
+    if pts.is_empty() { return }
+    let first = pts[0].time
+    let span = std.num.max(1u64,pts[pts.len()-1].time-first).to_f64()
+    let lo = pts[0].value
+    let hi = lo
+    for pt in pts { lo = std.num.min(lo,pt.value); hi = std.num.max(hi,pt.value) }
+    let style = ui.canvas.StrokeStyle { ink: rgb(color),width: 2.0 }
+    let top = ui.Color.from_rgb(color,0.17)
+    let bottom = ui.Color.from_rgb(color,0.01)
+    let last = ui.canvas.Pt.new(0.0,0.0)
+    for i in 0..pts.len() {
+        let point = pts[i]
+        let x = if pts.len() == 1 { w-4.0 } else { 3.0+(w-7.0)*((point.time-first).to_f64()/span).to_f32() }
+        let y = if hi > lo { 54.0-48.0*((point.value-lo)/(hi-lo)).to_f32() } else { 30.0f32 }
+        let next = ui.canvas.Pt.new(x,y)
+        if i != 0 {
+            let a = ui.canvas.Pt.new(last.x,59.0)
+            let b = ui.canvas.Pt.new(next.x,59.0)
+            c.tri(last,next,a,top,top,bottom,0)
+            c.tri(next,b,a,top,bottom,bottom,0)
+            c.line(last,next,style)
+        }
+        last = next
+    }
+    c.ring(last,2.2,0.0,6.2831853,1.0,style)
+}

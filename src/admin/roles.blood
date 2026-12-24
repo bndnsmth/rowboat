@@ -1,0 +1,220 @@
+namespace rowboat
+
+/// None leaves an existing attribute untouched. On CREATE we spell out
+/// the defaults only for providers that implement attribute clauses.
+@derive(Copy,Eq,Show)
+enum RoleFlag { Login,Superuser,CreateDb,CreateRole,Inherit,Replication,BypassRls }
+
+fn role_flags() -> Vec<RoleFlag> { [.Login,.Superuser,.CreateDb,.CreateRole,.Inherit,.Replication,.BypassRls] }
+
+fn RoleFlag.word(flag: RoleFlag) -> str {
+    match flag {
+        .Login => "LOGIN", .Superuser => "SUPERUSER", .CreateDb => "CREATEDB", .CreateRole => "CREATEROLE",
+        .Inherit => "INHERIT", .Replication => "REPLICATION", .BypassRls => "BYPASSRLS"
+    }
+}
+
+@derive(Eq)
+struct RoleAttributes {
+    login: Option<bool> = .None
+    superuser: Option<bool> = .None
+    create_db: Option<bool> = .None
+    create_role: Option<bool> = .None
+    inherit: Option<bool> = .None
+    replication: Option<bool> = .None
+    bypass_rls: Option<bool> = .None
+    limit: Option<i32> = .None
+    until: Option<str> = .None
+}
+
+fn RoleAttributes.get(a: RoleAttributes,flag: RoleFlag) -> Option<bool> {
+    match flag {
+        .Login => a.login, .Superuser => a.superuser, .CreateDb => a.create_db, .CreateRole => a.create_role,
+        .Inherit => a.inherit, .Replication => a.replication, .BypassRls => a.bypass_rls
+    }
+}
+
+fn RoleAttributes.set(mut a: RoleAttributes,flag: RoleFlag,v: Option<bool>) {
+    match flag {
+        .Login => a.login = v, .Superuser => a.superuser = v, .CreateDb => a.create_db = v,
+        .CreateRole => a.create_role = v, .Inherit => a.inherit = v, .Replication => a.replication = v,
+        .BypassRls => a.bypass_rls = v
+    }
+}
+
+@derive(Copy)
+enum RoleClause { Patch, Create(RoleFeatures) }
+
+fn RoleAttributes.sql(a: RoleAttributes,clause: RoleClause) -> str fails { Error } {
+    let parts: Vec<str> = []
+    let defaults = clause is .Create(features) && features.attributes
+    for flag in role_flags() {
+        let state = a.get(flag)
+        if !defaults && state.is_none() { continue }
+        let enabled = state ?? (flag is .Inherit)
+        parts.push(if enabled { flag.word() } else { "NO${flag.word()}" })
+    }
+    if a.limit is .Some(n) {
+        if n < -1 { fail .Input("Connection limit must be -1 or nonnegative") }
+        parts.push("CONNECTION LIMIT $n")
+    }
+    if a.until is .Some(value) {
+        if blank_text(value) || value.contains("\0") || value.len() > 256 { fail .Input("Invalid password expiry") }
+        parts.push("VALID UNTIL ${pg_literal(value)}")
+    }
+    if parts.is_empty() && clause is .Patch { fail .Input("Choose at least one role attribute to change") }
+    std.text.join(parts," ")
+}
+
+/// One prefix for the redacted preview and for the locally generated verifier.
+/// A create-only provider must be able to issue a bare CREATE ROLE.
+priv fn pg_create_role(role: str,attrs: RoleAttributes,features: RoleFeatures) -> str fails { Error } {
+    let clauses = attrs.sql(.Create(features))?
+    if clauses.is_empty() { "CREATE ROLE $role" } else { "CREATE ROLE $role WITH $clauses" }
+}
+
+enum RoleOp {
+    Create(RoleAttributes)
+    Patch(RoleAttributes)
+    SetPassword
+    ClearPassword
+    Rename(str)
+    Drop
+    Membership { member: str, revoke: bool, admin: bool }
+    Privileges(PrivilegeGrant)
+}
+
+struct RoleChange { name: str, action: RoleOp }
+
+/// Only the pending job holds plaintext. Neither this type nor the opaque
+/// review below has a Show or JSON implementation.
+struct RoleRequest { change: RoleChange, password: Option<str> = .None }
+
+priv fn pg_role_preview(req: RoleRequest,features: RoleFeatures) -> DdlPlan fails { Error } {
+    if req.password is .Some(text) && (text.is_empty() || text.len() > 8191 || text.contains("\0")) {
+        fail .Input("Enter a password of 1–8191 bytes. Use Clear role password to remove it.")
+    }
+    pg_role_display(req.change,req.password.is_some(),features)?
+}
+
+priv fn pg_role_display(op: RoleChange,secret: bool,features: RoleFeatures) -> DdlPlan fails { Error } {
+    let role = pg_identifier(op.name)?
+    if secret && !(op.action is .Create(_) || op.action is .SetPassword) { fail .Input("This operation cannot set a password") }
+    if !secret && op.action is .SetPassword { fail .Input("Enter the new password") }
+    let plan = DdlPlan {}
+    // Deliberately invalid SQL in the copyable preview: running a redaction
+    // must never set a known password. Execution builds its own literal.
+    let password = if secret { " PASSWORD <redacted>" } else { "" }
+    match op.action {
+        .Create(a) => plan.push("${pg_create_role(role,a,features)?}$password",false,"Create PostgreSQL role")
+        .Patch(a) => plan.push("ALTER ROLE $role WITH ${a.sql(.Patch)?}",true,"Change only the selected role attributes")
+        .SetPassword => plan.push("ALTER ROLE $role$password",true,"Replace role password")
+        .ClearPassword => plan.push("ALTER ROLE $role PASSWORD NULL",true,"Remove role password")
+        .Rename(next) => {
+            if next == op.name { fail .Input("Enter a different role name") }
+            plan.push("ALTER ROLE $role RENAME TO ${pg_identifier(next)?}",false,"Rename role")
+            plan.warnings.push("Renaming a role with an MD5 password clears that password.")
+        }
+        .Drop => plan.push("DROP ROLE $role",true,"Drop role. Resolve owned objects and dependencies first.")
+        .Membership { member,revoke,admin } => {
+            if member == op.name { fail .Input("Choose a different member role") }
+            let name = pg_identifier(member)?
+            if revoke {
+                if admin { fail .Input("Admin option is available only when granting membership") }
+                plan.push("REVOKE $role FROM $name",true,"Revoke role membership")
+            } else {
+                let option = if admin { " WITH ADMIN OPTION" } else { "" }
+                plan.push("GRANT $role TO $name$option",false,"Grant role membership")
+            }
+        }
+        .Privileges(g) => return pg_grant_plan(g,op.name)?
+    }
+    if secret { plan.warnings.push("The password is hidden. Apply sends a SCRAM-SHA-256 verifier generated locally by libpq.") }
+    plan.warnings.push("PostgreSQL roles and their memberships are shared across this server's databases.")
+    plan
+}
+
+/// Keep native identities, visible attributes and memberships. Never query
+/// pg_authid or include password fields from any view in the evidence.
+priv fn pg_role_record(name: str) -> Grid needs { Database } fails { Error } {
+    metadata(sql"""
+        SELECT r.oid::text,r.rolname,r.rolcanlogin,r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolinherit,
+          r.rolreplication,r.rolbypassrls,r.rolconnlimit,r.rolvaliduntil::text,
+          (SELECT pg_catalog.jsonb_agg(a ORDER BY a.roleid,a.member,a.grantor)::text
+           FROM pg_catalog.pg_auth_members a WHERE a.roleid=r.oid OR a.member=r.oid)
+        FROM pg_catalog.pg_roles r WHERE r.rolname=$name
+    """,1)?
+}
+
+priv fn pg_grant_record(target: GrantTarget) -> Grid needs { Database } fails { Error } {
+    match target {
+        .Database(name) => metadata(sql"""
+            SELECT oid::text,datdba::text,datacl::text FROM pg_catalog.pg_database WHERE datname=$name
+        """,1)?
+        .Access(.Namespace(name)) => metadata(sql"""
+            SELECT oid::text,nspowner::text,nspacl::text FROM pg_catalog.pg_namespace WHERE nspname=$name
+        """,1)?
+        .Access(.Relation(t)) | .Access(.Column { table: t,.. }) | .Sequence(t) => {
+            let column = if target is .Access(.Column { column: name,.. }) { name.clone() } else { "" }
+            let rows = metadata(sql"""
+                SELECT n.oid::text,c.oid::text,c.relkind::text,c.relowner::text,c.relacl::text,
+                  a.attnum,a.atttypid::text,a.attacl::text,n.nspacl::text
+                FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid
+                LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attname=$column AND a.attnum>0 AND NOT a.attisdropped
+                WHERE n.nspname=${t.schema} AND c.relname=${t.name} AND c.relkind IN ('r','p','v','m','f','S')
+            """,1)?
+            if (rows.value(0,2) == "S") != (target is .Sequence(_)) { fail .Conflict("The privilege target has a different kind") }
+            if !column.is_empty() && rows.optional(0,5).is_none() { fail .Conflict("The selected column does not exist") }
+            rows
+        }
+    }
+}
+
+priv fn pg_role_evidence(op: RoleChange) -> PgEvidence needs { Database } fails { Error } {
+    let records = pg_role_record(op.name)?.rows
+    if op.action is .Create(_) {
+        if !records.is_empty() { fail .Conflict("The role already exists") }
+    } else if records.is_empty() { fail .Conflict("No visible role with that name") }
+    match op.action {
+        .Membership { member,.. } => {
+            let g = pg_role_record(member)?
+            if g.rows.is_empty() { fail .Conflict("No visible member with that name") }
+            records.push(g.rows[0].clone())
+        }
+        .Rename(next) => if !pg_role_record(next)?.rows.is_empty() { fail .Conflict("The new role name is already in use") }
+        .Privileges(grant) => {
+            let record = pg_grant_record(grant.target)?
+            if record.rows.is_empty() { fail .Conflict("The privilege target does not exist") }
+            records.push(record.rows[0].clone())
+        }
+        _ => ()
+    }
+    PgEvidence { origin: connection_origin()?,records }
+}
+
+priv struct RoleReview {
+    change: RoleChange
+    proof: PgEvidence
+    verifier: Option<str>
+}
+
+priv fn pg_password_statement(op: RoleChange,features: RoleFeatures,value: str) -> str fails { Error } {
+    let name = pg_identifier(op.name)?
+    let base = match op.action {
+        .Create(a) => pg_create_role(name,a,features)?
+        .SetPassword => "ALTER ROLE $name"
+        _ => fail .Conflict("Unexpected password operation")
+    }
+    "$base PASSWORD ${pg_literal(value)}"
+}
+
+priv fn pg_submit_password(r: RoleReview,features: RoleFeatures) needs { Database } fails { Error } {
+    let value = r.verifier ?? fail .Conflict("Missing role password")
+    let result = execute(pg_password_statement(r.change,features,value)?,Options { single: true,limit: 0 })
+    try { let _ = result.single()? } catch {
+        e => {
+            if e is .Cancelled(_) || e is .Deadline { fail e }
+            fail .Query("Password operation failed. Server details omitted to protect the credential.")
+        }
+    }
+}

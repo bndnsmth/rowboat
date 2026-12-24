@@ -1,0 +1,187 @@
+namespace rowboat
+
+priv fn test_design(name: str,ns: str = "main") -> TableDesign {
+    TableDesign { table: Table { schema: ns.clone(),name: name.clone() },
+        columns: [ColumnDesign { name: "id",nullable: false,data_type: DataType { base: .Integer } },
+            ColumnDesign { name: "value",nullable: true,data_type: DataType { base: .Text } }],
+        primary_key: .Some(KeyDesign { name: "pk",columns: ["id"] }),indexes: [],foreign_keys: [] }
+}
+
+priv fn require_commit(ops: Vec<DdlOperation>) needs { Database,std.sys.Fs } fails { Error } {
+    let reviewed = prepare_change(.Tables(ops.clone()))?
+    let outcome = reviewed.apply()
+    if outcome.error is .Some(e) { fail e.clone() }
+    if !(outcome.status is .Committed) || outcome.completed != reviewed.preview().statements.len() ||
+        !(Database.transaction() is .Idle) { fail .Conflict("Expected a confirmed transactional DDL outcome") }
+}
+
+test "native SQLite DDL is review-only until applied, preserves strict tables and rolls back entire batches" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-design")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("test.db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let s = Session.open(p,"",t)?
+        defer s.close()
+        s.identify(17)?
+        provide { Connected(s,t) } {
+            let design = test_design("items")
+            let table = design.table
+            let review = prepare_change(.Tables([design.create(),
+                .AddCheck { table: table.clone(),check: CheckDesign { name: "positive",expression: "id>0" } },
+                .AddUnique { table: table.clone(),unique: KeyDesign { name: "one",columns: ["value"] } }]))?
+            assert review.preview().statements.len() == 1 && scalar("SELECT count(*) FROM sqlite_schema WHERE name='items'")? == "0"
+            let out = review.apply()
+            if out.error is .Some(e) { fail e.clone() }
+            assert out.status is .Committed && out.completed == 1
+            assert execute("INSERT INTO items VALUES(-1,'bad')").error.is_some()
+            let _ = select_sql("INSERT INTO items VALUES(1,'one')")?
+            let extra = ColumnDesign { name: "extra",nullable: true,data_type: DataType { base: .Text },default: .Some(.Literal(.Text("before"))) }
+            require_commit([.AddColumn { table: table.clone(),column: extra.clone() },
+                .RenameColumn { table: table.clone(),name: "extra",new_name: "after" },
+                .CreateIndex { table: table.clone(),index: IndexDesign { name: "idx",columns: ["AFTER"],unique: true } }])?
+            assert scalar("SELECT after FROM items")? == "before"
+            let details = constraints(table)?
+            assert details.len() == 5 && details[1].value(2,1) == "after" && !details[3].rows.is_empty()
+            require_commit([.DropIndex { table: table.clone(),name: "idx" },.DropColumn { table: table.clone(),name: "after" }])?
+            require_commit([.RenameTable { table: table.clone(),new_name: "renamed" }])?
+            assert scalar("SELECT value FROM renamed")? == "one"
+            require_commit([.DropTable { table: Table { schema: "main",name: "renamed" },cascade: false }])?
+            let _ = select_sql("CREATE TABLE items(id INTEGER PRIMARY KEY,value TEXT,derived TEXT AS (value || '!') STORED) STRICT, WITHOUT ROWID")?
+            let _ = select_sql("CREATE INDEX preserved ON items(value)")?
+            let _ = select_sql("CREATE TABLE audit(value)")?
+            let _ = select_sql("CREATE TRIGGER note AFTER UPDATE OF value ON items BEGIN INSERT INTO audit VALUES(new.value); END")?
+            let _ = select_sql("INSERT INTO items(id,value) VALUES(1,'one'),(2,'one')")?
+            let add = DdlOperation.AddColumn { table: table.clone(),column: extra.clone() }
+            let bad = prepare_change(.Tables([add.clone(),.CreateIndex { table: table.clone(),
+                index: IndexDesign { name: "bad",columns: ["value"],unique: true } }]))?.apply()
+            assert bad.status is .RolledBack && bad.completed == 1 && bad.failed == .Some(2) && Database.transaction() is .Idle
+            assert scalar("SELECT count(*) FROM pragma_table_xinfo('items')")? == "3"
+            require_commit([add.clone(),.DropColumn { table: table.clone(),name: "extra" },
+                .RenameColumn { table: table.clone(),name: "value",new_name: "body" }])?
+            let _ = select_sql("UPDATE items SET body='two' WHERE id=1")?
+            assert scalar("SELECT value FROM audit")? == "two" && scalar("SELECT derived FROM items WHERE id=1")? == "two!"
+            assert scalar("SELECT wr || strict FROM pragma_table_list WHERE name='items'")? == "11"
+            assert execute("DROP TABLE items; SELECT 1",Options { single: true }).error.is_some()
+            assert scalar("SELECT COUNT(*) FROM items")? == "2"
+            let single = Options { single: true }
+            assert execute("SELECT ';'; /* ; */ ; -- ok\n",single).single()?.value(0,0) == ";"
+            let _ = execute("CREATE TRIGGER mark AFTER INSERT ON audit BEGIN SELECT 1; SELECT 2; END; -- complete",single).single()?
+            assert execute("INSERT INTO audit VALUES('blocked'); -- second\nDELETE FROM audit",single).error.is_some()
+            assert scalar("SELECT COUNT(*) FROM audit")? == "1"
+        }
+    }
+}
+
+test "PostgreSQL namespace plans distinguish nontransactional changes and quote exact names" {
+    let op = NamespaceChange.CreateDatabase("a\"; --")
+    assert op.plan()?.outside() && op.plan()?.sql() == "CREATE DATABASE \"a\"\"; --\";"
+    assert NamespaceChange.DropDatabase("data").plan()?.risk() == 1
+    assert !NamespaceChange.RenameDatabase("data","other").plan()?.outside()
+    assert NamespaceChange.DropSchema("old",true).plan()?.sql() == "DROP SCHEMA \"old\" CASCADE;"
+    assert NamespaceChange.DropSchema("old",false).plan()?.sql() == "DROP SCHEMA \"old\";"
+    assert (try NamespaceChange.RenameSchema("x","").plan()).is_err()
+    let long = "柱柱柱柱柱柱柱柱柱柱柱柱柱柱柱柱柱柱柱柱柱柱"
+    assert (try pg_identifier(long)).is_err()
+}
+
+test "schema review ties the session to its VFS file, temporary catalog and each attachment incarnation" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("schema-session")?
+        defer dir.close_quiet()
+        let path = dir.join("owned.db")?
+        let p = file_profile(path,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let s = Session.open(p,"",t)?
+        defer s.close()
+        s.identify(22)?
+        let other = Session.open(p,"",t)?
+        defer other.close()
+        other.identify(23)?
+        let op = test_design("items").create()
+        let review = provide { Connected(s,t) } { prepare_change(.Tables([op.clone()]))? }
+        provide { Connected(other,t) } {
+            assert review.apply().status is .Stale
+            let _ = select_sql("CREATE TABLE side(id)")?
+        }
+        provide { Connected(s,t) } {
+            assert review.apply().status is .Stale
+            let current = prepare_change(.Tables([op.clone()]))?
+            let _ = select_sql("CREATE TEMP TABLE transient(id)")?
+            assert current.apply().status is .Stale
+            require_commit([test_design("more","temp").create()])?
+            let _ = select_sql("ATTACH ':memory:' AS \"aux';--\"")?
+            let d = test_design("strange\"; drop table side; --","aux';--")
+            d.indexes.push(IndexDesign { name: "index\";--",columns: ["value"],unique: false })
+            let request = ChangeRequest.Tables([d.create()])
+            let attached = prepare_change(request)?
+            let _ = select_sql("DETACH \"aux';--\"")?
+            let _ = select_sql("ATTACH ':memory:' AS \"aux';--\"")?
+            assert attached.apply().status is .Stale
+            require_commit([d.create()])?
+            assert constraints(d.table)?[2].value(0,1) == "index\";--"
+            assert scalar("SELECT count(*) FROM side")? == "0"
+            assert (try prepare_change(.Tables([d.create(),op.clone()]))).is_err()
+            let final_review = prepare_change(.Tables([op.clone()]))?
+            std.sys.Fs.rename(path,dir.join("previous.db")?)?
+            let fresh = Session.open(p,"",t)?
+            defer fresh.close()
+            let moved = final_review.apply()
+            assert moved.completed == 0 && moved.error.is_some() && !(moved.status is .Committed)
+            assert (try prepare_change(.Tables([op.clone()]))).is_err()
+        }
+    }
+}
+
+test "reviewed SQLite DDL rejects unsafe modes, dependencies, implicit indexes and quoted missing columns" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("schema-guard")?
+        defer dir.close_quiet()
+        let path = dir.join("guard.db")?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let s = Session.open(file_profile(path,.CreateIfMissing)?,"",t)?
+        defer s.close()
+        s.identify(71)?
+        let d = test_design("items")
+        let op = ChangeRequest.Tables([d.create()])
+        provide { Connected(s,t) } {
+            let review = prepare_change(op)?
+            let _ = select_sql("BEGIN")?
+            let _ = select_sql("CREATE TABLE caller(id)")?
+            assert (try prepare_change(op)).is_err() && review.apply().status is .Rejected
+            assert Database.transaction() is .Active && scalar("SELECT COUNT(*) FROM caller")? == "0"
+            Database.finish(false)?
+            for name in ["legacy_alter_table","query_only"] {
+                let _ = select_sql("PRAGMA $name=ON")?
+                assert (try prepare_change(op)).is_err() && scalar("PRAGMA $name")? == "1"
+                let _ = select_sql("PRAGMA $name=OFF")?
+            }
+            let _ = select_sql("PRAGMA journal_mode=OFF")?
+            assert (try prepare_change(op)).is_err()
+            let _ = select_sql("PRAGMA journal_mode=DELETE")?
+            require_commit([d.create()])?
+            let _ = select_sql("CREATE TABLE child(id UNIQUE REFERENCES items(id) ON DELETE CASCADE)")?
+            let _ = select_sql("CREATE INDEX child_idx ON child(id)")?
+            let _ = select_sql("CREATE VIEW dependent AS SELECT * FROM child")?
+            let _ = select_sql("CREATE VIRTUAL TABLE docs USING fts5(content)")?
+            for name in ["items","child","dependent","docs","docs_data","sqlite_schema"] {
+                let table = Table { schema: "main",name: name.clone() }
+                assert (try prepare_change(.Tables([.DropTable { table,cascade: false }]))).is_err()
+            }
+            let child = Table { schema: "main",name: "child" }
+            assert (try prepare_change(.Tables([.DropIndex { table: child.clone(),name: "sqlite_autoindex_child_1" }]))).is_err()
+            assert (try prepare_change(.Tables([.DropIndex { table: d.table.clone(),name: "child_idx" }]))).is_err()
+            assert (try prepare_change(.Tables([.CreateIndex { table: child.clone(),
+                index: IndexDesign { name: "typo",columns: ["missing"],unique: false } }]))).is_err()
+        }
+        let ro = Session.open(file_profile(path,.ReadOnly)?,"",t)?
+        defer ro.close()
+        ro.identify(72)?
+        provide { Connected(ro,t) } {
+            assert (try prepare_change(op)).is_err() && constraints(d.table)?.len() == 5
+        }
+    }
+}

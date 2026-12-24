@@ -1,0 +1,180 @@
+namespace rowboat
+
+fn check_file_scope(op: DdlOperation,t: Table) fails { Error } {
+    if t.schema.is_empty() { fail .Input("SQLite DDL requires an explicit namespace") }
+    if lower(t.name).starts_with("sqlite_") { fail .Input("SQLite internal objects cannot be changed") }
+    if op is .RenameTable { new_name,.. } && lower(new_name).starts_with("sqlite_") {
+        fail .Input("SQLite internal names are reserved")
+    }
+}
+
+/// Consecutive constraints on a new table are part of CREATE, never a
+/// separate ALTER. Stop before the first unrelated operation.
+fn file_inline_constraints(engine: Engine,mut parts: Vec<str>,t: TableDesign,ops: Vec<DdlOperation>,mut next: u64) fails { Error } {
+    while next < ops.len() && ops[next].table() == t.table {
+        match ops[next] {
+            .AddCheck { check,.. } => parts.push(check.sql(engine)?)
+            .AddUnique { unique,.. } => { t.check_columns(unique.columns)?; parts.push(unique.sql(false,engine)?) }
+            _ => break
+        }
+        next += 1
+    }
+}
+
+fn file_ddl_warning(mut plan: DdlPlan) {
+    if !plan.statements.is_empty() {
+        plan.warnings.push("SQLite native DDL only; existing tables are never reconstructed. SQLite affinity declarations do not enforce server-style sizes or precision. Dependencies and native version requirements are rechecked on Apply.")
+    }
+}
+
+/// Schema changes may target a temporary or attached namespace. The path and
+/// device alone cannot distinguish two successive in-memory attachments.
+@derive(Eq)
+struct FileNamespace {
+    schema: str
+    epoch: u64
+    path: str
+    device: u64 = 0
+    inode: u64 = 0
+    schema_version: str
+    temp_version: str
+    journal: str
+    foreign_keys: str
+}
+
+@derive(Eq)
+struct FileCatalog {
+    identity: FileNamespace
+    objects: Vec<Vec<Cell>>
+    temp: Vec<Vec<Cell>>
+}
+
+fn file_namespace(schema: str) -> FileNamespace needs { Database,std.sys.Fs } fails { Error } {
+    validate_name(schema)?
+    let databases = select_sql("PRAGMA database_list",[],128)?
+    if databases.truncated { fail .Limit("SQLite attachment list exceeds the review limit") }
+    let file: Option<str> = .None
+    for i in 0..databases.rows.len() {
+        if databases.value(i,1) == schema { file = databases.optional(i,2) }
+    }
+    let path = file ?? fail .Conflict("SQLite namespace is no longer attached")
+    Database.verify_file(schema,FileCheck.write(path))?
+    let ns = quote(schema)
+    let journal = scalar("PRAGMA $ns.journal_mode")?
+    let valid: Vec<str> = ["delete","truncate","persist","memory","wal"]
+    if !valid.contains(lower(journal)) {
+        fail .Conflict("Reviewed SQLite changes require journaling. Check journal_mode.")
+    }
+    for name in ["legacy_alter_table","writable_schema","query_only"] {
+        if scalar("PRAGMA $name")? != "0" { fail .Conflict("SQLite changes require $name=OFF. No flags were changed.") }
+    }
+    let identity = FileNamespace { schema: schema.clone(),epoch: Database.epoch(),path: path.clone(),journal,
+        schema_version: scalar("PRAGMA $ns.schema_version")?,temp_version: scalar("PRAGMA temp.schema_version")?,
+        foreign_keys: scalar("PRAGMA foreign_keys")? }
+    if !path.is_empty() {
+        let stat = std.sys.Fs.stat(path) ?? fail .Conflict("Unable to check the SQLite file")
+        identity.device = stat.dev
+        identity.inode = stat.inode
+    }
+    identity
+}
+
+priv fn catalog_rows(schema: str) -> Vec<Vec<Cell>> needs { Database } fails { Error } {
+    let g = execute("SELECT type,name,tbl_name,rootpage,sql FROM ${quote(schema)}.sqlite_schema ORDER BY type,name LIMIT 100001",
+        Options { limit: 100000,bytes: 16*MIB,collector: 17*MIB,single: true }).single()?
+    if g.truncated { fail .Limit("SQLite catalog exceeds 100,000 objects or 16 MiB; cannot review partial evidence") }
+    move g.rows
+}
+
+fn file_catalog_evidence(schema: str) -> FileCatalog needs { Database,std.sys.Fs } fails { Error } {
+    let identity = file_namespace(schema)?
+    let objects = catalog_rows(schema)?
+    let temp = if schema == "temp" { [] } else { catalog_rows("temp")? }
+    if file_namespace(schema)? != identity { fail .Conflict("The SQLite namespace changed during inspection") }
+    FileCatalog { identity,objects,temp }
+}
+
+priv fn check_file_drop(t: Table,table: bool) needs { Database } fails { Error } {
+    // Even an empty dependent table can lose its enforcement, and DROP
+    // TABLE can implicitly delete rows through cascading foreign keys.
+    let deps = metadata(sql"""
+        SELECT t.name FROM pragma_table_list t JOIN pragma_foreign_key_list(t.name,t.schema) f
+        WHERE t.schema=${t.schema} AND f."table"=${t.name} COLLATE NOCASE LIMIT 1
+    """,1)?
+    if !deps.rows.is_empty() { fail .Conflict("Remove dependent foreign keys before dropping this table or index") }
+    if !table { return }
+    for ns in [t.schema.clone(),"temp"] {
+        let others = metadata(sql"""
+            SELECT name FROM ${ident_sql(ns)}.sqlite_schema WHERE type='view'
+             OR (type='trigger' AND tbl_name<>${t.name} COLLATE NOCASE) LIMIT 1
+        """,1)?
+        if !others.rows.is_empty() { fail .Conflict("SQLite cannot rule out dependencies from views or external triggers") }
+    }
+}
+
+priv fn file_columns_for_change(t: Table) -> Set<str> needs { Database } fails { Error } {
+    let kind = metadata(sql"""
+        SELECT type FROM pragma_table_list WHERE schema=${t.schema} AND name=${t.name} COLLATE NOCASE
+    """,1)?
+    if kind.value(0,0) != "table" { fail .Conflict("SQLite changes require an ordinary table. Check the name and table kind.") }
+    let names = Set.new<str>()
+    for name in file_xinfo(t)?.strings(1) { let _ = names.insert(lower(name)) }
+    names
+}
+
+/// Track preceding column operations. SQLite may accept a double-quoted
+/// missing column in CREATE INDEX as a constant string expression.
+fn validate_file_operations(ops: Vec<DdlOperation>) needs { Database } fails { Error } {
+    let version = std.text.split(scalar("SELECT sqlite_version()")?,".")
+    if version.len() < 3 { fail .Conflict("Unrecognized SQLite version") }
+    let major = std.num.parse_u64(version[0]) ?? 0
+    let minor = std.num.parse_u64(version[1]) ?? 0
+    if major < 3 || major == 3 && minor < 37 { fail .Unsupported("Reviewed changes require SQLite 3.37 or newer") }
+    let columns = Map.new<str,Set<str>>()
+    let created = Set.new<str>()
+    for op in ops {
+        let t = op.table()
+        let key = lower(t.name)
+        if op is .CreateTable { columns: list,.. } {
+            let names = Set.new<str>()
+            for col in list { if !names.insert(lower(col.name)) { fail .Input("Duplicate SQLite column name") } }
+            if !created.insert(key.clone()) { fail .Input("Duplicate CREATE TABLE") }
+            let _ = columns.put(key.clone(),move names)
+            continue
+        }
+        let available = columns.remove(key) ?? file_columns_for_change(t)?
+        match op {
+            .AddColumn { column,.. } => { let _ = available.insert(lower(column.name)) }
+            .RenameColumn { name,new_name,.. } => {
+                if !available.remove(lower(name)) { fail .Input("SQLite column to rename does not exist") }
+                let _ = available.insert(lower(new_name))
+            }
+            .DropColumn { name,.. } => { let _ = available.remove(lower(name)) }
+            .CreateIndex { index,.. } => {
+                for name in index.columns {
+                    if !available.contains(lower(name)) { fail .Input("Unknown SQLite index column: $name") }
+                }
+            }
+            .DropIndex { name,.. } => {
+                let owner = metadata(sql"""
+                    SELECT origin FROM pragma_index_list(${t.name},${t.schema}) WHERE name=$name COLLATE NOCASE
+                """,1)?
+                if owner.value(0,0) != "c" { fail .Conflict("Only an explicit index belonging to the reviewed table can be dropped") }
+                check_file_drop(t,false)?
+            }
+            .DropTable { .. } => check_file_drop(t,true)?
+            _ => ()
+        }
+        let _ = columns.put(key.clone(),move available)
+    }
+}
+
+fn prepare_file_ddl(ops: Vec<DdlOperation>) -> FileCatalog needs { Database,std.sys.Fs } fails { Error } {
+    if ops.is_empty() { fail .Input("Choose a SQLite schema operation") }
+    let schema = ops[0].table().schema
+    for op in ops { if op.table().schema != schema { fail .Input("Review changes to one SQLite namespace at a time") } }
+    let before = file_catalog_evidence(schema)?
+    validate_file_operations(ops)?
+    if before != file_catalog_evidence(schema)? { fail .Conflict("The SQLite schema changed during preparation. Review again.") }
+    before
+}

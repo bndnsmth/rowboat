@@ -1,0 +1,59 @@
+namespace rowboat
+
+test "trigger comparison and editor agree on all modes and reject unknown evidence" {
+    let mapping = NamespaceMapping { source: "a",destination: "b" }
+    let src = ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "a",name: "audit",kind: .Trigger,parent: .Some("items") },
+        definition: "",origin: .Null,catalog: .Null }
+    let dst = src.clone()
+    dst.identity.schema = "b"
+    dst.catalog = load_json(r#"{"record":{"tgenabled":"O"}}"#)?
+    for (code,mode) in [("O",TriggerState.Enabled),("D",.Disabled),("R",.Replica),("A",.Always)] {
+        src.catalog = load_json("{\"record\":{\"tgenabled\":\"$code\"}}")?
+        assert src.edits(.PostgreSQL)?.mode == .Some(mode)
+        let comparison = compare_attributes(src,dst,mapping)?
+        assert comparison.edit.original == dst
+        if mode is .Enabled {
+            assert comparison.differences.is_empty() && comparison.edit.plan.statements.is_empty()
+        } else {
+            assert comparison.differences == ["trigger enabled mode"]
+            assert comparison.edit.plan.sql() == object_plan(dst,.TriggerEnabled { state: mode })?.sql()
+        }
+    }
+    dst.catalog = load_json(r#"{"record":{"tgenabled":"?"}}"#)?
+    assert (try compare_attributes(src,dst,mapping)) is .Err(.Query(_))
+    src.catalog = .Null
+    assert (try compare_attributes(src,dst,mapping)) is .Err(.Query(_))
+    dst.identity.parent = .Some("other")
+    assert (try compare_attributes(src,dst,mapping)) is .Err(.Conflict(_))
+}
+
+test "routine comparison changes only comment and security in review order" {
+    let mapping = NamespaceMapping { source: "a",destination: "b" }
+    let src = ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "a",name: "run",kind: .Procedure,signature: .Some("") },
+        definition: "",origin: .Null,catalog: load_json(r#"{"record":{"prosrc":"new","prosecdef":true},"comment":"desired"}"#)? }
+    let dst = src.clone()
+    dst.identity.schema = "b"
+    dst.catalog = load_json(r#"{"record":{"prosrc":"old","prosecdef":false},"comment":null}"#)?
+    let r = compare_attributes(src,dst,mapping)?
+    assert r.differences == ["routine comment","routine security mode"]
+    let initial = src.edits(.PostgreSQL)?.routine
+    let comment = object_plan(dst,.RoutineComment { comment: initial.comment.clone() })?
+    let security = object_plan(dst,.RoutineSecurity { definer: initial.definer })?
+    assert r.edit.plan.sql() == "${comment.sql()}\n${security.sql()}"
+    dst.catalog = load_json(r#"{"record":{"prosrc":"old","prosecdef":true},"comment":"desired"}"#)?
+    assert compare_attributes(src,dst,mapping)?.differences.is_empty()
+}
+
+test "sequence comparison excludes counters and rejects implicit type conversion" {
+    let mapping = NamespaceMapping { source: "a",destination: "b" }
+    let src = ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "a",name: "counter",kind: .Sequence },
+        definition: "",origin: .Null,catalog: load_json(r#"{"type":"bigint","sequence":{"seqincrement":3,"seqmin":1,"seqmax":99,"seqstart":1,"seqcache":2,"seqcycle":true},"last_value":50}"#)? }
+    let dst = src.clone()
+    dst.identity.schema = "b"
+    dst.catalog = load_json(r#"{"type":"bigint","sequence":{"seqincrement":1,"seqmin":1,"seqmax":99,"seqstart":1,"seqcache":2,"seqcycle":false},"last_value":10}"#)?
+    let r = compare_attributes(src,dst,mapping)?
+    assert r.edit.plan.sql() == "ALTER SEQUENCE \"b\".\"counter\" INCREMENT BY 3 CYCLE;"
+    assert r.edit.plan.risk() == 0
+    dst.catalog = load_json(r#"{"type":"integer"}"#)?
+    assert (try compare_attributes(src,dst,mapping)) is .Err(.Unsupported(_))
+}

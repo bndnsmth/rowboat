@@ -1,0 +1,299 @@
+namespace rowboat
+
+@derive(std.Json,Eq,Show,Copy)
+enum DifferenceKind { Table,Column,PrimaryKey,ForeignKey,Index,Unique,Check }
+@derive(std.Json,Eq,Show,Copy)
+enum ChangeKind { Create,Alter,Drop,Preserve,Unchanged,Blocked }
+@derive(std.Json,Eq,Show)
+struct ObjectDifference { table: str,kind: DifferenceKind,name: str,change: ChangeKind,detail: str }
+
+@derive(std.Json,Eq,Show)
+struct LiveComparison {
+    plan: DdlPlan = DdlPlan {}
+    objects: Vec<ObjectDifference> = []
+    warnings: Vec<str> = []
+    blockers: Vec<str> = []
+}
+
+fn LiveComparison.note(mut r: LiveComparison,t: str,kind: DifferenceKind,name: str,change: ChangeKind) {
+    let detail = match change {
+        .Create => "Create in the mapped destination"
+        .Alter => "Change the existing definition"
+        .Drop => "Destination-only removal explicitly enabled"
+        .Preserve => "Retain the destination-only object"
+        .Unchanged => "Supported definitions are equal"
+        .Blocked => "Inspection is incomplete"
+    }
+    r.objects.push(ObjectDifference { table: t.clone(),kind,name: name.clone(),change,detail })
+}
+
+/// Work on the DDL subset. The caller keeps the original native snapshots
+/// unchanged for later freshness checks.
+@derive(Eq)
+priv struct RelationDesign {
+    design: TableDesign
+    checks: Vec<CheckDesign> = []
+    uniques: Vec<KeyDesign> = []
+}
+
+priv trait Member { fn name(x: Self) -> str }
+impl Member for ColumnDesign { fn name(x: Self) -> str { x.name.clone() } }
+impl Member for KeyDesign { fn name(x: Self) -> str { x.name.clone() } }
+impl Member for IndexDesign { fn name(x: Self) -> str { x.name.clone() } }
+impl Member for ForeignKeyDesign { fn name(x: Self) -> str { x.name.clone() } }
+impl Member for CheckDesign { fn name(x: Self) -> str { x.name.clone() } }
+
+/// Members match by exact catalog identity. A name change is a new object.
+/// Only columns have a significant order in the outer list.
+priv fn merge_members<T: Member + Eq + std.Clone>(mut r: LiveComparison,table: str,kind: DifferenceKind,
+    old: Vec<T>,mut wanted: Vec<T>,drop_extras: bool) {
+    let by_name = Map.new<str,u64>()
+    for i in 0..wanted.len() { let _ = by_name.put(Member.name(wanted[i]),i) }
+    let seen = Set.new<str>()
+    let result: Vec<T> = []
+    let rank: u64 = 0
+    for item in old {
+        let name = Member.name(item)
+        let _ = seen.insert(name.clone())
+        if by_name.lookup(name) is .Some(i) {
+            if kind is .Column && rank != i { r.blockers.push("Table $table would require inserting or reordering columns in the middle") }
+            rank += 1
+            if item != wanted[i] { r.note(table,kind,name,.Alter) }
+            result.push(wanted[i].clone())
+        } else if drop_extras { r.note(table,kind,name,.Drop) }
+        else { r.note(table,kind,name,.Preserve); result.push(item.clone()) }
+    }
+    for item in wanted {
+        let name = Member.name(item)
+        if !seen.contains(name) { r.note(table,kind,name,.Create); result.push(item.clone()) }
+    }
+    if !(kind is .Column) { result.sort_by(|a: T,b: T| -> std.Ordering { Member.name(a).cmp(Member.name(b)) }) }
+    wanted = move result
+}
+
+priv fn merge_table(mut r: LiveComparison,old: RelationDesign,mut wanted: RelationDesign,drop_extras: bool) {
+    let name = old.design.table.name
+    let at = r.objects.len()
+    r.note(name,.Table,name,.Unchanged)
+    merge_members(mut r,name,.Column,old.design.columns,mut wanted.design.columns,drop_extras)
+    merge_members(mut r,name,.Index,old.design.indexes,mut wanted.design.indexes,drop_extras)
+    merge_members(mut r,name,.ForeignKey,old.design.foreign_keys,mut wanted.design.foreign_keys,drop_extras)
+    merge_members(mut r,name,.Unique,old.uniques,mut wanted.uniques,drop_extras)
+    merge_members(mut r,name,.Check,old.checks,mut wanted.checks,drop_extras)
+    if old.design.primary_key != wanted.design.primary_key {
+        if wanted.design.primary_key is .Some(k) {
+            r.note(name,.PrimaryKey,k.name,if old.design.primary_key.is_none() { .Create } else { .Alter })
+        } else if old.design.primary_key is .Some(k) {
+            if drop_extras { r.note(name,.PrimaryKey,k.name,.Drop) }
+            else { r.note(name,.PrimaryKey,k.name,.Preserve); wanted.design.primary_key = .Some(k.clone()) }
+        }
+    }
+    if old != wanted {
+        r.objects[at].change = .Alter
+        r.objects[at].detail = "Supported table definitions differ"
+    }
+}
+
+priv fn requires_mapping(text: str,schema: str) -> bool {
+    if text.contains("$schema.") || text.contains("${quote(schema)}.") { return true }
+    let key = lower(text)
+    for term in ["nextval","currval","setval","regclass","regtype","to_reg","current_schema","search_path"] {
+        if key.contains(term) { return true }
+    }
+    false
+}
+
+priv fn relations(s: SchemaSnapshot,label: str,destination: str,mut r: LiveComparison) -> Vec<RelationDesign> fails { Error } {
+    let seen = Set.new<str>()
+    let list: Vec<RelationDesign> = []
+    for w in s.warnings { r.warnings.push(w.clone()) }
+    for problem in s.unsupported { r.blockers.push("$label: $problem") }
+    for entry in s.tables {
+        let name = entry.name
+        if !seen.insert(name.clone()) { fail .Conflict("Duplicate table in $label snapshot") }
+        for problem in entry.unsupported { r.blockers.push("$label $name: $problem") }
+        let .Some(d) = entry.definition else {
+            r.blockers.push("$label $name has an incomplete typed definition")
+            r.note(name,.Table,name,.Blocked)
+            continue
+        }
+        if d.table.name != name || d.table.schema != s.schema { fail .Conflict("Table identity does not match its namespace") }
+        let design = d.clone()
+        design.table.schema = destination.clone()
+        for i in 0..design.foreign_keys.len() {
+            if design.foreign_keys[i].referenced_table.schema != s.schema {
+                r.blockers.push("An external reference on $name requires explicit mapping")
+            } else { design.foreign_keys[i].referenced_table.schema = destination.clone() }
+        }
+        if label == "source" {
+            for c in design.columns {
+                if c.default is .Some(.RawExpression(e)) && requires_mapping(e,s.schema) {
+                    r.blockers.push("Default on $name.${c.name} needs semantic namespace mapping")
+                }
+            }
+            for c in entry.checks {
+                if requires_mapping(c.expression,s.schema) { r.blockers.push("Check ${c.name} needs semantic namespace mapping") }
+            }
+        }
+        list.push(RelationDesign { design,checks: entry.checks.clone(),uniques: entry.uniques.clone() })
+    }
+    list
+}
+
+priv fn relation_map(tables: Vec<RelationDesign>) -> Map<str,u64> {
+    let map = Map.new<str,u64>()
+    for i in 0..tables.len() { let _ = map.put(tables[i].design.table.name.clone(),i) }
+    map
+}
+
+priv fn RelationDesign.supports(t: RelationDesign,columns: Vec<str>) -> bool {
+    if t.design.primary_key is .Some(k) && same_members(k.columns,columns) { return true }
+    for k in t.uniques { if same_members(k.columns,columns) { return true } }
+    for k in t.design.indexes { if k.unique && same_members(k.columns,columns) { return true } }
+    false
+}
+
+priv fn validate_relations(tables: Vec<RelationDesign>,map: Map<str,u64>,engine: Engine,mut r: LiveComparison) {
+    let relations = Set.new<str>()
+    for entry in tables { let _ = relations.insert(entry.design.table.name.clone()) }
+    for entry in tables {
+        let d = entry.design
+        let name = d.table.name
+        try { d.validate(engine)? } catch { err => r.blockers.push("Invalid destination $name: ${err.message()}") }
+        let constraints: Vec<str> = []
+        let indexes: Vec<str> = [i.name.clone() for i in d.indexes]
+        if d.primary_key is .Some(k) { constraints.push(k.name.clone()); indexes.push(k.name.clone()) }
+        for u in entry.uniques {
+            if (try d.check_columns(u.columns)).is_err() { r.blockers.push("Unique constraint ${u.name} has missing or repeated columns") }
+            constraints.push(u.name.clone())
+            indexes.push(u.name.clone())
+        }
+        for c in entry.checks { constraints.push(c.name.clone()) }
+        for fk in d.foreign_keys {
+            constraints.push(fk.name.clone())
+            let parent = map.lookup(fk.referenced_table.name)
+            if parent is .Some(i) && tables[i].design.table == fk.referenced_table && tables[i].supports(fk.referenced_columns) { continue }
+            r.blockers.push("Foreign key ${fk.name} has no matching unique destination key")
+        }
+        let used = Set.new<str>()
+        for c in constraints { if !used.insert(c.clone()) { r.blockers.push("Constraint $c collides in destination table $name") } }
+        for idx in indexes { if !relations.insert(idx.clone()) { r.blockers.push("Destination relation or index $idx collides") } }
+    }
+}
+
+priv fn remove_obsolete(a: RelationDesign,b: RelationDesign,mut ops: Vec<DdlOperation>) {
+    let t = a.design.table
+    for c in a.checks { if !b.checks.contains(c) { ops.push(.DropCheck { table: t.clone(),name: c.name.clone() }) } }
+    for u in a.uniques { if !b.uniques.contains(u) { ops.push(.DropUnique { table: t.clone(),name: u.name.clone() }) } }
+    for i in a.design.indexes { if !b.design.indexes.contains(i) { ops.push(.DropIndex { table: t.clone(),name: i.name.clone() }) } }
+    if a.design.primary_key != b.design.primary_key && a.design.primary_key is .Some(k) {
+        ops.push(.DropPrimaryKey { table: t.clone(),name: k.name.clone() })
+    }
+    for c in a.design.columns {
+        if b.design.position(c.name).is_none() { ops.push(.DropColumn { table: t.clone(),name: c.name.clone() }) }
+    }
+}
+
+priv fn change_columns(a: TableDesign,b: TableDesign,mut ops: Vec<DdlOperation>) {
+    let t = b.table
+    for c in b.columns {
+        let .Some(j) = a.position(c.name) else { ops.push(.AddColumn { table: t.clone(),column: c.clone() }); continue }
+        let old = a.columns[j]
+        let conversion = old.data_type != c.data_type
+        if conversion {
+            if old.default.is_some() { ops.push(.SetColumnDefault { table: t.clone(),name: c.name.clone(),default: .None }) }
+            ops.push(.SetColumnType { table: t.clone(),name: c.name.clone(),data_type: c.data_type.clone(),using: .None })
+        }
+        if old.nullable != c.nullable { ops.push(.SetColumnNullable { table: t.clone(),name: c.name.clone(),nullable: c.nullable }) }
+        if conversion || old.default != c.default { ops.push(.SetColumnDefault { table: t.clone(),name: c.name.clone(),default: c.default.clone() }) }
+    }
+    if a.primary_key != b.primary_key && b.primary_key is .Some(k) { ops.push(.AddPrimaryKey { table: t.clone(),primary_key: k.clone() }) }
+}
+
+/// Remove the complete inspected FK graph first. PostgreSQL index names are
+/// schema-wide: release all obsolete names before adding any replacement.
+priv fn migration(old: Vec<RelationDesign>,desired: Vec<RelationDesign>,before: Map<str,u64>,after: Map<str,u64>,engine: Engine) -> DdlPlan fails { Error } {
+    if old == desired { return DdlPlan {} }
+    let ops: Vec<DdlOperation> = []
+    for a in old {
+        for fk in a.design.foreign_keys { ops.push(.DropForeignKey { table: a.design.table.clone(),name: fk.name.clone() }) }
+    }
+    for a in old {
+        if after.lookup(a.design.table.name) is .Some(i) { remove_obsolete(a,desired[i],mut ops) }
+        else { ops.push(.DropTable { table: a.design.table.clone(),cascade: false }) }
+    }
+    for b in desired {
+        let t = b.design.table
+        let prior = before.lookup(t.name)
+        if prior is .Some(i) { change_columns(old[i].design,b.design,mut ops) }
+        else { ops.push(b.design.create(false)) }
+        for u in b.uniques {
+            if prior is .Some(i) && old[i].uniques.contains(u) { continue }
+            ops.push(.AddUnique { table: t.clone(),unique: u.clone() })
+        }
+        for c in b.checks {
+            if prior is .Some(i) && old[i].checks.contains(c) { continue }
+            ops.push(.AddCheck { table: t.clone(),check: c.clone() })
+        }
+        if prior is .Some(i) {
+            for index in b.design.indexes {
+                if !old[i].design.indexes.contains(index) { ops.push(.CreateIndex { table: t.clone(),index: index.clone() }) }
+            }
+        }
+    }
+    for b in desired {
+        for fk in b.design.foreign_keys { ops.push(.AddForeignKey { table: b.design.table.clone(),foreign_key: fk.clone() }) }
+    }
+    let plan = preview_ddl(engine,ops)?
+    if !ops.is_empty() { plan.warnings.push("Review conversions, key validation and locking costs. Recheck both endpoints before applying.") }
+    plan
+}
+
+fn compare_schemas(source: SchemaSnapshot,destination: SchemaSnapshot,drop_extras: bool) -> LiveComparison fails { Error } {
+    let engine = Engine.from_wire(destination.engine)?
+    if !Engine.from_wire(source.engine)?.comparable(engine) { fail .Unsupported("Live comparison requires two compatible connections") }
+    validate_name(source.schema)?
+    validate_name(destination.schema)?
+    let r = LiveComparison {}
+    for key in ["date_style","interval_style","standard_conforming_strings","encoding"] {
+        if item(source.origin,key) != item(destination.origin,key) { r.blockers.push("Source and destination $key settings differ") }
+    }
+    let old = relations(destination,"destination",destination.schema,mut r)?
+    let desired = relations(source,"source",destination.schema,mut r)?
+    let before = relation_map(old)
+    let mapped = relation_map(desired)
+    for a in old {
+        let name = a.design.table.name
+        if mapped.lookup(name) is .Some(i) { merge_table(mut r,a,mut desired[i],drop_extras) }
+        else if drop_extras { r.note(name,.Table,name,.Drop) }
+        else { r.note(name,.Table,name,.Preserve); desired.push(a.clone()) }
+    }
+    for entry in source.tables {
+        if before.lookup(entry.name).is_some() || entry.definition.is_none() { continue }
+        r.note(entry.name,.Table,entry.name,.Create)
+        if entry.catalog.relation.len() != 1 || field_text(entry.catalog.relation[0],"owner") != field_text(destination.origin,"user") {
+            r.blockers.push("Creating ${entry.name} requires an explicit owner mapping")
+        }
+    }
+    desired.sort_by(|a: RelationDesign,b: RelationDesign| -> std.Ordering { a.design.table.name.cmp(b.design.table.name) })
+    let after = relation_map(desired)
+    validate_relations(desired,after,engine,mut r)
+    for o in r.objects {
+        if o.change is .Preserve {
+            r.warnings.push("Destination-only objects are retained. Extra constraints may affect behavior.")
+            break
+        }
+    }
+    if r.blockers.is_empty() {
+        try { r.plan = migration(old,desired,before,after,engine)? } catch { err => r.blockers.push("Cannot generate migration: ${err.message()}") }
+    }
+    if !r.blockers.is_empty() {
+        r.plan = DdlPlan { warnings: ["BLOCKED: unsupported or ambiguous metadata. No SQL was generated."] }
+    }
+    r.blockers.sort()
+    r.blockers.dedup()
+    r.warnings.sort()
+    r.warnings.dedup()
+    for w in r.warnings { r.plan.warnings.push(w.clone()) }
+    r
+}

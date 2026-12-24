@@ -1,0 +1,107 @@
+namespace rowboat
+
+priv fn designer_desk(engine: Engine) -> Desk {
+    let profile = engine.descriptor().profile
+    let p = if engine.supports(.NetworkAddress) {
+        Profile { engine: profile,database: "work",username: "user",host: "localhost", ..Profile.offline("Example") }
+    } else { Profile { engine: profile,file: .Some(FileOptions { path: "/database.sqlite" }), ..Profile.offline("Local") } }
+    let t = Table { schema: engine.schema(),name: "items" }
+    let d = Desk.new(1,p,Explorer { database: "work",selected: engine.schema(),schema: engine.schema(),
+        namespaces: [engine.schema()],tables: [Relation { table: t.clone(),kind: "TABLE" }] },true)
+    d.tabs[0].table = .Some(t)
+    d.tabs[0].mode = .Structure
+    d
+}
+
+test "the table designer preserves composite key order and does not accept a changed session" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        for engine in [Engine.SQLite,Engine.PostgreSQL] {
+            let d = designer_desk(engine)
+            d.schema_action(.Open(.CreateTable,""),pool)?
+            d.schema_action(.Field(.Name,"Invoice \"Line\""),pool)?
+            d.schema_action(.Add,pool)?
+            d.schema_action(.Column(1,false,"account"),pool)?
+            d.schema_action(.Flag(1,true),pool)?
+            d.schema_action(.Flag(1,false),pool)?
+            d.schema_action(.Add,pool)?
+            d.schema_action(.Column(2,false,"price"),pool)?
+            d.schema_action(.Column(2,true,"decimal(12,2)"),pool)?
+            d.schema_action(.Review,pool)?
+            let job = pool.inputs[1].try_recv()?
+            let .PrepareChange(.Tables(ops)) = job.work else { fail Error.Input("Expected a typed table draft") }
+            let plan = preview_ddl(engine,ops)?
+            assert plan.sql().contains("PRIMARY KEY (\"id\", \"account\")") && plan.sql().contains("\"account\" TEXT NOT NULL")
+            assert plan.sql().contains("\"Invoice \"\"Line\"\"\"") && plan.sql().contains("\"price\" DECIMAL(12, 2) NULL")
+            assert plan.sql().contains(if engine is .SQLite { "\"id\" INTEGER" } else { "\"id\" BIGINT" })
+            let state = State {}
+            let _ = d.finish(Finished { key: job.key,answer: .Failed(.Conflict("Gone")) },mut state)
+            assert d.panel is .Design(f) && f.design.len() == 3 && d.problem && d.approval.is_none()
+            d.schema_action(.Column(2,true,"text); DROP TABLE items; --"),pool)?
+            assert (try d.schema_action(.Review,pool)).is_err() && pool.inputs[1].try_recv().is_err()
+            d.schema_action(.Remove(2),pool)?
+            d.generation += 1
+            assert (try d.schema_action(.Review,pool)).is_err() && d.panel is .None
+        }
+    }
+}
+
+test "schema forms respect engine support, exact membership, default modes and foreign key mapping" {
+    let d = designer_desk(.PostgreSQL)
+    let f = SchemaForm.new(d,.AddForeign,"customer_key")?
+    f.remote.name = "account"
+    f.referenced = "[\"id\", \"type\"]"
+    f.columns = "[\"acct\", \"ty\"]"
+    f.on_delete = .Cascade
+    let .Tables(ops) = f.request(d)? else { fail Error.Input("Expected a foreign key") }
+    assert preview_ddl(.PostgreSQL,ops)?.sql().contains("REFERENCES \"public\".\"account\" (\"id\", \"type\") ON UPDATE NO ACTION ON DELETE CASCADE")
+    f.columns = "[\"acct\"]"
+    assert (try f.request(d)).is_err()
+    f.op = .SetDefault
+    f.name = "title"
+    f.value = " 'cost' "
+    f.kind = .Literal
+    assert f.default_value() == .Some(.Literal(.Text(" 'cost' ")))
+    f.kind = .None
+    assert preview_ddl(.PostgreSQL,[f.table_change()?])?.sql().contains("DROP DEFAULT")
+    f.kind = .Null
+    assert preview_ddl(.PostgreSQL,[f.table_change()?])?.sql().contains("SET DEFAULT NULL")
+    f.kind = .Expression
+    f.value = "now(); drop table t"
+    assert (try f.request(d)).is_err()
+    f.value = "now()"
+    d.explorer.tables[0].kind = "VIEW"
+    assert (try f.request(d)).is_err()
+    d.explorer.tables[0].kind = "TABLE"
+    d.explorer.selected = "archive"
+    assert (try f.request(d)).is_err()
+    let local = designer_desk(.SQLite)
+    assert (try SchemaForm.new(local,.SetType,"id")).is_err()
+    assert (try SchemaForm.new(local,.CreateDatabase,"test")).is_err()
+    local.profile.read_only = true
+    assert (try SchemaForm.new(local,.DropTable,"")).is_err()
+    assert CommandAction.Constraints.reason(local).is_empty()
+}
+
+test "catalog pages are private, bounded, and reject a changed table" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = designer_desk(.PostgreSQL)
+        let state = State {}
+        let t = Table { schema: "public",name: "items" }
+        let g = Grid { columns: [Column { name: "definition" }],rows: [[.Text("CHECK (id>0)")]],complete: true }
+        d.inspect_catalog(.Constraints(t.clone()),pool)?
+        let job = pool.inputs[1].try_recv()?
+        d.tabs[0].table = .Some(Table { schema: "public",name: "other" })
+        let _ = d.finish(Finished { key: job.key,answer: .InspectedCatalog(.Constraints(t.clone()),[g.clone()]) },mut state)
+        assert d.panel is .None && d.problem && d.tabs[0].results.is_empty()
+        d.tabs[0].table = .Some(t.clone())
+        let f = CatalogPanel { target: d.management_target(),request: .Constraints(t) }
+        assert (try f.load([g.clone()],5)).is_err()
+        f.load([g.clone()],MIB)?
+        f.pages[0].select(Point {},false)
+        assert f.cell()? == .Text("CHECK (id>0)") && state.history.is_empty()
+    }
+}

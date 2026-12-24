@@ -1,0 +1,41 @@
+/// Blood v0.0.19's own desktop host. The Linux host emits ELF auto-link
+/// declarations, which Blood only permits in a local package. Keep it pinned,
+/// supply the WebGPU headers here and forward pointer buttons on the native ABI.
+Package {
+    name: "ui"
+    caps: []
+    deps: [
+        Dep { name: "abi", source: .Blood }
+        Dep { name: "ui.authority" }
+        Dep { name: "ui.doc" }
+        Dep { name: "ui.handoff" }
+        Dep { name: "ui.render_plan" }
+        Dep { name: "ui.tokens" }
+    ]
+    ffi: Ffi {
+        symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"]
+        common: Link { include_dirs: ["upstream"] }
+        linux: Link {
+            c_sources: [
+                "upstream/linux/shell_linux.c", "upstream/linux/wgpu_linux.c",
+                "upstream/linux/text_linux.c", "accessibility_linux.c",
+                "upstream/linux/protocols_linux.c"
+            ]
+            include_dirs: ["upstream/linux", "upstream/linux/third_party", "upstream/mac", "wgpu/include"]
+            lib_dirs: ["wgpu/lib"]
+            c_flags: [
+                "-std=c23", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/local/include",
+                "-I/usr/include/atk-1.0", "-I/usr/include/at-spi2-atk/2.0", "-I/usr/include/glib-2.0",
+                "-I/usr/lib/glib-2.0/include",
+                "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include", "-I/usr/lib/aarch64-linux-gnu/glib-2.0/include"
+            ]
+            libs: ["m", "dl", "pthread", "wayland-client", "xkbcommon", "xcb", "optional=xcb-randr", "wgpu_native", "harfbuzz", "fontconfig", "freetype", "atk-bridge-2.0", "atk-1.0", "gobject-2.0", "glib-2.0"]
+        }
+        macos: Link {
+            c_sources: ["upstream/mac/shell_mac.m", "upstream/mac/metal_mac.m", "upstream/mac/a11y_mac.m"]
+            include_dirs: ["upstream/mac"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers", "Carbon", "CoreVideo", "IOSurface"]
+        }
+    }
+}

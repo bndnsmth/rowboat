@@ -1,0 +1,111 @@
+--- a/slab/slab.blood
++++ b/slab/slab.blood
+@@ -873,6 +873,7 @@
+     shares: Vec<ui.engine.Share>
+     marks: Vec<ui.engine.Mark>
+     input_cursors: Vec<(u32,u64,ui.ImeCursor)> = []
++    input_layouts: Vec<(u32,u64)> = []
+     slides: Vec<ui.engine.TextSlide>
+     live_boxes: Vec<ui.engine.LiveAt> = []
+     paints: Vec<ui.engine.PaintAt> = []
+@@ -1057,6 +1058,7 @@
+     d.shares.clear()
+     d.marks.clear()
+     d.input_cursors.clear()
++    d.input_layouts.clear()
+     d.slides.clear()
+     d.live_boxes.clear()
+     d.paints.clear()
+--- a/view.blood
++++ b/view.blood
+@@ -1532,7 +1532,8 @@
+ @derive(Eq, Show)
+ pub enum InputKind {
+     /// Pointer button pressed; `clicks` counts consecutive presses of the same button on the same node within 400 ms and 4 pt.
+-    Down { button: ui.Button, clicks: u32 }
++    /// `layout` identifies the custom geometry presented at the press.
++    Down { button: ui.Button, clicks: u32, layout: u64 = 0u64 }
+     /// Pointer moved over the node, or anywhere while this node holds pointer capture.
+     Move
+     /// Captured pointer button released.
+--- a/routing/routes.blood
++++ b/routing/routes.blood
+@@ -76,7 +76,7 @@
+ 
+ /// Unclipped presented bounds of one `View.on_input` node captured under a confirmed route stamp.
+ @derive(Copy, Eq)
+-pub struct DisplayedInput { key: u64, rect: ui.Rect }
++pub struct DisplayedInput { key: u64, rect: ui.Rect, layout: u64 }
+ 
+ /// Focused, enabled, non-occluded `View.on_input` node clipped out of the visible viewport.
+ /// Kept separate from `RouteTable.rows` so offscreen nodes stay unpickable while keyboard and
+@@ -303,7 +303,7 @@
+     if !(h.kind is .Scroll) && is_input_handler_node(decl, h.node.to_u64()) {
+         let i = h.node.to_u64()
+         let at = if i < shown.presented.len() { shown.presented[i] } else { h.at }
+-        r.staged.inputs.push(DisplayedInput { key: target.owner.key, rect: at })
++        r.staged.inputs.push(DisplayedInput { key: target.owner.key, rect: at, layout: decl.input_layout(h.node) })
+     }
+ }
+ 
+--- a/routing/ephemera.blood
++++ b/routing/ephemera.blood
+@@ -84,6 +84,7 @@
+     has_last: bool = false
+     last_owner: ui.authority.Owner = ui.authority.Owner { key: 0u64, gen: 0u64 }
+     last_epoch: u64 = 0u64
++    last_layout: u64 = 0u64
+     last_button: ui.Button = ui.Button.Left
+     last_x: f32 = 0.0
+     last_y: f32 = 0.0
+@@ -92,9 +93,9 @@
+ }
+ 
+ @budget(max_heap_allocs: 0)
+-pub fn InputClickTracker.record(mut t: InputClickTracker, owner: ui.authority.Owner, epoch: u64, button: ui.Button, x: f32, y: f32, now_ns: u64) -> u32 {
++pub fn InputClickTracker.record(mut t: InputClickTracker, owner: ui.authority.Owner, epoch: u64, button: ui.Button, x: f32, y: f32, now_ns: u64, layout: u64 = 0u64) -> u32 {
+     let finite = std.f32.is_finite(x) && std.f32.is_finite(y)
+-    let same = t.has_last && t.last_owner == owner && t.last_epoch == epoch && t.last_button == button
++    let same = t.has_last && t.last_owner == owner && t.last_epoch == epoch && t.last_button == button && t.last_layout == layout
+     let in_time = now_ns >= t.last_ns && (now_ns - t.last_ns) <= INPUT_CLICK_WINDOW_NS
+     let in_radius = if same && finite && std.f32.is_finite(t.last_x) && std.f32.is_finite(t.last_y) {
+         let dx = x - t.last_x
+@@ -111,6 +112,7 @@
+     t.has_last = finite
+     t.last_owner = owner
+     t.last_epoch = epoch
++    t.last_layout = layout
+     t.last_button = button
+     t.last_x = x
+     t.last_y = y
+--- a/step.blood
++++ b/step.blood
+@@ -2268,10 +2268,11 @@
+                 let picked = w.pick(.Control, x, y)
+                 if picked is .Some(p) && is_member_input_handler(w.members, p.target.owner)
+                     && w.input_rect_for(p.target.owner.key) is .Some(rect) {
+-                    let clicks = w.eph.input_clicks.record(p.target.owner, p.target.epoch, .Left, x, y, meta.time_ns)
++                    let layout = w.press_layout(p.target.owner.key)
++                    let clicks = w.eph.input_clicks.record(p.target.owner, p.target.epoch, .Left, x, y, meta.time_ns, layout)
+                     let grip = InputGrip { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch, button: .Left, started_on_top: true, serial: d.input_serial, rect }
+                     w.input_stashed = .Some(clone_input(ev))
+-                    return start_probe(mut d, mut w, p.target.owner.key, .DownLeft { grip, x, y }, make_pos_ev(.Down { button: .Left, clicks }, x, y, rect, meta.mods, meta.time_ns))
++                    return start_probe(mut d, mut w, p.target.owner.key, .DownLeft { grip, x, y }, make_pos_ev(.Down { button: .Left, clicks, layout }, x, y, rect, meta.mods, meta.time_ns))
+                 }
+                 w.eph.input_clicks.reset()
+                 let had_drag = w.eph.drag is .Some(_)
+@@ -2280,11 +2281,12 @@
+                 return apply_input_plan(mut d, mut w, move plan)
+             }
+             if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
+-                let clicks = w.eph.input_clicks.record(p.target.owner, p.target.epoch, meta.button, x, y, meta.time_ns)
++                let layout = w.press_layout(p.target.owner.key)
++                let clicks = w.eph.input_clicks.record(p.target.owner, p.target.epoch, meta.button, x, y, meta.time_ns, layout)
+                 let p_tgt = InputTarget { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch }
+                 let started_on_top = (w.pick(.Control, x, y) is .Some(tp) && tp.target == p.target) || w.eph.input_hover == .Some(p_tgt)
+                 let grip = InputGrip { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch, button: meta.button, started_on_top, serial: d.input_serial, rect }
+-                return start_probe(mut d, mut w, p.target.owner.key, .DownOther { grip, x, y }, make_pos_ev(.Down { button: meta.button, clicks }, x, y, rect, meta.mods, meta.time_ns))
++                return start_probe(mut d, mut w, p.target.owner.key, .DownOther { grip, x, y }, make_pos_ev(.Down { button: meta.button, clicks, layout }, x, y, rect, meta.mods, meta.time_ns))
+             }
+             w.eph.input_clicks.reset()
+             w.eph.pointer_x = x

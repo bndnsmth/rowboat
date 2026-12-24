@@ -1,0 +1,40 @@
+--- a/linux/wgpu_linux.c
++++ b/linux/wgpu_linux.c
+@@ -457,6 +457,14 @@
+     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+ 
+     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
++    // RequestAdapter below only accepts Vulkan. Don't initialize a second
++    // graphics stack (EGL and its vendor drivers) for an unusable adapter.
++    WGPUInstanceExtras extras = {
++        .chain.sType = (WGPUSType)WGPUSType_InstanceExtras,
++        .backends = WGPUInstanceBackend_Vulkan,
++        .flags = WGPUInstanceFlag_Default,
++    };
++    idesc.nextInChain = &extras.chain;
+     g->instance = wgpuCreateInstance(&idesc);
+     if (!g->instance) { free(g); return NULL; }
+     if (!g->headless) {
+--- a/linux/text_linux.c
++++ b/linux/text_linux.c
+@@ -139,10 +139,17 @@
+ }
+ 
+ static void forget_glyphs(UiText *t) {
+-    memset(t->glyphs, 0, sizeof(t->glyphs));
+-    memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
++    // Both arrays start zeroed. Shelves grow downward, so only their
++    // occupied prefix can need clearing, including after a scale change.
++    // Keep pending clears across multiple resets before the next upload.
++    if (t->shelf_y) {
++        memset(t->glyphs, 0, sizeof(t->glyphs));
++        uint32_t end = t->shelf_y + t->shelf_h;
++        memset(t->atlas, 0, (size_t)end * UI_ATLAS_DIM);
++        if (end > t->dirty_y1) t->dirty_y1 = end;
++    }
+     t->shelf_x = 1; t->shelf_y = 1; t->shelf_h = 0;
+-    t->dirty_y0 = 0; t->dirty_y1 = UI_ATLAS_DIM;
++    t->dirty_y0 = 0;
+     t->atlas_full = false;
+ }
+ 

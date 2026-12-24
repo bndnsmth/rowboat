@@ -1,0 +1,160 @@
+namespace rowboat
+
+@derive(std.Json, Eq, Show)
+struct IndexInfo { name: str, columns: str, unique: bool, definition: str }
+
+@derive(std.Json, Eq, Show)
+struct ForeignKey {
+    name: str
+    columns: str
+    referenced_table: str
+    referenced_columns: str
+    on_update: str
+    on_delete: str
+}
+
+@derive(std.Json, Eq, Show)
+struct Structure {
+    columns: Vec<Column> = []
+    indexes: Vec<IndexInfo> = []
+    foreign_keys: Vec<ForeignKey> = []
+    definition: str = ""
+}
+
+/// A navigation hint uses the raw source name, never the display spelling
+/// of a (possibly composite, quoted or comma-containing) foreign key.
+struct TableDetails {
+    info: Structure
+    singles: Vec<str> = []
+}
+
+fn Structure.retained(info: Structure) -> u64 {
+    let bytes = schema_cost(info.columns)+info.definition.len()+128
+    for ix in info.indexes { bytes += 128+ix.name.len()+ix.columns.len()+ix.definition.len() }
+    for fk in info.foreign_keys {
+        bytes += 224+fk.name.len()+fk.columns.len()+fk.referenced_table.len()+
+            fk.referenced_columns.len()+fk.on_delete.len()+fk.on_update.len()
+    }
+    bytes
+}
+
+@derive(std.Json, Eq, Show)
+struct KeyPair { source: str, referenced: str, nullable: bool }
+
+@derive(std.Json, Eq, Show)
+struct Relationship {
+    name: str
+    source: Table
+    referenced: Table
+    columns: Vec<KeyPair> = []
+    on_update: str
+    on_delete: str
+}
+
+fn Grid.truth(g: Grid, row: u64, col: u64) -> bool {
+    match lower(g.value(row, col)) { "1" | "t" | "true" | "yes" | "on" => true, _ => false }
+}
+
+fn Grid.optional(g: Grid, row: u64, col: u64) -> Option<str> {
+    if row >= g.rows.len() || col >= g.rows[row].len() || g.rows[row][col] is .Null { return .None }
+    .Some(g.value(row, col))
+}
+
+fn Grid.number(g: Grid, row: u64, col: u64) -> u64 { std.num.parse_u64(g.value(row, col)) ?? 0 }
+
+fn Grid.strings(g: Grid, col: u64 = 0) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..g.rows.len() { out.push(g.value(i, col)) }
+    out
+}
+
+fn TableArgs.target(a: TableArgs, engine: Engine) -> Table {
+    Table { schema: a.schema.clone() ?? engine.schema(), name: a.table.clone() }
+}
+
+/// Validate the known parts before connecting. An explicit empty schema
+/// leaves namespace selection to the command.
+fn TableArgs.admit(a: TableArgs,engine: Engine) fails { Error } {
+    let names = engine.descriptor().names
+    names.validate(a.table)?
+    if a.schema is .Some(schema) && !schema.is_empty() { names.validate(schema)? }
+}
+
+/// An omitted CLI namespace selects the engine default. An explicitly empty
+/// namespace requests the connection's current schema. Keep all subsequent
+/// metadata reads and SQL qualified once it has been selected.
+fn TableArgs.resolve(a: TableArgs) -> Table needs { Database } fails { Error } {
+    let table = a.target(Database.engine())
+    if table.schema.is_empty() {
+        table.schema = catalog_current_schema()?
+    }
+    table.check_for(Database.engine())?
+    table
+}
+
+fn Table.check(t: Table) fails { Error } {
+    if t.schema.is_empty() || t.name.is_empty() || t.schema.contains("\0") || t.name.contains("\0") {
+        fail .Input("A qualified table name is required")
+    }
+}
+
+fn CatalogNames.validate(policy: CatalogNames,name: str) fails { Error } {
+    validate_name(name)?
+    match policy {
+        .Verbatim => ()
+        .PgName => if name.len() > 63 { fail .Input("PostgreSQL identifiers may use at most 63 UTF-8 bytes") }
+    }
+}
+
+/// Keep offline archives readable even if their original provider is
+/// unavailable. Validate both components again before any live resolution.
+fn Table.check_for(t: Table,engine: Engine) fails { Error } {
+    let policy = engine.descriptor().names
+    policy.validate(t.schema)?
+    policy.validate(t.name)?
+}
+
+/// SQL packages enforce portable identifier syntax. Catalog identifiers can
+/// also contain dots, quotes and whitespace, so delimit each component once.
+fn ident_sql(name: str) -> sql.Query { sql.frag(quote(name)) }
+
+fn metadata(q: sql.Query, bound: u64 = 10000) -> Grid needs { Database } fails { Error } {
+    let g = select_query(q, bound)?
+    if g.truncated { fail .Limit("Catalog exceeds $bound entries; narrow the scope") }
+    g
+}
+
+/// Read exactly the requested namespace. An absent PostgreSQL search path has
+/// no default tables; treating an empty current_schema() as a wildcard leaks a
+/// different catalog and makes page offsets meaningless.
+fn read_namespace_page(selected: str) -> Explorer needs { Catalog } fails { Error } {
+    let result = Catalog.context()?
+    result.namespaces = Catalog.namespaces(true,selected)?
+    result.selected = if selected.is_empty() { result.schema.clone() } else { selected.clone() }
+    if !result.selected.is_empty() {
+        if !result.namespaces.contains(result.selected) { fail .Input("Selected namespace does not exist or is not accessible") }
+        result.tables = Catalog.relations(result.selected,true)?
+    }
+    result
+}
+
+fn raw_results(grids: Vec<Grid>,empty_schema: Metadata = .Complete) -> str {
+    let writer = std.json.Writer.new()
+    let empty: Vec<Column> = []
+    writer.array { mut list =>
+        for g in grids {
+            list.object { mut obj =>
+                // The raw PostgreSQL contract only reports metadata observed
+                // on a DataRow. Preserve the full schema for the workbench.
+                if empty_schema is .Unobserved && g.rows.is_empty() { obj.field("columns",empty) }
+                else { obj.field("columns",g.columns) }
+                obj.key("rows")
+                json_rows(mut obj, g.rows, true)
+                obj.field_u64("rows_affected", g.affected)
+                obj.field_u64("elapsed_ms", g.elapsed_ms)
+                obj.field_bool("truncated", g.truncated)
+            }
+        }
+    }
+    pretty(writer.finish())
+}

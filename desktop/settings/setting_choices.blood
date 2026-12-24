@@ -1,0 +1,115 @@
+namespace rowboat
+
+/// A font family or theme changes only the active preferences draft. The
+/// search field owns keyboard navigation; the native scroll surface owns
+/// manual scrolling. Save is a separate action after leaving the list.
+struct SettingChoices {
+    entries: Vec<ui.kit.MenuEntry> = []
+    state: ui.kit.MenuState = ui.kit.MenuState { open: true }
+    view: PickerView = PickerView {}
+}
+
+fn Settings.choice_key(f: Settings) -> str { "choices:${f.serial}" }
+
+fn Settings.current_choice(f: Settings) -> str {
+    match f.list {
+        .Themes => f.draft.theme.clone()
+        .Sans => f.draft.interface_font.clone()
+        .Mono => f.draft.mono_font.clone()
+        .None => ""
+    }
+}
+
+struct ChoiceFilter { current: str, words: Vec<str> }
+
+priv fn SettingChoices.add(mut c: SettingChoices,id: str,label: str,filter: ChoiceFilter) {
+    if !filter.words.is_empty() {
+        let text = search_key(if label == id { label.clone() } else { "$label $id" })
+        for word in filter.words { if !text.contains(word) { return } }
+    }
+    if id == filter.current { c.state.highlighted = .Some(c.entries.len().to_u32()) }
+    c.entries.push(.Action { id: id.clone(),label: label.clone() })
+}
+
+fn Settings.populate(mut f: Settings,a: Appearance) {
+    let choices = SettingChoices {}
+    let filter = ChoiceFilter { current: f.current_choice(),words: search_words(search_key(f.search)) }
+    if f.list is .Themes {
+        choices.view.stride = 46.0
+        choices.add("system","System · follow light / dark",filter)
+        choices.add("dark","Rowboat Dark",filter)
+        choices.add("light","Rowboat Light",filter)
+        choices.add("omarchy","Follow Omarchy palette",filter)
+        for c in a.choices { choices.add(c.id,c.name,filter) }
+    } else if f.list is .Sans || f.list is .Mono {
+        choices.view.stride = 35.0
+        let sans = f.list is .Sans
+        let default_label = if a.bundled.is_empty() { "Default family" }
+            else if sans { "Default family · Inter" } else { "Default family · JetBrains Mono" }
+        choices.add("",default_label,filter)
+        if sans { choices.add(SYSTEM_INTERFACE,"System interface",filter) }
+        let current = filter.current
+        let known = current.is_empty() || sans && current == SYSTEM_INTERFACE
+        for name in a.fonts {
+            if name == SYSTEM_INTERFACE || name == "Rowboat Sans" || name == "Rowboat Mono" { continue }
+            if name == current { known = true }
+            choices.add(name,name,filter)
+        }
+        if !known { choices.add(current,"$current · missing, using default",filter) }
+    }
+    if choices.state.highlighted.is_none() { let _ = choices.state.move_first(choices.entries.view_of()) }
+    f.choices = move choices
+}
+
+fn SettingChoices.selected(c: SettingChoices) -> Option<u64> {
+    let n = c.state.select_highlighted(c.entries.view_of()) ?? return .None
+    .Some(n.to_u64())
+}
+
+fn SettingChoices.step(mut c: SettingChoices,key: MenuKey) {
+    let _ = menu_step(mut c.state,c.entries.view_of(),key)
+    c.view.reveal = true
+}
+
+fn SettingChoices.jump(mut c: SettingChoices,next: bool) {
+    let n = c.selected() ?? return
+    let page = std.num.max(1u64,positive(c.view.height/c.view.stride))
+    let target = if next { std.num.min(n+page,c.entries.len()-1) } else { std.u64.saturating_sub(n,page) }
+    c.state.highlighted = .Some(target.to_u32())
+    c.view.reveal = true
+}
+
+fn SettingChoices.choose(mut c: SettingChoices,clicked: Option<str>) -> Option<str> {
+    if clicked is .Some(key) {
+        for entry in c.entries {
+            if entry is .Action { id,.. } && id == key { return .Some(id.clone()) }
+        }
+        return .None
+    }
+    let n = c.selected() ?? return .None
+    if !c.view.reveal && !c.view.contains(n) { c.view.reveal = true; return .None }
+    if c.entries[n] is .Action { id,.. } { .Some(id.clone()) } else { .None }
+}
+
+fn Settings.measure_choices(mut f: Settings,mut scene: ui.Scene<WindowMessage>) -> bool {
+    let scroll = field_target("settings").child(f.choice_key())
+    let selected = f.choices.selected()
+    let count = f.choices.entries.len()
+    f.choices.view.measure(mut scene,scroll,count,selected)
+}
+
+/// System font discovery runs off the UI thread. An already open list
+/// receives its first inventory without replacing its search or draft.
+fn Workbench.fonts_ready(mut s: Workbench) {
+    if s.options is .Some(old) && (old.list is .Sans || old.list is .Mono) {
+        let f = std.mem.replace(mut s.options,.None) ?? return
+        f.populate(s.appearance)
+        s.options = .Some(move f)
+    }
+    for d in mut s.spaces {
+        if !(d.panel is .Settings(old) && (old.list is .Sans || old.list is .Mono)) { continue }
+        let .Settings(f) = std.mem.replace(mut d.panel,.None) else { continue }
+        f.populate(s.appearance)
+        d.panel = .Settings(move f)
+    }
+}

@@ -1,0 +1,211 @@
+namespace rowboat
+
+/// Generated PostgreSQL browse casts can lose their base-column origins.
+/// Direct queries must always prove them.
+fn OriginProof.required(proof: OriginProof,query: bool) -> bool {
+    match proof { .Always => true, .DirectQuery => query }
+}
+
+fn EditProvider.default_insert(provider: EditProvider) -> str {
+    match provider { .FileReservation | .TableLock => "DEFAULT VALUES" }
+}
+
+/// File sessions use the native single-read authorizer during capture.
+/// Table locks already protect the server query; export there would
+/// change its transaction and result handling.
+fn EngineDescriptor.capture_options(adapter: EngineDescriptor,options: Options) -> Options {
+    let settings = options
+    settings.storage_classes = adapter.values.needs_storage()
+    settings.single = true
+    settings.export = adapter.edits is .FileReservation
+    settings.schema = .Native
+    if settings.delivery is .Stream { settings.delivery = .EditStream }
+    settings
+}
+
+/// Before locking we need the canonical name and the live parsing mode.
+/// Under the lock, read the identity and all attributes in the same catalog
+/// snapshot. Row zero is the relation; positive positions are attnums.
+@derive(Copy)
+priv enum PgEditRead { Resolve, Describe }
+
+priv fn pg_edit_catalog(t: Table,read: PgEditRead) -> Grid needs { Database } fails { Error } {
+    let reference = if t.schema.is_empty() { quote(t.name) } else { t.quoted() }
+    let attributes = if read is .Describe {
+        sql"""
+            UNION ALL
+            SELECT a.attname::pg_catalog.text,pg_catalog.format_type(a.atttypid,a.atttypmod),
+                   (NOT a.attnotnull)::pg_catalog.text,
+                   EXISTS(SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary
+                          AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1]))::pg_catalog.text,
+                   pg_catalog.pg_get_expr(d.adbin,d.adrelid),a.attgenerated::pg_catalog.text,
+                   a.attidentity::pg_catalog.text,a.attnum::pg_catalog.text,a.atttypid::pg_catalog.text,
+                   a.atttypmod::pg_catalog.text,a.attcollation::pg_catalog.text,a.attnum
+              FROM relation r JOIN pg_catalog.pg_attribute a ON a.attrelid=r.oid
+              LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+             WHERE a.attnum>0 AND NOT a.attisdropped
+        """
+    } else { sql.frag("") }
+    let meta = metadata(sql"""
+        WITH relation AS (
+            SELECT n.nspname,c.relname,c.oid,c.relfilenode,c.relkind,c.relhassubclass,
+                   c.relispartition,c.relpersistence,d.datname,d.oid AS database_oid
+              FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+              JOIN pg_catalog.pg_database d ON d.datname=pg_catalog.current_database()
+             WHERE c.oid=pg_catalog.to_regclass(${reference}::pg_catalog.text)
+        )
+        SELECT nspname::pg_catalog.text,relname::pg_catalog.text,oid::pg_catalog.text,
+               relfilenode::pg_catalog.text,relkind::pg_catalog.text,relhassubclass::pg_catalog.text,
+               relispartition::pg_catalog.text,relpersistence::pg_catalog.text,
+               datname::pg_catalog.text,database_oid::pg_catalog.text,
+               pg_catalog.current_setting('standard_conforming_strings'),0 AS position
+          FROM relation
+        ${attributes}
+        ORDER BY position LIMIT 1026
+    """,1025)?
+    if meta.value(0,11) != "0" || meta.number(0,2) == 0 { fail .Conflict("Cannot resolve the source table in this session") }
+    if meta.value(0,1) != t.name || !t.schema.is_empty() && meta.value(0,0) != t.schema {
+        fail .Conflict("Resolved relation differs from the requested source")
+    }
+    if !EditProvider.TableLock.ordinary_table(t.name,.Native(meta.value(0,4))) ||
+        meta.truth(0,5) || meta.truth(0,6) || meta.value(0,7) == "t" {
+        fail .Input("Editing requires an ordinary PostgreSQL base table without inheritance or partitioning")
+    }
+    if read is .Resolve && meta.value(0,10) != "on" {
+        fail .Conflict("Editing requires standard_conforming_strings=on")
+    }
+    meta
+}
+
+priv fn pg_edit_target(t: Table) -> EditTarget needs { Database } fails { Error } {
+    let g = pg_edit_catalog(t,.Describe)?
+    if g.rows.len() <= 1 { fail .Conflict("No visible source columns") }
+    let table = Table { schema: g.value(0,0),name: g.value(0,1) }
+    let id = g.number(0,2).to_u32()
+    let out = EditTarget { table,engine: Database.engine(),session: Database.session_id(),identity: [] }
+    for i in 1..g.rows.len() {
+        out.columns.push(Column { name: g.value(i,0),data_type: g.value(i,1),nullable: g.truth(i,2),
+            primary_key: g.truth(i,3),default_value: g.optional(i,4) })
+        out.writable.push(g.value(i,5).is_empty() && g.value(i,6) != "a")
+        out.origins.push(Origin { oid: id,number: g.number(i,7).to_i32() })
+    }
+    out.identity = move g.rows
+    out
+}
+
+priv fn sqlite_edit_target(t: Table) -> EditTarget needs { Database } fails { Error } {
+    let dbs = select_sql("PRAGMA database_list",[],128)?
+    if dbs.truncated { fail .Limit("SQLite attachment limit exceeded") }
+    let names: Vec<str> = ["temp"]
+    let paths: Vec<str> = [""]
+    for i in 0..dbs.rows.len() {
+        if dbs.value(i,1) == "temp" { continue }
+        names.push(dbs.value(i,1))
+        paths.push(dbs.value(i,2))
+    }
+    for j in 0..names.len() {
+        let schema = names[j]
+        if !t.schema.is_empty() && lower(t.schema) != lower(schema) { continue }
+        let meta = metadata(sql"""
+            SELECT name,type,rootpage,sql FROM ${ident_sql(schema)}.sqlite_schema
+             WHERE name=${t.name} COLLATE NOCASE AND type IN ('table','view') LIMIT 2
+        """,2)?
+        if meta.rows.is_empty() { continue }
+        let name = meta.value(0,0)
+        let listed = metadata(sql"SELECT type,wr,strict FROM pragma_table_list WHERE schema=${schema} AND name=${name}",2)?
+        if meta.rows.len() != 1 || listed.rows.len() != 1 ||
+            !EditProvider.FileReservation.ordinary_table(name,.Native(listed.value(0,0))) {
+            fail .Input("SQLite editing requires an ordinary base table")
+        }
+        // database_list returns the original name even if an open attached
+        // file has been renamed or replaced. Compare against the live VFS.
+        Database.verify_file(schema,FileCheck.write(paths[j]))?
+        let table = Table { schema: schema.clone(),name }
+        let columns = file_columns(table,true)?
+        let g = file_xinfo(table)?
+        let version = scalar("PRAGMA ${quote(schema)}.schema_version")?
+        let out = EditTarget { table,engine: Database.engine(),session: Database.session_id(),columns,identity: move meta.rows }
+        out.identity.push([.Text(paths[j].clone()),.Text(version),.Text("${Database.epoch()}")])
+        for i in 0..g.rows.len() {
+            if g.number(i,6) == 1 { continue }
+            out.writable.push(g.number(i,6) == 0)
+            out.origins.push(Origin { schema: schema.clone(),table: out.table.name.clone(),column: g.value(i,1) })
+        }
+        for row in move g.rows { out.identity.push(move row) }
+        return out
+    }
+    fail .Conflict("SQLite relation does not exist in the current search path")
+}
+
+priv fn check_edit_session(t: Table) needs { Database } fails { Error } {
+    if Database.read_only() { fail .Conflict("This connection is read-only") }
+    if Database.session_id() == 0 { fail .Conflict("The session has no editing identity") }
+    let names = Database.engine().descriptor().names
+    names.validate(t.name)?
+    if !t.schema.is_empty() { names.validate(t.schema)? }
+}
+
+fn resolve_edit_target(t: Table) -> Table needs { Database } fails { Error } {
+    match Database.engine().descriptor().edits {
+        .FileReservation => edit_target(t)?.table
+        .TableLock => {
+            check_edit_session(t)?
+            let meta = pg_edit_catalog(t,.Resolve)?
+            Table { schema: meta.value(0,0),name: meta.value(0,1) }
+        }
+    }
+}
+
+fn edit_target(t: Table) -> EditTarget needs { Database } fails { Error } {
+    check_edit_session(t)?
+    let target = match Database.engine().descriptor().edits {
+        .TableLock => pg_edit_target(t)?
+        .FileReservation => sqlite_edit_target(t)?
+    }
+    if target.columns.is_empty() || target.columns.len() != target.writable.len() ||
+        target.columns.len() != target.origins.len() { fail .Conflict("Source metadata is incomplete") }
+    target.engine.check_projection(target.columns)?
+    target
+}
+
+fn lock_edit_target(table: Table,write: bool) needs { Database } fails { Error } {
+    let e = Database.engine()
+    table.check_for(e)?
+    match e.descriptor().edits {
+        .FileReservation => ()
+        .TableLock => {
+            let mode = if write { "ROW EXCLUSIVE" } else { "ACCESS SHARE" }
+            let _ = select_sql("LOCK TABLE ${table.sql_name(e)} IN $mode MODE")?
+        }
+    }
+}
+
+fn verify_edit_write(spec: EditSpec) needs { Database } fails { Error } {
+    let table = spec.target.table
+    lock_edit_target(table,true)?
+    // Reprove the projection too: a query can reorder or omit columns,
+    // and its display labels must never become assignment names.
+    let projections = Vec.new<Projection>()
+    if spec.query {
+        if spec.labels.len() != spec.columns.len() { fail .Conflict("Incomplete edit projection") }
+        for i in 0..spec.columns.len() {
+            projections.push(Projection { column: spec.columns[i].name.clone(),label: spec.labels[i].clone() })
+        }
+    }
+    if EditTarget.project(edit_target(table)?,projections,spec.query)? != spec {
+        fail .Conflict("Source table identity or definition changed. Reload explicitly.")
+    }
+    match Database.engine().descriptor().edits {
+        .TableLock => ()
+        .FileReservation => if lower(scalar("PRAGMA ${quote(table.schema)}.journal_mode")?) == "off" {
+            fail .Conflict("SQLite editing requires rollback journaling")
+        }
+    }
+}
+
+fn recovery_destination(profile: Profile) -> str needs { Database,std.sys.Fs } fails { Error } {
+    match Database.engine().descriptor().connection {
+        .File => verify_target(profile)?.target
+        .Network => target_digest(profile,.None)?
+    }
+}

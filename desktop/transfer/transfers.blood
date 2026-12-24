@@ -1,0 +1,407 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum TransferMode { Loaded, Selection, Matching, Entire, Select, Import, Backup, Restore }
+
+fn TransferMode.local(mode: TransferMode) -> bool { mode is .Loaded || mode is .Selection }
+fn TransferMode.database(mode: TransferMode) -> bool { mode is .Backup || mode is .Restore }
+fn TransferMode.exporting(mode: TransferMode) -> bool { !mode.database() && !(mode is .Import) }
+fn TransferMode.label(mode: TransferMode) -> str {
+    match mode {
+        .Loaded => "Loaded rows"
+        .Selection => "Selection"
+        .Matching => "All matching"
+        .Entire => "Entire table"
+        .Select => "Rerun SELECT"
+        .Import => "Import rows"
+        .Backup => "Back up database"
+        .Restore => "Restore database"
+    }
+}
+
+enum TransferMsg {
+    Show(TransferMode)
+    Preset(TransferMode,Format)
+    Tools
+    Jobs
+    Diagnostics
+    Path(str)
+    Image(str)
+    Native
+    Choose
+    Format(Format)
+    Confirm(str)
+    Start
+    Apply
+    ReviewInput(ui.InputEvent,f32,f32)
+    Sample(bool)
+}
+
+struct TransferForm {
+    mode: TransferMode
+    owner: str
+    session: SessionOwner
+    target: str
+    destination: str
+    tab: u64
+    grid: Option<GridOrigin> = .None
+    table: Option<Table> = .None
+    shape: str = ""
+    page: Page = Page {}
+    format: Format = .Csv
+    path: str = ""
+    image: str = ""
+    native_client: bool = false
+    confirmation: str = ""
+    sample: Option<ImportPreview> = .None
+    sample_row: u64 = 0
+    reviewed: Option<RestoreInput> = .None
+    body: Editor = Editor {}
+}
+
+fn Desk.base_table(d: Desk,table: Table) -> bool {
+    for rel in d.explorer.tables {
+        if rel.table == table {
+            return d.engine.descriptor().edits.ordinary_table(table.name,.Catalog(rel.kind.clone()))
+        }
+    }
+    false
+}
+
+fn Desk.transfer_reason(d: Desk,mode: TransferMode) -> str {
+    if d.running != 0 { return "Wait for this operation" }
+    let tab = d.tabs[d.active]
+    if !mode.database() && !tab.has_grid() { return "Load a result grid" }
+    if mode.local() {
+        if mode is .Selection && !tab.results[tab.index].selected { return "Select cells to export" }
+        return ""
+    }
+    if !d.online || !d.unverified.is_empty() { return "Verify the connection" }
+    if d.staged.is_some() { return "Review staged edits first" }
+    if !d.engine.permits_transfer(d.transaction,mode.exporting()) {
+        return "Finish the transaction"
+    }
+    if (mode is .Restore || mode is .Import) && d.profile.read_only { return "Read-only connection" }
+    if mode.database() {
+        if d.explorer.database.is_empty() || d.explorer.target.is_empty() { return "Reconnect to verify the destination" }
+        let provider = d.engine.descriptor().backup
+        if (try provider.admit(d.profile,!provider.uses_client())) is .Err(e) { return e.message() }
+        if provider.requires_file() && d.explorer.file.is_none() { return "The file identity is unavailable. Reconnect." }
+        return ""
+    }
+    if mode is .Select {
+        if tab.source.is_none() { return "Run a SELECT in a SQL tab" }
+        if tab.source is .Some(source) && !(source.capture is .Linked(_)) { return "No editor link. Export loaded rows." }
+        if d.matching_result_scope(false).is_none() { return "Query, parameters or session changed. Export loaded rows." }
+        return ""
+    }
+    let .Some(table) = tab.table else { return "Open a table" }
+    if !tab.fresh || !(tab.mode is .Data) { return "Refresh the table page" }
+    if tab.results[tab.index].checked_only { return "Refresh the table before transferring more than the checked rows" }
+    if mode is .Import && !d.base_table(table) { return "Select a base table in the active catalog" }
+    ""
+}
+
+fn Desk.show_transfer(mut d: Desk,mode: TransferMode,defaults: BackupDefaults,preset: Option<Format> = .None) fails { Error } {
+    let reason = d.transfer_reason(mode)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let tab = d.tabs[d.active]
+    let f = TransferForm { mode,owner: d.profile.id.clone(),session: d.session_owner(),target: d.explorer.target.clone(),
+        destination: d.explorer.database.clone(),tab: tab.id }
+    if mode.database() {
+        f.image = d.engine.descriptor().backup.image(defaults)
+    } else {
+        f.grid = .Some(d.grid_origin()?)
+        f.table = tab.table.clone()
+        f.shape = column_digest(tab.results[tab.index].source.columns)
+        if mode is .Matching { f.page = tab.page.clone() }
+        if mode is .Select {
+            let .Some(source) = tab.source else { fail .Conflict("Run the SELECT first") }
+            let .Linked(link) = source.capture else { fail .Conflict("No editor link. Export loaded rows.") }
+            let _ = read_statements(link.expanded,d.engine,.Sample)?
+        }
+    }
+    if d.panel is .Transfer(old) && old.mode.exporting() && mode.exporting() {
+        f.path = old.path.clone()
+        if f.permits(old.format) { f.format = old.format }
+    }
+    if preset is .Some(format) {
+        if !f.permits(format) { fail .Input("Choose a supported format") }
+        f.format = format
+    }
+    d.open_tool(.Transfer(move f))
+    d.actions = .None
+    d.notice("")
+}
+
+fn TransferForm.permits(f: TransferForm,format: Format) -> bool {
+    f.mode.permits(format,f.table.is_some())
+}
+
+fn TransferMode.permits(mode: TransferMode,format: Format,table: bool) -> bool {
+    if mode.database() { return false }
+    if format is .Sql { return mode.exporting() && !(mode is .Select) && table }
+    if format is .Csv { return true }
+    if mode.local() { return format is .Json }
+    format is .Jsonl || mode is .Import && format is .JsonArray
+}
+
+fn TransferForm.current(f: TransferForm,d: Desk) -> bool {
+    f.owner == d.profile.id && f.session == d.session_owner() && d.active < d.tabs.len() && f.tab == d.tabs[d.active].id &&
+        !(f.grid is .Some(g) && g.result != d.result_target()) &&
+        d.explorer.target == f.target && f.destination == d.explorer.database
+}
+
+fn TransferForm.verify(f: TransferForm,d: Desk) fails { Error } {
+    let reason = d.transfer_reason(f.mode)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let tab = d.tabs[d.active]
+    if !f.current(d) { fail .Conflict("The connection or document changed. Reopen the transfer.") }
+    if !f.mode.database() {
+        if !f.permits(f.format) { fail .Input("Choose a supported format") }
+        if f.grid != .Some(d.grid_origin()?) || f.table != tab.table || f.shape != column_digest(tab.results[tab.index].source.columns) ||
+            f.mode is .Matching && f.page != tab.page { fail .Conflict("The loaded result changed. Review the source again.") }
+    }
+    check_text(f.path,"File path")?
+}
+
+fn TransferForm.clear_review(mut f: TransferForm) {
+    f.reviewed = .None
+    f.sample = .None
+    f.sample_row = 0
+    f.body = Editor {}
+    f.confirmation = ""
+}
+
+fn TransferForm.runtime(f: TransferForm,d: Desk) -> ClientRuntime fails { Error } {
+    let provider = d.engine.descriptor().backup
+    let native = !provider.uses_client() || f.native_client
+    provider.admit(d.profile,native)?
+    if native { return .Native }
+    let image = trim_space(f.image)
+    check_text(image,"Cached ${d.engine.label()} client image")?
+    .Podman(move image)
+}
+
+fn TransferForm.work(f: TransferForm,d: Desk,apply: bool) -> TransferTask fails { Error } {
+    f.verify(d)?
+    if apply && !(f.mode is .Import || f.mode is .Restore) { fail .Input("This operation has no Apply step") }
+    match f.mode {
+        .Entire => .Entire(f.table.clone() ?? fail .Input("Choose a table"),f.format,f.path.clone())
+        .Matching => .Matching(f.table.clone() ?? fail .Input("Choose a table"),f.page.clone(),f.shape.clone(),f.format,f.path.clone())
+        .Select => {
+            let .Some(src) = d.tabs[d.active].source else { fail .Conflict("Run the SELECT first") }
+            let .Linked(link) = src.capture else { fail .Conflict("No editor link. Export loaded rows.") }
+            let _ = read_statements(link.expanded,d.engine,.Sample)?
+            .Select(link.expanded.clone(),f.format,f.path.clone())
+        }
+        .Import => {
+            if !apply { return .Preview(f.path.clone(),f.format) }
+            let .Some(preview) = f.sample else { fail .Input("Scan this file first") }
+            if !std.bytes.eq(f.path,preview.path.view_of()) || f.format != preview.format { fail .Conflict("The file or format changed. Preview again.") }
+            let table = f.table.clone() ?? fail .Conflict("Select a table")
+            .Import(move table,f.shape.clone(),preview.clone())
+        }
+        .Backup => .Backup(f.path.clone(),f.runtime(d)?,d.session_secret.clone() ?? "")
+        .Restore => {
+            let runtime = f.runtime(d)?
+            if !apply { return .Review(f.path.clone()) }
+            let .Some(input) = f.reviewed else { fail .Input("Review a backup first") }
+            if input.engine != d.engine || input.path != f.path || f.confirmation.is_empty() || f.confirmation != f.destination {
+                fail .Conflict("Review the backup and enter the exact target to confirm")
+            }
+            .Restore(input.clone(),move runtime,d.session_secret.clone() ?? "",f.confirmation.clone())
+        }
+        _ => fail .Input("Expected a database transfer")
+    }
+}
+
+fn Desk.reclaim_export(mut d: Desk,tab: u64,move data: LoadedExport) fails { Error } {
+    if data.selection { return }
+    let i = d.tab_for(tab) ?? fail .Conflict("The original tab was closed")
+    if d.tabs[i].execution != data.execution || data.index >= d.tabs[i].results.len() ||
+        !d.tabs[i].results[data.index].source.rows.is_empty() { fail .Conflict("The exported result has been replaced") }
+    d.tabs[i].results[data.index].source.rows = move data.values
+}
+
+fn Desk.loaded_export(mut d: Desk,f: TransferForm,pool: Workers) needs { std.sys.Clock } fails { Error } {
+    f.verify(d)?
+    let i = d.active
+    let j = d.tabs[i].index
+    let data = LoadedExport { engine: d.engine,table: f.table.clone(),path: f.path.clone(),format: f.format,
+        columns: [],values: [],selection: f.mode is .Selection,execution: d.tabs[i].execution,index: j }
+    if data.selection {
+        let grid = d.tabs[i].results[j].project(.Selection)?
+        data.columns = move grid.columns
+        data.values = move grid.rows
+    } else {
+        data.columns = d.tabs[i].results[j].source.columns.clone()
+        data.order = d.tabs[i].results[j].visible.clone()
+        data.values = std.mem.take(mut d.tabs[i].results[j].source.rows)
+    }
+    match pool.enqueue(d.id,f.tab,.ExportLoaded(move data)) {
+        .Ok(serial) => d.begin_job(serial,.Export,"Writing loaded rows")
+        .Err(.ExportLoaded(old)) => { d.reclaim_export(f.tab,move old)?; fail .Limit("The job queue is full") }
+        .Err(_) => fail .Conflict("Unexpected export response")
+    }
+}
+
+fn Workbench.transfer_action(mut s: Workbench,move msg: TransferMsg,pool: Workers,host: u64)
+    needs { std.sys.Clock,std.sys.Fs,ui.WindowHost } fails { Error } {
+    let i = s.active
+    if msg is .Diagnostics && s.spaces[i].panel is .Jobs {
+        clip_write(host,s.spaces[i].diagnostics(s.arch))?
+        s.spaces[i].notice("Copied diagnostics")
+        return
+    }
+    if msg is .Tools || msg is .Jobs {
+        s.spaces[i].actions = .None
+        s.spaces[i].open_tool(if msg is .Tools { .Tools } else { .Jobs })
+        return
+    }
+    if msg is .Show(mode) { s.spaces[i].show_transfer(mode,s.backup_defaults)?; return }
+    if msg is .Preset(mode,format) { s.spaces[i].show_transfer(mode,s.backup_defaults,.Some(format))?; return }
+    if s.spaces[i].running != 0 || !(s.spaces[i].panel is .Transfer(current) && current.accepts(msg,s.spaces[i])) { return }
+    if s.spaces[i].panel is .Transfer(view) && !view.current(s.spaces[i]) {
+        fail .Conflict("The connection or document changed. Reopen the transfer.")
+    }
+    let .Transfer(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { return }
+    defer {
+        s.spaces[i].panel = .Transfer(move f)
+        if s.spaces[i].running != 0 { s.spaces[i].expect_tool() }
+    }
+    let apply = msg is .Apply
+    if msg is .Native || msg is .Choose || msg is .Format(_) || msg is .Start || apply { s.spaces[i].tool_serial += 1 }
+    match move msg {
+        .Path(path) => { f.clear_review(); f.path = move path }
+        .Image(image) => { f.clear_review(); f.image = move image }
+        .Native => { f.clear_review(); f.native_client = !f.native_client }
+        .Format(format) => if f.permits(format) && format != f.format { f.clear_review(); f.format = format }
+        .Confirm(name) => f.confirmation = move name
+        .Sample(next) => if f.sample is .Some(preview) {
+            if next && f.sample_row+1 < preview.sample.len() { f.sample_row += 1 }
+            if !next { f.sample_row = std.u64.saturating_sub(f.sample_row,1) }
+        }
+        .ReviewInput(e,a,h) => f.body.read_input(e,a,h,host)?
+        .Choose => {
+            f.clear_review()
+            let serial = pool.queue(s.spaces[i].id,f.tab,.ChooseFile(f.mode.exporting() || f.mode is .Backup))?
+            s.spaces[i].begin_job(serial,.ChooseFile,"Choosing file")
+            return
+        }
+        .Start | .Apply => {
+            if f.mode.local() { s.spaces[i].loaded_export(f,pool)?; return }
+            if !apply { f.clear_review() }
+            let task = f.work(s.spaces[i],apply)?
+            let label = match task {
+                .Preview(_,_) => "Scanning the entire import file"
+                .Import(_,_,_) => "Applying reviewed import"
+                .Review(_) => "Reading backup preview"
+                .Backup(_,_,_) => "Creating database backup"
+                .Restore(_,_,_,_) => "Restoring database"
+                _ => "Streaming export"
+            }
+            if task is .Restore(_,_,_,_) && s.spaces[i].engine.descriptor().backup.requires_file() { s.start_restore(pool,move task)? }
+            else { s.spaces[i].queue(pool,.Transfer(move task),label)? }
+            return
+        }
+        _ => return
+    }
+    s.spaces[i].notice("")
+}
+
+fn Desk.file_error(mut d: Desk,e: Error) {
+    if d.panel is .Transfer(_) {
+        let .Transfer(f) = std.mem.replace(mut d.panel,.None) else { return }
+        if d.jobs.kind is .Import && e is .Unconfirmed(_) && f.current(d) { d.tabs[d.active].fresh = false }
+        if d.jobs.kind is .Import || d.jobs.kind is .Restore { f.clear_review() }
+        d.panel = .Transfer(move f)
+    }
+    if e is .Unconfirmed(_) { d.notice(e.message(),true) }
+    else if d.transaction is .Unknown { d.notice("Connection lost · verify the operation outcome before retrying",true) }
+    else if e is .Cancelled(_) { d.notice("Cancelled · no further work queued",true) }
+    else { d.notice(e.message(),true) }
+}
+
+/// A background export borrows the result's original rows. Return them to
+/// that result even when the dialog changed. It has no database transaction.
+fn Desk.finish_publication(mut d: Desk,request: ToolRequest,move data: LoadedExport,move result: Result<TransferStats,Error>) {
+    let status = match result { .Ok(_) => "Completed",.Err(e) => job_issue(e).label() }
+    if request.owner.same_connection(d) {
+        try { d.reclaim_export(request.document,move data)? }
+        catch { e => {
+            if request.page == d.document_panel() { d.panel = .None }
+            d.notice("Export · $status. ${e.message()}. Check the original destination.",true)
+            return
+        } }
+    }
+    if !request.current(d) {
+        if request.page == d.document_panel() { d.panel = .None }
+        d.notice("Export · $status. Check the original destination.",true)
+        return
+    }
+    match move result {
+        .Ok(stats) => d.file_result(.Exported(stats))
+        .Err(e) => d.file_error(e)
+    }
+}
+
+/// Never use the newly active tab as the destination of a late import or
+/// restore. A confirmed publication or commit still belongs in diagnostics.
+fn Desk.detached_transfer(mut d: Desk,request: ToolRequest,answer: Answer) {
+    if request.owner.same_connection(d) {
+        if answer is .Transferred(.Restored(_)) { d.invalidate_restored() }
+        if d.jobs.kind is .Import && (answer is .Transferred(.Imported(_)) || answer is .Failed(.Unconfirmed(_))) &&
+            d.tab_for(request.document) is .Some(i) { d.tabs[i].fresh = false }
+    }
+    d.notice("${d.jobs.kind.label()} · ${job_result(answer).label()}. Verify the original destination.",true)
+}
+
+fn Desk.file_result(mut d: Desk,move outcome: TransferResult) {
+    match move outcome {
+        .Saved => { d.panel = .None; d.notice("Backup saved to a new private file") }
+        .Exported(stats) => { d.panel = .None; d.notice("Exported ${row_label(stats.rows)}  ·  ${quantity(stats.bytes,"byte")}") }
+        .Imported(stats) => {
+            d.panel = .None
+            d.tabs[d.active].fresh = false
+            d.notice("Committed ${quantity(stats.rows,"imported row")}  ·  ${quantity(stats.bytes,"byte")}")
+        }
+        .Restored(result) => {
+            let prior = std.mem.replace(mut d.panel,.None)
+            d.invalidate_restored()
+            match result {
+                .Ok(_) => d.notice("Restore completed · live results cleared. Rerun explicitly.")
+                .Err(e) => {
+                    // A failed provider has revoked all live results. Keep the
+                    // reviewed input, never its authority to restore again.
+                    if move prior is .Transfer(f) {
+                        f.tab = d.tabs[d.active].id
+                        f.confirmation = ""
+                        if f.current(d) { d.open_tool(.Transfer(move f)) }
+                    }
+                    let detail = if e is .Cancelled(_) { "Cancel requested." } else { operation_error(e) }
+                    d.notice("Restore stopped · $detail Check the database before retrying.",true)
+                }
+            }
+        }
+        .Preview(preview) => {
+            if !(d.panel is .Transfer(_)) { return }
+            let .Transfer(f) = std.mem.replace(mut d.panel,.None) else { return }
+            if f.mode is .Import && std.bytes.eq(f.path,preview.path.view_of()) && f.format == preview.format && (try f.verify(d)).is_ok() {
+                f.sample = .Some(move preview)
+                d.open_tool(.Transfer(move f))
+                d.notice("Preview only · no rows written")
+            } else { d.notice("Import context changed. Open a fresh preview.",true) }
+        }
+        .Reviewed(input) => {
+            if !(d.panel is .Transfer(_)) { return }
+            let .Transfer(f) = std.mem.replace(mut d.panel,.None) else { return }
+            if f.mode is .Restore && f.path == input.path && (try f.verify(d)).is_ok() {
+                f.body = readonly_text(input.preview.clone())
+                f.reviewed = .Some(move input)
+                d.open_tool(.Transfer(move f))
+                d.notice("Review the contents and confirm the target")
+            } else { d.notice("Restore context changed. Open a fresh preview.",true) }
+        }
+    }
+}

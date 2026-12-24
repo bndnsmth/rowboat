@@ -1,0 +1,596 @@
+namespace rowboat
+
+test "editor continuity gives explicit shortcuts priority over Run all and snippet expansion" {
+    provide { std.sys.Host } {
+        for id in ["quick_open","run_query","format_query",""] {
+            let app = menu_fixture()
+            let prefs = Preferences {}
+            if !id.is_empty() {
+                let _ = prefs.shortcuts.put(id.clone(),"ctrl-shift-enter")
+                let _ = prefs.shortcuts.put("new_query","ctrl-shift-space")
+            }
+            app.keys = shortcuts(prefs)?
+            let defaults = id.is_empty()
+            let hints = 0u64
+            for item in command_items(app,app.spaces[0],false) {
+                if item.target is .Command(.RunAll) || item.target is .Command(.Expand) {
+                    assert item.keys.is_empty() != defaults
+                    hints += 1
+                }
+            }
+            assert hints == 2
+            let editor = app.spaces[0].initial_key()
+            let scene = ui.Scene.open<WindowMessage>(256,960.0,640.0)
+            let shell = ui.FakeShell {}
+            let text = ui.OutlineText {}
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            scene.input_with(mut app,.Focus { id: editor },feedback_draw,feedback_update)
+            assert scene.focused() == editor
+            app.inbox.clear()
+            let mods = ui.Mods { cmd: true,shift: true }
+            scene.input_with(mut app,.Key { key: .Enter,mods },feedback_draw,feedback_update)
+            assert app.inbox.len() == 1
+            let enter = app.inbox.pop() ?? fail Error.Input("Missing editor shortcut")
+            if id == "quick_open" { assert enter.action is .Picker(.Show(.Quick)) }
+            else if id == "format_query" { assert enter.action is .Desk(.Format) }
+            else { assert enter.action is .Desk(.RunKey { all,.. }) && all == defaults }
+            scene.input_with(mut app,.Key { key: .Space,mods },feedback_draw,feedback_update)
+            assert app.inbox.len() == 1
+            if defaults { assert app.inbox[0].action is .Desk(.Expand) }
+            else { assert app.inbox[0].action is .Desk(.New) }
+        }
+    }
+}
+
+test "Format follows the active SQL document when the result grid has focus, Run stays editor-only" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let app = menu_fixture()
+        app.keys = shortcuts(Preferences {})?
+        let raw = "select  1 as n from items where id=1"
+        app.spaces[0].tabs[0].editor.replace(raw,app.spaces[0].engine)
+        app.spaces[0].tabs[0].results.push(Sheet.new(Grid { columns: [Column { name: "n" }],rows: [[.Text("1")]] }))
+        app.spaces[0].grid_focus = true
+        let grid = app.spaces[0].initial_key()
+        let scene = ui.Scene.open<WindowMessage>(256,960.0,640.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        scene.input_with(mut app,.Focus { id: grid },feedback_draw,feedback_update)
+        assert scene.focused() == grid
+        for k in app.keys.clone() {
+            if !(k.action is .Format || k.action is .Run) { continue }
+            app.inbox.clear()
+            scene.input_with(mut app,.Key { key: k.key,mods: k.mods },feedback_draw,feedback_update)
+            // The window discards .Handled without enqueuing work.
+            if k.action is .Run { assert app.inbox.is_empty(); continue }
+            assert app.inbox.len() == 1
+            assert app.inbox[0].action is .Desk(.Format)
+            app.spaces[0].running = 7
+            app.spaces[0].act(.Format,pool,app.state,0)?
+            app.spaces[0].running = 0
+            app.spaces[0].tabs[0].mode = .Data
+            app.spaces[0].act(.Format,pool,app.state,0)?
+            assert app.spaces[0].tabs[0].editor.text == raw
+            app.spaces[0].tabs[0].mode = .SQL
+            app.spaces[0].act(.Format,pool,app.state,0)?
+        }
+        assert app.spaces[0].tabs[0].editor.text != raw && app.spaces[0].grid_focus
+        assert pool.inputs[1].try_recv().is_err()
+    }
+}
+
+test "a queued toolbar click cannot execute SQL in another tab, selection, revision or transaction" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let d = Desk.new(1,Profile.offline(),Explorer {},true)
+        d.tabs[0].editor.replace("SELECT 1; DELETE FROM invoices;",.SQLite)
+        d.tabs[0].editor.select(0,9)
+        d.new_tab("DELETE FROM invoices;")
+        d.focus_sql(0)
+        let app = Workbench { browser: false,spaces: [move d] }
+        for action in [DeskMsg.Run(true),.Run(false),.Plan(false),.Plan(true),.Scope(.Selection),.Capture(.None),.SelectStatement,.GoError,.Format] {
+            let before = app.message(0,1,.Desk(action.clone()))
+            assert app.current_message(before)
+            app.spaces[0].focus_sql(1)
+            assert !app.current_message(before)
+            app.route(move before,pool,store,writer,0)?
+            app.spaces[0].focus_sql(0)
+            let selection = app.message(0,1,.Desk(action.clone()))
+            app.spaces[0].tabs[0].editor.select(10,31)
+            assert !app.current_message(selection)
+            app.route(move selection,pool,store,writer,0)?
+            app.spaces[0].tabs[0].editor.select(0,9)
+            let source = app.message(0,1,.Desk(action.clone()))
+            app.spaces[0].tabs[0].editor.replace("SELECT 2; DELETE FROM invoices;",.SQLite)
+            app.spaces[0].tabs[0].editor.splice(.Undo,.SQLite)
+            app.spaces[0].tabs[0].editor.select(0,9)
+            assert !app.current_message(source)
+            app.route(move source,pool,store,writer,0)?
+            let pane = app.message(0,1,.Desk(action.clone()))
+            app.spaces[0].tabs[0].editor.split = true
+            app.spaces[0].tabs[0].editor.second = true
+            app.spaces[0].tabs[0].editor.select(0,9)
+            assert !app.current_message(pane)
+            app.route(move pane,pool,store,writer,0)?
+            app.spaces[0].tabs[0].editor.second = false
+            let values = app.message(0,1,.Desk(action.clone()))
+            app.spaces[0].param(.Show,pool,app.state.preferences,0)?
+            app.spaces[0].param(.Done(false),pool,app.state.preferences,0)?
+            assert !app.current_message(values)
+            app.route(move values,pool,store,writer,0)?
+            let prior = app.message(0,1,.Desk(action.clone()))
+            app.spaces[0].activity += 1
+            assert !app.current_message(prior)
+            app.route(move prior,pool,store,writer,0)?
+        }
+        assert pool.inputs[1].try_recv().is_err() && app.spaces[0].running == 0 && app.spaces[0].panel is .None
+        assert (try app.spaces[0].act(.Finish(true),pool,app.state,0)).is_err()
+        let old = app.message(0,1,.Desk(.Begin))
+        app.spaces[0].transaction = .Active
+        assert !app.current_message(old)
+        assert (try app.spaces[0].act(.Begin,pool,app.state,0)).is_err()
+        for action in [DeskMsg.Finish(false),.Finish(true)] {
+            let before = app.message(0,1,.Desk(action.clone()))
+            app.spaces[0].activity += 1
+            assert !app.current_message(before)
+            app.route(move before,pool,store,writer,0)?
+            let during = app.message(0,1,.Desk(action.clone()))
+            app.spaces[0].transaction = .Failed
+            assert !app.current_message(during)
+            app.spaces[0].transaction = .Active
+        }
+        assert pool.inputs[1].try_recv().is_err()
+        app.spaces[0].tabs[0].editor.left.focused = true
+        let key = app.message(0,1,.Desk(.RunKey { tab: 1,second: false,all: false }))
+        app.spaces[0].tabs[0].editor.replace("SELECT 321;",.SQLite)
+        app.spaces[0].tabs[0].editor.select(0,11)
+        assert app.current_message(key)
+        app.route(move key,pool,store,writer,0)?
+        let job = pool.inputs[1].try_recv()?
+        assert job.work is .Run { text,.. } && text == "SELECT 321;" && job.key.document == 1
+        assert pool.inputs[1].try_recv().is_err()
+    }
+}
+
+test "Verify context belongs to the displayed scope and a queued Stop cannot restore a withdrawn catalog" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        d.explorer.selected = "main"
+        d.transaction = .Active
+        d.explorer_focus = true
+        d.accept_context(.Unverified("Retry"))
+        let state = State {}
+        assert !d.explorer_focus && !d.can_browse_session() && CommandAction.Refresh.reason(d).is_empty()
+        assert !CommandAction.Explorer.reason(d).is_empty()
+        for action in [DeskMsg.FocusExplorer,.TreeMove(.Down),.TreeOpen(true),.Search("hidden"),.Refresh("stale")] {
+            d.act(action.clone(),pool,state,0)?
+        }
+        assert !d.explorer_focus && d.search.is_empty() && pool.inputs[1].try_recv().is_err()
+        assert (try d.act(.Finish(true),pool,state,0)).is_err()
+        for n in 0..3 {
+            d.queue(pool,.Refresh("main"),"Check context")?
+            let read = pool.inputs[1].try_recv()?
+            retire(read.key.serial,pool.gate)
+            if n == 0 { d.act(.Stop,pool,state,0)? }
+            let reply: Answer = if n == 1 { .Failed(.Deadline) }
+                else { .Refreshed(Explorer { selected: "main",schema: "main",target: "one" }) }
+            let _ = d.finish(Finished { key: read.key,answer: move reply,transaction: .Active },mut state)
+            assert d.can_browse_session() == (n == 2) && d.tabs.len() == 2 && d.running == 0
+            if n == 0 { assert d.jobs.recent[0].outcome is .Cancelled && d.unverified == "Retry" }
+            if n == 1 { assert d.jobs.recent[0].outcome is .TimedOut && d.unverified.contains("Unable to verify") }
+        }
+        assert d.status == "Database context verified" && d.unverified.is_empty()
+        d.act(.Finish(true),pool,state,0)?
+        assert pool.inputs[1].try_recv()?.work is .Finish(true)
+    }
+}
+
+test "queued Run shortcuts belong to a single visible focused SQL pane, including the mirrored side" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let d = Desk.new(1,Profile.offline(),Explorer {},true)
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        d.tabs[0].editor = Editor.new("SELECT 734",.SQLite)
+        d.tabs[0].editor.left.focused = true
+        let first = d.tabs[0].id
+        let first_focus = d.initial_key()
+        d.new_tab("SELECT 43; SELECT 44;")
+        assert first_focus != d.initial_key()
+        let second = d.tabs[1].id
+        d.transaction = .Failed
+        assert CommandAction.Key(.Run).reason(d).contains("Roll back")
+        d.transaction = .Idle
+        d.tabs[1].editor.split = true
+        d.tabs[1].editor.second = true
+        d.act(.RunKey { tab: first,second: false,all: false },pool,state,0)?
+        d.act(.RunKey { tab: second,second: true,all: true },pool,state,0)?
+        d.tabs[1].editor.right.focused = true
+        d.act(.RunKey { tab: second,second: false,all: true },pool,state,0)?
+        d.grid_focus = true
+        d.act(.RunKey { tab: second,second: true,all: true },pool,state,0)?
+        d.grid_focus = false
+        d.ask_parameters(Intent { scope: .All })?
+        d.act(.RunKey { tab: second,second: true,all: true },pool,state,0)?
+        assert (try d.act(.Run(true),pool,state,0)).is_err()
+        assert (try d.act(.Scope(.All),pool,state,0)).is_err()
+        assert pool.inputs[1].try_recv().is_err() && d.running == 0
+        d.panel = .None
+        d.tabs[1].editor.select(11,21)
+        d.act(.RunKey { tab: second,second: true,all: false },pool,state,0)?
+        let job = pool.inputs[1].try_recv()?
+        assert job.key.document == second && job.work is .Run { text,.. } && text == "SELECT 44;"
+    }
+}
+
+test "a replacement session retires Find and grid focus without taking focus from the Explorer" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        for explorer in [true,false] {
+            let p = Profile.offline("Workshop","work")
+            let d = Desk.new(1,p.clone(),Explorer {},true)
+            d.tabs[0].editor = Editor.new("SELECT 734;",d.engine)
+            d.tabs[0].editor.left.focused = true
+            d.tabs[0].store(Report { results: [Grid { columns: [Column { name: "n" }],rows: [[.Text("734")]] }] })
+            d.grid_focus = true
+            d.show_find = true
+            d.explorer_focus = explorer
+            d.renew(p.clone(),Explorer {},state,.None)
+            assert d.tabs[0].results.is_empty() && !d.grid_focus && !d.show_find && d.explorer_focus == explorer
+            assert d.suggestions_allowed() == !explorer && d.running == 0
+            assert (d.initial_key() == d.editor_id(d.tabs[0],false)) == !explorer
+            d.act(.RunKey { tab: d.tabs[0].id,second: false,all: false },pool,state,0)?
+            if explorer { assert d.running == 0 && pool.inputs[1].len() == 0 }
+            else {
+                let job = pool.inputs[1].try_recv()?
+                assert job.key.serial == d.running && job.work is .Run { text,.. } && text == "SELECT 734;"
+            }
+        }
+    }
+}
+
+test "shorter replacements, wider panes and wheel input cannot leave a blank SQL viewport" {
+    let sql = "SELECT current_database(),pg_backend_pid(),current_schema(),current_user,session_user,1"
+    let ed = Editor.new(sql,.PostgreSQL)
+    let view = ui.Rect.new(0.0,0.0,491.0,330.0)
+    assert ed.resize_pane(false,view,23.0) && ed.resize_pane(true,view,23.0)
+    ed.select(0,sql.len())
+    assert ed.left.scroll_x > 0.0
+    ed.input(true,input_at(.Wheel { dx: 5000.0,dy: 5000.0,precise: true },0.0,0.0),9.0,23.0,.PostgreSQL)
+    assert ed.right.scroll_x == ed.left.scroll_x && ed.right.session.scroll_y == 0.0 && !ed.second
+    ed.replace("SELECT '雪'; -- café",.PostgreSQL)
+    assert ed.left.scroll_x == 0.0 && ed.right.scroll_x == 0.0 && ed.widest == 20
+    ed.splice(.Undo,.PostgreSQL)
+    assert ed.text == sql && ed.left.scroll_x > 0.0
+    assert ed.resize_pane(false,ui.Rect.new(0.0,0.0,1170.0,330.0),23.0)
+    assert ed.left.scroll_x == 0.0 && ed.selected_text() == sql
+    ed.splice(.Redo,.PostgreSQL)
+    assert ed.left.scroll_x == 0.0
+    let plain = readonly_text("é\r\n\t雪\nabc")
+    assert plain.widest == 6
+    plain.input(false,input_at(.Wheel { dx: 9000.0,dy: 9000.0,precise: false },0.0,0.0),9.0,23.0,.SQLite)
+    assert plain.left.scroll_x == 0.0 && plain.left.session.scroll_y == 0.0
+}
+
+test "run hints count Unicode scalars and LF independently of display cells and dialect boundaries" {
+    let prefix = "-- 🛶\r\n\t雪é "
+    let selection = "SELECT 'λ';"
+    let ed = Editor.new("$prefix$selection\rSELECT 7;",.PostgreSQL)
+    let end = prefix.len()+selection.len()
+    ed.select(end,prefix.len())
+    assert ed.run_hint(ed.scope()) == "Run selection · L2:6–L2:17"
+    assert ed.run_hint(.All) == "Run all · L1:1–L2:27"
+    assert ed.column(prefix.len()) != 5
+    ed.select(ed.text.len(),ed.text.len())
+    assert ed.run_hint(.Current).starts_with("Run current · L2:")
+}
+
+test "an error position follows exact source through Undo, never a changed prefix, session or composition" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let d = Desk.new(7,Profile.offline(),Explorer {},true)
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        let prefix = "-- 🚣\n"
+        let sql = "SELECT '雪' + bad;"
+        d.tabs[0].editor.replace("$prefix$sql\nSELECT 42",.SQLite)
+        d.tabs[0].editor.select(prefix.len(),prefix.len()+sql.len())
+        d.run(pool,state.preferences,Intent { scope: .Selection })?
+        let at = "SELECT '雪' + ".len()
+        let key = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+        let r = Report { error: .Some(.Query("bad expression")),position: .Some(at) }
+        assert d.finish(Finished { key,answer: .Executed(move r) },mut state)
+        assert d.tabs[0].error_position(d.generation+1).is_none()
+        assert d.tabs[0].error_position(d.generation) == .Some(prefix.len()+at)
+        d.tabs[0].editor.select(0,1)
+        d.tabs[0].editor.replace("x",.SQLite)
+        assert d.tabs[0].error_position(d.generation).is_none()
+        d.tabs[0].editor.splice(.Undo,.SQLite)
+        assert d.tabs[0].error_position(d.generation) == .Some(prefix.len()+at)
+        d.act(.GoError,pool,state,0)?
+        assert d.tabs[0].editor.caret() == prefix.len()+at && !d.grid_focus
+        d.tabs[0].editor.input(false,input_at(.Composing { text: "字",caret: 1 },0.0,0.0),9.0,23.0,.SQLite)
+        assert d.tabs[0].error_position(d.generation).is_none()
+    }
+}
+
+test "linking an execution observes the inclusive editor and submitted byte limits independently" {
+    let d = Desk.new(7,Profile.offline(),Explorer {},true)
+    let sql = "SELECT '雪' AS city"
+    let intent = Intent { scope: .Selection }
+    for size in [MIB,MIB+1] {
+        let prefix = " ".repeat(size-sql.len())
+        d.tabs[0].editor = Editor.new("$prefix$sql",.SQLite)
+        d.tabs[0].editor.select(size,prefix.len())
+        let span = d.tabs[0].editor.run_span(.Selection)?
+        let source = d.capture_run(intent,span,sql,16*MIB)
+        assert source.current(d) == (size == MIB)
+        assert source.executed() is .Some(text) && text == sql
+        assert source.map_position(9).is_none()
+        if size == MIB {
+            assert source.capture is .Linked(_) && source.map_position(8) == .Some(prefix.len()+8)
+            let limited = d.capture_run(intent,span,sql,8192)
+            assert limited.capture is .Result(_, .Allowance) && !limited.current(d)
+            let omitted = d.capture_run(intent,span,sql,limited.retained()-1)
+            assert omitted.capture is .Omitted(.Allowance) && omitted.executed().is_none()
+        } else {
+            assert source.capture is .Result(_, .Document) && source.map_position(8).is_none()
+            assert source.retained() < 8192
+        }
+        d.tabs[0].editor = Editor.new("SELECT :v",.SQLite)
+        d.tabs[0].editor.select(0,9)
+        let expanded = "x".repeat(size)
+        let rewritten = d.capture_run(intent,d.tabs[0].editor.span(),expanded,16*MIB)
+        assert rewritten.rewritten && rewritten.map_position(0).is_none()
+        assert rewritten.current(d) == (size == MIB)
+        assert rewritten.executed().is_some() == (size == MIB)
+        if size > MIB { assert rewritten.capture is .Omitted(.Submission) && rewritten.retained() < 8192 }
+    }
+}
+
+test "an oversized document can submit a selection and pin it without authorizing a rerun or a stale position" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        let d = Desk.new(7,Profile.offline(),Explorer {},true)
+        let sql = "SELECT id FROM customers"
+        let filler = "雪".repeat(MIB/3)
+        let document = "-- $filler\n$sql"
+        d.tabs[0].editor = Editor.new(document,.SQLite)
+        assert (try d.run(pool,state.preferences,Intent { scope: .Current })) is .Err(.Limit(_))
+        assert d.running == 0 && d.tabs[0].source.is_none()
+        for all in [false,true] {
+            d.tabs[0].editor.select(document.len(),document.len()-sql.len())
+            let scope = if all { RunScope.All } else { RunScope.Selection }
+            d.run(pool,state.preferences,Intent { scope })?
+            let key = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+            assert d.tabs[0].source is .Some(src) && src.belongs_to(d) && !src.current(d) && src.retained() < 8192
+            let cols: Vec<Column> = [Column { name: "id" }]
+            d.frame(key,.Schema(0,cols.clone()),1,state.preferences,pool)
+            d.frame(key,.Rows(0,[[.Text("1")]]),2,state.preferences,pool)
+            d.frame(key,.End(0,1,0,false,3),3,state.preferences,pool)
+            let report = Report { results: [Grid { columns: move cols,complete: true,seen: 1,emitted: 1,elapsed_ms: 3 }] }
+            assert d.finish(Finished { key,answer: .Executed(move report) },mut state)
+            assert d.tabs[0].progress.pending_template.is_empty() && d.tabs[0].fresh
+            assert d.tabs[0].execution_details().contains("1 MiB") && !d.tabs[0].execution_details().contains("SQL changed")
+            assert d.matching_result_scope(true).is_none() && d.matching_result_scope(false).is_none()
+            assert d.transfer_reason(.Loaded).is_empty() && d.transfer_reason(.Select).contains("No editor link")
+            let evidence = d.capture_assistant(Sharing {})?
+            if all {
+                assert d.pin_reason().contains("1 MiB") && (try d.pin(state.preferences)).is_err()
+                assert evidence.result is .Some(g) && g.source.is_none()
+                assert state.history.len() == 2 && state.history[1].sql == document
+            } else {
+                assert evidence.result is .Some(g) && g.source == .Some(sql.clone())
+                assert state.history.len() == 1 && state.history[0].sql == sql
+                d.pin(state.preferences)?
+                assert d.pins.items[0].source == sql
+                d.panel = .None
+            }
+        }
+        assert d.pins.items.len() == 1 && d.pins.items[0].source == sql
+    }
+}
+
+test "parameter expansion beyond the capture limit still redacts late failures and records only the submitted template" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        let d = Desk.new(7,Profile.offline(),Explorer {},true)
+        let secret = "private-parameter".repeat(2048)
+        d.tabs[0].parameters = "{\"v\":\"$secret\"}"
+        let values = ":v, ".repeat(34)
+        let template = "SELECT ${values}missing_column"
+        d.tabs[0].editor = Editor.new(template,.SQLite)
+        d.run(pool,state.preferences,Intent { scope: .Current })?
+        let key = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+        assert d.tabs[0].source is .Some(src) && src.rewritten && src.capture is .Omitted(.Submission)
+        d.tabs[0].editor = Editor.new("SELECT different",.SQLite)
+        let r = Report { error: .Some(.Query("private-parameter")),position: .Some(5) }
+        assert d.finish(Finished { key,answer: .Executed(move r) },mut state)
+        assert d.tabs[0].error_position(d.generation).is_none() && d.tabs[0].progress.pending_template.is_empty()
+        assert d.tabs[0].problem == "Parameterized query failed · details omitted"
+        assert state.history.len() == 1 && state.history[0].sql == template && !std.json.encode(state).contains("private-parameter")
+        d.tabs[0].editor = Editor.new("\u{2003}\t  \u{3000}",.SQLite)
+        for scope in [RunScope.Current,.All,.Selection] {
+            d.tabs[0].editor.select(0,d.tabs[0].editor.text.len())
+            assert (try d.run(pool,state.preferences,Intent { scope })).is_err() && d.running == 0
+        }
+    }
+}
+
+test "IME composition is pane-local, uncommitted and excluded from SQL actions and suggestions" {
+    let d = Desk.new(1,Profile.offline("Fixture"),Explorer {},true)
+    let prefix = "-- 🦆 café\n"
+    let ed = Editor.new("${prefix}foo",.SQLite)
+    ed.select(prefix.len(),ed.text.len())
+    ed.offer = 91
+    ed.input(false,input_at(.Composing { text: "雪λ",caret: 4 },0.0,0.0),9.0,23.0,.SQLite)
+    assert ed.composing() && ed.offer == 0 && ed.document.rev() == 0
+    assert ed.ime_cursor(ed.left,9.0,23.0).x == 76.0
+    assert ed.ime_cursor(ed.right,9.0,23.0).x == 58.0
+    ed.toggle_comments(.SQLite)
+    ed.format(.SQLite)?
+    ed.edit_key(.Enter,ui.Mods {},.SQLite)
+    assert (try ed.run_span(.All)).is_err() && ed.selected_text() == "foo" && ed.text == "${prefix}foo"
+    ed.input(false,input_at(.Text { text: "雪λ" },0.0,0.0),9.0,23.0,.SQLite)
+    assert !ed.composing() && ed.text == "${prefix}雪λ" && ed.document.undo_len() == 1
+    ed.splice(.Undo,.SQLite)
+    assert ed.selected_text() == "foo"
+    ed.select(prefix.len(),prefix.len())
+    ed.input(false,input_at(.Composing { text: "sel",caret: 3 },0.0,0.0),9.0,23.0,.SQLite)
+    d.tabs[0].editor = move ed
+    assert !d.suggestions_allowed() && !CommandAction.Key(.Run).reason(d).is_empty()
+    d.tabs[0].editor.input(false,input_at(.Blur,0.0,0.0),9.0,23.0,.SQLite)
+    assert !d.tabs[0].editor.composing() && d.suggestions_allowed()
+}
+
+test "PostgreSQL comment boundaries cover lone carriage returns and SQLite retains its line" {
+    let sql = "SELECT 1;\rDELETE FROM t;\r\nSELECT 3;"
+    let ed = Editor.new(sql,.PostgreSQL)
+    ed.select(0,sql.len())
+    ed.toggle_comments(.PostgreSQL)
+    assert ed.text == "-- SELECT 1;\r-- DELETE FROM t;\r\n-- SELECT 3;" && ed.statements is .Ok(ranges) && ranges.is_empty()
+    ed.toggle_comments(.PostgreSQL)
+    assert ed.text == sql
+    ed = Editor.new(sql,.SQLite)
+    ed.select(0,sql.len())
+    ed.toggle_comments(.SQLite)
+    assert ed.text == "-- SELECT 1;\rDELETE FROM t;\r\n-- SELECT 3;" && ed.statements is .Ok(ranges) && ranges.is_empty()
+}
+
+test "multiline document shortcuts and vertical selection cross short lines and graphemes" {
+    let ed = Editor.new("abcde\r\nλ\nabcde",.SQLite)
+    ed.select(ed.text.len(),ed.text.len())
+    ed.edit_key(.Home,ui.Mods { cmd: true },.SQLite)
+    assert ed.caret() == 0
+    ed.edit_key(.Down,ui.Mods {},.SQLite)
+    ed.edit_key(.End,ui.Mods { cmd: true,shift: true },.SQLite)
+    assert ed.selected_text() == "λ\nabcde"
+    ed.edit_key(.Up,ui.Mods {},.SQLite)
+    assert ed.caret() == ed.line_end(1)
+    ed.edit_key(.Up,ui.Mods { shift: true },.SQLite)
+    assert ed.caret() == 5 && ed.selected_text() == "\r\nλ"
+    ed.edit_key(.Home,ui.Mods {},.SQLite)
+    ed.edit_key(.Down,ui.Mods {},.SQLite)
+    assert ed.caret() == ed.lines[1]
+}
+
+test "comment Toggle and Undo keep the submitted range clear of adjacent writes" {
+    provide { std.sys.Host, Drivers, Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-scope")?
+        defer dir.close_quiet()
+        let profile = file_profile(dir.join("scope.sqlite")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(profile,"",t)?
+        defer db.close()
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE sentinel(id INTEGER)")?
+            let sql = "SELECT 'λ';\nINSERT INTO sentinel VALUES (1);\nSELECT 42;"
+            let ed = Editor.new(sql,.SQLite)
+            ed.select(sql.find("INSERT")?,sql.len())
+            ed.toggle_comments(.SQLite)
+            assert ed.selected_text() == "-- INSERT INTO sentinel VALUES (1);\n-- SELECT 42;"
+            let out = execute(ed.selected_text())
+            assert out.results.is_empty()
+            let adjacent = "INSERT INTO sentinel VALUES (2); SELECT 'λ'; SELECT 123;"
+            ed = Editor.new(adjacent,.SQLite)
+            ed.select(adjacent.len(),adjacent.find("SELECT 123")?)
+            let initial = ed.pane().session.selection
+            ed.toggle_comments(.SQLite)
+            assert ed.selected_text().starts_with("-- ")
+            ed.toggle_comments(.SQLite)
+            assert ed.pane().session.selection == initial && ed.text == adjacent
+            assert scalar(ed.selected_text())? == "123"
+            ed.splice(.Undo,.SQLite)
+            assert ed.selected_text().starts_with("-- ")
+            ed.splice(.Redo,.SQLite)
+            assert ed.pane().session.selection == initial
+            ed = Editor.new("-- 🛶\nSELECT 'ä'; SELECT 42; INSERT INTO sentinel VALUES(3);",.SQLite)
+            let at = ed.text.find("42")?
+            ed.select(at,at)
+            ed.toggle_comments(.SQLite)
+            assert ed.caret() == at+3 && ed.scope() is .Current
+            ed.splice(.Undo,.SQLite)
+            assert ed.caret() == at && ed.scope() is .Current
+            let r = ed.run_span(ed.scope())?
+            assert ed.text[r.start..r.end] == "SELECT 42;"
+            assert scalar(ed.text[r.start..r.end])? == "42"
+            assert scalar("SELECT count(*) FROM sentinel")? == "0"
+        }
+    }
+}
+
+test "format selection preserves edge whitespace, Unicode and the exact selection through Ctrl-Z" {
+    let sql = "-- こんにちは\r\n  select   'é' as value;\r\nSELECT 42"
+    let ed = Editor.new(sql,.SQLite)
+    let start = sql.find("  select")?
+    let end = sql.find("SELECT 42")?
+    ed.select(start,end)
+    ed.toggle_comments(.SQLite)
+    assert ed.selected_text() == "  -- select   'é' as value;\r\n"
+    ed.toggle_comments(.SQLite)
+    assert ed.text == sql && ed.span() == Span { start,end }
+    ed.format(.SQLite)?
+    assert ed.text == "-- こんにちは\r\n  select 'é' as value;\r\nSELECT 42"
+    assert ed.selected_text() == "  select 'é' as value;\r\n"
+    ed.splice(.Undo,.SQLite)
+    assert ed.text == sql && ed.span() == Span { start,end }
+    ed.splice(.Redo,.SQLite)
+    assert ed.selected_text() == "  select 'é' as value;\r\n"
+    ed.select(0,0)
+    ed.toggle_comments(.SQLite)
+    assert ed.text.starts_with("こんにちは") && ed.caret() == 0
+}
+
+test "Unicode whitespace in a scratch document and around a selection survives Format and Undo" {
+    let t = Tab { id: 8,title: "Scratch",editor: Editor.new("\u{2003} \t\u{3000}",.SQLite) }
+    assert t.editor.blank && !t.dirty()
+    t.editor.format(.SQLite)?
+    assert t.editor.document.undo_len() == 0
+    let input = "\u{2003}select   7;\u{3000}"
+    t.editor.select(0,t.editor.text.len())
+    t.editor.replace(input,.SQLite)
+    assert !t.editor.blank && t.dirty()
+    t.editor.select(0,t.editor.text.len())
+    t.editor.format(.SQLite)?
+    assert t.editor.selected_text() == "\u{2003}select 7;\u{3000}"
+    t.editor.splice(.Undo,.SQLite)
+    assert t.editor.selected_text() == input && t.dirty()
+    t.editor.splice(.Undo,.SQLite)
+    assert t.editor.blank && !t.dirty()
+}
+
+test "selection history follows Blood document eviction, undo branching and oversized edits" {
+    let ed = Editor { document: ui.doc.Document.new("",ui.doc.HistoryLimit { edits: 3,bytes: 12 }) }
+    for q in ["a","β","z","x"] { ed.replace(q,.SQLite) }
+    assert ed.selections.len() == 3 && ed.document.undo_len() == 3
+    ed.splice(.Undo,.SQLite)
+    ed.splice(.Undo,.SQLite)
+    assert ed.caret() == 3 && ed.text == "aβ"
+    ed.select(1,1)
+    ed.replace("v",.SQLite)
+    assert ed.selections.len() == 2 && ed.document.redo_len() == 0
+    ed.splice(.Undo,.SQLite)
+    assert ed.caret() == 1 && ed.text == "aβ"
+    ed.replace("SELECT 1; SELECT 2;",.SQLite)
+    assert ed.selections.is_empty()
+    let start = ed.text.find("SELECT 2")?
+    ed.select(start,start+9)
+    ed.toggle_comments(.SQLite)
+    ed.toggle_comments(.SQLite)
+    assert ed.selected_text() == "SELECT 2;" && ed.selections.is_empty()
+}

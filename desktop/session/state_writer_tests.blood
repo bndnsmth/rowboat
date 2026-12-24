@@ -1,0 +1,202 @@
+namespace rowboat
+
+/// Unit tests which drive actions without a background worker still use the
+/// real private state file. Any attempt to skip a pending receipt is a bug.
+layer IsolatedState: StatePublication needs { std.sys.Fs } {
+    fn replace(store: Store,after: u64,next: State) fails { Error } {
+        assert after == 0
+        store.save(next)?
+    }
+}
+
+test "automatic saves bound the snapshot count, coalesce History and ignore unrelated receipts" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-state-queue")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let s = Workbench { dirty: true }
+        s.state.last_connection_id = .Some("first")
+        let _ = s.autosave(w,store,pool,true)
+        let held = w.states.incoming.try_recv()?
+        assert held.serial == s.saving && s.busy() && !s.dirty
+        for i in 0..80 {
+            s.state.history.push(HistoryEntry { id: "entry-$i",sql: "SELECT $i;" })
+            s.dirty = true
+            let _ = s.autosave(w,store,pool,true)
+            assert w.states.incoming.len() == 0 && held.state.history.is_empty()
+        }
+        s.state.last_connection_id = .Some("last")
+        assert !present(dir.join("state.json")?)?
+        assert w.states.replies.try_send(StateReceipt { serial: held.serial+10,result: .Err(.Storage("stale")) }) is .Ok(_)
+        let _ = s.autosave(w,store,pool,false)
+        assert s.saving == held.serial && s.dirty && !s.has_storage_error()
+        let first = held.serial
+        assert w.states.replies.try_send(held.save()) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && s.saving > first && !s.dirty
+        let latest = w.states.incoming.try_recv()?
+        assert latest.state.history == s.state.history && store.load()?.history.is_empty()
+        assert w.states.replies.try_send(latest.save()) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && !s.busy() && !s.dirty
+        let disk = store.load()?
+        assert disk.history == s.state.history && disk.last_connection_id == .Some("last")
+        assert (std.sys.Fs.lstat(dir.join("state.json")?)?.mode & 511) == 384
+    }
+}
+
+test "queued History owns only the newest thousand records and preserves the captured profile state" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-state-tail")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let w = StateWriter.new()
+        defer w.close()
+        let s = Workbench { dirty: true }
+        s.state.last_connection_id = .Some("captured")
+        s.state.preferences.page_size = 200
+        s.state.snippets.push(SavedQuery { id: "q",name: "Test",sql: "SELECT 1" })
+        for i in 0..10000 {
+            s.state.history.push(HistoryEntry { id: "id-$i",sql: "SELECT 'history fixture $i';",row_count: i })
+        }
+        let before = std.perf.heap_bytes()
+        s.queue_state(w,store)?
+        // Even the fixed-size fields of all 10,000 records exceed this.
+        assert std.perf.heap_bytes()-before < MIB
+        let held = w.incoming.try_recv()?
+        assert s.state.history.len() == 10000 && s.state.history[0].id == "id-0"
+        assert held.state.history == s.state.history.slice(9000,10000)
+        store.save(s.state)?
+        let path = dir.join("state.json")?
+        let expected = read_text(path)?
+        s.state.history.clear()
+        s.state.last_connection_id = .None
+        s.state.preferences.page_size = 100
+        assert held.save().result.is_ok() && read_text(path)? == expected
+        let disk = store.load()?
+        assert disk.history.len() == 1000 && disk.history[999].row_count == 9999
+        assert disk.last_connection_id == .Some("captured") && disk.preferences.page_size == 200
+        assert disk.snippets == s.state.snippets
+    }
+}
+
+test "explicit publication consumes the earlier receipt and keeps a rejected candidate out of memory and retries" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-state-publish")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let s = Workbench { dirty: true }
+        s.state.history = [HistoryEntry { id: "h",sql: "SELECT 42" }]
+        provide { OrderedState(w.states) } {
+            s.queue_state(w.states,store)?
+            let first = w.states.incoming.try_recv()?
+            assert w.states.replies.try_send(first.save()) is .Ok(_)
+            let next = s.state.clone()
+            next.snippets.push(SavedQuery { id: "id",name: "Saved",sql: "SELECT 7" })
+            s.publish(store,move next)?
+            assert s.saving == 0 && !s.dirty && w.states.replies.len() == 0
+            assert store.load()?.snippets == s.state.snippets
+            s.dirty = true
+            s.state.history.clear()
+            s.queue_state(w.states,store)?
+            let held = w.states.incoming.try_recv()?
+            assert w.states.replies.try_send(StateReceipt { serial: held.serial,result: .Err(.Storage("no room")) }) is .Ok(_)
+            let rejected = s.state.clone()
+            rejected.preferences.page_size = 0
+            rejected.snippets.clear()
+            assert (try s.publish(store,move rejected)).is_err()
+            assert s.saving == 0 && s.dirty && s.has_storage_error() && s.state.snippets.len() == 1
+            assert store.load()?.history.len() == 1 && s.state.history.is_empty()
+            s.persist(w,store)?
+            assert !s.has_storage_error() && !s.dirty && store.load()?.snippets == s.state.snippets
+            assert store.load()?.history.is_empty() && store.load()?.preferences.page_size == 100
+        }
+    }
+}
+
+test "a successful SQL checkpoint cannot clear a failed History save or replace the foreground result" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-state-receipt")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let s = Workbench { dirty: true }
+        let i = s.space(Profile.offline())
+        s.spaces[i].notice("Finished · 1 row")
+        s.state.history = [HistoryEntry { id: "first",sql: "SELECT 1" }]
+        s.queue_state(w.states,store)?
+        let held = w.states.incoming.try_recv()?
+        let saved = s.snapshot()
+        let _ = s.queue_archive(w,move saved)?
+        let archive = w.incoming.try_recv()?
+        assert w.states.replies.try_send(StateReceipt { serial: held.serial,result: .Err(.Storage("disk busy")) }) is .Ok(_)
+        assert w.replies.try_send(archive.save(store)) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && s.dirty && s.state_error == "disk busy" && s.storage_error.is_empty()
+        assert !s.spaces[i].problem && s.spaces[i].status == "Finished · 1 row"
+        assert !s.autosave(w,store,pool,false) && w.states.incoming.len() == 0
+        s.request_close(0,pool,w)?
+        assert s.closing is .Some(req) && req.review.storage && !req.review.problem
+        s.answer_close(0,.KeepDrafts,w)
+        assert s.autosave(w,store,pool,true)
+        let retry = w.states.incoming.try_recv()?
+        assert !s.quit && s.saving == retry.serial && w.incoming.len() == 0
+        assert w.states.replies.try_send(retry.save()) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && !s.has_storage_error() && !s.quit
+        let latest = w.incoming.try_recv()?
+        assert w.replies.try_send(latest.save(store)) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && s.quit && store.load()?.history == s.state.history
+    }
+}
+
+test "Apply drains both earlier writers and sends nothing until the latest History and marker are durable" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-state-barrier")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let pool = Workers.new()
+        defer pool.close()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.paste_text("Marigold")?
+            d.review(0)?
+            let s = Workbench { browser: false,spaces: [move d],state: State { connections: [p.clone()] },dirty: true }
+            let original = s.snapshot()
+            let _ = s.queue_archive(w,original.clone())?
+            s.queue_state(w.states,store)?
+            let archive = w.incoming.try_recv()?
+            let state = w.states.incoming.try_recv()?
+            s.state.history.push(HistoryEntry { sql: "SELECT 23;" })
+            s.dirty = true
+            assert w.replies.try_send(archive.save(store)) is .Ok(_)
+            assert w.states.replies.try_send(state.save()) is .Ok(_)
+            let file = dir.join("state.json")?
+            std.sys.Fs.remove(file)?
+            private_directory(file)?
+            assert (try s.submit_rows(pool,store,w)) is .Err(.Storage(_))
+            assert s.writing == 0 && s.saving == 0 && s.dirty && s.storage_error.is_empty() && !s.state_error.is_empty()
+            assert s.snapshot() == original && store.recover()? == original
+            assert s.spaces[0].status.contains("No edits submitted") && pool.inputs[1].len() == 0
+            std.sys.Fs.remove_tree(file)?
+            s.submit_rows(pool,store,w)?
+            assert !s.has_storage_error() && !s.dirty && store.load()?.history == s.state.history
+            assert store.recover()?.workspaces[0].staged[0].phase is .ApplyStarted
+            assert pool.inputs[1].try_recv()?.work is .ApplyRows(_) && pool.inputs[1].len() == 0
+            assert scalar("SELECT name FROM items WHERE id=1")? == "red"
+        }
+    }
+}

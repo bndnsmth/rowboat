@@ -1,0 +1,170 @@
+namespace rowboat
+
+/// Count capability use independently of the result so a failed assertion
+/// cannot be hidden by returning an empty list of suggestions.
+layer ProbeColumns(calls: std.sync.Mutex<u64>): ColumnLookup {
+    fn names(t: Table) -> Vec<str> fails { Error } {
+        calls.with { mut n => n += 1 }
+        if t.name == "restricted" { fail .Query("private driver diagnostic") }
+        ["id","${t.name}_value"]
+    }
+}
+
+priv fn proposed(mut index: NameIndex,draft: str,limit: u64 = 7) -> Suggestions needs { ColumnLookup } fails { Error } {
+    let at = draft.find("|") ?? fail .Input("Missing draft cursor")
+    complete_at(draft.replace("|",""),at,limit,mut index)?
+}
+
+test "completion reads only visible contributors; one inaccessible table does not poison the editor cache" {
+    let calls = std.sync.Mutex.new(0u64)
+    defer { let _ = calls.into_inner() }
+    probe_cached(calls)?
+}
+
+priv fn probe_cached(calls: std.sync.Mutex<u64>) fails { Error } {
+    provide { ProbeColumns(calls) } {
+        let index = NameIndex { engine: .PostgreSQL,path: ["tenant","public"],budget: .Editor }
+        for schema in ["tenant","public"] {
+            for name in ["orders","restricted"] { index.add(Table { schema: schema.clone(),name: name.clone() })? }
+        }
+        let draft = "SELECT o.| FROM orders o JOIN restricted r ON true"
+        for _ in 0..3 {
+            let result = proposed(mut index,draft)?
+            assert result.items.len() == 2 && result.items[1].label == "orders_value"
+            assert result.reason is .Some(msg) && msg.starts_with("Some columns unavailable") && !msg.contains("private")
+        }
+        assert calls.with { mut n => n } == 2
+        assert index.loaded.contains(0) && index.unavailable.contains(1) && !index.loaded.contains(2)
+        let names = proposed(mut index,"SELECT * FROM public.ord|")?
+        assert names.items.len() == 1 && names.items[0].insert_text == "\"orders\""
+        assert calls.with { mut n => n } == 2
+        let qualified = proposed(mut index,"SELECT o.| FROM public.orders o")?
+        assert qualified.reason.is_none() && qualified.items.len() == 2
+        assert calls.with { mut n => n } == 3
+        index.budget = .Request
+        assert (try proposed(mut index,"SELECT r.| FROM public.restricted r")) is .Err(Error.Query(_))
+    }
+}
+
+test "request bound is checked before the first column read and excludes unrelated schemas" {
+    let calls = std.sync.Mutex.new(0u64)
+    defer { let _ = calls.into_inner() }
+    probe_bound(calls)?
+}
+
+priv fn probe_bound(calls: std.sync.Mutex<u64>) fails { Error } {
+    provide { ProbeColumns(calls) } {
+        let index = NameIndex { engine: .PostgreSQL,path: ["live"] }
+        let tables: Vec<str> = []
+        for i in 0..33 {
+            for schema in ["live","other"] { index.add(Table { schema: schema.clone(),name: "t$i" })? }
+            tables.push("t$i")
+        }
+        let from = std.text.join(tables,", ")
+        assert (try proposed(mut index,"SELECT t0.| FROM $from")) is .Err(Error.Limit(_))
+        assert calls.with { mut n => n } == 0
+        let _ = tables.pop() ?? fail .Input("Missing last table")
+        let rest = std.text.join(tables,", ")
+        assert proposed(mut index,"SELECT t0.| FROM $rest")?.items.len() == 2
+        assert calls.with { mut n => n } == 32
+    }
+}
+
+test "derived references preserve catalog spelling, alias hiding, arity and local ambiguity" {
+    provide { LocalColumns } {
+        for engine in [Engine.SQLite,.PostgreSQL] {
+            let index = NameIndex { engine,path: ["tenant","public"] }
+            index.add(Table { schema: "tenant",name: "users" })?
+            index.add(Table { schema: "public",name: "users" })?
+            index.remember(0,["id","label","Ωname","ωother"])?
+            index.remember(1,["id","name"])?
+            for body in ["missing FROM users","tenant.users.* FROM tenant.users u","id FROM tenant.users, public.users",
+                "u.* FROM tenant.users u JOIN public.users u ON true","* FROM tenant.users JOIN public.users USING(id)"] {
+                let r = proposed(mut index,"SELECT d.| FROM (SELECT $body) d")?
+                assert r.reason.is_some() && r.items.is_empty()
+            }
+            let r = proposed(mut index,"SELECT d.| FROM (SELECT ((u.LABEL)), 1 AS x, 2 AS x FROM users u) d")?
+            assert r.items.len() == 1 && r.items[0].label == "label" && r.reason.is_some()
+            let alias = proposed(mut index,"WITH a(first) AS (SELECT id, label FROM users) SELECT a.| FROM a")?
+            let prefix = proposed(mut index,"SELECT u.ω| FROM users u")?
+            if engine is .SQLite { assert alias.items.is_empty() && prefix.items.len() == 1 }
+            else { assert alias.items.len() == 2 && prefix.items.len() == 2 }
+        }
+    }
+}
+
+test "recursive CTEs reserve sibling names, use only proven seed outputs and block cycles" {
+    provide { LocalColumns } {
+        let index = NameIndex { engine: .PostgreSQL,path: ["public"] }
+        index.add(Table { schema: "public",name: "b" })?
+        index.remember(0,["database_only"])?
+        let sql = "a AS (SELECT * FROM b), b AS (SELECT 1 AS local_name) SELECT a.| FROM a"
+        assert proposed(mut index,"WITH $sql")?.items[0].label == "database_only"
+        assert proposed(mut index,"WITH RECURSIVE $sql")?.items[0].label == "local_name"
+        for body in [
+            "a AS (SELECT * FROM b), b AS (SELECT * FROM a)",
+            "a(x) AS (SELECT * FROM a UNION ALL SELECT 1)",
+            "a AS (SELECT 1 AS anchor UNION ALL SELECT * FROM b), b AS (SELECT * FROM a)"
+        ] {
+            let r = proposed(mut index,"WITH RECURSIVE $body SELECT a.| FROM a")?
+            assert r.items.is_empty() && r.reason.is_some()
+        }
+        let r = proposed(mut index,"WITH RECURSIVE a AS (SELECT 1 AS x UNION ALL SELECT a.| FROM a) SELECT * FROM a")?
+        assert r.items.len() == 1 && r.items[0].label == "x"
+        let list: Vec<str> = []
+        for i in 0..127 { list.push("x$i AS (SELECT * FROM x${i+1})") }
+        list.push("x127 AS (SELECT 1 AS leaf)")
+        let chain = std.text.join(list,",")
+        assert proposed(mut index,"WITH RECURSIVE $chain SELECT x0.| FROM x0")?.items[0].label == "leaf"
+        assert (try proposed(mut index,"WITH RECURSIVE $chain, other AS (SELECT 1) SELECT x0.| FROM x0")) is .Err(Error.Limit(_))
+    }
+}
+
+test "wide star projections are bounded without losing independently verified suggestions" {
+    provide { LocalColumns } {
+        let index = NameIndex { engine: .PostgreSQL,path: ["public"] }
+        index.add(Table { schema: "public",name: "wide" })?
+        let names: Vec<str> = []
+        for i in 0..2000 { names.push("col_${i}_some_long_identifier_preserving_spelling") }
+        index.remember(0,move names)?
+        let list: Vec<str> = []
+        for i in 0..128 { list.push("wide w$i") }
+        let from = std.text.join(list,",")
+        let r = proposed(mut index,"SELECT * FROM $from WHERE w0.col_|")?
+        assert r.items.len() == 7 && r.truncated && r.reason is .Some(msg) && msg.contains("budget")
+        assert index.loaded.len() == 1 && index.column_count == 2000
+        assert (try proposed(mut index,"SELECT ${std.text.repeat("(",33)}|")).is_err()
+        assert (try proposed(mut index,"SELECT ${std.text.repeat("z",1025)}|")).is_err()
+    }
+}
+
+priv fn valid_draft(engine: Engine,sql: str,at: u64,limit: u64) -> bool {
+    let index = NameIndex { engine,path: [] }
+    let answer = provide { LocalColumns } { try complete_at(sql,at,limit,mut index) }
+    if !sql.is_char_boundary(at) { return answer.is_err() }
+    let .Ok(r) = answer else { return false }
+    r.items.len() <= limit && r.replacement.start <= at && r.replacement.end >= at &&
+        r.replacement.end <= sql.len() && sql.is_char_boundary(r.replacement.start) && sql.is_char_boundary(r.replacement.end)
+}
+
+test "completion replacement is a valid UTF-8 interval around every accepted caret" {
+    let drafts = ["SELECT a.\"日本語\" FROM t a","WITH x(n) AS (SELECT 1) SELECT x. FROM x",
+        "SELECT ((s.*), coalesce((SELECT n FROM t), NULL) FROM s","SELECT 'é', Ω.[名] FROM t Ω",
+        "WITH RECURSIVE a AS (SELECT x.y FROM x), x AS (SELECT 1 AS y) SELECT * FROM a"]
+    for sql in drafts {
+        for i in 0..sql.len()+1 {
+            assert valid_draft(.PostgreSQL,sql,i,7)
+            assert valid_draft(.SQLite,sql,i,7)
+        }
+    }
+    let parts = ["SELECT ","FROM ","Ω","名","'",";"," ","--","/*","*/","(",")","\"","[","$",",",".","1","x","💫","AS ","\n"]
+    verify.property(name: "partial_sql_caret",seed: 0x4b02738u64,trials: 600u64,shrink_replays: 128u64) { mut t =>
+        let sql = ""
+        for _ in 0..t.pick(28) { sql.push(parts[t.pick(parts.len())]) }
+        let at = t.pick(sql.len()+1)
+        let limit = t.pick(12)+1
+        t.show("sql",sql)
+        t.show("at",at)
+        valid_draft(.SQLite,sql,at,limit) && valid_draft(.PostgreSQL,sql,at,limit)
+    }
+}

@@ -1,0 +1,5 @@
+namespace ui
+
+/// A private, per-window fallback in the Linux text host for glyphs missing
+/// from the selected family and the system fallback. Register with FontSet.
+pub const FACE_SYMBOL_FALLBACK: u8 = 255u8

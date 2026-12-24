@@ -1,0 +1,332 @@
+namespace rowboat
+
+fn snapshot_fixture() -> Desk {
+    let d = Desk.new(4,Profile.offline("Demo"),Explorer { target: "one",database: "sample" },true)
+    d.tabs.push(Tab { id: 2,title: "items",table: .Some(Table { schema: "main",name: "items" }),mode: .Data })
+    d.active = 1
+    d.last = 2
+    d.tabs[1].store(Report { results: [Grid { complete: true,columns: [
+        Column { name: "id",primary_key: true },Column { name: "text" }
+    ],rows: [[.Text("1"),.Text("Before")],[.Text("2"),.Null]] }] })
+    d
+}
+
+test "a pinned cell copies its exact original; rectangles retain TSV framing and stale pointer targets expire" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        let source = "first\t\"quoted\"\n雪 · 9007199254740993.00000000001  "
+        d.tabs[1].results[0].source.rows[0][1] = .Text(source.clone())
+        let prefs = Preferences {}
+        d.pin(prefs)?
+        d.pins.items[0].sheet.select(Point { col: 1 },false)
+        let selection = d.pins.items[0].sheet.pin_selection()
+        assert d.pins.items[0].sheet.pin_text(.TSV,true)? == source
+        d.pins.items[0].sheet.select(Point { row: 1,col: 1 },false)
+        assert d.pins.items[0].sheet.pin_text(.TSV,true)? == "NULL"
+        d.notice("unchanged")
+        d.pin_action(.CopySelection(selection),pool,prefs,0)?
+        assert d.status == "unchanged"
+        d.pins.items[0].sheet.select(Point {},true)
+        assert d.pins.items[0].sheet.pin_text(.TSV,false)? == "1\t\"first\t\"\"quoted\"\"\n雪 · 9007199254740993.00000000001  \"\n2\tNULL"
+        d.pin_action(.Find("雪"),pool,prefs,0)?
+        d.pin_action(.FocusGrid,pool,prefs,0)?
+        assert d.pins.items[0].sheet.pin_text(.TSV,true)? == "1"
+        d.pins.items[0].sheet.select(Point { col: 1 },false)
+        assert d.pins.items[0].sheet.pin_selection() != selection
+        d.pin_action(.Rename,pool,prefs,0)?
+        assert !d.document_input(.Pins(.Copy(.TSV))) && !d.document_input(.Pins(.FocusGrid))
+        d.pin_action(.Select(1),pool,prefs,0)?
+        assert d.pins.items[0].sheet.pin_text(.TSV,true)? == source
+        let sh = Sheet.new(Grid { columns: [Column { name: "data" }],rows: [
+            [.Text("")],[.Text("\\N")],[.Binary([0u8,128,255])],[.Binary([])],[.Text("NULL")]] })
+        for (n,display) in [(0u64,""),(1,"\\N"),(2,"0x0080ff"),(3,"0x"),(4,"NULL")] {
+            sh.select(Point { row: n },false)
+            assert sh.pin_text(.TSV,true)? == display && sh.pin_text(.TSV,false)? == display
+        }
+        sh.select(Point {},true)
+        assert sh.pin_text(.Headers,true)? == "data\n\"\"\n\\\\N\n\\x0080ff\n\\x\nNULL"
+    }
+}
+
+test "keyboard difference selection follows both scroll areas, survives wheel input and rejects a late click from the previous row" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        let prefs = Preferences {}
+        let g = Grid { complete: true,columns: [Column { name: "id",primary_key: true }] }
+        for c in 1..32 { g.columns.push(Column { name: "field_$c" }) }
+        for r in 0..60 {
+            let row: Vec<Cell> = [.Text("${r+100}")]
+            for c in 1..32 { row.push(.Text("value $r:$c")) }
+            g.rows.push(move row)
+        }
+        d.tabs[1].results[0] = Sheet.new(move g)
+        for n in 0..8 {
+            d.panel = .None
+            d.pin(prefs)?
+            d.pins.items[n].name = "${"長い列名".repeat(8)} ${n+1}"
+        }
+        d.pin_action(.Map,pool,prefs,0)?
+        let changes = RowComparison { changed: 60 }
+        for r in 0..60 { changes.rows.push(.Changed(r,r)) }
+        d.pins.compared = .Some(move changes)
+        let app = Workbench { browser: false,spaces: [move d] }
+        let scene = ui.Scene.open<WindowMessage>(1024,640.0,480.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let body = field_target("pins")
+        let outer = ui.key("window").child("pins").child("panel").child("viewport")
+        for mapping in [true,false] {
+            app.spaces[0].pins.page = if mapping { .Mapping } else { .Grid }
+            scene.invalidate()
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            if mapping {
+                let at = scene.now_ns
+                assert scene.eph.scroll_by(outer,48.0,48.0,at)
+                assert !scene.constrain_scrolls() && scene.scroll_of(outer) == 48.0
+            } else {
+                assert scene.constrain_scrolls() && scene.scroll_of(outer) == 0.0
+                scene.invalidate()
+                let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            }
+            let bar = body.child(if mapping { "After" } else { "tabs" })
+            let bounds = scene.rect_of(bar) ?? fail Error.Input("Missing pin choices")
+            let end = bounds.x
+            for id in 1..9 {
+                let tab = scene.rect_of(bar.child("pin$id")) ?? fail Error.Input("Missing pinned tab")
+                assert tab.x >= end && tab.w >= 20.0 && tab.x+tab.w <= bounds.x+bounds.w+0.5
+                end = tab.x+tab.w
+            }
+        }
+        app.spaces[0].pin_action(.Differences,pool,prefs,0)?
+        for key in [ui.KeyIn.PageDown,.PageDown,.Up,.Down,.End] {
+            app.spaces[0].pin_action(.Move(key),pool,prefs,0)?
+        }
+        for _ in 0..31 { app.spaces[0].pin_action(.Move(.Right),pool,prefs,0)? }
+        assert app.spaces[0].pins.row == 59 && app.spaces[0].pins.field == 31
+        assert app.spaces[0].pins.exact(false,31)? == "value 59:31"
+        let rows = body.child("changes").child("rows").child("list40")
+        let values = body.child("changes").child("fields").child("data16")
+        for (w,h) in [(960.0f32,640.0f32),(640.0,480.0),(1280.0,800.0)] {
+            scene.input_with(mut app,.Resize { width: w,height: h },feedback_draw,feedback_update)
+            scene.invalidate()
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            let _ = app.spaces[0].pins.measure_differences(mut scene)
+            let _ = scene.constrain_scrolls()
+            scene.invalidate()
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            let totals = scene.rect_of(body.child("totals")) ?? fail Error.Input("Missing totals")
+            let view = scene.rect_of(outer) ?? fail Error.Input("Missing snapshot viewport")
+            assert totals.y >= view.y && totals.y+totals.h <= view.y+view.h
+            for (list,id) in [(rows,"r59"),(values,"cell31")] {
+                let pane = scene.rect_of(list) ?? fail Error.Input("Missing scroll pane")
+                let selected = scene.rect_of(list.child(id)) ?? fail Error.Input("Missing selected item")
+                assert selected.y >= pane.y-0.5 && selected.y+selected.h <= pane.y+pane.h+0.5
+                assert selected.x >= pane.x && selected.x+selected.w <= pane.x+pane.w+0.5
+                let old = scene.scroll_of(list)
+                if old > 20.0 {
+                    scene.input_with(mut app,.Wheel { x: pane.x+5.0,y: pane.y+15.0,dy: -20.0,precise: true },feedback_draw,feedback_update)
+                    let _ = scene.step_with(app,mut shell,text,feedback_draw)
+                    assert !app.spaces[0].pins.measure_differences(mut scene) && scene.scroll_of(list) < old
+                }
+            }
+        }
+        app.spaces[0].pin_action(.Move(.Home),pool,prefs,0)?
+        app.spaces[0].notice("kept")
+        app.spaces[0].pin_action(.CopySide(true,Point { row: 59,col: 5 }),pool,prefs,0)?
+        app.spaces[0].pin_action(.CopyCurrent(true,Point { row: 0,col: 5 }),pool,prefs,0)?
+        app.spaces[0].pins.compared = .Some(RowComparison { rows: [.Added(0)],added: 1 })
+        app.spaces[0].pin_action(.CopyBefore,pool,prefs,0)?
+        assert app.spaces[0].pins.row == 0 && app.spaces[0].pins.field == 31 && app.spaces[0].status == "kept"
+        assert app.spaces[0].running == 0 && pool.inputs[1].len() == 0
+    }
+}
+
+test "pins isolate exact original data, charge retained memory, and return ownership after interruption or queue rejection" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let prefs = Preferences { query_result_limit_mib: 16 }
+        let d = snapshot_fixture()
+        let available = d.available(prefs)
+        d.tabs[1].results[0].order(1,false)
+        let _ = d.tabs[1].results[0].assigned.put(1,.Text("Draft"))
+        d.pin(prefs)?
+        assert d.pins.items[0].sheet.assigned.is_empty() && d.pins.items[0].partial
+        assert d.pins.items[0].sheet.source.rows[0][1] == .Text("Before")
+        assert d.pins.items[0].source.contains("items") && !d.pins.items[0].source.contains("Draft")
+        d.panel = .None
+        d.tabs[1].results[0].source.rows[0][1] = .Text("After")
+        d.pin(prefs)?
+        assert d.available(prefs)+d.pins.retained() == available
+        d.pin_action(.Map,pool,prefs,0)?
+        assert d.pins.mapping.keys.len() == 1 && d.pins.mapping.columns.len() == 2
+        d.pin_action(.Choose(1,false),pool,prefs,0)?
+        assert (try d.pin_action(.Pair(.Some(0)),pool,prefs,0)).is_err()
+        d.pin_action(.Pair(.Some(1)),pool,prefs,0)?
+        let state = State {}
+        d.transaction = .Active
+        for cancel in [true,false] {
+            let free = d.available(prefs)
+            d.compare_pins(pool,prefs)?
+            assert d.running != 0 && d.pins.running == d.running && d.pins.items[0].sheet.source.rows.is_empty()
+            assert d.available(prefs)+comparison_bytes(2,2) == free
+            let job = pool.inputs[1].recv() ?? fail Error.Input("No worker request")
+            if cancel { d.pin_action(.Cancel,pool,prefs,0)? }
+            let .Compare(request) = move job.work else { fail Error.Input("Expected comparison") }
+            let done = compare_job(job.key,move request,pool.gate)
+            if cancel { assert done.answer is .Compared(_,.Err(Error.Cancelled(_))) }
+            assert !d.finish(move done,mut state)
+            assert d.transaction is .Active && d.running == 0 && d.pins.running == 0
+            assert d.pins.items[0].sheet.source.rows[0][1] == .Text("Before")
+            assert d.pins.items[1].sheet.source.rows[0][1] == .Text("After")
+            assert d.pins.compared.is_none() == cancel
+            assert d.available(prefs)+if cancel { 0u64 } else { comparison_bytes(2,2) } == free
+        }
+        assert d.pins.compared is .Some(diff) && diff.partial && diff.unchanged == 1 && diff.changed == 1
+        assert d.pins.exact(false,1)? == "Before" && d.pins.exact(true,1)? == "After"
+        pool.inputs[1].close()
+        assert (try d.compare_pins(pool,prefs)).is_err()
+        assert d.running == 0 && d.pins.reserved == 0 && d.pins.items[0].sheet.source.rows.len() == 2
+        assert d.pins.items[1].sheet.source.rows.len() == 2 && d.pins.mapping.keys.len() == 1
+        d.pin_action(.Select(2),pool,prefs,0)?
+        d.pin_action(.Rename,pool,prefs,0)?
+        d.pin_action(.Name("  Day two  "),pool,prefs,0)?
+        d.pin_action(.Save,pool,prefs,0)?
+        assert d.pins.items[1].name == "Day two"
+        for _ in 2..8 { d.panel = .None; d.pin(prefs)? }
+        d.panel = .None
+        assert (try d.pin(prefs)) is .Err(Error.Limit(_))
+        d.pin_action(.Show,pool,prefs,0)?
+        d.pin_action(.Close(1),pool,prefs,0)?
+        assert d.pins.before != 1 && d.pins.items.len() == 7
+        d.disconnect(state)
+        assert d.pins.items.is_empty() && d.panel is .None
+    }
+}
+
+test "SQL pins keep the executed text across editor changes and reject delayed clicks or another physical session" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let d = Desk.new(4,Profile.offline("Demo"),Explorer { database: "demo" },true)
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        let ed = Editor.new("SELECT 1; SELECT 2",.SQLite)
+        ed.select(0,8)
+        d.tabs[0].editor = move ed
+        d.run(pool,state.preferences,Intent { scope: .Selection })?
+        let key = TaskKey { workspace: d.id,document: 1,serial: d.running }
+        let cols: Vec<Column> = [Column { name: "one" }]
+        d.frame(key,.Schema(0,cols.clone()),1,state.preferences,pool)
+        d.frame(key,.Rows(0,[[.Text("1")]]),2,state.preferences,pool)
+        d.frame(key,.End(0,1,0,false,3),3,state.preferences,pool)
+        let report = Report { results: [Grid { columns: move cols,complete: true,seen: 1,emitted: 1,elapsed_ms: 3 }] }
+        assert d.finish(Finished { key,answer: .Executed(move report) },mut state)
+        let target = d.result_target()
+        assert d.tabs[0].source is .Some(src) && src.current(d)
+        assert d.matching_result_scope(false) == .Some(.Selection) && d.matching_result_scope(true).is_none()
+        assert !CommandAction.RerunForEditing.reason(d).is_empty()
+        assert (try d.act(.Capture(.Some(target)),pool,state,0)).is_err() && d.running == 0
+        let rev = d.tabs[0].editor.document.rev()
+        d.tabs[0].editor = Editor.new("SELECT 1; SELECT 3",.SQLite)
+        d.tabs[0].editor.select(0,8)
+        assert d.tabs[0].editor.document.rev() == rev
+        assert d.tabs[0].source is .Some(src) && !src.current(d) && src.belongs_to(d)
+        d.id += 1
+        assert d.tabs[0].source is .Some(src) && !src.belongs_to(d)
+        assert (try d.pin(state.preferences)).is_err()
+        d.id -= 1
+        let old = d.profile.id.clone()
+        d.profile.id = "changed"
+        assert (try d.pin(state.preferences)).is_err()
+        d.profile.id = move old
+        d.tabs[0].execution += 1
+        assert (try d.pin_action(.Pin(target),pool,state.preferences,0)).is_err() && d.pins.items.is_empty()
+        d.tabs[0].execution -= 1
+        d.pin_action(.Pin(target),pool,state.preferences,0)?
+        assert d.pins.items.len() == 1 && d.pins.items[0].source == "SELECT 1"
+        d.panel = .None
+        d.generation += 1
+        assert !CommandAction.Pin.reason(d).is_empty()
+        assert (try d.pin(state.preferences)).is_err() && d.pins.items.len() == 1
+    }
+}
+
+test "result memory and exact SQL source limits reject a pin before cloning the result" {
+    provide { std.sys.Host } {
+        let d = snapshot_fixture()
+        let prefs = Preferences { query_result_limit_mib: 16 }
+        d.tabs[1].results[0].retained = prefs.result_budget()-1
+        assert (try d.pin(prefs)) is .Err(Error.Limit(_)) && d.pins.items.is_empty()
+        d.tabs[1].table = .None
+        d.tabs[1].mode = .SQL
+        assert (try d.tabs[1].pin_source()) is .Err(Error.Conflict(_))
+    }
+}
+
+test "pinned pages reject covered live actions and only the displayed pin can attach to a local assistant review" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-pinned-actions")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(7)?
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let d = provide { Connected(db,t) } { row_fixture(p)? }
+        assert d.row_reason(.Update).is_empty() && CommandAction.CopyRow.reason(d).is_empty()
+        let target = d.result_target()
+        d.pin(Preferences {})?
+        d.pins.items[0].sheet.select(Point { col: 1 },false)
+        d.panel = .None
+        d.tabs[1].results[0].source.rows[0][1] = .Text("hidden live selection")
+        d.pin(Preferences {})?
+        let s = Workbench { spaces: [move d],browser: false }
+        let late = s.message(0,1,.Assistant(.Open(.Snapshot(2))))
+        let copy = s.message(0,1,.Pins(.Copy(.TSV)))
+        let dismiss = s.message(0,1,.Dismiss)
+        s.route(s.message(0,1,.Pins(.Select(1))),pool,store,writer,0)?
+        s.route(move late,pool,store,writer,0)?
+        s.route(move copy,pool,store,writer,0)?
+        s.route(move dismiss,pool,store,writer,0)?
+        assert s.spaces[0].panel is .Snapshots && s.spaces[0].pins.active == 1 && !s.spaces[0].assistant.open
+        for page in [PinPage.Grid,.Source,.Mapping,.Choose(1,false),.Differences] {
+            s.spaces[0].pins.page = page
+            for cmd in [CommandAction.CopyRow,.Key(.Copy),.Copy(.TSV),.InspectValue,.EditRow(.Update),.Fill,.Clear,.Paste,.Pin] {
+                assert !cmd.reason(s.spaces[0]).is_empty()
+            }
+            assert (try s.spaces[0].copy_selection(0,.TSV)).is_err()
+            assert (try s.spaces[0].grid_origin()).is_err()
+            assert (try s.spaces[0].row_form(.Update)).is_err()
+            assert (try s.spaces[0].paste_text("must not stage")).is_err()
+            for m in [Msg.Desk(.CopyRow),.Desk(.Copy(.TSV)),.Desk(.Copy(.JSON)),.Record(.Inspect),.Rows(.Open(.Update)),
+                      .Range(.Fill),.Range(.Clear),.Desk(.New),.Pins(.Pin(target)),.Assistant(.Open(.Snapshot(2)))] {
+                s.route(s.message(0,1,m.clone()),pool,store,writer,0)?
+            }
+            assert s.spaces[0].staged.is_none() && s.spaces[0].tabs.len() == 2 && s.spaces[0].panel is .Snapshots
+            assert s.spaces[0].pins.items.len() == 2 && !s.spaces[0].assistant.open
+            if !(page is .Grid) {
+                s.route(s.message(0,1,.Assistant(.Open(.Snapshot(1)))),pool,store,writer,0)?
+                assert !s.spaces[0].assistant.open
+            }
+        }
+        s.route(s.message(0,1,.Pins(.Select(1))),pool,store,writer,0)?
+        s.route(s.message(0,1,.Assistant(.Open(.Snapshot(1)))),pool,store,writer,0)?
+        assert s.spaces[0].panel is .None && s.spaces[0].assistant.open && s.spaces[0].assistant.active.pin == .Some(1)
+        assert !s.spaces[0].assistant.active.sharing.cells && !s.state.preferences.ai.enabled
+        let data = s.spaces[0].capture_assistant(Sharing { cells: true },.Some(1))?
+        assert data.result is .Some(r) && r.selected_cells.len() == 1 && r.selected_cells[0].value == .Text("red")
+        assert !data.preview()?.contains("hidden live selection") && pool.agents.try_recv().is_err()
+        assert s.state.history.is_empty() && pool.inputs[1].len() == 0
+    }
+}

@@ -1,0 +1,102 @@
+namespace rowboat
+
+/// Quick Open restores an owner before connecting. Each window reviews its
+/// own saved destination. Editing a profile still uses the shared manager.
+struct LoginReview {
+    profile: Profile
+    password: PrivateField = PrivateField {}
+    unknown: bool
+    edited: bool = false
+}
+
+fn LoginReview.accepts_password(f: LoginReview) -> bool {
+    !f.unknown && profile_accepts_password(f.profile)
+}
+
+enum LoginMsg { Password(ui.FieldChange), Settings, Connect }
+
+fn Workbench.open_profile(mut s: Workbench,id: str,separate: bool) -> Option<Msg> fails { Error } {
+    let p = select_profile(s.state.connections,id,true)?
+    let previous = s.active
+    let owner = s.owner(id)
+    let i = if owner is .Some(n) { n } else { s.space(p) }
+    let create_window = separate && owner.is_none()
+    if create_window {
+        s.spaces[i].host_epoch += 1
+        s.spaces[i].separate = true
+        s.active = previous
+    }
+    let d = s.spaces[i]
+    let unknown = d.transaction is .Unknown
+    if (!separate || create_window) && (!d.online || unknown) && d.can_navigate() && d.running == 0 &&
+        (d.staged.is_none() || unknown) && !(s.pending != 0 && s.target == d.id) {
+        let f = LoginReview { profile: p.clone(),unknown }
+        if f.accepts_password() && p.same_login(d.profile) { f.password.fill(d.session_secret.clone()) }
+        s.spaces[i].dismiss_suggestions()
+        s.spaces[i].login_serial += 1
+        s.spaces[i].panel = .Login(move f)
+        s.spaces[i].notice("")
+    }
+    // A new satellite receives activation when the runner creates its host.
+    if create_window { .None } else { .Some(.Activate(s.spaces[i].id)) }
+}
+
+fn Workbench.login(mut s: Workbench,move action: LoginMsg,pool: Workers,host: u64,store: Store,writer: ArchiveWriter)
+    needs { StatePublication,Native,std.sys.Random,std.sys.Fs,ui.WindowHost } fails { Error } {
+    let i = s.active
+    if !(s.spaces[i].panel is .Login(_)) { return }
+    let .Login(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { return }
+    let keep = true
+    defer { if keep { s.spaces[i].panel = .Login(move f) } }
+    let settings = action is .Settings
+    if move action is .Password(edit) {
+        if f.accepts_password() && f.password.change(move edit,8191)? { f.edited = true }
+        return
+    }
+    let d = s.spaces[i]
+    if d.profile.id != f.profile.id || d.running != 0 || d.staged.is_some() && !f.unknown || d.online && !f.unknown ||
+        f.unknown != (d.transaction is .Unknown) || select_profile(s.state.connections,f.profile.id,true)? != f.profile {
+        fail .Conflict("The connection changed. Reopen the saved profile.")
+    }
+    if s.manager.job != 0 || s.pending != 0 { fail .Conflict("Finish the other connection operation first.") }
+    if settings {
+        s.manage(.Settings,pool,host,store,writer)?
+        if f.edited && f.accepts_password() {
+            s.draft.net.password.fill(f.password.read())
+        }
+    } else if f.unknown {
+        // Reuse the recovery form and its durable acknowledgement barrier.
+        s.connect_workspace(pool,true)?
+    } else {
+        let request = Request { profile: existing_profile(f.profile),password: if f.accepts_password() { f.password.read() } else { .None } }
+        s.connect(pool,move request)?
+    }
+    keep = false
+}
+
+fn login_panel(mut v: ui.View<Msg>,d: Desk,f: LoginReview,s: Workbench,frame: DialogFrame) {
+    let p = s.palette
+    panel(mut v,frame,"Connect to ${f.profile.name}","Review the destination. Your SQL stays unsubmitted.",p,panel_problem(d)) { mut v,footer =>
+        if footer {
+            chip(mut v,"cancel","Cancel",.Dismiss,p)
+            chip(mut v,"edit","Connection settings…",.Login(.Settings),p,false,.Hug,29.0,s.profile_reason())
+            v.space()
+            action(mut v,"connect",if f.unknown { "Review recovery…" } else { "Connect" },.Login(.Connect),p,true)
+        } else {
+            connection_details(mut v,f.profile,p,frame.content.w-40.0)
+            if f.unknown {
+                p.label(mut v,"unknown","The previous session could not be verified. Review its outcome before reconnecting.",p.amber)
+            } else if f.accepts_password() {
+                p.label(mut v,"label","Session password",p.body,13.0,ui.FACE_MEDIUM)
+                let spec = connection_field(mut v,p,false)
+                v.text_field("password","Use saved credentials",f.password.mask,spec) { move edit => .Login(.Password(move edit)) }
+                v.field_name("Session password")
+                v.on_key(.Enter,ui.Mods {},.Login(.Connect))
+                p.label(mut v,"privacy","A password entered here is used only for this session.",p.muted,12.0)
+            } else if (try f.profile.kind()) is .Ok(engine) && engine.supports(.DatabaseFile) {
+                p.label(mut v,"existing","Open an existing ${engine.label()} database. A missing file will not be created.",p.muted,13.0)
+            }
+        }
+    }
+    v.key(.Enter,ui.Mods { cmd: true },.Login(.Connect))
+}

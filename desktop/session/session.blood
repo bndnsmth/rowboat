@@ -1,0 +1,419 @@
+namespace rowboat
+
+/// Closed workspaces keep only the same password-free format that goes to
+/// disk. The use of separate types prevents reattaching a stale database job.
+struct Archived { layout: WorkspaceBuffer, tabs: Vec<TabBuffer> = [] }
+struct ClosedTab {
+    owner: Option<str>
+    title: str
+    sql: str = ""
+    cursor: u64 = 0
+    index: u64
+    binding: Option<SqlDocument> = .None
+    view: Option<TableView> = .None
+    bytes: u64 = 0
+}
+
+fn Desk.owner(d: Desk) -> Option<str> {
+    if d.profile.id.is_empty() { .None } else { .Some(d.profile.id.clone()) }
+}
+
+/// An unassigned SQL draft can acquire a connection. A recovered tab with
+/// an unavailable owner must keep its original identity even when a new
+/// profile has the same display name.
+fn Desk.missing_owner(d: Desk) -> bool {
+    if d.online || d.profile.id.is_empty() { return false }
+    let engine = d.profile.kind() ?? return true
+    engine.supports(.DatabaseFile) && d.profile.file.is_none()
+}
+
+fn Tab.dirty(tab: Tab) -> bool {
+    if tab.table.is_some() { return false }
+    if tab.binding is .Some(doc) {
+        if doc is .File { baseline,.. } && tab.editor.file_digest is .Some(digest) { return digest != baseline.sha256 }
+        return doc.dirty(tab.editor.text)
+    }
+    !tab.editor.blank
+}
+
+fn Tab.track_file(mut tab: Tab) {
+    tab.editor.file_digest = if tab.binding is .Some(.File { .. }) { .Some(digest_text(tab.editor.text)) } else { .None }
+}
+
+fn Tab.bind(mut tab: Tab, move doc: SqlDocument) {
+    tab.title = match doc {
+        .Saved { baseline } => baseline.snippet.name.clone()
+        .File { path,.. } => std.path.file_name(path) ?? path.clone()
+    }
+    tab.binding = .Some(move doc)
+    tab.track_file()
+}
+
+enum DocumentClose { Quiet, Check(SqlDocument), Guard(str) }
+
+fn Tab.close_action(tab: Tab,state: State,current: Option<bool> = .None) -> DocumentClose {
+    if tab.dirty() { return .Guard("Close this SQL draft without saving?") }
+    if tab.binding is .Some(doc) {
+        match doc {
+            .Saved { baseline } => if state.saved_copy(baseline.snippet.id) != .Some(baseline.clone()) {
+                return .Guard("Close this copy? The saved query changed or was removed.")
+            }
+            .File { .. } => {
+                if current.is_none() { return .Check(doc.clone()) }
+                if current == .Some(false) { return .Guard("Close this copy? The file changed or is unavailable.") }
+            }
+        }
+    }
+    .Quiet
+}
+
+fn Sheet.remember(sh: Sheet, mut view: TableView) {
+    if sh.widths.len() != view.column_count { return }
+    view.widths.clear()
+    view.hidden.clear()
+    for i in 0..sh.widths.len() {
+        view.widths.push(positive(clamp(sh.widths[i]+0.5,64.0,800.0)).to_u16())
+        if sh.hidden.contains(i) { view.hidden.push(i) }
+    }
+    view.auto_last = sh.auto_last()
+    view.freeze = sh.freeze
+    view.inspector = sh.inspector_layout()
+}
+
+fn Sheet.arrange(mut sh: Sheet) {
+    sh.projection += 1
+    sh.columns.clear()
+    for pass in 0..2 {
+        for i in 0..sh.source.columns.len() {
+            if !sh.hidden.contains(i) && (sh.freeze && sh.key_column(i)) == (pass == 0) {
+                sh.columns.push(i)
+            }
+        }
+    }
+    if sh.columns.is_empty() && !sh.source.columns.is_empty() {
+        let _ = sh.hidden.remove(0)
+        sh.columns.push(0)
+    }
+    sh.selected = false
+    sh.whole_rows = false
+    sh.focus = Point {}
+    sh.anchor = Point {}
+    sh.drag = .None
+    sh.scroll(0.0,0.0)
+}
+
+fn Sheet.restore_layout(mut sh: Sheet, view: TableView) {
+    if view.column_count != sh.source.columns.len() || view.shape != column_digest(sh.source.columns) { return }
+    if view.widths.len() == view.column_count {
+        for i in 0..view.column_count { sh.widths[i] = view.widths[i].to_f32() }
+        sh.sized.clear()
+        if !view.auto_last && view.column_count > 0 { let _ = sh.sized.insert(view.column_count-1) }
+    }
+    for i in view.hidden { let _ = sh.hidden.insert(i) }
+    sh.freeze = view.freeze
+    sh.install_inspector(view.inspector)
+    sh.arrange()
+}
+
+/// Only held in memory, separate from the durable table layout. A selected
+/// cell survives a refresh only when the entire original row still matches.
+struct TablePosition {
+    x: f32
+    y: f32
+    focus: Option<u64> = .None
+    original: Vec<Cell> = []
+    find: str = ""
+}
+
+fn Sheet.position(sh: Sheet) -> TablePosition {
+    let p = TablePosition { x: sh.scroll_x,y: sh.scroll_y,find: sh.find.clone() }
+    if !sh.selected || sh.focus.row >= sh.visible.len() || sh.focus.col >= sh.columns.len() { return p }
+    let row = sh.source.rows[sh.visible.at(sh.focus.row)]
+    p.focus = .Some(sh.columns[sh.focus.col])
+    if row_cost(row) > 65536 { return p }
+    let key = false
+    for c in 0..sh.source.columns.len() {
+        if sh.key_column(c) {
+            if row[c] is .Null { return p }
+            key = true
+        }
+    }
+    if key { p.original = row.clone() }
+    p
+}
+
+fn Sheet.restore_position(mut sh: Sheet,p: TablePosition) -> bool {
+    if !p.find.is_empty() { sh.find = p.find.clone(); sh.rebuild() }
+    sh.scroll(p.x-sh.scroll_x,p.y-sh.scroll_y)
+    sh.selected = false
+    let .Some(c) = p.focus else { return true }
+    if p.original.len() != sh.source.columns.len() { return false }
+    let matched: Option<u64> = .None
+    let key = false
+    for j in 0..sh.source.columns.len() {
+        if sh.key_column(j) {
+            if p.original[j] is .Null { return false }
+            key = true
+        }
+    }
+    if !key { return false }
+    for i in 0..sh.visible.len() {
+        if sh.source.rows[sh.visible.at(i)] != p.original { continue }
+        if matched.is_some() { return false }
+        matched = .Some(i)
+    }
+    let row = matched ?? return false
+    for k in 0..sh.columns.len() {
+        if sh.columns[k] != c { continue }
+        sh.anchor = Point { row,col: k }
+        sh.focus = sh.anchor
+        sh.selected = true
+        return true
+    }
+    false
+}
+
+priv fn Tab.layout_columns(tab: Tab) -> Option<view Vec<Column>> from { tab } {
+    if tab.mode is .Structure && tab.structure is .Some(info) { return .Some(info.columns) }
+    if !tab.results.is_empty() { return .Some(tab.results[0].source.columns) }
+    if tab.structure is .Some(info) { return .Some(info.columns) }
+    .None
+}
+
+fn Tab.table_view(tab: Tab, explorer: Explorer, owner: str, state: State) -> Option<TableView> {
+    if tab.restore.is_some() { return tab.restore.clone() }
+    let .Some(t) = tab.table else { return .None }
+    if explorer.target.is_empty() || owner.is_empty() { return .None }
+    let .Some(columns) = tab.layout_columns() else { return tab.layout.clone() }
+    let v = TableView.new(explorer.target,t,columns.len(),column_digest(columns))
+    v.structure = tab.mode is .Structure
+    for item in explorer.tables { if item.table == t { v.kind = .Some(item.kind.clone()); break } }
+    if !tab.results.is_empty() { tab.results[0].remember(mut v) }
+    else if tab.layout is .Some(old) && v.shape == old.shape {
+        v.widths = old.widths.clone()
+        v.auto_last = old.auto_last
+        v.hidden = old.hidden.clone()
+        v.freeze = old.freeze
+        v.inspector = old.inspector
+    }
+    v.order = tab.page.sort.clone()
+    if tab.page.filter.is_some() {
+        v.filter = .Omitted
+        if tab.filter_id is .Some(id) && state.table_filter(owner,t,id) == tab.page.filter {
+            v.filter = .Saved(id.clone())
+        }
+    }
+    .Some(move v)
+}
+
+fn Desk.capture(d: Desk, state: State) -> Archived {
+    let owner = d.owner()
+    let archive = Archived { layout: WorkspaceBuffer { connection_id: owner.clone(),active_tab: 0,
+        staged: d.detached.clone(),focused_pane: 0,open: true } }
+    if d.staged is .Some(st) { archive.layout.staged.push(st.recovery(d.transaction)) }
+    let view = WorkspaceView.empty()
+    view.panes = d.panes
+    view.panes.sidebar = .Some(positive(d.sidebar_w).to_u16())
+    let have_active = false
+    for i in 0..d.tabs.len() {
+        let tab = d.tabs[i]
+        if tab.table.is_some() {
+            if tab.table_view(d.explorer,d.profile.id,state) is .Some(saved) {
+                if d.active == i { view.on_table = true; view.selected = view.tables.len() }
+                else if d.tabs[d.active].table.is_none() && d.table_id == tab.id { view.selected = view.tables.len() }
+                if d.preview_tab == .Some(tab.id) { view.preview = .Some(view.tables.len()) }
+                view.tables.push(move saved)
+            }
+            continue
+        }
+        let id = tab.id
+        archive.tabs.push(TabBuffer { id,connection_id: owner.clone(),title: tab.title.clone(),sql: tab.editor.text.clone() })
+        if tab.binding is .Some(binding) { let _ = archive.layout.documents.put("$id",binding.clone()) }
+        let _ = view.cursors.put("$id",tab.editor.caret())
+        if tab.editor.split { view.mirrored.push(id) }
+        if d.active == i || (!have_active && (d.sql_id == id || archive.tabs.len() == 1)) {
+            archive.layout.active_tab = id
+            have_active = d.active == i
+            if d.active == i { view.query_inspector = d.sql_inspector(tab) }
+        }
+    }
+    if archive.tabs.is_empty() {
+        archive.tabs.push(TabBuffer { id: 0,connection_id: owner,title: "Query 1",sql: "" })
+    }
+    if d.other_sql is .Some(split) && split != archive.layout.active_tab {
+        for tab in archive.tabs {
+            if tab.id == split {
+                if d.right_pane {
+                    archive.layout.focused_pane = 1
+                    archive.layout.split_tab = .Some(archive.layout.active_tab)
+                    archive.layout.active_tab = split
+                } else { archive.layout.split_tab = .Some(split) }
+            }
+        }
+    }
+    archive.layout.view = move view
+    archive
+}
+
+/// Tab IDs are local to a window in memory and global in the shared session
+/// file. Remap every reference together, including bindings and cursor offsets.
+fn Archived.append(move a: Archived, mut result: SessionArchive, active: bool) {
+    let Archived { layout,tabs } = move a
+    // Read only local IDs while writing global ones: the two ranges may overlap.
+    let local_active = layout.active_tab
+    let local_split = layout.split_tab
+    let documents = std.mem.replace(mut layout.documents,Map.new<str,SqlDocument>())
+    let cursors = std.mem.replace(mut layout.view.cursors,Map.new<str,u64>())
+    let mirrored = std.mem.take(mut layout.view.mirrored)
+    for tab in move tabs {
+        let id = result.tabs.len()+1
+        let old = "${tab.id}"
+        if tab.id == local_active { layout.active_tab = id }
+        if local_split == .Some(tab.id) { layout.split_tab = .Some(id) }
+        if documents.remove(old) is .Some(doc) { let _ = layout.documents.put("$id",move doc) }
+        if cursors.lookup(old) is .Some(cursor) { let _ = layout.view.cursors.put("$id",cursor) }
+        if mirrored.contains(tab.id) { layout.view.mirrored.push(id) }
+        tab.id = id
+        result.tabs.push(move tab)
+    }
+    if active || result.active_tab == 0 { result.active_tab = if layout.focused_pane == 1 { layout.split_tab ?? layout.active_tab } else { layout.active_tab } }
+    result.workspaces.push(move layout)
+}
+
+fn Workbench.snapshot(s: Workbench) -> SessionArchive {
+    let result = SessionArchive { version: 6,active_tab: 0,tabs: [] }
+    for i in 0..s.spaces.len() { s.spaces[i].capture(s.state).append(mut result,s.active == i) }
+    for a in s.archived { a.clone().append(mut result,false) }
+    result
+}
+
+fn Desk.saved_table(mut d: Desk, view: TableView, page_size: u64) {
+    d.last += 1
+    let mode: DocumentMode = if view.structure { .Structure } else { .Data }
+    d.tabs.push(Tab { id: d.last,title: view.table.name.clone(),mode,table: .Some(view.table.clone()),
+        restore: .Some(view.clone()),page: Page { limit: page_limit(page_size) } })
+}
+
+fn Workbench.restore_group(mut s: Workbench, move a: Archived) {
+    let Archived { layout,tabs } = move a
+    let id = move layout.connection_id ?? ""
+    let p = if id.is_empty() { Profile.offline() }
+        else { select_profile(s.state.connections,id,true) ?? Profile.offline("Unavailable connection",id) }
+    s.last += 1
+    let d = empty_desk(s.last,move p,Explorer {},false)
+    let view = move layout.view
+    d.tabs.reserve(std.num.max(tabs.len(),1u64)+view.tables.len())
+    d.detached = move layout.staged
+    d.panes = view.panes
+    d.query_inspector = view.query_inspector
+    if view.panes.sidebar is .Some(w) { d.sidebar_w = clamp(w.to_f32(),182.0,560.0) }
+    let selected = if layout.focused_pane == 1 { layout.split_tab ?? layout.active_tab } else { layout.active_tab }
+    for t in move tabs {
+        let key = "${t.id}"
+        let editor = Editor.from_text(move t.sql,d.engine)
+        editor.split = view.mirrored.contains(t.id)
+        if view.cursors.lookup(key) is .Some(cursor) {
+            let at = std.num.min(cursor,editor.text.len())
+            editor.select(at,at)
+        }
+        d.last += 1
+        if t.id == selected { d.active = d.tabs.len(); d.sql_id = d.last }
+        else if t.id == layout.active_tab || layout.split_tab == .Some(t.id) { d.other_sql = .Some(d.last) }
+        let tab = Tab { id: d.last,title: move t.title,editor: move editor,binding: layout.documents.remove(key) }
+        tab.track_file()
+        d.tabs.push(move tab)
+    }
+    d.right_pane = layout.focused_pane == 1
+    if d.tabs.is_empty() { d.new_tab("") }
+    for i in 0..view.tables.len() {
+        if view.on_table && view.selected == i { d.active = d.tabs.len() }
+        d.saved_table(view.tables[i],s.state.preferences.page_size)
+        if view.selected == i { d.table_id = d.last }
+        if view.preview == .Some(i) { d.preview_tab = .Some(d.last) }
+    }
+    if d.missing_owner() { d.notice("Restored offline. The original saved connection is unavailable.") }
+    else { d.notice("Restored offline. Connect this workspace to load data.") }
+    s.active = s.spaces.len()
+    s.spaces.push(move d)
+    s.browser = false
+}
+
+/// Store.recover validates the entire archive, including the encoded size
+/// and staged evidence. Hand it straight to the private installer.
+fn Workbench.recover(mut s: Workbench,store: Store,reopen: Option<str>) needs { std.sys.Fs } fails { Error } {
+    install_session(mut s,store.recover()?,reopen)
+}
+
+priv fn install_session(mut s: Workbench,move archive: SessionArchive,reopen: Option<str>) {
+    let groups: Vec<Archived> = []
+    let by_owner = Map.new<Option<str>,u64>()
+    let explicit = archive.workspaces.len()
+    for w in move archive.workspaces {
+        let _ = by_owner.put(w.connection_id.clone(),groups.len())
+        groups.push(Archived { layout: move w })
+    }
+    for tab in move archive.tabs {
+        let index = by_owner.lookup(tab.connection_id) ?? groups.len()
+        if index == groups.len() {
+            let _ = by_owner.put(tab.connection_id.clone(),index)
+            groups.push(Archived { layout: WorkspaceBuffer { active_tab: tab.id,connection_id: tab.connection_id.clone(),
+                focused_pane: 0,open: true } })
+        }
+        groups[index].tabs.push(move tab)
+    }
+    // Layouts record strip order. Older files can lack some or all of
+    // them: unassigned drafts then sorted profile IDs follow the explicit
+    // layouts. The global active ID identifies the workspace. Each implicit
+    // layout opens its first buffer, preserving the original buffer order.
+    if groups.len() > explicit {
+        let missing = Vec.new<Archived>()
+        while groups.len() > explicit { missing.push(groups.pop() ?? break) }
+        missing.sort_by(|a: Archived,b: Archived| -> std.Ordering {
+            if a.layout.connection_id is .Some(x) {
+                if b.layout.connection_id is .Some(y) { x.cmp(y) } else { .Greater }
+            } else if b.layout.connection_id.is_some() { .Less } else { .Equal }
+        })
+        for a in move missing { groups.push(move a) }
+    }
+    let focus: u64 = 0
+    for group in move groups {
+        // An explicit startup destination rejoins the strip at its saved
+        // position. All other closed workspaces stay archived.
+        let requested = reopen is .Some(id) && group.owned_by(id)
+        if !group.layout.open && !requested { s.archived.push(move group); continue }
+        for t in group.tabs { if t.id == archive.active_tab { focus = s.spaces.len(); break } }
+        s.restore_group(move group)
+    }
+    s.active = focus
+}
+
+priv fn Archived.owned_by(group: Archived,id: str) -> bool {
+    if group.layout.connection_id is .Some(owner) { owner == id } else { id.is_empty() }
+}
+
+fn Workbench.retained_space(mut s: Workbench,id: str) -> Option<u64> {
+    if s.owner(id) is .Some(i) {
+        if !s.spaces[i].separate { s.active = i; s.browser = false }
+        return .Some(i)
+    }
+    for i in 0..s.archived.len() {
+        if s.archived[i].owned_by(id) {
+            let group = s.archived.remove(i) ?? break
+            s.restore_group(move group)
+            return .Some(s.active)
+        }
+    }
+    .None
+}
+
+fn Workbench.new_space(mut s: Workbench,p: Profile) -> u64 {
+    s.last += 1
+    s.spaces.push(Desk.new(s.last,p.clone(),Explorer {},false))
+    s.active = s.spaces.len()-1
+    s.browser = false
+    s.active
+}
+
+fn Workbench.space(mut s: Workbench,p: Profile) -> u64 {
+    s.retained_space(p.id) ?? s.new_space(p)
+}

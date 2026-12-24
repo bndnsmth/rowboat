@@ -1,0 +1,384 @@
+namespace rowboat
+
+@derive(std.Json, Eq, Show)
+struct DatabaseObject {
+    kind: ObjectKind
+    schema: Option<str>
+    name: str
+    definition: Option<str>
+    owner: Option<str>
+    details: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+struct ObjectIdentity {
+    engine: str
+    schema: str
+    kind: ObjectKind
+    name: str
+    signature: Option<str> = .None
+    parent: Option<str> = .None
+}
+
+@derive(std.Json,Eq)
+struct ObjectSnapshot {
+    identity: ObjectIdentity
+    definition: str
+    catalog: std.json.Value
+    origin: std.json.Value
+    warnings: Vec<str> = []
+}
+
+fn ObjectKind.routine(kind: ObjectKind) -> bool { kind is .Procedure || kind is .Function }
+
+fn ObjectIdentity.quoted(id: ObjectIdentity) -> str { "${quote(id.schema)}.${quote(id.name)}" }
+
+fn ObjectIdentity.append_label(id: ObjectIdentity,mut text: str) {
+    text.push(id.name)
+    if id.signature is .Some(args) {
+        text.push("(")
+        text.push(args)
+        text.push(")")
+    } else if id.parent is .Some(parent) {
+        text.push(" · on ")
+        text.push(parent)
+    }
+}
+
+fn ObjectIdentity.label(id: ObjectIdentity) -> str {
+    let text = ""
+    id.append_label(mut text)
+    text
+}
+
+fn ObjectKind.label(kind: ObjectKind) -> str {
+    match kind {
+        .Function => "Function", .Procedure => "Procedure", .Trigger => "Trigger",
+        .Sequence => "Sequence", .View => "View", .MaterializedView => "Materialized view", .Role => "Role"
+    }
+}
+
+priv fn pg_objects(kind: ObjectKind) -> Grid needs { Database } fails { Error } {
+    let q = match kind {
+        .Procedure | .Function => {
+            let code = if kind is .Procedure { "p" } else { "f" }
+            sql"""
+                SELECT n.nspname,p.proname,pg_get_functiondef(p.oid),pg_get_userbyid(p.proowner),
+                  pg_get_function_identity_arguments(p.oid)
+                FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+                WHERE p.prokind=$code AND n.nspname NOT IN ('pg_catalog','information_schema')
+                  AND pg_catalog.has_schema_privilege(n.oid,'USAGE') ORDER BY 1,2,5
+            """
+        }
+        .View | .MaterializedView => {
+            let code = if kind is .View { "v" } else { "m" }
+            sql"""
+                SELECT n.nspname,c.relname,pg_get_viewdef(c.oid,true),pg_get_userbyid(c.relowner),c.relkind::text
+                FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                WHERE c.relkind=$code AND n.nspname NOT IN ('pg_catalog','information_schema')
+                  AND pg_catalog.has_schema_privilege(n.oid,'USAGE') ORDER BY 1,2
+            """
+        }
+        .Trigger => sql"""
+            SELECT n.nspname,t.tgname,pg_get_triggerdef(t.oid,true),pg_get_userbyid(c.relowner),c.relname
+            FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE NOT t.tgisinternal
+              AND pg_catalog.has_schema_privilege(n.oid,'USAGE') ORDER BY 1,2,5
+        """
+        .Role => sql"""
+            SELECT NULL::text,rolname,NULL::text,NULL::text,
+              json_build_object('login',rolcanlogin,'superuser',rolsuper,'create_db',rolcreatedb,
+              'create_role',rolcreaterole,'inherit',rolinherit,'replication',rolreplication,
+              'connection_limit',rolconnlimit,'valid_until',rolvaliduntil)::text
+            FROM pg_catalog.pg_roles ORDER BY rolname
+        """
+        .Sequence => sql"""
+            SELECT schemaname,sequencename,NULL::text,sequenceowner,
+              json_build_object('type',data_type,'start',start_value,'min',min_value,'max',max_value,
+                'increment',increment_by,'cycle',cycle,'cache',cache_size,'last',last_value)::text
+            FROM pg_catalog.pg_sequences WHERE pg_catalog.has_schema_privilege(schemaname,'USAGE') ORDER BY 1,2
+        """
+    }
+    metadata(q,100000)?
+}
+
+fn objects(kind: ObjectKind) -> Vec<DatabaseObject> needs { Database } fails { Error } {
+    let engine = Database.engine()
+    let out: Vec<DatabaseObject> = []
+    let g = if kind is .Role {
+        match engine.role_for(.Directory)? { .PgCatalog(_) => pg_objects(kind)? }
+    } else {
+        match engine.object_provider(kind)? { .PgCatalog(_) => pg_objects(kind)? }
+    }
+    for i in 0..g.rows.len() {
+        out.push(DatabaseObject { kind, schema: g.optional(i,0), name: g.value(i,1),
+            definition: g.optional(i,2), owner: g.optional(i,3), details: g.optional(i,4) })
+    }
+    out
+}
+
+/// Bind catalog names as text: PostgreSQL's inferred `name` input silently
+/// truncates long arguments. The C collation keeps identity comparisons exact.
+priv fn pg_identity_rows(schema: str,kind: ObjectKind) -> sql.Query fails { Error } {
+    let _ = pg_identifier(schema)?
+    match kind {
+        .Procedure | .Function => {
+            let k = if kind is .Procedure { "p" } else { "f" }
+            sql"""
+                SELECT p.proname::text COLLATE "C" AS object_name,
+                  pg_catalog.pg_get_function_identity_arguments(p.oid) COLLATE "C" AS detail,p.oid AS object_oid
+                FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+                WHERE n.nspname::text COLLATE "C"=$schema::text AND p.prokind=$k AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+            """
+        }
+        .Trigger => sql"""
+            SELECT t.tgname::text COLLATE "C" AS object_name,c.relname::text COLLATE "C" AS detail,t.oid AS object_oid
+            FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname::text COLLATE "C"=$schema::text AND NOT t.tgisinternal AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+        """
+        .View | .MaterializedView | .Sequence => {
+            let k = if kind is .View { "v" } else if kind is .MaterializedView { "m" } else { "S" }
+            sql"""
+                SELECT c.relname::text COLLATE "C" AS object_name,NULL::text COLLATE "C" AS detail,c.oid AS object_oid
+                FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                WHERE n.nspname::text COLLATE "C"=$schema::text AND c.relkind=$k AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+            """
+        }
+        .Role => fail .Input("Use the access tools for roles")
+    }
+}
+
+priv fn pg_identities(rows: Grid,engine: Engine,schema: str,kind: ObjectKind) -> Vec<ObjectIdentity> fails { Error } {
+    let out: Vec<ObjectIdentity> = []
+    for i in 0..rows.rows.len() {
+        let name = rows.optional(i,0) ?? fail .Query("Missing catalog object name")
+        if (kind.routine() || kind is .Trigger) && rows.optional(i,1).is_none() { fail .Query("Incomplete object identity") }
+        out.push(ObjectIdentity { engine: engine.wire(),schema: schema.clone(), kind, name,
+            signature: if kind.routine() { rows.optional(i,1) } else { .None },
+            parent: if kind is .Trigger { rows.optional(i,1) } else { .None } })
+    }
+    out
+}
+
+priv fn pg_object_list(engine: Engine,schema: str, kind: ObjectKind) -> Vec<ObjectIdentity> needs { Database } fails { Error } {
+    let source = pg_identity_rows(schema,kind)?
+    let rows = metadata(sql"SELECT object_name,detail FROM ($source) objects ORDER BY object_name,detail,object_oid LIMIT 100001",100000)?
+    pg_identities(rows,engine,schema,kind)?
+}
+
+/// The aggregate supplies a count even past the last page. Both references
+/// see one statement snapshot; the extra row detects the MCP discovery cap.
+priv fn pg_object_page(engine: Engine,schema: str,kind: ObjectKind,offset: u64,limit: u64) -> (Vec<ObjectIdentity>,u64) needs { Database } fails { Error } {
+    let source = pg_identity_rows(schema,kind)?
+    let rows = metadata(sql"""
+        WITH visible AS ($source LIMIT 10001)
+        SELECT p.object_name,p.detail,c.total
+        FROM (SELECT count(*) AS total FROM visible) c
+        LEFT JOIN (SELECT * FROM visible ORDER BY object_name,detail,object_oid LIMIT $limit OFFSET $offset) p ON true
+        ORDER BY p.object_name,p.detail,p.object_oid
+    """,limit)?
+    let total = std.num.parse_u64(rows.value(0,2)) ?? fail .Query("Missing visible object count")
+    if total > 10000 { fail .Limit("More than 10,000 items are visible. Narrow the catalog scope.") }
+    if offset >= total { return ([],total) }
+    if rows.rows.len() != std.num.min(limit,total-offset) { fail .Query("Incomplete object page") }
+    (pg_identities(rows,engine,schema,kind)?,total)
+}
+
+priv fn pg_object_selector(kind: ObjectKind,name: str,signature: Option<str>,parent: Option<str>) fails { Error } {
+    let _ = pg_identifier(name)?
+    if signature is .Some(sig) && (!kind.routine() || sig.contains("\0")) { fail .Input("Invalid object signature") }
+    if parent is .Some(table) {
+        if !(kind is .Trigger) { fail .Input("Unexpected object parent") }
+        let _ = pg_identifier(table)?
+    }
+}
+
+priv fn pg_resolve_object(engine: Engine,args: ObjectArgs) -> ObjectIdentity needs { Database } fails { Error } {
+    let schema = args.schema ?? engine.schema()
+    let source = pg_identity_rows(schema,args.kind)?
+    let filter = if args.signature is .Some(sig) { sql"AND detail=$sig::text" }
+        else if args.table is .Some(table) { sql"AND detail=$table::text" } else { sql.frag("") }
+    let rows = metadata(sql"SELECT object_name,detail FROM ($source) objects WHERE object_name=${args.name}::text $filter LIMIT 2",2)?
+    if rows.rows.len() > 1 { fail .Input("Ambiguous object: specify exact catalog signature or parent") }
+    let found = pg_identities(rows,engine,schema,args.kind)?
+    found.pop() ?? fail .Input("No matching catalog object")
+}
+
+/// All evidence comes from an exact, parameterized catalog lookup. In
+/// particular a supplied routine signature is never submitted as SQL.
+fn object_data(id: ObjectIdentity) -> std.json.Value needs { Database } fails { Error } {
+    let q = match id.kind {
+        .Procedure | .Function => {
+            let sig = id.signature ?? fail .Input("Provide the exact PostgreSQL routine signature")
+            let code = if id.kind is .Function { "f" } else { "p" }
+            sql"""
+                SELECT json_build_object('record',to_jsonb(p),'definition',pg_get_functiondef(p.oid),
+                  'language',l.lanname,'comment',obj_description(p.oid,'pg_proc'))::text
+                FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+                JOIN pg_catalog.pg_language l ON l.oid=p.prolang
+                WHERE n.nspname::text COLLATE "C"=${id.schema}::text AND p.proname::text COLLATE "C"=${id.name}::text AND p.prokind=$code
+                  AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+                  AND pg_catalog.pg_get_function_identity_arguments(p.oid) COLLATE "C"=$sig::text
+            """
+        }
+        .Trigger => {
+            let parent = id.parent ?? fail .Input("A trigger needs its parent table")
+            sql"""
+                SELECT json_build_object('record',to_jsonb(t),'definition',pg_get_triggerdef(t.oid,false),
+                  'comment',obj_description(t.oid,'pg_trigger'),'parent_oid',c.oid::text,'parent_owner',c.relowner::text)::text
+                FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+                JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                WHERE n.nspname::text COLLATE "C"=${id.schema}::text AND t.tgname::text COLLATE "C"=${id.name}::text
+                  AND c.relname::text COLLATE "C"=$parent::text AND NOT t.tgisinternal AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+            """
+        }
+        .View | .MaterializedView => {
+            let code = if id.kind is .View { "v" } else { "m" }
+            sql"""
+                SELECT json_build_object('record',to_jsonb(c),'query',pg_get_viewdef(c.oid,false),
+                  'comment',obj_description(c.oid,'pg_class'),'tablespace',t.spcname,'access_method',a.amname,
+                  'columns',(SELECT json_agg(json_build_object('name',attname,'record',to_jsonb(x),
+                    'default',pg_get_expr(d.adbin,d.adrelid,false),'default_record',to_jsonb(d),
+                    'comment',col_description(c.oid,x.attnum)) ORDER BY attnum)
+                    FROM pg_catalog.pg_attribute x LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=x.attrelid AND d.adnum=x.attnum
+                    WHERE x.attrelid=c.oid AND x.attnum>0 AND NOT x.attisdropped))::text
+                FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                LEFT JOIN pg_catalog.pg_tablespace t ON t.oid=c.reltablespace LEFT JOIN pg_catalog.pg_am a ON a.oid=c.relam
+                WHERE n.nspname::text COLLATE "C"=${id.schema}::text AND c.relname::text COLLATE "C"=${id.name}::text
+                  AND c.relkind=$code AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+            """
+        }
+        .Sequence => sql"""
+            SELECT json_build_object('record',to_jsonb(c),'sequence',to_jsonb(s),'type',format_type(s.seqtypid,NULL),
+              'comment',obj_description(c.oid,'pg_class'),'ownership',(SELECT json_agg(json_build_object(
+              'schema',ns.nspname,'table',r.relname,'column',a.attname,'dependency',d.deptype::text))
+              FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class r ON r.oid=d.refobjid
+              JOIN pg_catalog.pg_namespace ns ON ns.oid=r.relnamespace
+              JOIN pg_catalog.pg_attribute a ON a.attrelid=r.oid AND a.attnum=d.refobjsubid
+              WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.refclassid='pg_class'::regclass
+              AND d.deptype IN ('a','i')))::text FROM pg_catalog.pg_sequence s
+              JOIN pg_catalog.pg_class c ON c.oid=s.seqrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname::text COLLATE "C"=${id.schema}::text AND c.relname::text COLLATE "C"=${id.name}::text
+              AND c.relkind='S' AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+        """
+        .Role => fail .Input("Use the access tools for roles")
+    }
+    let g = metadata(q,1)?
+    if g.rows.len() != 1 { fail .Query("Catalog object is absent or inaccessible") }
+    let data = load_json(g.value(0,0))?
+    if id.kind is .MaterializedView { return materialized_evidence(data)? }
+    data
+}
+
+/// Only dependencies rebuilt by PostgreSQL itself or restored in our plan
+/// are exempt from the replacement guard. In particular, never use CASCADE.
+fn materialized_evidence(data: std.json.Value) -> std.json.Value needs { Database } fails { Error } {
+    let raw = item(item(data,"record"),"oid")
+    let oid = std.num.parse_u64(raw.as_str() ?? raw.encode()) ?? fail .Query("Missing materialized view OID")
+    let g = metadata(sql"""
+        WITH mv AS (SELECT * FROM pg_catalog.pg_class WHERE oid=$oid::oid AND relkind='m'),
+        ix AS (SELECT * FROM pg_catalog.pg_index WHERE indrelid=$oid::oid),
+        owned AS (SELECT oid FROM mv UNION ALL SELECT indexrelid FROM ix),
+        deps AS (
+          SELECT pg_catalog.pg_describe_object(d.classid,d.objid,d.objsubid) AS description,d.deptype::text AS type
+          FROM pg_catalog.pg_depend d CROSS JOIN mv
+          WHERE d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=mv.oid
+            AND NOT (d.classid='pg_catalog.pg_type'::regclass AND d.objid=mv.reltype)
+            AND NOT (d.classid='pg_catalog.pg_rewrite'::regclass AND d.objid IN
+               (SELECT oid FROM pg_catalog.pg_rewrite WHERE ev_class=mv.oid AND rulename='_RETURN'))
+            AND NOT (d.classid='pg_catalog.pg_class'::regclass AND d.objid IN (SELECT indexrelid FROM ix))
+            AND NOT (d.classid='pg_catalog.pg_class'::regclass AND d.deptype='i' AND d.objsubid=0 AND d.refobjsubid=0
+               AND d.objid=mv.reltoastrelid AND EXISTS (SELECT FROM pg_catalog.pg_class toast
+                 WHERE toast.oid=mv.reltoastrelid AND toast.relkind='t' AND toast.relnamespace='pg_toast'::regnamespace))
+          UNION ALL SELECT 'extension membership/dependency',d.deptype::text FROM pg_catalog.pg_depend d
+          WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid IN (SELECT oid FROM owned)
+            AND d.refclassid='pg_catalog.pg_extension'::regclass
+        ), limits(kind) AS (
+          SELECT 'column/index storage/statistics attributes' FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid
+          WHERE a.attrelid IN (SELECT oid FROM owned) AND a.attnum>0 AND NOT a.attisdropped
+            AND (a.attstorage<>t.typstorage OR a.attcompression<>'' OR a.attoptions IS NOT NULL OR coalesce(a.attstattarget,-1)<>-1)
+          UNION ALL SELECT 'security label' FROM pg_catalog.pg_seclabel
+            WHERE classoid='pg_catalog.pg_class'::regclass AND objoid IN (SELECT oid FROM owned)
+          UNION ALL SELECT 'creator default ACL' FROM pg_catalog.pg_default_acl
+            WHERE defaclobjtype='r' AND defaclrole=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user)
+              AND defaclnamespace IN (0,(SELECT relnamespace FROM mv))
+          UNION ALL SELECT 'custom TOAST storage/ownership/ACL/comment/security label'
+            FROM mv JOIN pg_catalog.pg_class t ON t.oid=mv.reltoastrelid
+            WHERE cardinality(t.reloptions)>0 OR t.relacl IS NOT NULL OR t.relowner<>mv.relowner OR t.reltablespace<>mv.reltablespace
+              OR obj_description(t.oid,'pg_class') IS NOT NULL OR EXISTS (SELECT FROM pg_catalog.pg_seclabel
+                WHERE classoid='pg_catalog.pg_class'::regclass AND objoid=t.oid)
+        )
+        SELECT json_build_object(
+          'indexes',COALESCE((SELECT json_agg(json_build_object('name',c.relname,'definition',pg_get_indexdef(i.indexrelid),
+            'record',to_jsonb(i),'comment',obj_description(c.oid,'pg_class')) ORDER BY c.relname)
+            FROM ix i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid),'[]'),
+          'owner',json_build_object('name',pg_get_userbyid(relowner),'is_current',relowner=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user)),
+          'dependencies',COALESCE((SELECT json_agg(deps ORDER BY description,type) FROM deps),'[]'),
+          'replacement_limits',COALESCE((SELECT json_agg(limits ORDER BY kind) FROM limits),'[]'))::text FROM mv
+    """,1)?
+    let extra = load_json(g.value(0,0))?
+    let builder = std.json.object()
+    for part in [data.clone(),move extra] {
+        let .Object { keys,values } = part else { fail .Query("Incomplete materialized view evidence") }
+        for i in 0..keys.len() { builder.push(keys[i],values[i]) }
+    }
+    builder.finish()
+}
+
+fn pg_literal(text: str) -> str { LiteralSyntax.EscapeString.text(text) }
+
+fn view_prefix(id: ObjectIdentity, data: std.json.Value, replace: bool) -> str fails { Error } {
+    let materialized = id.kind is .MaterializedView
+    let verb = if materialized { "CREATE MATERIALIZED" } else if replace { "CREATE OR REPLACE" } else { "CREATE" }
+    let cols: Vec<str> = []
+    let .List { items } = item(data,"columns") else { fail .Query("Missing view column evidence") }
+    for i in 0..items.len() { cols.push(quote(field_text(items[i],"name"))) }
+    let result = "$verb VIEW ${id.quoted()} (${std.text.join(cols, ", ")})"
+    if materialized && item(data,"access_method").as_str() is .Some(method) { result.push(" USING ${quote(method)}") }
+    if item(item(data,"record"),"reloptions") is .List { items: settings } {
+        let options: Vec<str> = []
+        for i in 0..settings.len() {
+            let pair = settings[i].as_str() ?? fail .Query("Invalid view option")
+            let at = pair.find("=") ?? fail .Query("Missing view option value")
+            options.push("${quote(pair[0..at])}=${pg_literal(pair[at+1..pair.len()])}")
+        }
+        if !options.is_empty() { result.push(" WITH (${std.text.join(options,", ")})") }
+    }
+    if item(data,"tablespace").as_str() is .Some(space) { result.push(" TABLESPACE ${quote(space)}") }
+    result
+}
+
+fn sequence_definition(id: ObjectIdentity, data: std.json.Value, mut notes: Vec<str>) -> str {
+    let seq = item(data,"sequence")
+    let kind = field_text(data,"type")
+    let out = "CREATE SEQUENCE ${id.quoted()} AS $kind INCREMENT BY ${item(seq,"seqincrement").encode()}"
+    out.push(" MINVALUE ${item(seq,"seqmin").encode()} MAXVALUE ${item(seq,"seqmax").encode()}")
+    out.push(" START WITH ${item(seq,"seqstart").encode()} CACHE ${item(seq,"seqcache").encode()}")
+    out.push(if field_bool(seq,"seqcycle") { " CYCLE" } else { " NO CYCLE" })
+    if item(data,"ownership") is .List { items } && items.len() > 0 {
+        if field_text(items[0],"dependency") == "a" {
+            out.push(" OWNED BY ${quote(field_text(items[0],"schema"))}.${quote(field_text(items[0],"table"))}.${quote(field_text(items[0],"column"))}")
+        } else { notes.push("Identity-owned sequence: reconstructed definition is not a standalone identity migration") }
+    }
+    notes.push("Sequence definition excludes the mutable current counter; owner/ACL/comment remain in catalog evidence")
+    out
+}
+
+priv fn pg_inspect_object(id: ObjectIdentity) -> ObjectSnapshot needs { Database } fails { Error } {
+    let origin = connection_origin()?
+    let data = object_data(id)?
+    let notes: Vec<str> = []
+    let definition = if id.kind is .Sequence { sequence_definition(id,data,mut notes) }
+        else if id.kind is .View || id.kind is .MaterializedView {
+            let query = field_text(data,"query")
+            let stop = if query.ends_with(";") { query.len()-1 } else { query.len() }
+            let text = "${view_prefix(id,data,false)?} AS\n${query[0..stop]}"
+            if id.kind is .MaterializedView {
+                text.push(if field_bool(item(data,"record"),"relispopulated") { "\nWITH DATA" } else { "\nWITH NO DATA" })
+            }
+            notes.push("View definition reconstructs native query/options/column names; owner/ACL/comments remain in catalog. Materialized-view indexes/data are not recreated by this text.")
+            text
+        } else { item(data,"definition").as_str() ?? fail .Query("Object definition is unavailable") }
+    ObjectSnapshot { identity: id.clone(), definition, catalog: data, origin, warnings: notes }
+}

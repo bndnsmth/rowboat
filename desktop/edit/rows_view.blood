@@ -1,0 +1,393 @@
+namespace rowboat
+
+fn row_panel(mut v: ui.View<Msg>,d: Desk,f: RowForm,p: Palette,frame: DialogFrame) {
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() { return }
+    let .Some(c) = tab.results[tab.index].source.edits else { return }
+    let title = match f.op { .Update => "Edit row",.Delete => "Delete row",.Insert => "Insert row" }
+    let source = if c.spec.query { "Query result" } else { "Table" }
+    panel(mut v,frame,title,"$source  ·  ${c.spec.target.table.quoted()}  ·  Changes stay local until Apply",p,panel_problem(d)) { mut v,footer =>
+        row_section(mut v,c.spec,f,p,footer,frame,d.problem)
+    }
+    if f.multiline.is_none() && !(f.op is .Delete) { v.key(.Enter,ui.Mods { cmd: true },.Rows(.Stage)) }
+}
+
+priv fn row_section(mut v: ui.View<Msg>,spec: EditSpec,f: RowForm,p: Palette,footer: bool,frame: DialogFrame,problem: bool) {
+    if footer {
+        let small = frame.size.w < 535.0 || p.base_size > 16.0 && frame.size.w < 640.0
+        chip(mut v,"cancel","Cancel",.Dismiss,p)
+        if f.multiline.is_none() && f.fields.len() > 8 {
+            if f.first > 0 {
+                chip(mut v,"prev",if small { "‹" } else { "‹ Previous" },.Rows(.Page(false)),p)
+                v.describe(0,"Previous fields")
+            }
+            let page = "${f.first+1}–${std.num.min(f.first+8,f.fields.len())} of ${f.fields.len()}"
+            p.label(mut v,"page",if small { "${f.first/8+1}/${(f.fields.len()+7)/8}" } else { page.clone() },p.muted)
+            v.describe(0,"Fields $page")
+            if f.first+8 < f.fields.len() {
+                chip(mut v,"next",if small { "›" } else { "Next ›" },.Rows(.Page(true)),p)
+                v.describe(0,"Next fields")
+            }
+        }
+        v.space()
+        if f.multiline.is_some() { action(mut v,"back","Use value",.Rows(.Back),p,true) }
+        else {
+            let label = if f.op is .Delete { "Stage deletion" } else { "Stage change" }
+            action(mut v,"stage",if small && p.base_size > 16.0 { "Stage" } else { label },.Rows(.Stage),p,true)
+            v.describe(0,label)
+        }
+        return
+    }
+    if f.multiline is .Some(ed) {
+        let height = frame.content.h-if problem { 36.0 } else { 0.0 }
+        p.label(mut v,"name",short_text(f.fields[f.focus].name,positive((frame.content.w-56.0)/9.0)),p.accent,14.0,ui.FACE_MONO)
+        panel_editor(mut v,"raw",ed,p,height-279.0,"Multiline value · ${f.fields[f.focus].name}") { move e,w,h =>
+            .Rows(.Write(move e,w,h))
+        }
+        return
+    }
+    let hint = match f.op {
+        .Insert => "Type to include a field. Default omits it; blank Text inserts an empty string."
+        .Update => "Original removes the edit for a field. Only changed values are staged."
+        .Delete => if f.replaces_update { "Staging this deletion replaces your edits to this row. Original values are shown." }
+            else { "Review the original values. The row stays visible until Apply." }
+    }
+    let hint_style = p.ink(mut v,if f.op is .Delete { p.amber } else { p.muted })
+    v.text_box("hint",hint,.Fill,.Hug,hint_style)
+    v.scroll("fields",ui.Box { h: .Fill,gap: 9.0 }) { mut v =>
+        for i in f.first..std.num.min(f.first+8,f.fields.len()) {
+            let field = f.fields[i]
+            let col = spec.columns[i]
+            let writable = f.editable(spec,i)
+            let alias = if spec.labels[i] != col.name { " as ${spec.labels[i]}" } else { "" }
+            let title = "${field.name}$alias"
+            let compact = writable && (frame.content.w < 730.0 || !alias.is_empty() || p.base_size > 16.0)
+            let title_font = p.font(14.0,ui.FACE_SEMIBOLD)
+            let type_name = short_text(col.data_type,17)
+            let room = frame.content.w-104.0
+            if writable { room -= 288.0+v.measure_text("Expand",p.font(13.0,ui.FACE_MEDIUM)) }
+            else if !spec.writable[i] { room -= 12.0+v.measure_text("Generated",p.font(12.0)) }
+            if col.primary_key { room -= 12.0+v.measure_text("PK",p.font(11.0,ui.FACE_SEMIBOLD)) }
+            if !compact { room -= 12.0+v.measure_text(type_name,p.font(12.0,ui.FACE_MONO)) }
+            let cap = 52u64
+            let label = short_text(title,cap)
+            while cap > 1 && v.measure_text(label,title_font) > room {
+                cap -= 1
+                label = short_text(title,cap)
+            }
+            let style = box_style(mut v,p.panel,p.line,7.0)
+            v.col("c$i",ui.Box { gap: 7.0,pad: ui.Insets.xy(13.0,10.0),style }) { mut v =>
+                v.row("info",ui.Box { h: .Fixed(27.0),gap: 9.0,align: .Center }) { mut v =>
+                    p.label(mut v,"field",label,p.text,14.0,ui.FACE_SEMIBOLD)
+                    v.describe(0,"$title · ${col.data_type}")
+                    if col.primary_key { p.label(mut v,"key","PK",p.amber,11.0,ui.FACE_SEMIBOLD) }
+                    if !compact { p.label(mut v,"type",type_name,p.muted,12.0,ui.FACE_MONO) }
+                    v.space()
+                    if writable {
+                        row_kinds(mut v,f,i,title,p)
+                        chip(mut v,"expand","Expand",.Rows(.Multiline(i)),p)
+                        v.describe(0,"Expand · $title")
+                    } else if !spec.writable[i] { p.label(mut v,"lock","Generated",p.muted,12.0) }
+                }
+                if !writable || !field.single_line() {
+                    let limit = positive((frame.content.w-74.0)/8.0)
+                    let value = match field.kind {
+                        .Null => "NULL"
+                        .Omit => "Generated by the database"
+                        .Hex => "0x${short_text(field.text,std.u64.saturating_sub(limit,2))}"
+                        .Text => grid_text_preview(field.text,limit)
+                    }
+                    p.label(mut v,"value",value,p.body,13.0,ui.FACE_MONO)
+                    if writable { v.on_click(.Rows(.Multiline(i))) }
+                } else {
+                    let hint = match field.kind {
+                        .Text => "Empty text"
+                        .Omit => if f.op is .Update { "Keep original value" } else { col.default_value.clone() ?? "Database default" }
+                        .Null => "SQL NULL"
+                        .Hex => "Hex bytes, for example 00ff"
+                    }
+                    let text = if field.kind is .Omit || field.kind is .Null { "" } else { field.text.clone() }
+                    light_field(mut v,"input",hint,text,p,.Fill) { move value => .Rows(.Input(i,move value)) }
+                    v.field_name("Row value · $title · $hint")
+                    v.on_key(.Tab,ui.Mods { shift: true },.Focus(f.kind_key(i)))
+                }
+            }
+        }
+    }
+}
+
+fn RowForm.kind_key(f: RowForm,i: u64) -> ui.Id {
+    let choice = match f.fields[i].kind {
+        .Omit => if f.op is .Insert { "Default" } else { "Original" }
+        .Text => "Text",.Null => "NULL",.Hex => "Hex"
+    }
+    field_target("row").child("fields").child("c$i").child("info").child("kind").child("items").child(choice)
+}
+
+fn row_kinds(mut v: ui.View<Msg>,f: RowForm,i: u64,title: str,p: Palette) {
+    let n = ui.Choice.index(f.fields[i].kind)
+    let omit = if f.op is .Insert { "Default" } else { "Original" }
+    let after = v.scope_id().child("expand")
+    ui.kit.choice_segments(mut v,"kind",title,[omit,"Text","NULL","Hex"],n,262.0,p.theme(),after,|id| { Msg.Focus(id) }) { k =>
+        .Rows(.Kind(i,ui.Choice.from_index<ValueKind>(k) ?? .Omit))
+    }
+}
+
+/// Bounded, grapheme-safe lines for generated SQL and native definitions.
+/// Copy always uses the exact, unabridged source.
+fn wrap_source(text: str,width: u64,limit: u64 = 180) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let at = 0u64
+    let first = 0u64
+    let used = 0u64
+    let space = 0u64
+    while at < text.len() && lines.len() < limit {
+        let end = std.text.next_grapheme(text,at)
+        if text.byte(at) == '\n' {
+            lines.push(text[first..at].clone())
+            first = end
+            used = 0
+        } else {
+            if text.byte(at) == ' ' || text.byte(at) == ',' { space = end }
+            used += std.text.grapheme_width(text[at..end].clone())
+            if used >= width {
+                let cut = if space > first && end-space < width/3 { space } else { end }
+                lines.push(text[first..cut].clone())
+                first = cut
+                used = text[first..end].str_width()
+            }
+        }
+        at = end
+    }
+    if at < text.len() { lines.push("… Preview shortened · Copy for the complete text") }
+    else if first < at { lines.push(text[first..at].clone()) }
+    lines
+}
+
+fn source_block(mut v: ui.View<Msg>,key: str,text: str,p: Palette,width: f32,limit: u64 = 180) {
+    let style = box_style(mut v,p.field,p.line,7.0)
+    let cap = positive(std.num.max(22.0,(width-32.0)/std.num.max(5.0,v.measure_text("0",p.font(12.5,ui.FACE_MONO)))))
+    let lines = wrap_source(text,cap,limit)
+    v.col(key,ui.Box { gap: 3.0,pad: ui.Insets.all(13.0),style }) { mut v =>
+        for i in 0..lines.len() { p.label(mut v,"s$i",lines[i],p.body,12.5,ui.FACE_MONO) }
+    }
+}
+
+fn change_value(mut v: ui.View<Msg>,key: str,value: Option<Cell>,fallback: str,p: Palette,width: f32,color: u32) {
+    let style = v.style(ui.Style { color: .Some(rgb(color)),font: p.font(12.5,ui.FACE_MONO) })
+    let cap = positive((width-12.0)/8.0)
+    let text = match value {
+        .None => fallback.clone()
+        .Some(cell) => grid_preview(cell,cap)
+    }
+    v.text_box(key,text,.Fixed(width),.Fixed(23.0),style)
+}
+
+fn change_fields(mut v: ui.View<Msg>,change: RowChange,keys: Vec<str>,checked: Option<CheckedRow>,p: Palette,width: f32) {
+    let columns = if checked.is_some() { 4.0 } else { 3.0 }
+    let w = (width-34.0)/columns
+    let heading = v.style(ui.Style { color: .Some(rgb(p.muted)),font: p.font(12.0,ui.FACE_SEMIBOLD) })
+    v.row("head",ui.Box.row(8.0)) { mut v =>
+        v.text_box("col","COLUMN",.Fixed(w),.Fixed(22.0),heading)
+        v.text_box("old","ORIGINAL",.Fixed(w),.Fixed(22.0),heading)
+        v.text_box("new","STAGED",.Fixed(w),.Fixed(22.0),heading)
+        if checked.is_some() { v.text_box("now","DATABASE NOW",.Fixed(w),.Fixed(22.0),heading) }
+    }
+    let source = if change.op is .Insert { change.values } else { change.original }
+    if source.is_empty() { p.label(mut v,"defaults","All columns use their database default.",p.muted) }
+    for i in 0..std.num.min(source.len(),128u64) {
+        let name = source[i].name
+        let key = keys.contains(name)
+        let original = field_value(change.original,name)
+        let value = field_value(change.values,name)
+        let stage = if change.op is .Delete { "Delete row" } else { "Unchanged" }
+        let now: Option<Cell> = .None
+        if checked is .Some(row) && row.grid.rows.len() == 1 && (try column_position(row.grid.columns,name)) is .Ok(n) {
+            now = .Some(row.grid.rows[0][n].clone())
+        }
+        rule(mut v,"line$i",p)
+        v.row("cell$i",ui.Box.row(8.0)) { mut v =>
+            change_value(mut v,"name",.Some(.Text(if key { "$name · PK" } else { name.clone() })),"",p,w,if key { p.amber } else { p.text })
+            change_value(mut v,"original",original,"—",p,w,p.body)
+            change_value(mut v,"staged",value,stage,p,w,if change.op is .Delete { p.error } else if value.is_some() { p.green } else { p.muted })
+            if checked.is_some() { change_value(mut v,"now",now,"Missing",p,w,if now != original { p.amber } else { p.body }) }
+        }
+    }
+    if source.len() > 128 { p.label(mut v,"more","Showing 128 columns · Copy JSON for all fields",p.amber) }
+}
+
+fn review_panel(mut v: ui.View<Msg>,d: Desk,f: ReviewForm,p: Palette,frame: DialogFrame) {
+    let .Some(st) = d.staged else { return }
+    let table = st.batch.spec.target.table.quoted()
+    let kind = if st.batch.spec.query { "Query result" } else { "Table" }
+    let count = st.batch.rows.len()
+    let title = if count == 1 { "Review 1 change" } else { "Review $count changes" }
+    panel(mut v,frame,title,"$kind  ·  $table  ·  ${d.profile.endpoint()}",p,panel_problem(d)) { mut v,footer =>
+        review_section(mut v,d,st,f,p,footer,frame)
+    }
+}
+
+fn review_section(mut v: ui.View<Msg>,d: Desk,st: StagedEdits,f: ReviewForm,p: Palette,footer: bool,frame: DialogFrame) {
+    let n = f.index
+    let changes = st.batch.rows.len()
+    if n >= changes { return }
+    let row = st.batch.rows[n]
+    let width = frame.content.w-40.0
+    if f.discard {
+        if footer {
+            chip(mut v,"back","Cancel",.Rows(.Discard(false)),p)
+            v.space()
+            action(mut v,"revert","Revert all changes",.Rows(.Discard(true)),p,true)
+        } else {
+            let batch = if changes == 1 { "this staged change" } else { "all $changes staged changes" }
+            p.label(mut v,"warning","Remove $batch from this workspace?",p.amber)
+            p.label(mut v,"info","This clears the local batch. It does not change any database rows.",p.body)
+            v.scroll("evidence",ui.Box { h: .Fill,gap: 9.0 }) { mut v =>
+                change_fields(mut v,row.intent,st.marker.keys,.None,p,width)
+            }
+        }
+        return
+    }
+    if footer {
+        chip(mut v,"back",if frame.size.w < 520.0 { "Back" } else { "Back to grid" },.Dismiss,p)
+        chip(mut v,"discard","Revert all…",.Rows(.Discard(false)),p)
+        v.space()
+        if d.apply_blocked().is_empty() && d.review_target(n) is .Some(target) {
+            if d.transaction is .Active && frame.size.w > 600.0 { p.label(mut v,"hint","Commit required after Apply",p.amber,12.0) }
+            action(mut v,"apply",apply_label(changes),.Rows(.Apply(target)),p,true)
+        }
+        return
+    }
+    v.row("tools",ui.Box.row(9.0)) { mut v =>
+        p.label(mut v,"operation",row.intent.op.label(),p.accent,13.0,ui.FACE_SEMIBOLD)
+        p.label(mut v,"count","${n+1} / $changes",p.text)
+        if n != 0 { chip(mut v,"prev","‹",.Rows(.Review(n-1)),p); v.describe(0,"Previous change") }
+        if n+1 < changes { chip(mut v,"next","›",.Rows(.Review(n+1)),p); v.describe(0,"Next change") }
+        v.space()
+        if row.index.is_some() { chip(mut v,"jump","Jump",.Rows(.Jump),p) }
+        chip(mut v,"copy","Copy JSON",.Rows(.CopyChange),p)
+        action(mut v,"undo","Undo change",.Rows(.Undo),p)
+    }
+    // A wide row can have hundreds of fields. Keep disclosure and copy
+    // actions out of both scroll views so the evidence is always reachable.
+    v.scroll("review$n",ui.Box { h: .Fill,gap: 9.0 }) { mut v =>
+        change_fields(mut v,row.intent,st.marker.keys,.None,p,width)
+    }
+    v.row("sql",ui.Box.row(8.0)) { mut v =>
+        chip(mut v,"toggle",if f.sql { "Hide SQL preview" } else { "Show SQL preview" },.Rows(.ToggleSql),p,true)
+        v.describe(ui.EXPANDABLE | if f.sql { ui.EXPANDED } else { 0u8 },"")
+        v.space()
+        chip(mut v,"copy","Copy SQL",.Rows(.CopySql),p)
+    }
+    if f.sql {
+        let area = frame.content.h-325.0-if d.problem { 36.0 } else { 0.0 }
+        let height = clamp(area*0.44,52.0,190.0)
+        v.scroll("preview",ui.Box { h: .Fixed(height) }) { mut v =>
+            source_block(mut v,"code",st.preview,p,width)
+        }
+    }
+    let blocked = d.apply_blocked()
+    let info = if !blocked.is_empty() { blocked.clone() }
+        else if st.batch.spec.query { "Apply checks every projected original. The SELECT will not run again." }
+        else { "Apply checks the original values and requires one matching row per change." }
+    p.label(mut v,"hint",info,if blocked.is_empty() { p.muted } else { p.amber },12.5)
+}
+
+fn phase_text(phase: RecoveryPhase) -> str {
+    match phase {
+        .Staged => "Staged · validate before review"
+        .Stale => "Evidence only · original execution unavailable"
+        .ApplyStarted => "Apply outcome unknown · verify the database"
+        .RolledBack => "Rollback confirmed · evidence only"
+        .InTransaction => "Applied in a transaction · verify the final outcome"
+    }
+}
+
+fn recovery_panel(mut v: ui.View<Msg>,d: Desk,f: RecoveryForm,p: Palette,frame: DialogFrame) {
+    panel(mut v,frame,"Recover staged edits","${d.profile.name}  ·  Checks read current rows. Nothing is submitted automatically.",p,panel_problem(d)) { mut v,footer =>
+        recovery_section(mut v,d,f,p,footer,frame)
+    }
+}
+
+fn recovery_section(mut v: ui.View<Msg>,d: Desk,f: RecoveryForm,p: Palette,footer: bool,frame: DialogFrame) {
+    let .Some(c) = f.selected else {
+        if footer { action(mut v,"close","Done",.Dismiss,p); return }
+        v.scroll("list",ui.Box { h: .Fill,gap: 12.0 }) { mut v =>
+            if d.detached.is_empty() { p.label(mut v,"empty","No saved changes in this workspace.",p.muted) }
+            for i in 0..d.detached.len() {
+                let c = d.detached[i]
+                let style = box_style(mut v,p.panel,p.line,7.0)
+                v.row("batch$i",ui.Box { pad: ui.Insets.all(14.0),gap: 12.0,align: .Center,style }) { mut v =>
+                    v.col("text",ui.Box { gap: 6.0 }) { mut v =>
+                        p.label(mut v,"title",short_text(c.table.quoted(),52),p.text,14.0,ui.FACE_SEMIBOLD)
+                        p.label(mut v,"state",phase_text(c.phase),p.amber,12.5)
+                    }
+                    action(mut v,"view","Inspect",.Rows(.Select(c.id.clone(),0)),p)
+                }
+            }
+        }
+        return
+    }
+    let n = f.index
+    if n >= f.changes.len() { return }
+    let valid = c.identified()
+    let temporary = d.online && !d.engine.durable_namespace(c.table)
+    let check = valid && !temporary && d.online && d.transaction is .Idle && d.unverified.is_empty()
+    let small = frame.size.w < 680.0
+    let compact = frame.size.w < 500.0
+    if footer {
+        if d.running != 0 { action(mut v,"stop","Cancel check",.Desk(.Stop),p); return }
+        if f.discard {
+            chip(mut v,"back","Cancel",.Rows(.Forget(false)),p)
+            v.space()
+            action(mut v,"yes","Discard saved batch",.Rows(.Forget(true)),p,true)
+            return
+        }
+        chip(mut v,"back",if small { "Back" } else { "All batches" },.Rows(.Recovery),p)
+        if !compact { chip(mut v,"forget","Discard…",.Rows(.Forget(false)),p) }
+        v.space()
+        if check {
+            let label = if f.checked.is_some() { "Recheck" } else if small { "Compare" } else { "Compare current row" }
+            action(mut v,"check",label,.Rows(.Compare(.Compare)),p)
+            if f.checked is .Some(row) && row.grid.rows.len() == 1 {
+                action(mut v,"jump",if small { "Jump" } else { "Jump to row" },.Rows(.Compare(.Jump)),p)
+                if c.phase is .RolledBack && !d.profile.read_only && d.base_table(c.table) &&
+                    row.grid.edits is .Some(edits) && !edits.spec.insert_only() {
+                    action(mut v,"fresh",if small { "Edit" } else { "Edit fresh row" },.Rows(.Compare(.Edit)),p,true)
+                }
+            }
+            if c.phase is .Staged && !d.profile.read_only {
+                action(mut v,"restore",if small { "Validate" } else { "Validate & review" },.Rows(.Validate),p,true)
+            }
+        } else { p.label(mut v,"need",if !valid { "Incomplete identity · inspect only" }
+            else if temporary { "Temporary or attached table · inspect only" }
+            else if small { "Requires an idle connection" } else { "Connect the original database with an idle session." },p.amber,12.0) }
+        return
+    }
+    let width = frame.content.w-40.0
+    p.label(mut v,"table",short_text(c.table.quoted(),62),p.text,15.0,ui.FACE_SEMIBOLD)
+    p.label(mut v,"state",phase_text(c.phase),p.amber)
+    if f.discard {
+        p.label(mut v,"warning","Permanently remove the saved evidence for ${quantity(f.changes.len(),"change")}?",p.amber)
+        p.label(mut v,"detail","This cannot undo any database writes.",p.body)
+    } else if d.running != 0 {
+        p.label(mut v,"progress","${d.operation}…",p.accent)
+    } else { v.row("select",ui.Box.row(8.0)) { mut v =>
+        p.label(mut v,"which","${f.changes[n].op.label()}  ·  ${n+1} / ${f.changes.len()}",p.body)
+        if n > 0 { chip(mut v,"prev","‹",.Rows(.Select(c.id.clone(),n-1)),p); v.describe(0,"Previous change") }
+        if n+1 < f.changes.len() { chip(mut v,"next","›",.Rows(.Select(c.id.clone(),n+1)),p); v.describe(0,"Next change") }
+        v.space()
+        if compact { chip(mut v,"forget","Discard…",.Rows(.Forget(false)),p) }
+        chip(mut v,"copy",if compact { "Copy batch" } else { "Copy batch JSON" },.Rows(.CopyChange),p)
+    } }
+    v.scroll("compare$n",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+        change_fields(mut v,f.changes[n],c.keys,f.checked,p,width)
+    }
+    if !f.discard && f.checked is .Some(row) {
+        if row.grid.rows.is_empty() {
+            p.label(mut v,"missing","No row visible at the saved key. It may have moved or been deleted.",p.amber,12.0)
+        } else {
+            p.label(mut v,"note","Opening the row rechecks its values. Saved assignments stay detached.",p.muted,12.0)
+        }
+    }
+}

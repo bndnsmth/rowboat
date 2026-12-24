@@ -1,0 +1,51 @@
+namespace rowboat
+
+test "schema forms normalize Unicode spacing and unsigned parameters while keeping dialect checks" {
+    let decl = "\u{3000} numeric\u{a0}(\u{2003}+10,+02 )\u{a0} [] []\u{2003}"
+    assert parse_type(decl,.PostgreSQL)?.sql(.PostgreSQL)? == "DECIMAL(10, 2)[][]"
+    assert (try parse_type(decl,.SQLite)).is_err()
+    assert parse_type("timestamp(+6)\u{3000}with time zone",.PostgreSQL)?.sql(.PostgreSQL)? == "TIMESTAMP(6) WITH TIME ZONE"
+    assert parse_type("integer${"[]".repeat(33)}",.PostgreSQL)?.dimensions == 33
+    for wrong in ["char(-0)","char(4294967296)","varchar(++1)","int[ ]","timestamp(+7)","numeric(1,+2)"] {
+        assert (try parse_type(wrong,.PostgreSQL)).is_err()
+    }
+}
+
+test "declaration providers resolve floating aliases and binary types" {
+    assert parse_type("FLOAT",.SQLite)?.sql(.SQLite)? == "REAL"
+    assert parse_type("FLOAT",.PostgreSQL)?.sql(.PostgreSQL)? == "DOUBLE PRECISION"
+    assert parse_type("float8",.SQLite)?.sql(.SQLite)? == "DOUBLE"
+    assert parse_type("blob",.SQLite)?.sql(.SQLite)? == "BLOB"
+    assert (try parse_type("blob",.PostgreSQL)).is_err()
+    for name in ["JSON","JSONB","UUID","BYTEA"] {
+        assert parse_type(name,.PostgreSQL)?.sql(.PostgreSQL)? == name
+        assert (try parse_type(name,.SQLite)).is_err()
+    }
+}
+
+test "custom declaration names require structured input and quote each component" {
+    let ty = DataType { base: .Custom { schema: "a\"b",name: "x.y" },dimensions: 2 }
+    assert ty.sql(.PostgreSQL)? == "\"a\"\"b\".\"x.y\"[][]"
+    assert (try parse_type("a.b",.PostgreSQL)).is_err()
+    assert (try DataType { base: .Custom { schema: "",name: "status" } }.sql(.SQLite)).is_err()
+}
+
+test "time modifiers and literal NUL checks preserve provider semantics" {
+    assert parse_type("time without time zone",.SQLite)?.sql(.SQLite)? == "TIME"
+    assert (try parse_type("time(0)",.SQLite)).is_err()
+    assert (try parse_type("timestamptz",.SQLite)).is_err()
+    let text = DefaultExpr.Literal(.Text("a\0b"))
+    assert text.sql(.SQLite)? == "CAST(X'610062' AS TEXT)"
+    assert (try text.sql(.PostgreSQL)) is .Err(.Input("PostgreSQL text cannot contain NUL"))
+    assert DefaultExpr.Literal(.Binary([0])).sql(.PostgreSQL)? == "decode('00', 'hex')"
+}
+
+test "temporal array declarations round trip" {
+    verify.property(name: "temporal_declarations",seed: 0xdec1u64,trials: 256u64,shrink_replays: 64u64) { mut t =>
+        let precision: Option<u8> = if t.pick(2) == 0 { .None } else { .Some(t.pick(7).to_u8()) }
+        let timezone = t.pick(2) == 1
+        let base: BaseType = if t.pick(2) == 0 { .Time { precision,timezone } } else { .Timestamp { precision,timezone } }
+        let ty = DataType { base,dimensions: t.pick(9) }
+        (try ty.sql(.PostgreSQL)) is .Ok(text) && (try parse_type(text,.PostgreSQL)) is .Ok(parsed) && parsed == ty
+    }
+}

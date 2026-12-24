@@ -1,69 +1,55 @@
 [tools]
-rust = { version = "1.99.0", profile = "minimal", components = ["rustfmt", "clippy"] }
+"github:anomalyco/blood" = "0.0.19"
 shellcheck = "0.11.0"
 actionlint = "1.7.12"
 gitleaks = "8.30.1"
 
-[tasks.dev]
-run = "cargo run -p rowboat"
-
 [tasks.build]
-run = "cargo build -p rowboat -p rowboat-cli"
+run = "make deps all"
 
 [tasks.release]
-run = "cargo build --release -p rowboat -p rowboat-cli"
-
-[tasks.package]
-run = "bash scripts/package.sh"
-
-[tasks."package:test"]
-description = "Smoke-test an extracted archive and a temporary-prefix installation"
-run = "bash scripts/test-package.sh"
-
-[tasks."test:distribution"]
-description = "Exercise mise against a local release fixture; requires ROWBOAT_DISTRIBUTION_ARCHIVE"
-run = "cargo test --locked -p rowboat-tests --features distribution-tests --test distribution"
+run = "make deps release"
 
 [tasks.check]
-run = "cargo check --workspace --all-targets"
+run = "make deps check"
 
 [tasks.lint]
-run = "cargo clippy --workspace --all-targets -- -D warnings"
+run = ["make deps", "blood lint"]
+
+[tasks.fmt]
+description = "Check whitespace in staged and unstaged changes"
+run = "git diff --check HEAD"
 
 [tasks."lint:distribution"]
-run = ["shellcheck scripts/package.sh packaging/install.sh scripts/test-package.sh scripts/test-gui-startup.sh", "actionlint .github/workflows/*.yml"]
+run = [
+  "shellcheck -x scripts/*.sh packaging/install.sh",
+  "actionlint .github/workflows/*.yml",
+]
 
 [tasks."audit:secrets"]
 description = "Scan staged changes and Git history, redacting any findings"
 run = ["gitleaks git --staged --redact --no-banner", "gitleaks git --log-opts=--all --redact --no-banner"]
 
 [tasks.test]
-run = "cargo test --workspace"
+run = "make deps test"
 
-[tasks.fmt]
-run = "cargo fmt --all -- --check"
+[tasks.dev]
+run = "make deps run"
 
-[tasks."db:up"]
-run = "bash scripts/test-databases.sh up"
+[tasks.package]
+run = "make package"
 
-[tasks."db:down"]
-run = ["bash scripts/test-ssh-databases.sh down", "bash scripts/test-tls-databases.sh down", "bash scripts/test-databases.sh down"]
+[tasks."package:linux"]
+run = "make package-linux"
 
-[tasks."db:tls:up"]
-run = "bash scripts/test-tls-databases.sh up"
+[tasks."package:source"]
+run = "make package-source"
 
-[tasks."db:tls:down"]
-run = "bash scripts/test-tls-databases.sh down"
+[tasks."package:test"]
+run = "bash scripts/test-package.sh"
 
-[tasks."db:ssh:up"]
-run = "bash scripts/test-ssh-databases.sh up"
+[tasks."package:mise"]
+run = "python3 scripts/test-mise.py"
 
-[tasks."db:ssh:down"]
-run = "bash scripts/test-ssh-databases.sh down"
-
-[tasks."test:integration"]
-depends = ["db:up", "db:tls:up", "db:ssh:up"]
-run = "cargo test --workspace -- --ignored --test-threads=1"
-
-[tasks.demo]
-run = "bash scripts/demo.sh"
+[tasks."test:distribution"]
+run = 'python3 scripts/test-mise.py "$ROWBOAT_DISTRIBUTION_ARCHIVE"'

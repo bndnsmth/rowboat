@@ -1,0 +1,256 @@
+namespace rowboat
+
+const TREE_BYTES: u64 = 65536
+const TREE_NODES: u64 = 512
+const RECORD_PAGE: u64 = 16
+
+struct JsonPart {
+    name: str
+    start: u64
+    end: u64
+    depth: u64
+    parent: Option<u64>
+    kind: std.json.Kind
+}
+
+struct JsonTree {
+    parts: Vec<JsonPart> = []
+    truncated: bool = false
+}
+
+fn JsonPart.container(n: JsonPart) -> bool { n.kind is .Array || n.kind is .Object }
+
+/// std.json.Pull validates strings, numbers and separators. Positions refer
+/// to the original UTF-8, so nested Copy retains duplicate keys, escapes,
+/// decimal scale, negative zero, whitespace and very large exponents.
+priv fn JsonTree.visit(mut tree: JsonTree,mut input: std.json.Pull,move name: str,parent: Option<u64>,depth: u64)
+    fails { std.json.Bad,Error } {
+    let kind = input.peek_kind()?
+    let index = tree.parts.len()
+    let store = index < TREE_NODES
+    if store { tree.parts.push(JsonPart { name: move name,start: input.offset(),end: 0,depth,parent,kind }) }
+    else { tree.truncated = true }
+    if depth >= 32 && (kind is .Array || kind is .Object) { fail Error.Limit("JSON exceeds 32 levels") }
+    if kind is .Array {
+        input.enter_array()?
+        let ordinal = 0u64
+        while input.next_elem_kind()?.is_some() {
+            tree.visit(mut input,"$ordinal",.Some(index),depth+1)?
+            ordinal += 1
+        }
+    } else if kind is .Object {
+        input.enter_object()?
+        while input.next_field_key()? is .Some(key) {
+            let member = std.json.key_str(key)?
+            tree.visit(mut input,move member,.Some(index),depth+1)?
+        }
+    } else { input.skip_value()? }
+    if store { tree.parts[index].end = input.offset() }
+}
+
+fn JsonTree.parse(raw: str) -> JsonTree fails { Error } {
+    if raw.len() > TREE_BYTES { fail .Limit("JSON exceeds 64 KiB") }
+    let input = std.json.Pull.with_surrogates(raw,.Reject)
+    let tree = JsonTree {}
+    try {
+        if input.next_doc()?.is_none() { fail Error.Input("Empty text") }
+        tree.visit(mut input,"$",.None,0)?
+    } catch {
+        std.json.Bad { .. } => fail .Input("Invalid JSON")
+        e => fail e
+    }
+    if !input.at_end() { fail .Input("Trailing JSON content") }
+    tree
+}
+
+fn JsonTree.pointer(tree: JsonTree,index: u64) -> str {
+    let tokens = Vec.new<str>()
+    let i = index
+    while i < tree.parts.len() && tree.parts[i].parent is .Some(parent) {
+        tokens.push(tree.parts[i].name.replace("~","~0").replace("/","~1"))
+        i = parent
+    }
+    let path = ""
+    while !tokens.is_empty() { path.push("/"); path.push(tokens.pop() ?? break) }
+    path
+}
+
+fn JsonPart.original(n: JsonPart,raw: str) -> str { raw[n.start..n.end].clone() }
+
+fn JsonPart.matches(n: JsonPart,raw: str,term: str) -> bool {
+    if term.is_empty() { return true }
+    // The searchable label joins a decoded key or ordinal to its scalar.
+    // A container has an empty label after the separator, no descendant text.
+    let decoded = if n.kind is .Str { std.json.decode<str>(raw[n.start..n.end]) ?? return false }
+        else if n.container() { "" } else { n.original(raw) }
+    search_key("${n.name} $decoded").contains(term)
+}
+
+fn JsonTree.visible(tree: JsonTree,raw: str,expanded: Set<u64>,term: str,cap: u64) -> Vec<u64> {
+    if cap == 0 { return [] }
+    let matches: Vec<bool> = []
+    let shown: Vec<bool> = []
+    for part in tree.parts { matches.push(part.matches(raw,term)) }
+    let j = matches.len()
+    while j > 0 {
+        j -= 1
+        if matches[j] && tree.parts[j].parent is .Some(parent) { matches[parent] = true }
+    }
+    let indices: Vec<u64> = []
+    for i in 0..tree.parts.len() {
+        if indices.len() == cap { break }
+        let part = tree.parts[i]
+        let show = if part.parent is .Some(parent) {
+            shown[parent] && (!term.is_empty() || expanded.contains(tree.parts[parent].start))
+        } else { true }
+        shown.push(show)
+        if show && (matches[i] || i == 0) { indices.push(i) }
+    }
+    indices
+}
+
+fn text_prefix(text: str,limit: u64) -> str {
+    let at = std.num.min(limit,text.len())
+    while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+    text[0..at].clone()
+}
+
+fn hex_preview(data: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = std.num.min(TREE_BYTES,data.len())
+    let at = 0u64
+    let hex = "0123456789abcdef"
+    while at < n {
+        let shift = 32u64
+        while shift > 0 {
+            shift -= 4
+            out.push_byte(hex.byte((at >> shift) & 15u64))
+        }
+        out.push_str("  ")
+        let end = std.num.min(n,at+16)
+        for i in at..end {
+            let b = data[i].to_u64()
+            out.push_byte(hex.byte(b >> 4u64))
+            out.push_byte(hex.byte(b & 15u64))
+            out.push_byte(' ')
+        }
+        for _ in end..at+16 { out.push_str("   ") }
+        out.push_str("  |")
+        for i in at..end {
+            let b = data[i]
+            out.push_byte(if b >= 32 && b <= 126 { b } else { 46u8 })
+        }
+        out.push_str("|\n")
+        at = end
+    }
+    if n < data.len() { out.push_str("… First 64 KiB only. Copy the lossless value to get all bytes.") }
+    else if (try std.text.from_utf8_slice(data.view_of())) is .Ok(text) {
+        out.push_str("\nUTF-8:\n")
+        out.push_str(text)
+    }
+    out.into_str() ?? ""
+}
+
+struct RecordSearch { columns: Vec<u64> = [],limited: bool = false,remaining: u64 = MIB }
+
+fn record_binary(data: Vec<u8>) -> str {
+    let n = std.num.min(64u64,data.len())
+    let more = if n < data.len() { "… [preview truncated]" } else { "" }
+    "Binary · ${data.len()} bytes · 0x${std.enc.hex_str(data.view_of()[0..n])}$more"
+}
+
+/// Count every prefix against the row budget, even after a column matched.
+/// Only a field that still needs a match can exhaust the JSON node limit.
+fn RecordSearch.hit(mut search: RecordSearch,value: Cell,term: str,matched: bool) -> bool {
+    match value {
+        .Null => matched || "sql null".contains(term)
+        .Binary(data) => {
+            if data.len() > 64 { search.limited = true }
+            matched || lower(record_binary(data)).contains(term)
+        }
+        .Text(text) => {
+            let end = text.floor_char_boundary(std.num.min(text.len(),std.num.min(search.remaining,TREE_BYTES)))
+            search.remaining -= end
+            if end < text.len() {
+                search.limited = true
+                return matched || search_key(text[0..end].clone()).contains(term)
+            }
+            if matched || search_key(text).contains(term) { return true }
+            if (try JsonTree.parse(text)) is .Ok(tree) {
+                if tree.truncated { search.limited = true }
+                for part in tree.parts { if part.matches(text,term) { return true } }
+            }
+            false
+        }
+    }
+}
+
+fn Sheet.search_record(sh: Sheet,r: u64,query: str) -> RecordSearch {
+    let term = search_key(text_prefix(query,1024))
+    let result = RecordSearch { limited: query.len() > 1024 }
+    if r >= sh.source.rows.len() { return result }
+    for i in 0..sh.source.columns.len() {
+        if term.is_empty() { result.columns.push(i); continue }
+        if i >= 4096 { result.limited = true; break }
+        let col = sh.source.columns[i]
+        let matched = search_key(text_prefix(col.name,4096)).contains(term) || search_key(text_prefix(col.data_type,4096)).contains(term)
+        matched = result.hit(sh.source.rows[r][i],term,matched)
+        if sh.assigned.get_view(sh.cell_index(r,i)) is .Some(v) { matched = result.hit(v,term,matched) }
+        if matched { result.columns.push(i) }
+    }
+    result
+}
+
+test "record search joins name and decoded value and charges only the inspected JSON nodes" {
+    let raw = r#"{"a":["\u96ea"],"x":false}"#
+    let tree = JsonTree.parse(raw)?
+    let expanded = Set.new<u64>()
+    assert tree.visible(raw,expanded,"0 雪",192) == [0u64,1,2]
+    assert tree.visible(raw,expanded,"x false",192) == [0u64,3]
+    assert tree.visible(raw,expanded,"a ",192) == [0u64,1]
+    let wide = "[${"0,".repeat(512)}1]"
+    let sh = Sheet.new(Grid { columns: [Column { name: "found" }],rows: [[.Text(wide.clone())]] })
+    assert !sh.search_record(0,"found").limited && sh.search_record(0,"missing").limited
+    sh.source.rows[0][0] = .Text("needle")
+    let _ = sh.assigned.put(0,.Text(move wide))
+    assert !sh.search_record(0,"needle").limited
+    let _ = sh.assigned.put(0,.Binary(std.bytes.of_str("a".repeat(65))))
+    for term in ["binary · 65 bytes · 0x61","preview TRUNCATED","needle"] {
+        let result = sh.search_record(0,term)
+        assert result.columns == [0u64] && result.limited
+    }
+}
+
+test "the JSON inspector copies source lexemes, duplicates and escaped pointers, and searches through collapsed ancestors" {
+    let raw = r#" {"integer":1234567890123456789012345678901234567890,"decimal":0.123456789012345678901234567890,"e":1e+9999,"e":-0,"string":"\u0041","a/~":[0,{"\u96ea":"Été"}]} "#
+    let tree = JsonTree.parse(raw)?
+    assert tree.parts[0].original(raw) == raw.trim()
+    assert tree.parts[1].original(raw) == "1234567890123456789012345678901234567890"
+    assert tree.parts[2].original(raw) == "0.123456789012345678901234567890"
+    assert tree.parts[3].original(raw) == "1e+9999" && tree.parts[4].original(raw) == "-0"
+    assert tree.parts[5].original(raw) == r#""\u0041""#
+    assert tree.pointer(9) == "/a~1~0/1/雪" && tree.pointer(0).is_empty()
+    let expanded = Set.new<u64>()
+    assert tree.visible(raw,expanded,"",192) == [0u64]
+    assert tree.visible(raw,expanded,"été",192) == [0u64,6u64,8u64,9u64]
+    let _ = expanded.insert(tree.parts[0].start)
+    assert tree.visible(raw,expanded,"",192).len() == 7
+    for wrong in ["","{","[1,]","01","null true",r#"{"\uD800":1}"#,r#"{"a":"\uDC00"}"#] {
+        assert (try JsonTree.parse(wrong)).is_err()
+    }
+    assert (try JsonTree.parse("${"[".repeat(33)}0${"]".repeat(33)}")).is_err()
+    assert JsonTree.parse("${"[".repeat(32)}0${"]".repeat(32)}")?.parts.len() == 33
+    let wide = JsonTree.parse("[${"null,".repeat(3999)}null]")?
+    assert wide.truncated && wide.parts.len() == 512
+}
+
+test "record search labels bounded prefixes and includes decoded keys, original and staged values" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "雪 / field" },Column { name: "data" },Column { name: "long" }],
+        rows: [[.Null,.Text(r#"{"data":["\u96ea","Été"]}"#),.Text("${"x".repeat(65537)}needle")]] })
+    let _ = sh.assigned.put(1,.Text("pending"))
+    assert sh.search_record(0,"雪").columns == [0u64,1u64] && sh.search_record(0,"ÉTÉ").columns == [1u64]
+    assert sh.search_record(0,"pending").columns == [1u64] && sh.search_record(0,"SQL NULL").columns == [0u64]
+    assert sh.search_record(0,"needle").columns.is_empty() && sh.search_record(0,"needle").limited
+    assert hex_preview([0,255,65]).contains("00000000  00 ff 41") && hex_preview([0,255,65]).contains("|..A|")
+    assert hex_preview([97,98]).contains("UTF-8:\nab")
+}

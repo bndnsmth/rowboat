@@ -1,0 +1,282 @@
+namespace rowboat
+
+/// A POSIX path is opaque until an SSH connection needs to spell it as an
+/// OpenSSH option. Never substitute replacement characters into a trust path.
+priv fn trust_path(suffix: str) -> Option<std.path.OsPath> needs { std.sys.Env } fails { Error } {
+    let raw = std.sys.Env.var_bytes("ROWBOAT_$suffix") ?? (std.sys.Env.var_bytes("KEEL_$suffix") ?? return .None)
+    if raw.len() == 0 { fail .Input("SSH known-hosts path must not be empty") }
+    .Some(std.path.OsPath.from_owned_bytes(move raw))
+}
+
+fn defaults(mut args: Args) needs { std.sys.Env } fails { Error } {
+    let offline = args.command is .Skills { .. }
+    let need_url = for s in args.scopes { if !s.url { break true } } else { false }
+    let need_trust = for s in args.scopes { if !s.trust { break true } } else { false }
+    let url: Option<str> = if offline || !need_url { .None } else { environment("URL")? }
+    let trust: Option<std.path.OsPath> = if offline || !need_trust { .None } else { trust_path("SSH_KNOWN_HOSTS")? }
+    let inherited = TargetScope { url: url.is_some(),trust: trust.is_some() }
+    for s in args.scopes { s.validate(inherited)? }
+    if args.target.url.is_none() { args.target.url = move url }
+    if args.target.ssh_known_hosts.is_none() { args.target.ssh_known_hosts = move trust }
+    if args.command is .CompareLive { args: raw } {
+        let c = raw.clone()
+        if c.source_url.is_none() { c.source_url = environment("SOURCE_URL")? }
+        if c.source_ssh_known_hosts.is_none() { c.source_ssh_known_hosts = trust_path("SOURCE_SSH_KNOWN_HOSTS")? }
+        args.command = .CompareLive { args: move c }
+    }
+}
+
+priv fn invalid(args: Args) -> str {
+    let t = args.target
+    match args.command {
+        .Mcp { .. } => {
+            if t.create || t.url.is_some() || t.database_file.is_some() || t.connection.is_some() {
+                return "mcp uses saved IDs; omit --connection, --url/ROWBOAT_URL, --database-file and --create"
+            }
+        }
+        .Query { source, .. } | .QueryStream { source,.. } => {
+            if source.sql.is_none() && source.file.is_none() { return "Provide --sql or --file" }
+        }
+        .CompareLive { args: cmp } => {
+            if cmp.source_connection.is_some() == cmp.source_url.is_some() { return "Supply exactly one --source-connection or --source-url" }
+            if cmp.object_kind.is_some() != cmp.object_name.is_some() { return "Provide --object-kind and --object-name together" }
+            if cmp.object_kind.is_some() && cmp.drop_destination_only { return "--drop-destination-only requires whole-schema mode" }
+            if cmp.object_kind.is_none() && (cmp.signature.is_some() || cmp.parent_table.is_some() || cmp.definition_scope.is_some()) {
+                return "--signature, --parent-table and --definition-scope require --object-kind"
+            }
+        }
+        _ => ()
+    }
+    ""
+}
+
+priv fn live_command(command: Command) needs { Database, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let engine = Database.engine()
+    // Server-checked reads describe the schema even on an empty response.
+    let empty: Metadata = if engine.descriptor().session.describe_empty || Database.read_only() { .Complete } else { .Unobserved }
+    match command {
+        .Ping => out_line("server_version\n${catalog_version()?}")?
+        .Tables => out_line(std.json.encode_pretty(catalog()?))?
+        .Objects { kind } => out_line(std.json.encode_pretty(objects(kind)?))?
+        .SchemaSnapshot { schema,output: destination } => output("${std.json.encode_pretty(snapshot_schema(schema)?)}\n",destination)?
+        .ObjectDefinition { object, output: destination } => {
+            let snapshot = inspect_object(resolve_object(object)?)?
+            output("${std.json.encode_pretty(snapshot)}\n", destination)?
+        }
+        .ObjectReview { object,patch,format,output: destination } => {
+            let patch = decode_document<ObjectPatch>(read_document(patch,8*MIB)?) ?? fail .Input("Expected a typed object patch")
+            let original = inspect_object(resolve_object(object)?)?
+            let plan = object_plan(original,patch)?
+            plan.warn()
+            let text = if format is .Sql { plan.sql() } else { std.json.encode_pretty(ObjectEdit { original,plan }) }
+            output("$text\n",destination)?
+            std.sys.Stdio.eprintln("Review only: no object changes executed; this snapshot does not lock concurrent DDL")
+        }
+        .Info => out_line(raw_results([connection_info()?],empty))?
+        .Metrics => out_line(std.json.encode_pretty(metrics()?))?
+        .MetricSample { sql } => out_line(sample_custom(sql)?.json())?
+        .Activity => out_line(raw_results([activity()?],empty))?
+        .AccountInfo { account } => out_line(raw_results([account_info(account)?],empty))?
+        .Grants { account } => out_line(raw_results(grants(account)?,empty))?
+        .Principals { offset,limit } => out_line(std.json.encode_pretty(principals(offset.to_u64(),limit.to_u64())?))?
+        .Access { args } => out_line(std.json.encode_pretty(inspect_access(args)?))?
+        .AccessReview { args,change,format } => {
+            let change = decode_document<AccessChange>(read_document(change,MIB)?) ?? fail .Input("Expected a typed privilege change")
+            let plan = access_plan(engine,args,change)?
+            plan.warn()
+            out_line(if format is .Sql { plan.sql() } else { std.json.encode_pretty(plan) })?
+            std.sys.Stdio.eprintln("Review only: no GRANT/REVOKE executed; inherited access may remain after a direct revoke.")
+        }
+        .Structure { relation } => out_line(std.json.encode_pretty(structure(relation.resolve()?)?))?
+        .Relationships { relation } => out_line(std.json.encode_pretty(relationships(relation.resolve()?)?))?
+        .Complete { prefix } => out_line(std.json.encode_pretty(complete_prefix(prefix)?))?
+        .CompleteSql { sql, caret, schema, limit } => {
+            out_line(std.json.encode_pretty(complete_sql(sql, caret ?? sql.len(), schema ?? "", limit.to_u64())?))?
+        }
+        .Constraints { relation } => out_line(raw_results(constraints(relation.target(engine))?,empty))?
+        .Browse { relation, filter, limit, offset, format } => {
+            let table = relation.resolve()?
+            let page = Page { limit: limit.to_u64(), offset }
+            if filter is .Some(path) { page.filter = .Some(filter_json(read_document(path, 8 * MIB)?)?) }
+            stdout(render_grid(browse(table, page)?, format.codec(), engine, relation.target(engine))?)?
+        }
+        .Export { relation, limit, offset, format, output: path } => {
+            let table = relation.resolve()?
+            let grid = browse(table, Page { limit: limit.to_u64(), offset })?
+            output(render_grid(grid, format.codec(), engine, relation.target(engine))?, path)?
+        }
+        _ => fail .Unsupported("Command unavailable for this connection")
+    }
+}
+
+fn check_command(engine: Engine, command: Command) -> Option<PlanStatement> fails { Error } {
+    match command {
+        .Structure { relation } | .Relationships { relation } | .Constraints { relation } |
+        .Browse { relation,.. } | .Export { relation,.. } | .ExportStream { relation,.. } => relation.admit(engine)?
+        .Import { args,.. } | .ImportStream { args,.. } => if args.apply { args.relation.admit(engine)? }
+        .Activity | .Info => engine.require(.InspectServer)?
+        .Metrics | .MetricSample { .. } => engine.require(.Metrics)?
+        .Principals { .. } => { let _ = engine.role_for(.Directory)? }
+        .Grants { account } | .AccountInfo { account } => engine.role_for(.Inspect)?.validate_identifier(account)?
+        .Access { args } | .AccessReview { args,.. } => {
+            let _ = args.admit(engine)?
+            // The document determines the direction; access_plan checks it
+            // exactly. Reject inspection-only adapters before connecting.
+            let d = engine.descriptor()
+            if command is .AccessReview { .. } && !d.has_role(.Grant) && !d.has_role(.Revoke) {
+                fail .Unsupported("Privilege changes unavailable")
+            }
+        }
+        .CompleteSql { schema: .Some(name),.. } => engine.check_completion_schema(name)?
+        .Objects { kind } => engine.admit_listing(kind)?
+        .ObjectDefinition { object,.. } | .ObjectReview { object,.. } => { let _ = object.admit(engine)? }
+        .SchemaSnapshot { schema,.. } => engine.comparison_provider()?.validate_name(schema)?
+        .CompareLive { args } => { let _ = args.request().provider(engine)? }
+        .Explain { sql,analyze,.. } => {
+            if analyze { engine.require(.Analyze)? }
+            let intent = if analyze { PlanIntent.Analyze } else { PlanIntent.Estimate }
+            return .Some(intent.statement(sql,engine)?)
+        }
+        .Backup { image, .. } | .Restore { image, .. } => if image.is_some() && !engine.supports(.BackupClient) {
+            fail .Unsupported("File backup/restore does not use --image")
+        }
+        _ => ()
+    }
+    .None
+}
+
+priv fn dispatch(args: Args) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, Drivers } fails { Error } {
+    match args.command {
+        .Ai { command } => { ai_command(command,args.target)?; return }
+        .Skills { command } => { run_skills(command)?; return }
+        .Ddl { file,engine } => {
+            let ops = decode_document<Vec<DdlOperation>>(read_document(file)?) ?? fail .Input("Expected an array of typed DDL operations")
+            let plan = preview_ddl(engine,ops)?
+            plan.warn()
+            out_line(plan.sql())?
+            return
+        }
+        .Diff { current,desired,engine } => {
+            if !engine.supports(.Compare) { fail .Unsupported("Whole-schema comparison is unavailable for ${engine.label()}") }
+            let old = decode_document<Vec<TableDesign>>(read_document(current)?) ?? fail .Input("Invalid current schema design")
+            let new = decode_document<Vec<TableDesign>>(read_document(desired)?) ?? fail .Input("Invalid desired schema design")
+            let plan = diff_designs(move old,move new,engine)?
+            plan.warn()
+            out_line(plan.sql())?
+            return
+        }
+        .SnippetExpand { name, value } => {
+            let expansion = snippet_by_name(saved_state()?.snippet_templates, name, value)?
+            out_line(std.json.encode_pretty(expansion))?
+            return
+        }
+        .Format { file } => {
+            let engine = if args.target.connection.is_some() || args.target.url.is_some() || args.target.database_file.is_some() {
+                args.target.resolve()?.profile.kind()?
+            } else { URL_ENGINE }
+            stdout(format_sql(read_document(file)?, engine)?)?
+            return
+        }
+        .Profiles { command } => { run_profiles(command, args.target.read_only)?; return }
+        .Connections => { out_line(std.json.encode_pretty(supported(saved_state()?.connections)))?; return }
+        .Query { source, timing, limit, format } => {
+            query_command(args.target, source, Options { limit: std.num.min(100000u64, limit), schema: .BeforeRead }, format.codec(), timing)?
+            return
+        }
+        .QueryStream { source, timing, limit, unlimited, batch_rows } => {
+            query_command(args.target, source, stream_options(limit, unlimited, batch_rows.to_u64()), .Jsonl, timing)?
+            return
+        }
+        _ => ()
+    }
+    let t = Ticket.new(15000)?
+    defer t.close()
+    let request = args.target.resolve()?
+    let engine = request.profile.kind()?
+    // The warning describes the requested operation. Supported adapters
+    // must also issue it when SQL admission rejects the request.
+    if args.command is .Explain { analyze: true,.. } && engine.supports(.Analyze) {
+        std.sys.Stdio.eprintln("EXPLAIN ANALYZE executes the query once; function side effects are not automatically rolled back.")
+    }
+    let plan = check_command(engine, args.command)?
+    if args.command is .CompareLive { args: spec } {
+        live_review(spec,request,t)?
+        return
+    }
+    if backup_command(args.command,request,t)? { return }
+    let secret = provide { Keyring(t) } { request.secret()? }
+    let conn = Connection.open(request, secret, t)?
+    defer conn.close()
+    t.restart(0)
+    if args.command is .ExportStream { relation, format, output } {
+        let totals = provide { SilentProgress } {
+            relation.stream_cli_table(conn.session,t,format.codec(),output)?
+        }
+        std.sys.Stdio.eprintln("Exported ${totals.rows} rows / ${totals.bytes} bytes")
+        return
+    }
+    provide { SilentProgress, Buffered, Connected(conn.session, t) } {
+        match args.command {
+            .Explain { format,.. } => {
+                let .Some(statement) = plan else { fail .Conflict("Missing validated EXPLAIN statement") }
+                out_line(statement.render(format)?)?
+            }
+            .Import { args: spec,format } => import_command(spec,.File(format),t)?
+            .ImportStream { args: spec,format } => import_command(spec,.Stream(format),t)?
+            _ => live_command(args.command)?
+        }
+    }
+}
+
+priv fn usage(move u: cli.Usage) -> u8 needs { std.sys.Stdio } {
+    if u.kind is .Help { .. } {
+        if !u.message.contains("ROWBOAT_URL") { u.message.push("\nConnection: --url [env: ROWBOAT_URL]\n") }
+        if !u.message.contains("ROWBOAT_SSH_KNOWN_HOSTS") { u.message.push("SSH: --ssh-known-hosts [env: ROWBOAT_SSH_KNOWN_HOSTS]\n") }
+        if !u.message.contains("rowboatctl skills get core --full") { u.message.push("\nAgent guide (offline): rowboatctl skills get core --full\n") }
+    }
+    else if u.code != 0 && u.message.contains("://") { u.message = "rowboatctl: Invalid arguments. See --help.\n" }
+    cli.report(move u)
+}
+
+/// Help, version and usage errors finish before driver isolation or worker
+/// startup. A Keychain helper still runs alone, after isolating libpq.
+pub enum CliStart { Exit(u8), Run(Args) }
+
+pub fn prepare_cli() -> CliStart needs { std.sys.Stdio, std.sys.Env, DriverSetup, Native } {
+    if std.os.macos() && std.sys.Env.arg(0) is .Some(flag) && KeyringAction.helper(flag).is_some() {
+        if !start_drivers() { return .Exit(1) }
+        return .Exit(keychain_helper() ?? 1)
+    }
+    let args = try { parse_raw_arguments(std.os.args_bytes())? } catch { u => return .Exit(usage(move u)) }
+    try { defaults(mut args)? } catch { e => return .Exit(usage(cli.refuse("rowboatctl: ${e.message()}\n"))) }
+    if !start_drivers() { return .Exit(1) }
+    .Run(move args)
+}
+
+pub fn control(args: Args) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, Drivers, std.tasks.Tasks } {
+    try {
+        let problem = invalid(args)
+        if !problem.is_empty() { std.sys.Stdio.eprintln("rowboatctl: $problem"); return 2 }
+        if Native.watch_signals() != 0 { fail Error.Output("Could not install signal handlers") }
+        if args.command is .Mcp { timeout,connect_timeout } {
+            try { serve_mcp(args.target,Timing { timeout,connect_timeout })? } catch {
+                e => {
+                    if e is .Cancelled(_) { return e.exit_code() }
+                    std.sys.Stdio.eprintln("rowboatctl mcp: protocol connection closed or initialization failed")
+                    return 1
+                }
+            }
+            return 0
+        }
+        dispatch(args)?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("rowboatctl: ${e.message()}")
+            // The AI subcommands report an interrupted request or an elapsed
+            // agent deadline as an ordinary command failure. Query and stream
+            // have their own documented cancellation exit codes.
+            if args.command is .Ai { .. } && !(e is .Cancelled(15)) { 1 } else { e.exit_code() }
+        }
+    }
+}

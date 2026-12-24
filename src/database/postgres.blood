@@ -1,0 +1,772 @@
+/// libpq 17+ supplies system TLS, client certificates, streaming and the
+/// cancellable control channel. Blood's pg codecs own the PostgreSQL values.
+namespace rowboat
+
+priv fn pg_handshake_issue(msg: str) -> ConnectionIssue {
+    if msg.contains("authentication") || msg.contains("password") || msg.contains("pg_hba") { return .Authentication }
+    if msg.contains("certificate") || msg.contains("ssl") || msg.contains("tls") || msg.contains("private key") { return .Tls }
+    if msg.contains("could not translate") || msg.contains("name or service") || msg.contains("resolve") { return .Dns }
+    if msg.contains("refused") { return .Refused }
+    if msg.contains("database") && (msg.contains("does not exist") || msg.contains("permission denied")) { return .Database }
+    .Unknown
+}
+
+/// ReadyForQuery describes the last exchange. A dead socket must reach
+/// explicit recovery before we retire the apparently idle backend.
+priv fn pg_verify_idle(t: Ticket) needs { Database,Native } fails { Error } {
+    let checked = try scalar("SELECT 1")
+    if !(checked is .Ok(value) && value == "1") {
+        t.check()?
+        fail .Conflict("Could not verify the previous session. Review its outcome before reconnecting.")
+    }
+}
+
+priv fn setting(value: str) -> str {
+    let escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    "'$escaped'"
+}
+
+/// A server profile denotes a single TCP destination. libpq also accepts
+/// lists of fallback hosts and path-like socket addresses in this field.
+fn postgres_host(p: Profile) -> str fails { Error } {
+    let host = canonical_host(p.host)?
+    if host.is_empty() || host.contains(",") || host.starts_with("/") || host.starts_with("@") {
+        fail .Input("Expected one PostgreSQL host")
+    }
+    host
+}
+
+const NO_PG_FILE: str = "/dev/null/rowboat-disabled"
+const PG_AUTH: str = "none,password,md5,scram-sha-256"
+
+priv fn check_tls_file(path: str) needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail .Connect("TLS file unavailable")
+    if !(st.kind is .File) || st.len > 16*MIB { fail .Connect("Expected a regular TLS file within 16 MiB") }
+}
+
+/// Do not infer client identity from ~/.postgresql. An explicit certificate
+/// must be accompanied by its own private key. Root selection is separate:
+/// libpq's 'system' sentinel supports verify-full only.
+fn postgres_root(p: Profile) -> str needs { std.sys.Fs } fails { Error } {
+    if p.ssl_mode != "disable" && p.ssl_cert.is_some() != p.ssl_key.is_some() {
+        fail .Connect("TLS client certificate and private key must be specified together")
+    }
+    if p.ssl_ca is .Some(ca) { return ca.clone() }
+    if p.ssl_mode == "verify-full" { return "system" }
+    if p.ssl_mode == "verify-ca" {
+        for path in ["/etc/ssl/certs/ca-certificates.crt","/etc/ssl/cert.pem","/etc/pki/tls/certs/ca-bundle.crt"] {
+            let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? continue
+            if info.kind is .File { return path.clone() }
+        }
+        fail .Connect("Select a TLS root CA file for certificate verification")
+    }
+    NO_PG_FILE
+}
+
+priv fn open_postgres(p: Profile, password: str, t: Ticket, socket: str = "") -> Session needs { Drivers,std.sys.Fs } fails { Error } {
+    let engine = p.kind()?
+    if Native.pg_version() < 170000 { fail .Connect("Rowboat requires libpq 17 or newer") }
+    if p.ssh.is_some() != !socket.is_empty() { fail .Connect("SSH forwarding is unavailable") }
+    let unix = !socket.is_empty() && p.ssl_mode == "disable"
+    let route = if unix || socket.is_empty() { PgRoute.Direct } else { PgRoute.open(socket)? }
+    errdefer route.close()
+    let host = if unix { std.path.parent(socket) ?? fail .Connect("Invalid SSH socket path") } else { postgres_host(p)? }
+    let info = "host=${setting(host)} user=${setting(p.username)} dbname=${setting(p.database)}"
+    if route is .Tunnel { port,.. } { info.push(" port=$port hostaddr=127.0.0.1") }
+    else { info.push(" port=${p.port} hostaddr=''") }
+    // Disable fallback to ~/.pgpass even for certificate-only connections.
+    // A character device would cause libpq to print a warning to stderr.
+    info.push(" gssencmode=disable require_auth=$PG_AUTH passfile=$NO_PG_FILE")
+    info.push(" password=${setting(password)} sslmode=${setting(p.ssl_mode)} application_name=Rowboat client_encoding=UTF8")
+    let root = postgres_root(p)?
+    if p.ssl_mode != "disable" {
+        if root != NO_PG_FILE && root != "system" { check_tls_file(root)? }
+        info.push(" sslrootcert=${setting(root)}")
+        if p.ssl_cert is .Some(cert) && p.ssl_key is .Some(key) {
+            // libpq interprets ':' in a key name as an OpenSSL engine selector.
+            if key.contains(":") { fail .Connect("TLS private key paths cannot contain a colon") }
+            check_tls_file(cert)?
+            check_tls_file(key)?
+            info.push(" sslcertmode=allow sslcert=${setting(cert)} sslkey=${setting(key)}")
+        } else { info.push(" sslcertmode=disable") }
+    }
+    // Establish the wire format before the first user statement, independent
+    // of PGOPTIONS and per-role defaults.
+    let options = "-c TimeZone=UTC -c DateStyle=ISO,MDY -c extra_float_digits=2 -c standard_conforming_strings=on -c bytea_output=hex"
+    if p.read_only { options.push(" -c default_transaction_read_only=on") }
+    info.push(" options=${setting(options)}")
+    let raw = provide { std.mem.Arena } {
+        let connect = std.ffi.CStr.from_str(info) ?? fail Error.Connect("Invalid connection parameters")
+        Native.pg_start(connect)
+    }
+    if raw == 0 { fail .Connect("PostgreSQL connection failed") }
+    errdefer Native.pg_close(raw)
+    Native.pg_notices(raw)
+    let poll: i32 = 2
+    while poll != 3 {
+        t.check()?
+        let fd = Native.pg_fd(raw)
+        if poll == 0 || fd < 0 {
+            let message = c_text(Native.pg_error(raw)).trim()
+            if !password.is_empty() && message.contains(password) { fail .Connect("PostgreSQL authentication failed") }
+            fail .Connect("PostgreSQL: $message")
+        }
+        if poll != 4 && !route.ready(fd,poll == 2,.Connect)? { continue }
+        poll = Native.pg_poll(raw)
+    }
+    if Native.pg_nonblocking(raw, 1) != 0 { fail .Connect("PostgreSQL nonblocking setup failed") }
+    Session { engine, link: std.sync.Shared.new_atomic(raw), readonly: p.read_only,driver: .Libpq(move route) }
+}
+
+/// Compute the verifier locally with the driver. The clear-text password
+/// never goes into a SQL string, server activity, or the review object.
+priv fn pg_verifier(raw: u64, role: str, password: str) -> str needs { Native } fails { Error } {
+    if password.is_empty() || password.len() > 8191 { fail .Input("Enter a password of 1–8191 bytes") }
+    let ptr = provide { std.mem.Arena } {
+        let user = std.ffi.CStr.from_str(role) ?? fail Error.Input("Invalid role name")
+        let secret = std.ffi.CStr.from_str(password) ?? fail Error.Input("Invalid password")
+        // An explicit method avoids a synchronous settings query on a worker's
+        // nonblocking connection. PostgreSQL 10+ accepts SCRAM verifiers.
+        let method = std.ffi.CStr.from_str("scram-sha-256") ?? fail Error.Input("Invalid password method")
+        Native.pg_password(raw,secret,user,method)
+    }
+    if ptr == 0 { fail .Query("Could not prepare the role password with libpq") }
+    defer Native.pg_free(ptr)
+    let value = c_text(ptr)
+    if !value.starts_with("SCRAM-SHA-256$") { fail .Query("Unexpected PostgreSQL password format") }
+    value
+}
+
+priv fn postgres_transaction(raw: u64) -> Transaction needs { Native } {
+    if raw == 0 { return .Unknown }
+    match Native.pg_transaction(raw) { 0 => .Idle, 2 => .Active, 3 => .Failed, _ => .Unknown }
+}
+
+priv fn pg_type(oid: u32) -> str {
+    match oid {
+        pg.BOOL => "BOOL"
+        pg.BYTEA => "BYTEA"
+        pg.CHAR => "\"CHAR\""
+        19 => "NAME"
+        pg.INT8 => "INT8"
+        pg.INT2 => "INT2"
+        pg.INT4 => "INT4"
+        pg.TEXT => "TEXT"
+        pg.OID => "OID"
+        pg.JSON => "JSON"
+        199 => "JSON[]"
+        600 => "POINT"
+        601 => "LSEG"
+        602 => "PATH"
+        603 => "BOX"
+        604 => "POLYGON"
+        628 => "LINE"
+        629 => "LINE[]"
+        650 => "CIDR"
+        651 => "CIDR[]"
+        pg.FLOAT4 => "FLOAT4"
+        pg.FLOAT8 => "FLOAT8"
+        705 => "UNKNOWN"
+        718 => "CIRCLE"
+        719 => "CIRCLE[]"
+        774 => "MACADDR8"
+        775 => "MACADDR8[]"
+        790 => "MONEY"
+        791 => "MONEY[]"
+        829 => "MACADDR"
+        869 => "INET"
+        1042 => "CHAR"
+        pg.VARCHAR => "VARCHAR"
+        pg.DATE => "DATE"
+        pg.TIME => "TIME"
+        pg.TIMESTAMP => "TIMESTAMP"
+        pg.TIMESTAMPTZ => "TIMESTAMPTZ"
+        pg.INTERVAL => "INTERVAL"
+        1115 => "TIMESTAMP[]"
+        1182 => "DATE[]"
+        1183 => "TIME[]"
+        1185 => "TIMESTAMPTZ[]"
+        1187 => "INTERVAL[]"
+        1231 => "NUMERIC[]"
+        1266 => "TIMETZ"
+        1270 => "TIMETZ[]"
+        1560 => "BIT"
+        1561 => "BIT[]"
+        1562 => "VARBIT"
+        1563 => "VARBIT[]"
+        pg.NUMERIC => "NUMERIC"
+        2249 => "RECORD"
+        2278 => "VOID"
+        2287 => "RECORD[]"
+        pg.UUID => "UUID"
+        pg.JSONB => "JSONB"
+        pg.INT4RANGE => "INT4RANGE"
+        pg.NUMRANGE => "NUMRANGE"
+        pg.TSRANGE => "TSRANGE"
+        pg.TSTZRANGE => "TSTZRANGE"
+        pg.DATERANGE => "DATERANGE"
+        pg.INT8RANGE => "INT8RANGE"
+        3905 => "INT4RANGE[]"
+        3907 => "NUMRANGE[]"
+        3909 => "TSRANGE[]"
+        3911 => "TSTZRANGE[]"
+        3913 => "DATERANGE[]"
+        3927 => "INT8RANGE[]"
+        4072 => "JSONPATH"
+        4073 => "JSONPATH[]"
+        pg.BOOL_ARRAY => "BOOL[]"
+        pg.BYTEA_ARRAY => "BYTEA[]"
+        1002 => "\"CHAR\"[]"
+        1003 => "NAME[]"
+        1014 => "CHAR[]"
+        1017 => "POINT[]"
+        1018 => "LSEG[]"
+        1019 => "PATH[]"
+        1020 => "BOX[]"
+        1027 => "POLYGON[]"
+        1028 => "OID[]"
+        1040 => "MACADDR[]"
+        1041 => "INET[]"
+        pg.INT2_ARRAY => "INT2[]"
+        pg.INT4_ARRAY => "INT4[]"
+        pg.INT8_ARRAY => "INT8[]"
+        pg.TEXT_ARRAY => "TEXT[]"
+        pg.FLOAT4_ARRAY => "FLOAT4[]"
+        pg.FLOAT8_ARRAY => "FLOAT8[]"
+        pg.VARCHAR_ARRAY => "VARCHAR[]"
+        pg.JSONB_ARRAY => "JSONB[]"
+        pg.UUID_ARRAY => "UUID[]"
+        // Raw batches cannot run a catalog lookup while results are in
+        // flight. A described statement resolves these names before binding.
+        _ => "?"
+    }
+}
+
+priv fn pg_parameter(v: sql.Val) -> str fails { Error } {
+    match v {
+        .Text(s) => s.clone()
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Real(x) => {
+            let value = ""
+            std.text.push_f64_shortest(mut value, x)
+            value
+        }
+        .Bytes(bytes) => "\\x${std.enc.hex_str(bytes)}"
+        .Ext { bytes, binary, .. } => if binary {
+            "\\x${std.enc.hex_str(bytes)}"
+        } else { std.text.from_utf8(bytes) ?? fail .Input("Invalid PostgreSQL text") }
+        .Null => ""
+    }
+}
+
+@derive(Copy)
+priv enum PgFetch { One, Available }
+
+priv fn pg_start(s: Session, text: str, params: [sql.Val], single: bool,fetch: PgFetch = .Available) needs { Native } fails { Error } {
+    let raw = s.pg_handle()?.raw
+    if params.len > s.engine.descriptor().bind_limit() { fail .Input("Too many bound parameters") }
+    let rc = provide { std.mem.Arena } {
+        let query = std.ffi.CStr.from_str(text) ?? fail Error.Input("SQL contains NUL")
+        if !single && params.len == 0 {
+            Native.pg_send(raw, query)
+        } else {
+            let values: Vec<u64> = []
+            for i in 0..params.len {
+                if params[i] is .Null { values.push(0); continue }
+                let value = pg_parameter(params[i])?
+                let arg = std.ffi.CStr.from_str(value) ?? fail Error.Input("PostgreSQL text contains NUL")
+                values.push(arg.as_ptr())
+            }
+            Native.pg_bound(raw, query, params.len.to_i32(), 0, values, 0, 0, 0)
+        }
+    }
+    if rc != 1 { fail .Query(c_text(Native.pg_error(raw)).trim()) }
+    s.pg_fetch(fetch)?
+}
+
+/// A chunk is only a borrowed libpq buffer. The collector still receives
+/// one owned row at a time, with the same limits and event boundaries.
+priv fn Session.pg_fetch(s: Session,mode: PgFetch) needs { Native } fails { Error } {
+    let count: i32 = match mode { .One => 1,.Available => 32 }
+    if Native.pg_rows(s.pg_handle()?.raw,count) != 1 {
+        s.retire()
+        fail .Query("Cannot enter PostgreSQL streaming mode. Session retired.")
+    }
+}
+
+/// In a pipeline libpq returns NULL *between* commands, including before
+/// Sync. Keep Parse and Describe in one metadata-only exchange: libpq only
+/// exposes the transaction state at the final Sync. Execute is separate.
+@derive(Copy)
+priv enum PgStep { Result(u64,PgStatus), Again, Drained }
+@derive(Copy)
+priv enum PgPipeline { Off, Parse, ParseEnd, Describe, DescribeEnd, Sync }
+
+priv fn PgPipeline.next(mut p: PgPipeline,raw: u64) -> PgStep needs { Native } fails { Error } {
+    let result = Native.pg_result(raw)
+    if result == 0 {
+        p = match p {
+            .Off => return .Drained
+            .ParseEnd => .Describe
+            .DescribeEnd => .Sync
+            _ => fail .Query("Incomplete PostgreSQL inspection")
+        }
+        return .Again
+    }
+    let status = pg_status(Native.pg_status(result))
+    if p is .Off { return .Result(result,status) }
+    // A Parse error skips Describe (PGRES_PIPELINE_ABORTED).
+    if (p is .Parse || p is .Describe) && (status is .Command || status is .Failed || p is .Describe && status is .Skipped) {
+        p = if p is .Parse { .ParseEnd } else { .DescribeEnd }
+        return .Result(result,status)
+    }
+    Native.pg_clear(result)
+    if !(status is .Sync) { fail .Query("Unexpected PostgreSQL inspection reply") }
+    if !(p is .Sync) || Native.pg_exit_pipeline(raw) != 1 { fail .Query("Cannot finish PostgreSQL inspection") }
+    .Drained
+}
+
+/// A transport or framing failure cannot be repaired by cancelling the SQL.
+/// Keep it separate from a stopped ticket or a failing output destination.
+priv fn PgPipeline.poll(mut p: PgPipeline,db: PgHandle) -> PgStep needs { Drivers } fails { Error } {
+    let raw = db.raw
+    let flush = Native.pg_flush(raw)
+    if flush < 0 { fail .Query("Lost the PostgreSQL connection while sending a query") }
+    if flush == 0 && Native.pg_busy(raw) == 0 { return p.next(raw)? }
+    if db.route.ready(Native.pg_fd(raw),flush > 0,.Query)? && Native.pg_read(raw) != 1 {
+        fail .Query("Lost the PostgreSQL connection while receiving a result")
+    }
+    .Again
+}
+
+/// Cancellation uses another socket. Reuse requires both completion of its
+/// handshake and an end to the original exchange. A timed-out cancel can
+/// otherwise arrive during the next request, even if this query has ended.
+priv fn pg_interrupt(db: PgHandle,mut pipeline: PgPipeline) -> bool needs { Drivers, std.sys.Clock } {
+    let raw = db.raw
+    let cancel = Native.pg_cancel(raw)
+    if cancel == 0 { return false }
+    defer Native.pg_cancel_close(cancel)
+    defer db.route.end_cancel()
+    if Native.pg_cancel_start(cancel) != 1 { return false }
+    let start = std.sys.Clock.now()
+    let confirmed = false
+    while elapsed(start) < 1500 {
+        let status = Native.pg_cancel_poll(cancel)
+        if status == 0 { return false }
+        if status == 3 { confirmed = true; break }
+        let _ = db.route.ready(Native.pg_cancel_fd(cancel),status == 2,.Cancel) ?? return false
+    }
+    if !confirmed { return false }
+    while elapsed(start) < 1900 {
+        if Native.pg_busy(raw) == 0 {
+            match pipeline.next(raw) ?? return false {
+                .Again => continue
+                .Drained => return !(postgres_transaction(raw) is .Unknown)
+                .Result(ptr,status) => {
+                    defer Native.pg_clear(ptr)
+                    if status is .Copy || status is .Invalid || status is .Sync { return false }
+                    if status is .Failed && Native.pg_field(ptr,67) == 0 { return false }
+                }
+            }
+        } else if (db.route.ready(Native.pg_fd(raw),false,.Query) ?? return false) && Native.pg_read(raw) != 1 { return false }
+    }
+    false
+}
+
+priv fn pg_cell(result: u64, row: i32, i: i32, max_cell: u64, mut wire: u64, phase: PgReply) -> Cell needs { Native } fails { Error } {
+    if Native.pg_null(result, row, i) != 0 { return .Null }
+    let n = Native.pg_size(result, row, i).to_u64()
+    wire += n
+    if n > max_cell { fail .Query("PostgreSQL cell exceeds the wire size limit") }
+    if wire > 32*MIB { fail .Query("PostgreSQL row exceeds the wire size limit") }
+    let oid = Native.pg_type(result,i)
+    let addr = Native.pg_value(result, row, i)
+    if addr == 0 && n != 0 { fail .Query("Could not read PostgreSQL cell") }
+    if phase is .Sample(citext) { return sample_cell(if citext { pg.TEXT } else { oid },copy_bytes(addr,n))? }
+    let text = native_utf8(addr,n) ?? return .Binary(copy_bytes(addr,n))
+    if oid == pg.BYTEA { return .Binary(pg.decode_bytea_text(text) ?? fail .Query("Invalid bytea")) }
+    .Text(move text)
+}
+
+/// PostgreSQL reports a one-based Unicode character number. Editor positions
+/// are byte offsets. Count scalars, including individual combining characters.
+fn pg_position(text: str,offset: u64) -> Option<u64> {
+    let chars = 0u64
+    for i in 0..text.len()+1 {
+        if !text.is_char_boundary(i) { continue }
+        if chars == offset { return .Some(i) }
+        chars += 1
+    }
+    .None
+}
+
+fn pg_timeout(code: str,message: str) -> bool {
+    (code == "57014" || code == "55P03") && (message == "canceling statement due to statement timeout" ||
+        message == "canceling statement due to lock timeout")
+}
+
+priv fn pg_round(s: Session,t: Ticket,text: str,params: [sql.Val],single: bool,mut c: Collector,phase: PgReply = .Execute)
+    needs { Drivers, Events, std.sys.Clock } fails { Error } {
+    t.check()?
+    pg_start(s, text, params, single)?
+    errdefer { if c.report.position is .Some(offset) { c.report.position = pg_position(text,offset) } }
+    let _ = pg_reply(s,t,mut c,phase)?
+}
+
+priv struct PgDescription {
+    columns: Vec<Column> = []
+    origins: Vec<Origin> = []
+    unresolved: Vec<(u64,u32)> = []
+    receipt: PgReceipt = .Invalid
+}
+
+priv fn pg_description(result: u64, width: u64) -> PgDescription needs { Native } fails { Error } {
+    if width > 4096 { fail .Query("Result exceeds 4096 columns") }
+    let schema = PgDescription {}
+    for j in 0..width {
+        let i = j.to_i32()
+        let oid = Native.pg_type(result,i)
+        let data_type = pg_type(oid)
+        if data_type == "?" { schema.unresolved.push((j,oid)) }
+        schema.columns.push(Column { name: c_text(Native.pg_name(result,i)), data_type })
+        schema.origins.push(Origin { oid: Native.pg_oid(result,i), number: Native.pg_number(result,i) })
+    }
+    schema
+}
+
+@derive(Copy)
+priv enum PgReply { Inspect, Execute, Read(ReadKind,Transaction), Sample(bool), Control(PgReceipt) }
+
+/// A checked read has one result, even for an empty projection or zero rows.
+/// Keep its completion private until the matching ReadyForQuery arrives.
+@derive(Copy)
+priv enum PgReadReceipt { Unchecked, Rows(ReadKind), Complete(u64), Invalid }
+
+@derive(Copy)
+priv enum PgCleanup { Cancel, Retire, Drained }
+
+priv fn Report.pg_command(mut report: Report,tag: str) {
+    if tag == "COMMIT" || tag == "ROLLBACK" || tag == "PREPARE TRANSACTION" {
+        report.invalidate_page = true
+    }
+}
+
+test "editor continuity follows PostgreSQL completion tags across chained transactions and savepoints" {
+    for tag in ["COMMIT","ROLLBACK","PREPARE TRANSACTION"] {
+        let report = Report {}
+        for ordinary in ["BEGIN","SAVEPOINT","SELECT 1","RELEASE","UPDATE 1","EXPLAIN"] {
+            report.pg_command(ordinary)
+        }
+        assert !report.invalidate_page
+        report.pg_command(tag)
+        report.pg_command("BEGIN")
+        report.pg_command("SELECT 1")
+        assert report.invalidate_page
+    }
+}
+
+/// A Parse/Describe response has no public result boundary. Only execution
+/// may emit rows, and on error a pending row batch is delivered without End.
+priv fn pg_reply(s: Session, t: Ticket, mut c: Collector, phase: PgReply) -> PgDescription
+    needs { Drivers, Events, std.sys.Clock } fails { Error } {
+    let db = s.pg_handle()?
+    let cleanup = PgCleanup.Cancel
+    let pipeline = if phase is .Inspect { PgPipeline.Parse } else { PgPipeline.Off }
+    errdefer {
+        // Cancellation can discard already completed commands during drain.
+        if !(cleanup is .Drained) && phase is .Execute { c.report.invalidate_page = true }
+        match cleanup {
+            .Cancel => if !pg_interrupt(db,mut pipeline) { s.retire() }
+            .Retire => s.retire()
+            .Drained => ()
+        }
+    }
+    let n = c.report.results.len()
+    let started = n > 0 && !c.report.results[n-1].complete
+    let empty = false
+    let description = PgDescription {}
+    if phase is .Control(first) { description.receipt = first }
+    let read: PgReadReceipt = match phase {
+        .Read(kind,_) => .Rows(kind)
+        .Sample(_) => .Rows(.Select)
+        .Inspect | .Execute | .Control(_) => .Unchecked
+    }
+    let problem: Option<Error> = .None
+    while true {
+        t.check()?
+        let step = try { pipeline.poll(db)? } catch { e => {
+            cleanup = .Retire
+            c.flush()?
+            fail e
+        } }
+        let (result,status) = match step {
+            .Again => {
+                if c.pending > 0 && elapsed(c.pending_since) >= 50 { c.flush()? }
+                continue
+            }
+            .Result(ptr,kind) => (ptr,kind)
+            .Drained => {
+                cleanup = .Drained
+                if s.transaction() is .Unknown {
+                    cleanup = .Retire
+                    if problem.is_none() {
+                        if started { c.flush()? }
+                        fail .Query("PostgreSQL connection lost before ReadyForQuery")
+                    }
+                }
+                break
+            }
+        }
+        defer Native.pg_clear(result)
+        // Do not let a later command complete an earlier failed result.
+        // A failed Parse also aborts the queued Describe.
+        if problem.is_some() { continue }
+        if read is .Complete || read is .Invalid { read = .Invalid; continue }
+        if status is .Empty {
+            empty = true
+            if phase is .Control(_) { description.receipt = .Invalid }
+            if read is .Rows { read = .Invalid }
+            continue
+        }
+        if status is .Copy { fail .Unsupported("Use import or export for COPY data") }
+        let tuples = status is .Single || status is .Chunk
+        if !tuples && !(status is .Command || status is .Tuples) {
+            let message = c_text(Native.pg_field(result, 77))
+            let state = c_text(Native.pg_field(result,67))
+            if !(status is .Failed) || state.len() != 5 || message.is_empty() {
+                cleanup = .Retire
+                c.flush()?
+                fail .Query("Invalid PostgreSQL response. Verify the outcome before reconnecting.")
+            }
+            c.report.server_timeout = pg_timeout(state,message)
+            c.report.server_rejected = state.len() == 5 && !state.starts_with("08") && !state.starts_with("57P")
+            let position = std.num.parse_u64(c_text(Native.pg_field(result, 80))) ?? 0
+            if position > 0 { c.report.position = .Some(position - 1) }
+            problem = .Some(.Query("PostgreSQL: $message"))
+            continue
+        }
+        let width = Native.pg_count(result).to_u64()
+        if phase is .Inspect {
+            if pipeline is .ParseEnd { continue }
+            description = pg_description(result,width)?
+            continue
+        }
+        // Record CommandComplete before collector limits or delivery can
+        // fail. ROLLBACK includes ROLLBACK TO and ROLLBACK AND CHAIN.
+        let tag = if tuples { "" } else { c_text(Native.pg_tag(result)) }
+        if phase is .Control(initial) {
+            if status is .Single && initial is .ConfigRow(scope) && !scope.confirmed(result) {
+                description.receipt = .Invalid
+            }
+            description.receipt = description.receipt.accept(status,tag)
+            continue
+        }
+        // A read has exactly one completion. Defer ResultEnd until the
+        // exchange has drained so adjacent or missing tags cannot count as
+        // successful (or extra) results. Keep streaming rows as they arrive.
+        if !tuples && read is .Rows(kind) {
+            let seen = if started { c.report.results[c.report.results.len()-1].seen } else { 0u64 }
+            if status is .Tuples && kind.pg_affected(tag,seen) is .Some(count) { read = .Complete(count) }
+            else { read = .Invalid; continue }
+        }
+        if !tuples && tag.is_empty() {
+            cleanup = .Retire
+            c.flush()?
+            fail .Query("PostgreSQL returned an empty command tag")
+        }
+        if phase is .Execute { c.report.pg_command(tag) }
+        if !started {
+            let header = pg_description(result,width)?
+            // Exports and explicit editable reads have a single proven
+            // projection. Retain its origins even with no DataRow.
+            let known = tuples || (status is .Tuples && (c.options.export || c.options.delivery is .EditStream))
+            c.begin(move header.columns, move header.origins, if known { .Complete } else { .Unobserved })?
+            started = true
+        } else if c.report.results[c.report.results.len()-1].columns.len() != width {
+            fail .Query("PostgreSQL result width changed after preparation")
+        }
+        if tuples {
+            let count = if status is .Single { 1u64 } else { Native.pg_tuples(result).to_u64() }
+            for at in 0..count {
+                if at > 0 { t.check()? }
+                let row = Vec.with_capacity<Cell>(width)
+                let wire = 0u64
+                for j in 0..width { row.push(pg_cell(result,at.to_i32(),j.to_i32(),c.options.max_cell,mut wire,phase)?) }
+                c.row(move row)?
+            }
+        } else if read is .Unchecked {
+            let affected = pg.parse_command_tag_rows(tag)
+            c.end(std.num.max(0i64, affected).to_u64())?
+            started = false
+        }
+    }
+    if problem is .Some(e) {
+        if started { c.flush()? }
+        fail e.clone()
+    }
+    // ReadyForQuery alone cannot close an open result, or acknowledge an
+    // execution which produced neither CommandComplete nor EmptyQueryResponse.
+    if phase is .Execute && (started || !empty && n == c.report.results.len()) {
+        cleanup = .Retire
+        c.flush()?
+        fail .Query("Missing PostgreSQL command completion. Verify the outcome before reconnecting.")
+    }
+    if !(read is .Unchecked) {
+        let expected = if phase is .Read(_,state) { state } else { Transaction.Active }
+        if !(read is .Complete) || s.transaction() != expected {
+            cleanup = .Retire
+            if started { c.flush()? }
+            fail .Conflict("PostgreSQL did not confirm the query result. Reconnect before continuing.")
+        }
+        if read is .Complete(count) { c.end(count)? }
+    }
+    description
+}
+
+/// An unnamed, extended-protocol Parse and Describe produces native result
+/// metadata without starting execution. Never use EXPLAIN for this purpose.
+priv fn pg_inspect(s: Session, t: Ticket, text: str, mut c: Collector) -> PgDescription
+    needs { Drivers, Events, std.sys.Clock } fails { Error } {
+    t.check()?
+    let raw = s.pg_handle()?.raw
+    let transaction = s.transaction()
+    errdefer { if c.report.position is .Some(offset) { c.report.position = pg_position(text,offset) } }
+    // Queue only metadata requests. Execution still waits for resolution,
+    // schema admission, publication and the final ticket check.
+    let sent = provide { std.mem.Arena } {
+        let query = std.ffi.CStr.from_str(text) ?? fail Error.Input("SQL contains NUL")
+        Native.pg_pipeline(raw) == 1 &&
+            Native.pg_prepare(raw,c"",query,0,0) == 1 &&
+            Native.pg_describe(raw,c"") == 1 && Native.pg_sync(raw) == 1
+    }
+    if !sent {
+        s.retire()
+        fail .Query("Could not queue PostgreSQL inspection. Session retired.")
+    }
+    let description = pg_reply(s,t,mut c,.Inspect)?
+    require_pg_transaction(s,transaction)?
+    description
+}
+
+/// Resolve all non-built-in names together, in this transaction's search
+/// path. The bound catalog query occupies the unnamed statement slot, so
+/// after a lookup we must parse the user statement again before executing.
+priv fn PgDescription.resolve(mut d: PgDescription,s: Session,t: Ticket)
+    needs { Drivers,Events,std.sys.Clock } fails { Error } {
+    if d.unresolved.is_empty() { return }
+    let ids: Vec<str> = []
+    for (_,oid) in d.unresolved { ids.push("$oid") }
+    let values = "{${std.text.join(ids,",")}}"
+    let query = r"SELECT id::pg_catalog.regtype::pg_catalog.text FROM pg_catalog.unnest($1::pg_catalog.oid[]) WITH ORDINALITY AS types(id,n) ORDER BY n"
+    let lookup = Collector { start: std.sys.Clock.now(),options: Options { limit: 4096,bytes: MIB,collector: MIB } }
+    let transaction = s.transaction()
+    pg_round(s,t,query,[.Text(move values)],true,mut lookup,.Read(.Select,transaction))?
+    let names = lookup.report.single()?
+    if names.rows.len() != d.unresolved.len() { fail .Query("PostgreSQL type information is incomplete") }
+    for i in 0..d.unresolved.len() {
+        let (j,_) = d.unresolved[i]
+        d.columns[j].data_type = names.value(i,0)
+    }
+}
+
+priv fn pg_read(s: Session,t: Ticket,text: str,kind: ReadKind,mut c: Collector) needs { Drivers,Events,std.sys.Clock } fails { Error } {
+    let desc = pg_inspect(s,t,text,mut c)?
+    let reuse = desc.unresolved.is_empty()
+    desc.resolve(s,t)?
+    require_pg_transaction(s,.Active)?
+    if !desc.columns.is_empty() { c.begin(move desc.columns,move desc.origins)? }
+    t.check()?
+    if !reuse { pg_round(s,t,text,[],true,mut c,.Read(kind,.Active))?; return }
+    if Native.pg_prepared(s.pg_handle()?.raw,c"",0,0,0,0,0) != 1 { fail .Query("Cannot start read-only query") }
+    s.pg_fetch(.Available)?
+    errdefer { if c.report.position is .Some(offset) { c.report.position = pg_position(text,offset) } }
+    let _ = pg_reply(s,t,mut c,.Read(kind,.Active))?
+}
+
+priv fn pg_sample(s: Session, t: Ticket, text: str) -> Grid needs { Drivers, Events, std.sys.Clock } fails { Error } {
+    pg_control(s,t,"$PG_BEGIN_READ; SET LOCAL statement_timeout='5s'",.Begin(3))?
+    let desc = Collector { start: std.sys.Clock.now(),options: Options { collector: 65536 } }
+    let schema = pg_inspect(s,t,text,mut desc)?
+    require_pg_transaction(s,.Active)?
+    if schema.columns.len() != 1 { fail .Input("Sampling requires exactly one column") }
+    if !schema.unresolved.is_empty() {
+        schema.resolve(s,t)?
+        let checked = pg_inspect(s,t,text,mut desc)?
+        require_pg_transaction(s,.Active)?
+        if checked.unresolved != schema.unresolved || checked.columns.len() != 1 {
+            fail .Conflict("The metric result type changed during preparation")
+        }
+    }
+    let bytes = schema.columns[0].name.len()+schema.columns[0].data_type.len()
+    let citext = schema.columns[0].data_type == "citext"
+    let out = Collector { start: std.sys.Clock.now(),options: Options {
+        limit: 2,bytes: 66048,collector: 66048,max_cell: 65536,sample: true
+    } }
+    out.begin(move schema.columns,move schema.origins)?
+    t.check()?
+    if Native.pg_prepared(s.pg_handle()?.raw,c"",0,0,0,0,1) != 1 { fail .Query("Cannot start metric sample") }
+    s.pg_fetch(.One)?
+    let _ = pg_reply(s,t,mut out,.Sample(citext))?
+    let g = out.report.single()?
+    for row in g.rows { for cell in row { bytes += cell.bytes() } }
+    if g.truncated || bytes > 65536 { fail .Limit("Sampling output exceeds 64 KiB") }
+    g
+}
+
+const PG_BEGIN_READ: str = "BEGIN READ ONLY; SET LOCAL standard_conforming_strings=on; SET LOCAL bytea_output=hex"
+
+priv fn run_postgres(s: Session, t: Ticket, text: str, params: [sql.Val], mut c: Collector) needs { Drivers, Events, std.sys.Clock } fails { Error } {
+    if c.options.schema is .DescribeOnly {
+        let desc = pg_inspect(s,t,text,mut c)?
+        desc.resolve(s,t)?
+        c.begin(move desc.columns,move desc.origins)?
+        c.end(0)?
+        return
+    }
+    if !s.readonly && !c.options.export {
+        pg_round(s, t, text, params, c.options.plan || c.options.single, mut c)?
+        return
+    }
+    let statements = read_statements(text, s.engine, .Editor)?
+    if (params.len > 0 || c.options.export) && statements.len() != 1 { fail .Input("Expected one statement") }
+    for statement in statements {
+        let owned = statement.kind is .Read && s.transaction() is .Idle
+        if statement.kind is .Begin && !(s.transaction() is .Idle) { fail .Query("A transaction is already active") }
+        if statement.kind is .Savepoint && s.transaction() is .Idle { fail .Query("Savepoints require an explicit transaction") }
+        try {
+            if statement.kind is .Read(kind) {
+                // A routine can change parsing settings even in a read-only
+                // transaction. Restore the lexer's assumptions before Parse.
+                if c.options.export { if owned { pg_begin(s,t,.Read)? } }
+                else if owned { pg_control(s,t,PG_BEGIN_READ,.Begin(2))? }
+                else { PgSettings.Transaction.apply(s,t)? }
+                if c.options.schema is .BeforeRead && params.len == 0 {
+                    pg_read(s,t,statement.text,kind,mut c)?
+                } else {
+                    pg_round(s,t,statement.text,params,true,mut c,.Read(kind,.Active))?
+                }
+            } else {
+                let receipt = statement.kind.pg_receipt()
+                if receipt is .Commit || receipt is .Rollback || receipt is .RollbackTo { c.report.invalidate_page = true }
+                pg_control(s,t,statement.text,receipt)?
+                if statement.kind is .End { chain,.. } {
+                    PgSettings.Session.apply(s,t)?
+                    if chain { pg_begin(s,t,.Read)? }
+                }
+                c.begin([],[],.Unobserved)?
+                c.end(0)?
+            }
+        } catch {
+            err => {
+                if c.report.position is .Some(at) { c.report.position = .Some(statement.start+at) }
+                // Cancellation disarms the query ticket. Roll back on a fresh
+                // bounded ticket, and leave caller-owned transactions alone.
+                if owned && !(s.transaction() is .Unknown) { s.finish(false,t)? }
+                fail err
+            }
+        }
+        if owned { s.finish(false,t)? }
+    }
+}

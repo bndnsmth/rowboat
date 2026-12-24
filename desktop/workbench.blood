@@ -1,0 +1,293 @@
+namespace rowboat
+
+struct Workbench {
+    palette: Palette = Palette {}
+    dialogs: DialogBook = DialogBook {}
+    appearance: Appearance = Appearance {}
+    style_dirty: bool = false
+    keys: Vec<Chord> = []
+    recent: Vec<CommandAction> = []
+    options: Option<Settings> = .None
+    settings_serial: u64 = 0
+    probing: u64 = 0
+    state: State = State {}
+    manager: Manager = Manager {}
+    profiles: Option<ConnectionRows> = .None
+    profile_serial: u64 = 0
+    draft: ConnectForm = ConnectForm {}
+    status: str = ""
+    problem: bool = false
+    spaces: Vec<Desk> = []
+    archived: Vec<Archived> = []
+    active: u64 = 0
+    browser: bool = true
+    pending: u64 = 0
+    target: u64 = 0
+    last: u64 = 0
+    revision: u64 = 0
+    form_serial: u64 = 0
+    testing: Option<u64> = .None
+    inbox: Vec<WindowMessage> = []
+    activation: Option<u64> = .None
+    closing: Option<CloseRequest> = .None
+    close_epoch: u64 = 0
+    recovery_pending: bool = false
+    recovery_since: u64 = 0
+    write_serial: u64 = 0
+    writing: u64 = 0
+    saving: u64 = 0
+    storage_error: str = ""
+    state_error: str = ""
+    reconnect: Option<SessionOwner> = .None
+    restoring: Option<RestoreGate> = .None
+    syncing: Option<LiveLease> = .None
+    backup_defaults: BackupDefaults = BackupDefaults {}
+    arch: Option<std.os.CpuArch> = .None
+    assign: Option<SessionOwner> = .None
+    autorun: Option<StartupRun> = .None
+    preview_session: bool = false
+    dirty: bool = false
+    headless: bool = false
+    preview: str = ""
+    quit: bool = false
+    writable: bool = true
+}
+
+enum Msg {
+    Handled
+    Focus(ui.Id)
+    Dialog(DialogFrame,DialogMsg)
+    Settings(SettingsMsg)
+    CheckAgent(AgentCheck)
+    Assistant(AssistantMsg)
+    Explain(u64,PlanMsg)
+    Picker(PickerMsg)
+    Login(LoginMsg)
+    Manage(ManageMsg)
+    New
+    Offline
+    Browser
+    Activate(u64)
+    Desk(DeskMsg)
+    Stop(u64)
+    Quit
+    MoveWindow
+    Attach(u64)
+    CloseWorkspace
+    CloseAnswer(CloseChoice)
+    ConnectWorkspace(bool)
+    Actions(ActionMsg)
+    Database(str,bool)
+    Param(ParamMsg)
+    Rows(RowMsg)
+    Range(RangeMsg)
+    Filter(FilterMsg)
+    Record(RecordMsg)
+    Pins(PinMsg)
+    Links(LinkMsg)
+    Diagram(DiagramMsg)
+    Metrics(MetricMsg)
+    Approval(ApprovalMsg)
+    Object(ObjectMsg)
+    Catalog(CatalogMsg)
+    Design(SchemaMsg)
+    Role(RoleMsg)
+    Live(LiveMsg)
+    Transfer(TransferMsg)
+    Library(LibraryMsg)
+    Dismiss
+}
+
+fn draw(s: Workbench, mut v: ui.View<Msg>) {
+    if !s.browser && s.active < s.spaces.len() { draw_desk(s,s.spaces[s.active],mut v); return }
+    if s.options is .Some(f) {
+        let frame = s.dialogs.frame(0,.Settings,ui.Size { w: v.width(),h: v.height() })
+        settings_panel(mut v,s,f,if s.problem { s.status.clone() } else { "" },frame)
+        return
+    }
+    draw_manager(s,mut v)
+}
+
+fn update(mut s: Workbench, move msg: WindowMessage, mut cmds: ui.Cmds<WindowMessage>) {
+    // The toolkit's default screenshot driver sends Tab, Space and text to
+    // exercise the host. A capture must never activate the focused action.
+    if s.headless || msg.action is .Handled || !s.current_message(msg) { return }
+    if msg.action is .Focus(key) { cmds.focus(key); return }
+    if msg.action is .Dialog(frame,action) {
+        if s.dialog_kind(msg.window,msg.workspace) == .Some(frame.kind) { s.dialogs.edit(msg.window,frame,action) }
+        return
+    }
+    s.inbox.push(move msg)
+}
+
+fn Workbench.notice(mut s: Workbench, text: str, problem: bool = false) {
+    s.status = text.clone()
+    s.problem = problem
+}
+
+fn Workbench.connect(mut s: Workbench, pool: Workers, move r: Request, purpose: ConnectionPurpose = .Open) fails { Error } {
+    if s.pending != 0 { fail .Conflict("A connection is already being opened") }
+    if purpose is .Switch { fail .Conflict("Switch databases from a connected workspace") }
+    let probe = purpose is .Probe
+    r.profile.validate()?
+    s.target = 0
+    if !probe {
+        s.check_owner()?
+        for i in 0..s.spaces.len() {
+            let d = s.spaces[i]
+            if d.profile.id != r.profile.id { continue }
+            if s.assign.is_some() { fail .Conflict("This profile already has a workspace. Open it instead.") }
+            if d.online && s.reconnect.is_none() {
+                s.activate_space(i)
+                return
+            }
+            if !d.can_navigate() { fail .Conflict("Finish the workspace dialog before reconnecting") }
+            if d.running != 0 { fail .Conflict("Finish the active operation before reconnecting") }
+            if d.staged.is_some() { fail .Conflict("Apply or revert staged edits before reconnecting") }
+            replaceable(d.transaction,purpose is .ReplaceUnknown)?
+            s.target = d.id
+            break
+        }
+        if s.reconnect is .Some(owner) && s.target != owner.id { fail .Conflict("Reconnect cannot change workspace ownership") }
+        if s.assign is .Some(owner) {
+            let i = s.index(owner.id) ?? fail .Conflict("Draft workspace was closed")
+            if !s.spaces[i].can_navigate() || s.spaces[i].running != 0 { fail .Conflict("Finish the draft workspace operation first") }
+            if !s.spaces[i].profile.id.is_empty() || s.spaces[i].online { fail .Conflict("Draft workspace is already assigned") }
+            for a in s.archived { if a.layout.connection_id == .Some(r.profile.id.clone()) { fail .Conflict("This profile owns archived drafts. Reopen it first.") } }
+            s.target = owner.id
+        }
+        if s.target == 0 {
+            for a in s.archived {
+                if a.layout.connection_id == .Some(r.profile.id.clone()) {
+                    let i = s.space(r.profile)
+                    s.target = s.spaces[i].id
+                    break
+                }
+            }
+        }
+    }
+    if s.target == 0 { s.last += 1; s.target = s.last }
+    s.pending = pool.queue(s.target,0,.Open { request: move r,purpose })?
+    s.manager.issue = .None
+    if !probe && s.index(s.target) is .Some(i) { s.spaces[i].connection_issue = .None }
+    s.testing = if probe { .Some(s.revision) } else { .None }
+    s.notice(if probe { "Testing connection…" } else { "Connecting…" })
+}
+
+fn Workbench.dispatch(mut s: Workbench, move msg: Msg, pool: Workers, host: u64, store: Store, writer: ArchiveWriter)
+    needs { std.sys.Random, std.sys.Fs, StatePublication, Native, ui.WindowHost, std.sys.Clock } fails { Error } {
+    if !s.browser && s.active < s.spaces.len() {
+        let d = s.spaces[s.active]
+        if !d.document_input(msg) { return }
+        if d.file.is_some() && msg is .Dismiss {
+            s.spaces[s.active].act(.Stop,pool,s.state,host)?
+            return
+        }
+    }
+    if !s.browser && s.active < s.spaces.len() && s.spaces[s.active].approval.is_some() {
+        s.spaces[s.active].approval_action(move msg,pool,s.state,host)?
+        return
+    }
+    if s.active < s.spaces.len() && !s.browser && s.spaces[s.active].panel is .Transfer(_) && s.spaces[s.active].running != 0 {
+        if msg is .Desk(.Stop) || msg is .Dismiss {
+            s.spaces[s.active].act(.Stop,pool,s.state,host)?
+        }
+        return
+    }
+    if msg is .Dismiss && !s.browser && s.active < s.spaces.len() && s.spaces[s.active].panel is .Picker(f) && f.review.is_some() {
+        let _ = s.picker(.Back,pool)?
+        return
+    }
+    let message = if msg is .Picker(m) { s.picker(m.clone(),pool)? ?? return } else { move msg }
+    if s.browser && !(message is .Stop(_)) && !(message is .Manage(_)) {
+        if s.manager.writing() || s.pending != 0 && s.testing.is_none() {
+            fail .Conflict("Wait for the connection operation to finish.")
+        }
+        if !s.manager.browsing() && (message is .New || message is .Offline || message is .Activate(_) || message is .Browser) { return }
+    }
+    match move message {
+        .Picker(_) | .Approval(_) => return
+        .Manage(action) => s.manage(move action,pool,host,store,writer)?
+        .Login(action) => if !s.browser && s.active < s.spaces.len() { s.login(move action,pool,host,store,writer)? }
+        .New => {
+            if !s.writable { fail .Storage(s.profile_reason()) }
+            s.begin_manager(pool)
+            s.new_form(FILE_ENGINE,.General)
+        }
+        .Offline => {
+            s.begin_manager(pool)
+            let i = s.space(Profile.offline())
+            s.activate_space(i)
+        }
+        .Activate(id) => if s.index(id) is .Some(i) {
+            if s.browser { s.reset_form(pool) }
+            s.activate_space(i)
+        }
+        .Browser => s.begin_manager(pool)
+        .ConnectWorkspace(review) => s.connect_workspace(pool,review)?
+        .Database(name,new_space) => s.database(pool,store,name,new_space)?
+        .Actions(_) => ()
+        .Stop(serial) => if serial != 0 && serial == s.pending && request_stop(pool.gate,serial) { s.notice("Cancelling…") }
+        .MoveWindow => s.move_workspace(s.active,pool)?
+        .Attach(id) => {
+            let other = s.index(id) ?? fail .Conflict("Workspace was closed.")
+            if !s.spaces[other].separate { fail .Conflict("This workspace has already moved.") }
+            s.move_workspace(other,pool)?
+        }
+        .Handled | .Quit | .CloseAnswer(_) | .CloseWorkspace | .Focus(_) | .Dialog(_,_) => ()
+        .Param(action) => if s.active < s.spaces.len() { s.spaces[s.active].param(move action,pool,s.state.preferences,host)? }
+        .Rows(action) => if s.active < s.spaces.len() { s.row_action(move action,pool,host,store,writer)? }
+        .Range(action) => if s.active < s.spaces.len() { s.spaces[s.active].range_input(move action,host)? }
+        .Record(action) => if s.active < s.spaces.len() { s.spaces[s.active].record_input(move action,host)? }
+        .Pins(action) => if s.active < s.spaces.len() { s.spaces[s.active].pin_action(move action,pool,s.state.preferences,host)? }
+        .Links(action) => if s.active < s.spaces.len() { s.spaces[s.active].link_action(action,pool,s.state)? }
+        .Diagram(action) => if s.active < s.spaces.len() { s.spaces[s.active].diagram_action(move action,pool,s.state)? }
+        .Metrics(action) => if s.active < s.spaces.len() && !s.browser { s.metric_action(move action,pool,host,store)? }
+        .Object(action) => if s.active < s.spaces.len() && !s.browser { s.spaces[s.active].object_action(move action,pool,host)? }
+        .Catalog(action) => if s.active < s.spaces.len() && !s.browser { s.spaces[s.active].catalog_action(move action,pool,host)? }
+        .Design(action) => if s.active < s.spaces.len() && !s.browser { s.spaces[s.active].schema_action(move action,pool)? }
+        .Role(action) => if s.active < s.spaces.len() && !s.browser { s.spaces[s.active].role_action(move action,pool,host)? }
+        .Live(action) => if s.active < s.spaces.len() && !s.browser { s.live_action(move action,pool,host)? }
+        .Assistant(action) => s.assistant_action(move action,pool,host,store)?
+        .Explain(serial,action) => if s.active < s.spaces.len() && !s.browser {
+            s.spaces[s.active].plan_action(serial,move action,pool,host)?
+        }
+        .CheckAgent(expected) => s.check_settings(expected,pool)?
+        .Transfer(action) => if s.active < s.spaces.len() && !s.browser { s.transfer_action(move action,pool,host)? }
+        .Filter(action) => if s.active < s.spaces.len() { s.filter_action(move action,pool,store)? }
+        .Library(action) => if s.active < s.spaces.len() && !s.browser { s.library(move action,store,host,pool)? }
+        .Settings(action) => s.settings(move action,store)?
+        .Dismiss => if s.browser { s.options = .None } else if s.active < s.spaces.len() {
+            let i = s.active
+            if s.spaces[i].panel is .Value(view) && view.target.origin is .Pinned { .. } &&
+                (try s.spaces[i].pin_origin()) is .Ok(current) && current == view.target.origin {
+                s.spaces[i].panel = .Snapshots
+                s.spaces[i].pins.serial += 1
+                s.spaces[i].focus_request += 1
+                s.spaces[i].notice("")
+                return
+            }
+            // Approvals and transfers have dedicated cancellation handling
+            // above. The remaining foreground tools only own inspections.
+            if s.spaces[i].running != 0 && s.spaces[i].jobs.tool is .Some(request) && request.current(s.spaces[i]) {
+                s.spaces[i].act(.Stop,pool,s.state,host)?
+            }
+            let reload = s.spaces[i].panel is .Live(f) && f.reload
+            if s.spaces[i].panel is .Share(_) {
+                s.spaces[i].assistant.focus = true
+                s.spaces[i].assistant.status = ""
+                s.spaces[i].focus_request += 1
+            }
+            let result = s.spaces[i].panel is .Execution || s.spaces[i].panel is .Picker(f) && f.mode is .Results
+            s.spaces[i].panel = .None
+            if result {
+                s.spaces[i].document_status = true
+                s.spaces[i].show_document_status()
+            } else if s.spaces[i].running == 0 { s.spaces[i].notice("") }
+            if reload { s.spaces[i].refresh_active_table(pool,s.state)? }
+        }
+        .Desk(action) => {
+            if s.active < s.spaces.len() { s.spaces[s.active].act(move action,pool,s.state,host)? }
+        }
+    }
+}

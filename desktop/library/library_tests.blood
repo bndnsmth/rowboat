@@ -1,0 +1,589 @@
+namespace rowboat
+
+test "linked placeholders preserve Unicode ranges, selection, adjacent tabstops and undo" {
+    let t = Snippet { id: "s",name: "Matching",trigger: "snippet",body: r"${1:foo} + ${1}${2: end}${0}" }
+    let state = State {}
+    state.save_template(t,.None)?
+    let dupe = t.clone()
+    dupe.id = "other"
+    assert (try state.save_template(dupe,.None)).is_err()
+    assert (try state.save_template(t,.None)).is_err()
+    let ed = Editor.new("é snippet",.SQLite)
+    ed.select(ed.text.len(),ed.text.len())
+    ed.trigger(state,.SQLite)?
+    assert ed.selected_text() == "foo"
+    ed.replace("λλ",.SQLite)
+    assert ed.text == "é λλ + λλ end"
+    ed.replace("!",.SQLite)
+    assert ed.text == "é λλ! + λλ! end"
+    ed.navigate(false)
+    assert ed.selected_text() == " end"
+    ed.navigate(true)
+    assert ed.selected_text() == "λλ!"
+    ed.replace("",.SQLite)
+    ed.replace("💡",.SQLite)
+    assert ed.text == "é 💡 + 💡 end"
+    ed.navigate(false)
+    ed.replace(" now",.SQLite)
+    ed.navigate(false)
+    assert ed.caret() == ed.text.len() && ed.linked.is_none()
+    ed.splice(.Undo,.SQLite)
+    assert ed.text == "é 💡 + 💡 end"
+    ed.splice(.Undo,.SQLite)
+    assert ed.text == "é  +  end"
+}
+
+test "distinct split editors route by document and roundtrip pane state without losing independent undo" {
+    let d = Desk.new(5,Profile.offline(),Explorer {},false)
+    d.tabs[0].editor.replace("first",d.engine)
+    d.split_editors()
+    assert d.tabs.len() == 2 && d.other_sql == .Some(2) && d.active == 0
+    d.focus_sql(1)
+    d.tabs[1].editor.replace("other",d.engine)
+    assert d.other_sql == .Some(1) && d.right_pane
+    d.panes.split = .Some(325)
+    let s = Workbench { spaces: [move d] }
+    let r = Workbench {}
+    r.restore(s.snapshot())?
+    assert r.spaces[0].right_pane && r.spaces[0].active == 1 && r.spaces[0].panes.split == .Some(325)
+    assert r.spaces[0].tabs[0].editor.text == "first" && r.spaces[0].tabs[1].editor.text == "other"
+    s.spaces[0].tabs[1].editor.splice(.Undo,.SQLite)
+    assert s.spaces[0].tabs[1].editor.text.is_empty() && s.spaces[0].tabs[0].editor.text == "first"
+    s.spaces[0].split_editors()
+    assert s.spaces[0].other_sql.is_none() && s.spaces[0].active == 1
+}
+
+priv fn next_file(pool: Workers,workspace: u64 = 1) -> Finished needs { std.sys.Fs } fails { Error } {
+    let .Ok(job) = pool.inputs[workspace%pool.inputs.len()].try_recv() else { fail .Input("Expected queued file work") }
+    defer retire(job.key.serial,pool.gate)
+    let .Document(task) = job.work else { fail .Input("Expected a SQL document task") }
+    let answer = try { Answer.Document(task.run()?) } catch { e => .Failed(move e) }
+    Finished { key: job.key,answer: move answer }
+}
+
+test "the library opens history in its original workspace and publishes checked SQL baselines only on success" {
+    provide { std.sys.Host,IsolatedState,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let root = std.r#test.TempDir.with_prefix("rowboat-library")?
+        defer root.close_quiet()
+        let store = Store { path: root.path() }
+        let p = file_profile(root.join("db")?,.CreateIfMissing)?
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        let i = s.space(Profile.offline())
+        s.spaces[i].tabs[0].editor.replace("SELECT 1",.SQLite)
+        s.library(.Save,store,0,pool)?
+        s.library(.Field(.Name,"Example"),store,0,pool)?
+        s.library(.Field(.Folder,"Daily"),store,0,pool)?
+        s.library(.Associate(.Some(p.id.clone())),store,0,pool)?
+        s.library(.Confirm,store,0,pool)?
+        let id = s.state.snippets[0].id.clone()
+        assert store.load()?.snippets[0].sql == "SELECT 1"
+        assert !s.spaces[i].tabs[0].dirty()
+        s.library(.Show(.Queries),store,0,pool)?
+        s.library(.Open(id.clone()),store,0,pool)?
+        assert s.spaces.len() == 1 && !s.spaces[i].online
+        s.spaces[i].tabs[1].editor.replace("-- local\n",.SQLite)
+        s.library(.Save,store,0,pool)?
+        s.spaces[i].focus_sql(0)
+        assert (try s.library(.Save,store,0,pool)).is_err()
+        assert store.load()?.snippets[0].sql == "-- local\nSELECT 1"
+        s.library(.Show(.SaveFile),store,0,pool)?
+        let path = root.join("draft.sql")?
+        s.library(.Field(.Path,path.clone()),store,0,pool)?
+        s.library(.Confirm,store,0,pool)?
+        assert s.spaces[i].writing_sql() && (try read_text(path)).is_err()
+        s.finish(next_file(pool)?,pool)?
+        assert read_text(path)? == "SELECT 1"
+        s.spaces[i].tabs[0].editor.select(0,0)
+        s.spaces[i].tabs[0].editor.replace("/* edited */ ",.SQLite)
+        s.library(.Save,store,0,pool)?
+        assert s.spaces[i].writing_sql() && read_text(path)? == "SELECT 1"
+        s.finish(next_file(pool)?,pool)?
+        assert read_text(path)? == "/* edited */ SELECT 1"
+        s.library(.Show(.Queries),store,0,pool)?
+        s.library(.Delete(id.clone()),store,0,pool)?
+        assert !store.load()?.snippets.is_empty()
+        s.library(.Confirm,store,0,pool)?
+        assert store.load()?.snippets.is_empty() && s.spaces[0].tabs.len() == 2
+        s.spaces[i].panel = .None
+        s.state.record(HistoryEntry { id: "h",connection_id: p.id.clone(),sql: "DELETE FROM sales" })
+        s.library(.Show(.History),store,0,pool)?
+        s.library(.Open("h"),store,0,pool)?
+        assert s.spaces.len() == 2 && s.active == 1 && s.spaces[1].profile.id == p.id
+        assert !s.spaces[1].online && s.spaces[1].running == 0 && s.spaces[1].tabs[1].editor.text == "DELETE FROM sales"
+    }
+}
+
+test "connection choices retain identity across reordering and keep History separate from saved SQL" {
+    let history = Library { page: .History,tab: 1,revision: 0,filter: HistoryFilter { connection_id: .Some("first"),text: "query" } }
+    let s = State {}
+    for (id,name) in [("first","Alpha"),("second","Beta"),("last","Zulu")] {
+        s.connections.push(Profile { group: "Team",database: "test",host: "localhost", ..Profile.offline(name,id) })
+    }
+    history.choice(s,.PickConnection)?
+    assert history.choices is .Some(first) && first.selected() == .Some(.Some("first"))
+    history.choice(s,.MoveConnection(.Last))?
+    assert history.choices is .Some(last) && last.selected() == .Some(.Some("last"))
+    let removed = s.connections.remove(2)?
+    assert (try history.choice(s,.ChooseConnection)).is_err()
+    assert history.association() == .Some("first") && history.scroll_id == 0
+    s.connections.insert(0,move removed)?
+    history.choice(s,.ChooseConnection)?
+    assert history.filter.connection_id == .Some("last") && history.filter.text == "query" && history.scroll_id == 1
+    history.choice(s,.PickConnection)?
+    history.choice(s,.MoveConnection(.Next))?
+    history.choice(s,.ChooseConnection)?
+    assert history.filter.connection_id.is_none()
+    let saved = Library { page: .Name,tab: 2,revision: 1,name: "Lookup" }
+    saved.choice(s,.PickConnection)?
+    saved.choice(s,.FilterConnections("TEAM beta"))?
+    assert saved.choices is .Some(menu) && menu.entries.len() == 1
+    saved.choice(s,.ChooseConnection)?
+    assert saved.associated == .Some("second") && saved.name == "Lookup" && saved.filter.connection_id.is_none()
+    saved.choice(s,.PickConnection)?
+    saved.choice(s,.FilterConnections("none match"))?
+    saved.choice(s,.ChooseConnection)?
+    assert saved.choices.is_some() && saved.associated == .Some("second")
+    saved.choice(s,.PickConnection)?
+    assert saved.choices.is_none() && saved.return_to_choice
+}
+
+test "quiet SQL close rechecks disk, binding and the latest editor before retiring the only copy" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-check-file")?
+        defer dir.close_quiet()
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        for name in ["clean","changed","deleted","replaced","edited","changed binding","new route","cancelled","covered"] {
+            let d = Desk.new(1,Profile.offline(),Explorer {},false)
+            let path = dir.join("$name.sql")?
+            let sql = "SELECT 'λ'"
+            let file = create_document(path,sql)?
+            d.tabs[0].editor = Editor.new(sql,d.engine)
+            d.tabs[0].bind(file.clone())
+            assert !d.tabs[0].dirty()
+            if name == "changed" { save_private(path,"SELECT 'elsewhere'")? }
+            if name == "deleted" { std.sys.Fs.remove(path)? }
+            if name == "replaced" { save_private(path,sql)? }
+            d.act(.Close,pool,state,0)?
+            assert d.running != 0 && d.file is .Some(f) && f.purpose is .Verify
+            assert d.tabs.len() == 1 && d.tab_close.is_none()
+            let reply = next_file(pool)?
+            if name == "edited" {
+                let rev = d.tabs[0].editor.document.rev()
+                d.tabs[0].editor = Editor.new("",d.engine)
+                assert d.tabs[0].editor.document.rev() == rev && d.tabs[0].dirty()
+            }
+            if name == "changed binding" { d.tabs[0].bind(create_document(dir.join("different.sql")?,sql)?) }
+            if name == "new route" { d.generation += 1 }
+            if name == "cancelled" { d.act(.Stop,pool,state,0)? }
+            d.finish_file(move reply,pool,state,name == "covered")?
+            assert d.running == 0 && d.file.is_none()
+            if name == "clean" {
+                assert d.tab_for(1).is_none() && d.tab_close.is_none() && d.capture(state).layout.documents.is_empty()
+                assert d.tabs.len() == 1 && d.tabs[0].editor.text.is_empty()
+                d.act(.Reopen,pool,state,0)?
+                assert d.active == 0 && d.tabs[0].id > 1 && d.tabs[0].binding == .Some(file.clone())
+                assert d.tabs[0].editor.text == sql && !d.tabs[0].dirty()
+            } else {
+                assert d.tab_for(1) == .Some(0) && d.capture(state).layout.documents.len() == 1
+                let guard = name == "changed" || name == "deleted" || name == "edited" || name == "replaced"
+                assert d.tab_close.is_some() == guard
+                if name == "edited" { assert d.tabs[0].editor.text.is_empty() }
+                else { assert d.tabs[0].editor.text == sql }
+            }
+            assert pool.inputs[1].len() == 0 && state.history.is_empty()
+        }
+    }
+}
+
+test "a pending Save owns the submitted bytes, blocks navigation and leaves newer edits dirty" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-save-file")?
+        defer dir.close_quiet()
+        let path = dir.join("original.sql")?
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let store = Store { path: dir.path() }
+        let s = Workbench {}
+        let i = s.space(Profile.offline())
+        s.spaces[i].tabs[0].editor = Editor.new("SELECT 1",.SQLite)
+        let before = create_document(path,"SELECT 0")?
+        s.spaces[i].tabs[0].bind(before.clone())
+        s.spaces[i].transaction = .Active
+        s.library(.Save,store,0,pool)?
+        assert s.close_review(0,w).busy && s.spaces[i].writing_sql()
+        let serial = s.spaces[i].running
+        let wrong = TaskKey { workspace: 1,document: 20,serial }
+        s.finish(Finished { key: wrong,answer: .Document(.Written(before.clone())) },pool)?
+        for m in [Msg.Desk(.Close),.Desk(.New),.Desk(.Reopen),.Desk(.Stop),.Picker(.Show(.Quick)),.Browser,
+            .Actions(.Show(.Query)),.MoveWindow,.Library(.Show(.Name))] {
+            s.route(s.message(0,1,m.clone()),pool,store,w,0)?
+        }
+        s.spaces[i].close_tab(s.state)
+        assert s.spaces[i].tabs.len() == 1 && s.spaces[i].running == serial && s.spaces[i].tab_close.is_none()
+        assert !s.spaces[i].jobs.cancelling && s.spaces[i].panel is .None && !s.browser && s.spaces[i].actions.is_none()
+        s.spaces[i].tabs[0].editor.select(0,0)
+        s.spaces[i].tabs[0].editor.replace("/* later */ ",.SQLite)
+        assert s.spaces[i].tabs[0].binding == .Some(before.clone()) && read_text(path)? == "SELECT 0"
+        let reply = next_file(pool)?
+        assert read_text(path)? == "SELECT 1"
+        s.finish(move reply,pool)?
+        assert !s.close_review(0,w).busy && s.spaces[i].transaction is .Active
+        assert s.spaces[i].tabs[0].binding is .Some(saved) && saved.file_current() && saved != before
+        assert s.spaces[i].tabs[0].dirty() && s.spaces[i].tabs[0].editor.text == "/* later */ SELECT 1"
+        assert s.spaces[i].status.contains("newer edits")
+        s.spaces[i].tabs[0].editor.splice(.Undo,.SQLite)
+        assert !s.spaces[i].tabs[0].dirty()
+        s.spaces[i].tabs[0].editor.splice(.Redo,.SQLite)
+        assert s.spaces[i].tabs[0].dirty()
+        s.library(.Save,store,0,pool)?
+        let other = create_document(dir.join("replacement.sql")?,"SELECT 3")?
+        s.spaces[i].tabs[0].bind(other.clone())
+        s.finish(next_file(pool)?,pool)?
+        assert s.spaces[i].tabs[0].binding == .Some(other.clone()) && s.spaces[i].tabs[0].dirty()
+        assert read_text(path)? == "/* later */ SELECT 1" && s.state.history.is_empty()
+    }
+}
+
+test "a queued close or confirmation never targets a different tab, pending prompt or changed document" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let store = Store { path: "" }
+        let s = Workbench {}
+        let i = s.space(Profile.offline())
+        s.spaces[i].tabs[0].editor = Editor.new("SELECT 'first'",.SQLite)
+        let first = s.message(0,1,.Desk(.Close))
+        s.spaces[i].new_tab("SELECT 'second'")
+        s.route(move first,pool,store,w,0)?
+        assert s.spaces[i].tab_close.is_none()
+        s.spaces[i].act(.Close,pool,s.state,0)?
+        let old = s.spaces[i].tab_close_serial
+        assert s.spaces[i].tab_close is .Some(f) && f.tab == 2
+        let answer = s.message(0,1,.Desk(.Answer(old,true)))
+        let status = s.spaces[i].status.clone()
+        for m in [Msg.Desk(.Edit(2,false,input_at(.Blur,0.0,0.0),8.0,19.0)),.Desk(.Edit(1,false,input_at(.Focus,0.0,0.0),8.0,19.0)),
+            .Desk(.Tab(TabTarget { tab: 1 })),.Desk(.New),.Desk(.Run(true)),.Library(.Save),.Settings(.Open(.Appearance)),.Browser] {
+            s.route(s.message(0,1,m.clone()),pool,store,w,0)?
+        }
+        assert s.spaces[i].active == 1 && s.spaces[i].tabs.len() == 2 && s.spaces[i].status == status
+        assert !s.spaces[i].problem && s.spaces[i].panel is .None && !s.browser
+        s.spaces[i].act(.Answer(old,false),pool,s.state,0)?
+        s.spaces[i].act(.Close,pool,s.state,0)?
+        s.route(move answer,pool,store,w,0)?
+        s.spaces[i].act(.Answer(old,true),pool,s.state,0)?
+        assert s.spaces[i].tab_close is .Some(f) && f.serial != old
+        s.spaces[i].tabs[1].editor = Editor.new("SELECT 'third'",.SQLite)
+        s.spaces[i].act(.Answer(old+1,true),pool,s.state,0)?
+        assert s.spaces[i].tabs.len() == 2 && s.spaces[i].tab_close.is_none()
+        s.spaces[i].act(.Close,pool,s.state,0)?
+        s.spaces[i].act(.Answer(old+2,true),pool,s.state,0)?
+        assert s.spaces[i].tabs.len() == 1 && s.spaces[i].tabs[0].id == 1
+        s.spaces[i].profile.id = "different"
+        assert (try s.spaces[i].reopen(pool,s.state)).is_err()
+        s.spaces[i].profile.id = ""
+        s.spaces[i].reopen(pool,s.state)?
+        assert s.spaces[i].tabs[1].id > 2 && s.spaces[i].tabs[1].editor.text == "SELECT 'third'"
+        assert pool.inputs[1].len() == 0
+    }
+}
+
+test "saved query search survives rename and deletion and projects the updated matches" {
+    provide { std.sys.Host,IsolatedState,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-library-search")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench {}
+        let i = s.space(Profile.offline())
+        s.state.snippets = [SavedQuery { id: "a",name: "Daily orders",sql: "SELECT 1" },
+            SavedQuery { id: "b",name: "Daily totals",sql: "SELECT 2" },SavedQuery { id: "c",name: "Other",sql: "SELECT 3" }]
+        for msg in [LibraryMsg.Show(.Queries),.Field(.Search,"Daily"),.Edit("a"),.Field(.Name,"Weekly orders"),.Confirm] {
+            s.library(msg.clone(),store,0,pool)?
+        }
+        assert s.spaces[i].panel is .Library(f) && f.page is .Queries && f.search == "Daily" &&
+            f.rows is .Some(rows) && rows.items == [1u64] && rows.total == 3
+        s.library(.Delete("b"),store,0,pool)?
+        s.library(.Confirm,store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.page is .Queries && f.search == "Daily" &&
+            f.rows is .Some(rows) && rows.items.is_empty() && rows.total == 2
+    }
+}
+
+test "History keeps removed owners filterable and never broadens a reviewed deletion across a shared update" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-history-shared")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let s = Workbench {}
+        let i = s.space(Profile.offline("Workshop","current"))
+        let first = HistoryEntry { id: "old",connection_id: "removed",sql: "SELECT 'RÉUNION'",
+            executed_at: "2026-12-23T00:15:00+01:00",error: .Some("Résultat missing") }
+        let other = HistoryEntry { id: "current",connection_id: "current",sql: first.sql.clone() }
+        let offline = HistoryEntry { id: "offline",sql: first.sql.clone() }
+        s.state.history = [first.clone(),other.clone(),offline.clone()]
+        s.library(.Show(.History),store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.rows is .Some(r) && r.items == [1u64]
+        s.library(.PickConnection,store,0,pool)?
+        s.library(.FilterConnections("removed"),store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.choices is .Some(c) && c.ids == [.Some("removed")]
+        assert (try s.library(.Associate(.Some("current")),store,0,pool)).is_err()
+        s.library(.ChooseConnection,store,0,pool)?
+        s.library(.Field(.Search,"résultat réunion"),store,0,pool)?
+        s.library(.Status(.Failure),store,0,pool)?
+        s.library(.Field(.Start," 2026-12-22 "),store,0,pool)?
+        s.library(.Field(.Through,"2026-12-32"),store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.rows is .Some(r) && r.items.is_empty() &&
+            !r.problem.is_empty() && f.filter.start == " 2026-12-22 " && f.filter.through == "2026-12-32"
+        assert (try s.library(.Review,store,0,pool)).is_err()
+        assert (try s.library(.Open("old"),store,0,pool)).is_err()
+        assert s.state.history.len() == 3 && s.spaces[i].panel is .Library(f) && f.review.is_none()
+        s.library(.Field(.Through,"2026-12-21"),store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.rows is .Some(r) && r.items.is_empty() && r.problem.contains("after")
+        s.library(.Field(.Through,"2026-12-22"),store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.rows is .Some(r) && r.problem.is_empty() && r.items == [0u64]
+        s.library(.Review,store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.review is .Some(r) && r.count == 1 &&
+            f.list_visible() && f.includes(s.state,"old") && !f.includes(s.state,"offline")
+        s.library(.Page(.Last),store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.review.is_some() && f.turn is .Some(.Last)
+        s.library(.Field(.Search,"réunion"),store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.review.is_none()
+        assert (try s.library(.Confirm,store,0,pool)).is_err() && s.state.history.len() == 3
+        s.library(.Review,store,0,pool)?
+        s.library(.PickConnection,store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.review.is_none() && f.choices.is_some()
+        s.library(.PickConnection,store,0,pool)?
+        s.library(.Review,store,0,pool)?
+        let late = s.message(0,1,.Library(.Confirm))
+        let changed = s.state.clone()
+        let next = first.clone()
+        next.id = "latest"
+        changed.record(move next)
+        s.publish(store,move changed)?
+        assert s.spaces[i].panel is .Library(f) && f.review.is_none() && f.rows is .Some(r) && r.items == [3u64,0u64]
+        assert s.spaces[i].problem && s.spaces[i].status.contains("Review matches again")
+        s.library(.Review,store,0,pool)?
+        s.route(move late,pool,store,w,0)?
+        assert s.state.history.len() == 4 && store.load()?.history.len() == 4
+        assert s.spaces[i].panel is .Library(f) && f.review is .Some(r) && r.count == 2
+        s.library(.Confirm,store,0,pool)?
+        assert s.state.history == [other.clone(),offline.clone()] && store.load()?.history == s.state.history
+        s.library(.PickConnection,store,0,pool)?
+        s.library(.FilterConnections("offline"),store,0,pool)?
+        s.library(.ChooseConnection,store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.association() == .Some("")
+        s.library(.PickConnection,store,0,pool)?
+        s.library(.MoveConnection(.First),store,0,pool)?
+        s.library(.ChooseConnection,store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.association().is_none()
+        let form = Library { tab: 1,page: .Name,revision: 0 }
+        assert form.connection_choices(s.state,"removed").entries.is_empty()
+        assert s.spaces[i].tabs.len() == 1 && s.spaces[i].running == 0
+    }
+}
+
+test "a stale Save As form or Open worker cannot replace a new SQL snapshot or dialog" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-file-reply")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench {}
+        let i = s.space(Profile.offline())
+        let path = dir.join("reference.sql")?
+        let doc = create_document(path,"SELECT 'disk'")?
+        for page in [LibraryPage.Name,.SaveFile] {
+            s.spaces[i].tabs[0].editor = Editor.new("SELECT 1",.SQLite)
+            s.spaces[i].tabs[0].binding = .None
+            s.library(.Show(page),store,0,pool)?
+            s.library(.Field(.Name,"unsubmitted"),store,0,pool)?
+            s.library(.Field(.Path,dir.join("new.sql")?),store,0,pool)?
+            s.spaces[i].tabs[0].editor = Editor.new("SELECT 2",.SQLite)
+            assert (try s.library(.Confirm,store,0,pool)) is .Err(Error.Conflict(_))
+            s.spaces[i].tabs[0].editor = Editor.new("SELECT 1",.SQLite)
+            s.spaces[i].tabs[0].bind(doc.clone())
+            assert (try s.library(.Confirm,store,0,pool)) is .Err(Error.Conflict(_))
+            assert s.state.snippets.is_empty() && pool.inputs[1].len() == 0
+            s.spaces[i].panel = .None
+        }
+        for mode in ["dialog","owner","binding","cancelled","covered","failed"] {
+            s.spaces[i].tabs[0].bind(doc.clone())
+            s.library(.Show(.OpenFile),store,0,pool)?
+            s.library(.Field(.Path,if mode == "failed" { dir.join("missing.sql")? } else { path.clone() }),store,0,pool)?
+            s.library(.Confirm,store,0,pool)?
+            let reply = next_file(pool)?
+            if mode == "dialog" { s.spaces[i].library_serial += 1 }
+            if mode == "owner" { s.spaces[i].profile.id = "unexpected" }
+            if mode == "binding" { s.spaces[i].tabs[0].binding = .None }
+            if mode == "cancelled" { s.spaces[i].act(.Stop,pool,s.state,0)? }
+            s.browser = mode == "covered"
+            s.finish(move reply,pool)?
+            assert s.spaces[i].running == 0 && s.spaces[i].file.is_none() && s.spaces[i].tabs.len() == 1
+            assert s.spaces[i].tabs[0].editor.text == "SELECT 1" && s.spaces[i].panel is .Library(f) && f.page is .OpenFile
+            if mode == "failed" {
+                assert s.spaces[i].problem
+                s.library(.Field(.Path,path.clone()),store,0,pool)?
+                s.library(.Confirm,store,0,pool)?
+                s.finish(next_file(pool)?,pool)?
+                assert s.spaces[i].tabs.len() == 2 && s.spaces[i].tabs[1].binding == .Some(doc.clone())
+            }
+            s.browser = false
+            s.spaces[i].profile.id = ""
+            s.spaces[i].panel = .None
+        }
+        assert s.state.history.is_empty() && pool.inputs[1].len() == 0
+    }
+}
+
+test "History review shows filters, count, original timestamp and UTC at minimum width" {
+    let s = Workbench {}
+    let i = s.space(Profile.offline("Workshop","fixture"))
+    s.palette.base_size = 16.0
+    s.state.history = [HistoryEntry { id: "h",connection_id: "fixture",sql: "SELECT 1",
+        executed_at: "2026-12-23T00:15:00.123456789+01:00" }]
+    s.spaces[i].library_form(.History,s.state)?
+    let .Library(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { assert false; return }
+    f.review = .Some(s.state.review_history(f.filter)?)
+    let card = field_target("library").child(f.scroll_key(s.spaces[i])).child("entries").child("row0").child("card")
+    s.spaces[i].panel = .Library(move f)
+    let scene = ui.Scene.open<WindowMessage>(1024,676.0,540.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(s,mut shell,text,feedback_draw)
+    let body = field_target("library")
+    for key in ["search","filters","dates","count"] { assert scene.rect_of(body.child(key)).is_some() }
+    let foot = ui.key("window").child("library").child("panel").child("foot").child("actions")
+    let warning = scene.rect_of(foot.child("warning")) ?? fail Error.Input("Missing deletion warning")
+    let confirm = scene.rect_of(foot.child("delete")) ?? fail Error.Input("Missing confirmation")
+    assert warning.x+warning.w <= confirm.x && confirm.x+confirm.w <= 676.0
+    let at = scene.rect_of(card.child("time").child("at")) ?? fail Error.Input("Missing UTC time")
+    let raw = scene.rect_of(card.child("time").child("original")) ?? fail Error.Input("Missing original time")
+    let bounds = scene.rect_of(card) ?? fail Error.Input("Missing History card")
+    let excerpt = scene.rect_of(card.child("snippet")) ?? fail Error.Input("Missing preview")
+    assert at.x+at.w <= raw.x && raw.x+raw.w <= bounds.x+bounds.w && raw.y+raw.h <= excerpt.y
+}
+
+test "450 library entries retain intrinsic multiline previews, scroll extent and end actions without declaring the entire list" {
+    let s = Workbench {}
+    let i = s.space(Profile.offline("Workshop","fixture"))
+    for n in 0..450 {
+        let sql = "SELECT $n AS id,\n       'retained text' AS description\nFROM sample;"
+        s.state.history.push(HistoryEntry { id: "fixture-$n",connection_id: "fixture",sql: sql.clone(),executed_at: "2026-10-26T12:00:00Z" })
+        s.state.snippets.push(SavedQuery { id: "fixture-$n",name: "Saved query $n",sql })
+    }
+    for page in [LibraryPage.History,.Queries] {
+        s.spaces[i].panel = .None
+        s.spaces[i].library_form(page,s.state)?
+        let .Library(f) = s.spaces[i].panel else { assert false; return }
+        let viewport = field_target("library").child(f.scroll_key(s.spaces[i]))
+        let entries = viewport.child("entries")
+        let scene = ui.Scene.open<WindowMessage>(1024,1600.0,1000.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let _ = s.spaces[i].measure_library(mut scene)
+        let view = scene.rect_of(viewport) ?? fail Error.Input("Missing library viewport")
+        let content = scene.rect_of(entries) ?? fail Error.Input("Missing library entries")
+        assert content.h >= 450.0*88.0 && view.h < 1000.0 && view.h > 320.0
+        let first = if page is .History { 449u64 } else { 0u64 }
+        let second = if page is .History { 448u64 } else { 1u64 }
+        let card = entries.child("row$first").child("card")
+        let a = scene.rect_of(card) ?? fail Error.Input("Missing first card")
+        let b = scene.rect_of(entries.child("row$second").child("card")) ?? fail Error.Input("Missing second card")
+        let preview = scene.rect_of(card.child("snippet")) ?? fail Error.Input("Missing SQL preview")
+        assert a.h >= 88.0 && b.h >= 88.0 && b.y >= a.y+a.h && preview.h == 70.0
+        assert preview.y >= a.y && preview.y+preview.h <= a.y+a.h
+        assert scene.rect_of(entries.child("row225")).is_none()
+        let .Library(form) = std.mem.replace(mut s.spaces[i].panel,.None) else { assert false; return }
+        form.turn = .Some(.Last)
+        s.spaces[i].panel = .Library(move form)
+        assert s.spaces[i].measure_library(mut scene)
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let last = entries.child("row${449-first}").child("card")
+        let open = scene.rect_of(last.child("header").child("open")) ?? fail Error.Input("Missing last Open button")
+        assert open.y >= view.y && open.y+open.h < view.y+view.h && scene.rect_of(card).is_none()
+        let x = open.x+open.w/2.0
+        let y = open.y+open.h/2.0
+        scene.input_with(mut s,.Down { x,y },feedback_draw,feedback_update)
+        scene.input_with(mut s,.Up { x,y },feedback_draw,feedback_update)
+        let click = s.inbox.pop() ?? fail Error.Input("Last entry was unreachable")
+        assert click.action is .Library(.Open(id)) && id == "fixture-${449-first}"
+    }
+}
+
+test "independent windows share named SQL but stale Save, Delete and filtered events leave both owners' drafts intact" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-shared-library")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let s = Workbench {}
+        let a = s.space(Profile.offline("North","north"))
+        let b = s.space(Profile.offline("South","south"))
+        s.spaces[b].separate = true
+        s.active = a
+        let original = LibraryCopy { snippet: SavedQuery { id: "stable",name: "Original",sql: "SELECT 'my λ'" },
+            metadata: QueryMetadata { folder: "Shared",connection_id: .Some("another") } }
+        s.state.save_query(original,.None)?
+        for i in [a,b] { s.spaces[i].open_copy(original.clone()) }
+        s.spaces[a].tabs[1].editor = Editor.new("SELECT 'local draft'",.SQLite)
+        s.spaces[b].tabs[1].editor = Editor.new("SELECT 'another window'",.SQLite)
+        s.library(.Show(.Queries),store,0,pool)?
+        let late = s.message(0,1,.Library(.Delete("stable")))
+        s.library(.Field(.Search,"missing"),store,0,pool)?
+        for event in [LibraryMsg.Open("stable"),.Edit("stable"),.Delete("stable")] {
+            assert (try s.library(event.clone(),store,0,pool)) is .Err(Error.Conflict(_))
+        }
+        s.library(.Field(.Search,"shared λ"),store,0,pool)?
+        s.library(.Delete("stable"),store,0,pool)?
+        assert s.spaces[a].panel is .Library(f) && f.original == .Some(original.clone())
+        s.route(s.message(2,2,.Library(.Save)),pool,store,writer,0)?
+        s.route(move late,pool,store,writer,0)?
+        let next = s.state.saved_copy("stable") ?? fail Error.Input("Missing shared save")
+        assert next.snippet.sql == "SELECT 'another window'" && next.metadata == original.metadata
+        assert (try s.library(.Confirm,store,0,pool)) is .Err(Error.Conflict(_))
+        s.library(.Back,store,0,pool)?
+        assert s.spaces[a].panel is .Library(f) && f.rows is .Some(r) && r.items.is_empty()
+        s.route(s.message(0,1,.Dismiss),pool,store,writer,0)?
+        assert (try s.library(.Save,store,0,pool)) is .Err(Error.Conflict(_))
+        assert s.active == a && s.spaces[a].tabs[1].dirty() && !s.spaces[b].tabs[1].dirty()
+        assert s.spaces[a].tabs[1].editor.text == "SELECT 'local draft'"
+        assert store.load()?.saved_copy("stable") == .Some(next.clone())
+        let _ = s.picker(.Show(.Quick),pool)?
+        let _ = s.picker(.Text("réunion archive another"),pool)?
+        assert s.spaces[a].panel is .Picker(f) && f.items.is_empty()
+        for msg in [LibraryMsg.Show(.Queries),.Edit("stable"),.Field(.Name,"Réunion"),
+                    .Field(.Folder,"Archive"),.Confirm] {
+            s.route(s.message(2,2,.Library(msg.clone())),pool,store,writer,0)?
+        }
+        assert s.spaces[a].panel is .Picker(f) && f.items.len() == 1 &&
+            f.items[0].target == Destination.Saved("stable") && f.items[0].title == "Réunion"
+        let _ = s.picker(.Choose(.None,false),pool)?
+        assert s.spaces[a].tabs.len() == 3 && s.spaces[a].tabs[2].editor.text == next.snippet.sql
+        assert s.spaces[a].tabs[2].title == "Réunion" && s.spaces[b].tabs[1].title == "Réunion"
+        assert s.spaces[a].tabs[1].title == "Original" && s.spaces[a].tabs[1].dirty()
+        assert s.spaces[a].owner() == .Some("north") && s.spaces[b].owner() == .Some("south")
+        assert s.state.snippets.len() == 1 && s.state.history.is_empty()
+        for q in pool.inputs { assert q.len() == 0 }
+    }
+}

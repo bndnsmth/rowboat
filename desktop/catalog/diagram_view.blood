@@ -1,0 +1,220 @@
+namespace rowboat
+
+fn diagram_panel(mut v: ui.View<Msg>,d: Desk,f: Diagram,p: Palette,frame: DialogFrame) {
+    let shown = "${quantity(f.graph.nodes.len(),"table")}  ·  ${quantity(f.graph.edges.len(),"foreign key")}"
+    let subtitle = if frame.size.w < 860.0 { "$shown  ·  Declared relationships only" }
+        else { "$shown  ·  Declared relationships only. Expand a table to read its columns and keys." }
+    let notice = panel_problem(d)
+    if notice.is_empty() {
+        if f.pending is .Some(t) { notice = "Reading ${t.quoted()}…   ·   Escape cancels" }
+        else if f.graph.limited { notice = "Partial neighborhood · 24 tables or 64 links reached. Open a different table to explore further." }
+        else if !f.graph.warnings.is_empty() { notice = f.graph.warnings[0].clone() }
+    }
+    panel(mut v,frame,"Table relationships",subtitle,p,notice) { mut v,footer =>
+        if footer { diagram_footer(mut v,f,p) }
+        else { diagram_body(mut v,f,p,frame.content.w) }
+    }
+}
+
+fn diagram_footer(mut v: ui.View<Msg>,f: Diagram,p: Palette) {
+    chip(mut v,"done",if f.pending.is_some() { "Cancel" } else { "Close" },.Dismiss,p)
+    v.space()
+    if f.selected >= f.graph.nodes.len() { return }
+    let node = f.graph.nodes[f.selected]
+    if f.pending.is_none() {
+        if !node.inspected { action(mut v,"expand","Expand",.Diagram(.Expand(node.table.clone())),p,true) }
+        action(mut v,"structure","Open structure",.Diagram(.Navigate(node.table.clone(),true)),p)
+        action(mut v,"data","Open data",.Diagram(.Navigate(node.table.clone(),false)),p,node.inspected)
+    }
+}
+
+fn diagram_body(mut v: ui.View<Msg>,f: Diagram,p: Palette,width: f32) {
+    v.row("toolbar",ui.Box { gap: 6.0,align: .Center }) { mut v =>
+        light_field(mut v,"search","Find a table in the loaded catalog…",f.query,p,.Fill) { move q => .Diagram(.Search(move q)) }
+        if !f.matches.is_empty() { v.on_key(.Enter,ui.Mods {},.Diagram(.Add(f.matches[0].clone()))) }
+        if !f.query.is_empty() { chip(mut v,"clear","Clear",.Diagram(.Search("")),p) }
+        chip(mut v,"prev","‹",.Diagram(.Select(std.u64.saturating_sub(f.selected,1))),p)
+        p.label(mut v,"selected","${f.selected+1} / ${f.graph.nodes.len()}",p.muted)
+        chip(mut v,"next","›",.Diagram(.Select(f.selected+1)),p)
+        rule(mut v,"sep",p,true)
+        chip(mut v,"minus","−",.Diagram(.Zoom(false)),p)
+        p.label(mut v,"zoom","${positive(f.camera.zoom*100.0+0.5)}%",p.body,13.0)
+        chip(mut v,"plus","+",.Diagram(.Zoom(true)),p)
+        chip(mut v,"reset","Reset",.Diagram(.Reset),p)
+    }
+    if !blank_text(f.query) {
+        if f.matches.is_empty() { p.label(mut v,"empty","No matching table in the loaded catalog.",p.muted) }
+        else {
+            let h = std.num.min(98.0,f.matches.len().to_f32()*32.0)
+            v.scroll("matches",ui.Box { h: .Fixed(h),gap: 3.0 }) { mut v =>
+                for i in 0..f.matches.len() {
+                    let t = f.matches[i]
+                    chip(mut v,"m$i","Expand  ·  ${short_text(t.quoted(),70)}",.Diagram(.Add(t.clone())),p,i == 0)
+                }
+            }
+        }
+    }
+    v.row("workspace",ui.Box { h: .Fill,gap: 16.0 }) { mut v =>
+        graph_surface(mut v,f,p)
+        let side = if width >= 1024.0 { 300.0 } else { 232.0 }
+        v.col("details",ui.Box { w: .Fixed(side),h: .Fill,gap: 10.0 }) { mut v =>
+            diagram_details(mut v,f,p,side)
+        }
+    }
+    p.label(mut v,"help","Drag or scroll to pan    ·    + / −  Zoom    ·    Home  Reset    ·    PgUp / PgDn  Select    ·    Enter  Expand",p.muted,12.0)
+}
+
+fn diagram_details(mut v: ui.View<Msg>,f: Diagram,p: Palette,side: f32) {
+    if f.selected >= f.graph.nodes.len() { return }
+    let n = positive((side-12.0)/7.2)
+    let node = f.graph.nodes[f.selected]
+    p.label(mut v,"selected",short_text(node.table.quoted(),n-6),p.text,15.0,ui.FACE_SEMIBOLD)
+    v.describe(0,node.table.quoted())
+    if !node.inspected {
+        p.label(mut v,"partial","Key names only · expand for types",p.amber,12.0)
+    } else { p.label(mut v,"columns","${quantity(node.fields.len(),"column")}  ·  Expanded",p.muted,12.0) }
+    rule(mut v,"top",p)
+    v.scroll("detail${f.selected}",ui.Box { h: .Fill,gap: 8.0 }) { mut v =>
+        let count = 0u64
+        for i in 0..f.graph.edges.len() {
+            let edge = f.graph.edges[i]
+            if edge.source != node.table && edge.referenced != node.table { continue }
+            count += 1
+            let outgoing = edge.source == node.table
+            let loopback = outgoing && edge.referenced == node.table
+            let target = if outgoing { edge.referenced.clone() } else { edge.source.clone() }
+            let index = f.graph.index(target) ?? continue
+            let mode = if loopback { "Self" } else if outgoing { "Parent" } else { "Child" }
+            p.label(mut v,"name$i",short_text(edge.name,n),p.muted,12.0,ui.FACE_MEDIUM)
+            let title = "$mode  ·  ${target.quoted()}"
+            let font = p.font(13.0,ui.FACE_MEDIUM)
+            let link = if v.measure_text(title,font) <= side-24.0 { title.clone() }
+                else if target.schema == node.table.schema { "$mode  ·  ${short_text(quote(target.name),n-12)}" }
+                else { short_text(title,n-4) }
+            chip(mut v,"link$i",link,.Diagram(.Select(index)),p,true)
+            v.describe(0,title)
+            for k in 0..std.num.min(16u64,edge.columns.len()) {
+                let c = edge.columns[k]
+                let label = "${short_text(c.source,n/2-2)} → ${short_text(c.referenced,n/2-2)}"
+                p.label(mut v,"key$i.$k",label,p.body,12.0,ui.FACE_MONO)
+            }
+            if edge.columns.len() > 16 { p.label(mut v,"more$i","+ ${edge.columns.len()-16} key columns",p.muted,12.0) }
+            p.label(mut v,"action$i","On delete: ${edge.on_delete}",p.muted,12.0)
+            rule(mut v,"line$i",p)
+        }
+        if count == 0 && node.inspected { p.label(mut v,"absent","No foreign keys reported here.",p.muted,12.0) }
+        if !f.graph.warnings.is_empty() {
+            p.label(mut v,"warnings","Partial metadata",p.amber,13.0,ui.FACE_MEDIUM)
+            for i in 0..f.graph.warnings.len() {
+                p.label(mut v,"warn$i",short_text(f.graph.warnings[i],n),p.muted,12.0)
+            }
+        }
+        if node.inspected {
+            p.label(mut v,"fields","Columns",p.text,13.0,ui.FACE_SEMIBOLD)
+            for i in 0..std.num.min(256u64,node.fields.len()) {
+                let field = node.fields[i]
+                let label = "${field.name}  ·  ${field.kind}"
+                p.label(mut v,"field$i",short_text(label,n),p.body,12.0,ui.FACE_MONO)
+            }
+        }
+    }
+}
+
+fn graph_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key,.. } => if key is .Tab || key is .Escape || e.mods.cmd { return .Pass }
+        // Native hosts deliver plain printable keys through the text path.
+        .Text { text } => {
+            if !e.mods.cmd && !e.mods.opt {
+                if text == "+" || text == "=" { return .Send(.Diagram(.Zoom(true))) }
+                if text == "-" || text == "−" { return .Send(.Diagram(.Zoom(false))) }
+            }
+            return .Pass
+        }
+        .Down { .. } | .Move | .Up { .. } | .Wheel { .. } | .Cancel => ()
+        _ => return .Pass
+    }
+    .Send(.Diagram(.Input(move e)))
+}
+
+fn graph_surface(mut v: ui.View<Msg>,f: Diagram,p: Palette) {
+    let style = box_style(mut v,p.bg,p.line,8.0)
+    v.col("canvas",ui.Box { h: .Fill,style }) { mut v =>
+        v.describe(0,"Foreign key diagram. Use Page Up and Page Down to select tables, Enter to expand.")
+        for i in 0..f.graph.edges.len() {
+            let edge = f.graph.edges[i]
+            let a = f.graph.index(edge.source) ?? continue
+            let b = f.graph.index(edge.referenced) ?? continue
+            let color = if a == f.selected || b == f.selected { p.accent } else { p.muted }
+            graph_edge(mut v,f.camera,a,b,i,color)
+        }
+        for i in 0..f.graph.nodes.len() {
+            let rect = f.camera.card(i)
+            if rect.x+rect.w <= 0.0 || rect.y+rect.h <= 0.0 || rect.x > v.width() || rect.y > v.height() { continue }
+            graph_node(mut v,f.graph.nodes[i],rect,f.camera.zoom,i == f.selected,p)
+        }
+    }
+    v.on_input { move e => graph_reply(move e) }
+}
+
+fn graph_node(mut v: ui.View<Msg>,node: DiagramNode,r: ui.Rect,z: f32,chosen: bool,p: Palette) {
+    let line = if chosen { p.accent } else { blend(p.line,p.muted,32) }
+    ink(mut v,r.x,r.y,r.w,r.h,line,9.0*z)
+    ink(mut v,r.x+1.5,r.y+1.5,r.w-3.0,r.h-3.0,p.side,8.0*z)
+    let heading = if chosen { p.active } else { p.panel }
+    ink(mut v,r.x+1.5,r.y+1.5,r.w-3.0,47.0*z,heading,7.0*z)
+    ink(mut v,r.x+1.5,r.y+37.0*z,r.w-3.0,12.0*z,heading)
+    let left = r.x+13.0*z
+    print_at(mut v,short_text(node.table.schema,28),left,r.y+4.0*z,190.0*z,17.0*z,p.muted,p.font(11.0*z))
+    print_at(mut v,short_text(node.table.name,23),left,r.y+20.0*z,190.0*z,23.0*z,if chosen { p.accent } else { p.text },p.font(14.0*z,ui.FACE_SEMIBOLD))
+    for i in 0..std.num.min(5u64,node.fields.len()) {
+        let field = node.fields[i]
+        let y = r.y+(54.0+20.0*i.to_f32())*z
+        let badge = if field.primary && field.foreign { "P/F" } else if field.primary { "PK" } else if field.foreign { "FK" } else { "" }
+        let color = if field.primary { p.amber } else { p.purple }
+        print_at(mut v,badge,left,y,27.0*z,19.0*z,color,p.font(10.5*z,ui.FACE_SEMIBOLD))
+        print_at(mut v,short_text(field.name,13),left+27.0*z,y,100.0*z,19.0*z,p.body,p.font(12.0*z,ui.FACE_MONO))
+        print_at(mut v,short_text(field.kind,9),left+129.0*z,y,64.0*z,19.0*z,p.muted,p.font(11.0*z,ui.FACE_MONO))
+    }
+    let detail = if !node.inspected { "Expand for column details" } else if node.fields.len() > 5 { "+ ${quantity(node.fields.len()-5,"more column")}" } else { "" }
+    print_at(mut v,detail,left,r.y+157.0*z,192.0*z,19.0*z,p.muted,p.font(11.0*z))
+}
+
+fn hline(mut v: ui.View<Msg>,x: f32,end: f32,y: f32,color: u32) {
+    ink(mut v,std.num.min(x,end),y-0.9,std.num.max(x,end)-std.num.min(x,end)+1.0,1.8,color)
+}
+
+fn vline(mut v: ui.View<Msg>,x: f32,y: f32,end: f32,color: u32) {
+    ink(mut v,x-0.9,std.num.min(y,end),1.8,std.num.max(y,end)-std.num.min(y,end)+1.0,color)
+}
+
+fn graph_edge(mut v: ui.View<Msg>,cam: Camera,a: u64,b: u64,i: u64,color: u32) {
+    let source = cam.card(a)
+    let dest = cam.card(b)
+    let z = cam.zoom
+    let forward = dest.x >= source.x
+    let sign = if forward { 1.0f32 } else { -1.0f32 }
+    let offset = (64.0+(i%5).to_f32()*19.0)*z
+    let sx = if forward { source.x+source.w } else { source.x }
+    let sy = source.y+offset
+    let tx = if forward { dest.x } else { dest.x+dest.w }
+    let ty = dest.y+offset
+    let lane = (14.0+(i%4).to_f32()*3.0)*z
+    let x = sx+sign*lane
+    let end = tx-sign*lane
+    hline(mut v,sx,x,sy,color)
+    if a == b || source.y != dest.y || std.num.max(a,b)-std.num.min(a,b) > 1 {
+        let y = std.num.min(source.y,dest.y)-lane
+        vline(mut v,x,sy,y,color)
+        hline(mut v,x,end,y,color)
+        vline(mut v,end,y,ty,color)
+    } else { hline(mut v,x,end,sy,color) }
+    hline(mut v,end,tx,ty,color)
+    ink(mut v,sx+sign*6.0*z-3.0,sy-3.0,6.0,6.0,color,3.0)
+    for j in 0..6 {
+        let dx = (j.to_f32()+2.0)*z
+        let dy = j.to_f32()*z
+        ink(mut v,tx-sign*dx-1.0,ty-dy-1.0,2.2,2.2,color)
+        ink(mut v,tx-sign*dx-1.0,ty+dy-1.0,2.2,2.2,color)
+    }
+}

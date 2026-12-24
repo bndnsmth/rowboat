@@ -1,0 +1,179 @@
+namespace rowboat
+
+fn parse_arguments(words: Vec<str>) -> Args fails { cli.Usage } {
+    let raw: Vec<std.bytes.Bytes> = []
+    for s in words {
+        let b = std.bytes.Bytes.new()
+        b.push_str(s)
+        raw.push(move b)
+    }
+    parse_raw_arguments(move raw)?
+}
+
+test "Blood CLI derives global targets, repeated options, nested commands and deadlines" {
+    let args = parse_arguments(["query", "--sql", "SELECT 1", "--format", "json-envelope", "--database-file", "/d", "--timeout", "20s", "--read-only"])?
+    assert args.target.read_only && args.target.database_file == Option.Some(std.path.OsPath.from_str("/d"))
+    assert args.command is .Query { timing, format, .. } && timing.timeout.ms == 20000 && format is .JsonEnvelope
+    let save = parse_arguments(["profiles","add-url","--name","demo","--stdin","--read-only"])?
+    assert save.command is .Profiles { command } && command is .AddUrl { .. }
+    let snippet = parse_arguments(["snippet-expand","top","--value","a=1","--value","b=t"])?
+    assert snippet.command is .SnippetExpand { value, .. } && value.len() == 2
+    let stream = parse_arguments(["--connection","test","query-stream","--sql","select 1","--unlimited"])?
+    assert stream.command is .QueryStream { unlimited, .. } && unlimited
+}
+
+test "CLI rejects ambiguous input and overflowing or fractional durations" {
+    for value in ["1", "-1s", "1.5s", "18446744073709551615m", "+1s","100000m"] {
+        let rejected = try parse_arguments(["query","--sql","select 1","--timeout", value.clone()])
+        assert rejected.is_err()
+    }
+    let choice = try parse_arguments(["query","--sql","a","--file","b"])
+    assert choice.is_err()
+}
+
+test "empty paths are usage errors and empty SQL still reaches query validation" {
+    let bad: Vec<Vec<str>> = [["--database-file=","tables"],["--ssh-known-hosts","","ping"],
+        ["query","--file",""],["profiles","add-file","","--name","z"],["profiles","export","--output="],
+        ["ai","context","--engine","sqlite","--sql","","--plan","a"],["diff","","v2","--engine","postgres"]]
+    for tokens in bad { assert (try parse_arguments(tokens)) is .Err(u) && u.code == 2 }
+    assert parse_arguments(["query","--sql="])?.command is .Query { source,.. } && source.sql == .Some("")
+}
+
+test "global options follow command scope; only command positions interpret help" {
+    let args = parse_arguments(["--database-file","one","query","--database-file","two","--sql","help"])?
+    assert args.target.database_file == .Some(std.path.OsPath.from_str("two")) && args.command is .Query { source,.. } && source.sql == .Some("help")
+    let help: Vec<Vec<str>> = [["profiles","help","url"],["--connection","x","help","profiles","export"],["help","query"]]
+    for tokens in help {
+        assert (try parse_arguments(tokens)) is .Err(u) && u.code == 0 && u.kind is .Help { .. }
+    }
+    let bad: Vec<Vec<str>> = [["query","--version"],["skills","get","core","-V"],["query","--sql","--help"],
+        ["query","--sql","-- comment"],["--url","a","--url","b","ping"],["tables","--read-only","--read-only"]]
+    for tokens in bad {
+        assert (try parse_arguments(tokens)) is .Err(u) && u.code == 2
+    }
+    assert parse_arguments(["query","--sql=-- comment"])?.command is .Query { source,.. } && source.sql == .Some("-- comment")
+}
+
+test "early help checks supplied option values but permits missing operands and ignores later tokens" {
+    let bad: Vec<Vec<str>> = [["query","--format","invalid","--help"],["query","--timeout","3h","--help"],
+        ["query-stream","--batch-rows","4097","--help"],["complete-sql","--limit","201","--help"],
+        ["principals","--limit","0","--help"],["snippet-expand","--value","broken","--help"],
+        ["--url=one","--url=two","query","--help"],["--read-only","--read-only","-V"]]
+    for tokens in bad { assert (try parse_arguments(tokens)) is .Err(u) && u.code == 2 }
+    let ok: Vec<Vec<str>> = [["--help","--invalid"],["--url","one","--url","two","query","--help"],
+        ["query","--help","--timeout","bad"],["profiles","add-file","--help"],["import","--format","csv","--help"]]
+    for tokens in ok { assert (try parse_arguments(tokens)) is .Err(u) && u.code == 0 }
+}
+
+test "CLI path-only help preserves first flag, nested topics and prefix validation" {
+    assert (try parse_arguments(["-Vh","--help"])) is .Err(u) && u.kind is .Version
+    assert (try parse_arguments(["-hV","--version"])) is .Err(u) && u.kind is .Help { level: .Short }
+    assert (try parse_arguments(["profiles","help","help"])) is .Err(u) &&
+        u.usage == "Usage: rowboatctl profiles help [COMMAND]..."
+    assert (try parse_arguments(["profiles","add-file","--help","--bad"])) is .Err(u) &&
+        u.kind is .Help { level: .Long } && u.message.contains("rowboatctl profiles add-file")
+    let bad: Vec<Vec<str>> = [["help","bad","--help"],["--bad","--help"],["--help-all","-h"],
+        ["--url","--help","ping"],["profiles","--version"],["profiles","--read-only","--read-only","help","url"]]
+    for tokens in bad { assert (try parse_arguments(tokens)) is .Err(u) && u.code == 2 }
+}
+
+test "derived command metadata stays independent across help, version and opaque path parses" {
+    for _ in 0..2 {
+        assert (try parse_arguments(["profiles","export","--help"])) is .Err(usage) && usage.code == 0
+        assert (try parse_arguments(["profiles","export","--version"])) is .Err(usage) && usage.code == 2
+        assert (try parse_arguments(["--version"])) is .Err(usage) && usage.message == "rowboatctl $ROWBOAT_VERSION\n"
+        let raw: Vec<std.bytes.Bytes> = []
+        for word in ["query","--file"] {
+            let token = std.bytes.Bytes.new()
+            token.push_str(word)
+            raw.push(move token)
+        }
+        let path = std.bytes.Bytes.new()
+        path.push_bytes(b"\xff.sql")
+        raw.push(move path)
+        let args = parse_raw_arguments(move raw)?
+        assert args.command is .Query { source,.. } && source.file is .Some(file) && file.view_of().eq(b"\xff.sql")
+    }
+}
+
+test "SSH trust defaults retain exact path bytes and reject an empty inherited path" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set_bytes("KEEL_SSH_KNOWN_HOSTS",[97u8,255u8])?
+        let legacy = parse_arguments(["connections"])?
+        defaults(mut legacy)?
+        assert legacy.target.ssh_known_hosts is .Some(p) && p.view_of().eq(b"a\xff")
+        std.sys.Env.Test.set("ROWBOAT_SSH_KNOWN_HOSTS","")
+        let invalid = parse_arguments(["connections"])?
+        assert (try defaults(mut invalid)).is_err()
+        let offline = parse_arguments(["skills","list"])?
+        defaults(mut offline)?
+        assert offline.target.ssh_known_hosts.is_none()
+        let overridden = parse_arguments(["--ssh-known-hosts","first","connections","--ssh-known-hosts","second"])?
+        defaults(mut overridden)?
+        assert overridden.target.ssh_known_hosts is .Some(p) && p.view_of().eq("second")
+    }
+}
+
+test "target selection checks each command level and honors environment precedence" {
+    provide { std.sys.Env.Test } {
+        let missing = parse_arguments(["--create","ping","--database-file","other.sqlite"])?
+        assert (try defaults(mut missing)).is_err()
+        let cross = parse_arguments(["--database-file","a","ping","--url","explicit"])?
+        defaults(mut cross)?
+        assert cross.target.database_file == .Some(std.path.OsPath.from_str("a")) && cross.target.url == .Some("explicit")
+        std.sys.Env.Test.set("KEEL_URL","legacy")
+        assert (try defaults(mut cross)).is_err()
+        let old = parse_arguments(["ping"])?
+        defaults(mut old)?
+        assert old.target.url == .Some("legacy")
+        std.sys.Env.Test.set("ROWBOAT_URL","")
+        let current = parse_arguments(["ping"])?
+        defaults(mut current)?
+        assert current.target.url == .Some("")
+        std.sys.Env.Test.set_bytes("ROWBOAT_URL",[255u8])?
+        let bad = parse_arguments(["--url","one","ping"])?
+        assert (try defaults(mut bad)).is_err()
+        let overridden = parse_arguments(["--url","one","ping","--url","two"])?
+        defaults(mut overridden)?
+        assert overridden.target.url == .Some("two")
+        let embedded = parse_arguments(["skills","list"])?
+        defaults(mut embedded)?
+        assert embedded.target.url.is_none()
+    }
+}
+
+test "each CLI format has one command-specific help and parsing contract" {
+    assert cli.Value.choices<QueryFormat>() == ["table","csv","json","sql","json-envelope"]
+    assert cli.Value.choices<PageFormat>() == ["table","csv","json","sql"]
+    assert cli.Value.choices<PlanFormat>() == ["raw","json","tree"]
+    assert cli.Value.choices<ReviewFormat>() == ["json","sql"]
+    assert cli.Value.choices<ExportFormat>() == ["csv","jsonl","sql"]
+    assert cli.Value.choices<ImportFormat>() == ["csv","json"]
+    assert cli.Value.choices<StreamImportFormat>() == ["csv","jsonl","json-array"]
+    for value in ["json","json-array"] {
+        let cmd = parse_arguments(["import-stream","t","in.json","--format",value.clone()])?
+        assert cmd.command is .ImportStream { args,format: .JsonArray } && !args.apply &&
+            args.file == std.path.OsPath.from_str("in.json") && args.relation.table == "t"
+    }
+    let fields = parse_arguments(["snippet-expand","n","--value","a=x=y","--value","b="])?
+    assert fields.command is .SnippetExpand { value,.. } && value[0].name == "a" &&
+        value[0].value == "x=y" && value[1].name == "b" && value[1].value == ""
+    let invalid: Vec<Vec<str>> = [
+        ["query","--sql","SELECT 1","--format","jsonl"],
+        ["explain","SELECT 1","--format","json-envelope"],
+        ["browse","t","--format","tree"],
+        ["export","t","--format","json-array"],
+        ["export-stream","t","--format","json","--output","out"],
+        ["import","t","in","--format","jsonl"],
+        ["import-stream","t","in","--format","sql"],
+        ["access-review","alice","--change","in","--format","csv"],
+        ["object-review","view","v","--patch","in","--format","table"],
+        ["compare-live","--source-connection","a","--source-schema","s","--destination-schema","d","--format","raw"],
+        ["snippet-expand","n","--value","=private"],
+        ["snippet-expand","n","--value","missing"],
+        ["principals","--offset","4294967296"],
+        ["export","t","--limit","4294967296"],
+        ["browse","t","--limit","4294967296"]
+    ]
+    for words in invalid { assert (try parse_arguments(words)).is_err() }
+}

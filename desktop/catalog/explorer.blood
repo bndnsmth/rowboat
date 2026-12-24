@@ -1,0 +1,377 @@
+namespace rowboat
+
+@derive(Copy,Eq)
+enum Discovery { Pending, Reading(u64), Settled }
+
+/// Queue discovery after any startup execution or table validation. The same
+/// physical connection serializes it with the user's work, but it does not
+/// occupy the foreground job slot or require the user to keep a tab open.
+fn Desk.discover(mut d: Desk,pool: Workers) -> bool {
+    if !(d.discovery is .Pending) || !d.online || d.running != 0 || !d.unverified.is_empty() ||
+        !(d.transaction is .Idle) || d.staged.is_some() { return false }
+    d.discovery = try { .Reading(pool.queue(d.id,0,.Discover(d.explorer.selected.clone()))?) }
+        catch { e => { d.explorer.warning = e.message(); .Settled } }
+    true
+}
+
+fn Desk.finish_discovery(mut d: Desk,move done: Finished) {
+    d.discovery = .Settled
+    if !d.online || done.key.workspace != d.id { return }
+    if done.transaction is .Unknown {
+        d.transaction = .Unknown
+        d.accept_context(.Unchanged)
+    }
+    match move done.answer {
+        .Refreshed(info) => {
+            if info.target != d.explorer.target {
+                d.unverified = "The connected target changed. Verify the database and reconnect."
+                d.explorer.warning = d.unverified.clone()
+            } else { d.explorer = move info }
+        }
+        .Failed(e) => {
+            if e is .Conflict(_) { d.unverified = e.message() }
+            d.explorer.warning = "Explorer could not load. Check catalog access and retry."
+        }
+        _ => d.explorer.warning = "Refresh the Explorer to load objects."
+    }
+    if !d.explorer.warning.is_empty() && d.running == 0 && !d.problem { d.notice(d.explorer.warning.clone(),true) }
+}
+
+const EXPLORER_PAGE: u64 = 200
+
+struct ObjectGroup {
+    expanded: bool = false
+    loaded: bool = false
+    problem: str = ""
+    names: Vec<ObjectIdentity> = []
+}
+
+struct GroupRead { schema: str, generation: u64, kind: ObjectKind, group: u64 }
+
+/// The two relation groups use Explorer.tables. Only explicitly requested
+/// object groups have a second catalog, containing identities only.
+struct Sidebar {
+    groups: Vec<ObjectGroup> = [
+        ObjectGroup { expanded: true },ObjectGroup { expanded: true },
+        ObjectGroup {},ObjectGroup {},ObjectGroup {},ObjectGroup {}
+    ]
+    loading: Option<GroupRead> = .None
+    cursor: u64 = 0
+    reveal: bool = false
+}
+
+@derive(Copy,Eq)
+struct TreeRow { group: u64, index: u64 }
+struct TreePage {
+    items: Vec<TreeRow> = []
+    counts: Vec<u64> = [0,0,0,0,0,0]
+    total: u64 = 0
+    first: u64 = 0
+    found: Option<u64> = .None
+}
+
+fn group_kind(i: u64) -> ObjectKind {
+    match i { 2 => .Procedure,3 => .Function,4 => .Trigger,5 => .Sequence,_ => .View }
+}
+
+fn group_name(i: u64) -> str {
+    match i { 0 => "Tables",1 => "Views",2 => "Procedures",3 => "Functions",4 => "Triggers",_ => "Sequences" }
+}
+
+fn object_choices(d: EngineDescriptor) -> Vec<ObjectKind> {
+    [k for k in [ObjectKind.View,.MaterializedView,.Function,.Procedure,.Trigger,.Sequence] if d.has_object(k)]
+}
+
+fn tree_group(d: EngineDescriptor,i: u64) -> bool {
+    i < 2 || i < 6 && d.has_object(group_kind(i))
+}
+
+fn Desk.tree_groups(d: Desk) -> u64 {
+    if d.engine.supports(.Objects) && !d.explorer.selected.is_empty() && d.unverified.is_empty() { 6 } else { 2 }
+}
+
+fn TreePage.add(mut page: TreePage,expanded: bool,group: u64,index: u64) {
+    page.counts[group] += 1
+    if !expanded { return }
+    if page.total >= page.first && page.items.len() < EXPLORER_PAGE { page.items.push(TreeRow { group,index }) }
+    page.total += 1
+}
+
+/// Reuse one qualified label per scan. Lowercase the whole Unicode label:
+/// the dot between schema and name can affect the final form of Σ.
+priv fn tree_matches(label: str,term: str) -> bool {
+    if std.text.is_ascii(label) { return (try std.text.find_fold_from(label,term,0)).is_ok() }
+    search_key(label).contains(term)
+}
+
+fn Desk.tree(d: Desk,page: u64,locate: Option<Table> = .None) -> TreePage {
+    let out = TreePage { first: page*EXPLORER_PAGE }
+    let term = search_key(d.search)
+    let label = ""
+    for group in 0..d.tree_groups() {
+        if !tree_group(d.engine.descriptor(),group) { continue }
+        let g = d.sidebar.groups[group]
+        if group < 2 {
+            for i in 0..d.explorer.tables.len() {
+                let r = d.explorer.tables[i]
+                if r.kind.contains("VIEW") != (group == 1) { continue }
+                if !term.is_empty() {
+                    label.clear()
+                    label.push(r.table.schema)
+                    label.push(".")
+                    label.push(r.table.name)
+                    if !tree_matches(label,term) { continue }
+                }
+                if g.expanded && locate is .Some(table) && table == r.table { out.found = .Some(out.total) }
+                out.add(g.expanded,group,i)
+            }
+        } else if g.loaded && term.is_empty() {
+            // Unfiltered object groups already have their final order and count.
+            out.counts[group] = g.names.len()
+            if !g.expanded { continue }
+            let i = std.u64.saturating_sub(out.first,out.total)
+            while i < g.names.len() && out.items.len() < EXPLORER_PAGE {
+                out.items.push(TreeRow { group,index: i })
+                i += 1
+            }
+            out.total += g.names.len()
+        } else if g.loaded {
+            for i in 0..g.names.len() {
+                let id = g.names[i]
+                label.clear()
+                label.push(id.schema)
+                label.push(".")
+                id.append_label(mut label)
+                if !tree_matches(label,term) { continue }
+                out.add(g.expanded,group,i)
+            }
+        }
+    }
+    out
+}
+
+/// Follow a visible Quick Open target without changing the user's filter,
+/// group expansion or namespace. The tree owns the grouped row order.
+fn Desk.follow_relation(mut d: Desk,t: Table) {
+    let at = d.tree(d.page,.Some(t.clone())).found ?? return
+    d.sidebar.cursor = at
+    d.sidebar.reveal = true
+    d.page = at/EXPLORER_PAGE
+}
+
+fn Desk.tree_reset(mut d: Desk) {
+    d.page = 0
+    d.sidebar.cursor = 0
+    d.sidebar.reveal = true
+}
+
+/// Local text only. The connecting view exposes this field before the
+/// worker has returned a session or granted access to its catalog.
+fn Desk.filter_explorer(mut d: Desk,move text: str) {
+    d.search = move text
+    d.tree_reset()
+    d.assistant.focus = false
+    d.explorer_focus = true
+    d.grid_focus = false
+    d.show_find = false
+}
+
+fn Desk.tree_move(mut d: Desk,key: ui.KeyIn) {
+    let n = d.tree(d.page).total
+    if n == 0 { d.tree_reset(); return }
+    let at = std.num.min(d.sidebar.cursor,n-1)
+    d.sidebar.cursor = match key {
+        .Up => std.u64.saturating_sub(at,1), .Down => std.num.min(n-1,at+1),
+        .Home => 0, .End => n-1,
+        .PageDown => std.num.min(n-1,at+EXPLORER_PAGE),
+        .PageUp => std.u64.saturating_sub(at,EXPLORER_PAGE)
+        _ => at
+    }
+    d.page = d.sidebar.cursor/EXPLORER_PAGE
+    d.sidebar.reveal = true
+    d.explorer_focus = true
+}
+
+fn Desk.tree_open(mut d: Desk,pool: Workers,state: State,preview: bool) needs { std.sys.Clock } fails { Error } {
+    let rows = d.tree(d.page)
+    let at = std.u64.saturating_sub(d.sidebar.cursor,rows.first)
+    if at >= rows.items.len() { return }
+    let row = rows.items[at]
+    if row.group < 2 {
+        let table = d.explorer.tables[row.index].table.clone()
+        d.pick_table(pool,table,preview,state)?
+    } else {
+        let id = d.sidebar.groups[row.group].names[row.index].clone()
+        d.show_object(pool,id)?
+    }
+}
+
+fn Desk.toggle_group(mut d: Desk,group: u64,refresh: bool,pool: Workers) needs { std.sys.Clock } fails { Error } {
+    if group >= d.tree_groups() || !tree_group(d.engine.descriptor(),group) || !(d.panel is .None) { return }
+    if d.running != 0 { fail .Conflict("Wait for the current operation") }
+    let expand = refresh || !d.sidebar.groups[group].expanded
+    if group >= 2 && expand && (refresh || !d.sidebar.groups[group].loaded) {
+        let reason = d.database_reason(.Objects)
+        if !reason.is_empty() { fail .Conflict(move reason) }
+        let schema = d.explorer.selected.clone()
+        let kind = group_kind(group)
+        d.engine.object_provider(kind)?.validate_schema(schema)?
+        d.queue(pool,.ObjectList(schema.clone(),kind),"Loading ${group_name(group)}")?
+        d.sidebar.groups[group] = ObjectGroup {}
+        d.sidebar.loading = .Some(GroupRead { schema,generation: d.generation,kind,group })
+    }
+    d.sidebar.groups[group].expanded = expand
+    d.tree_reset()
+}
+
+fn Desk.group_loaded(mut d: Desk,requested: GroupRead,move a: Answer) {
+    let i = requested.group
+    if requested.generation != d.generation || requested.schema != d.explorer.selected ||
+        i < 2 || i >= d.tree_groups() || !tree_group(d.engine.descriptor(),i) || group_kind(i) != requested.kind { return }
+    match move a {
+        .ObjectList(schema,kind,names) => {
+            if schema != requested.schema || kind != requested.kind { return }
+            for id in names { if id.kind != kind || id.schema != schema || id.engine != d.engine.wire() { return } }
+            d.notice("${names.len()} ${group_name(i)}  ·  $schema")
+            d.sidebar.groups[i] = ObjectGroup { expanded: true,loaded: true,names: move names }
+        }
+        .Failed(err) => {
+            d.sidebar.groups[i].problem = err.message()
+            d.notice(err.message(),true)
+        }
+        _ => d.notice("Unexpected catalog response",true)
+    }
+}
+
+/// Pointer hit testing uses the presented frame, while on_input runs against
+/// the newest draft. A replacement at the same position must have a new ID.
+fn relation_index(owner: ui.Id,t: Table) -> u64 {
+    owner.child(t.schema).child(t.name).hash()
+}
+
+fn Desk.tree_index(d: Desk,row: TreeRow,pos: u64) -> u64 {
+    let key = ui.key("entry").index(d.id).index(d.generation).index(row.group).index(pos)
+    if row.group < 2 { return relation_index(key,d.explorer.tables[row.index].table) }
+    let item = d.sidebar.groups[row.group].names[row.index]
+    let object = key.child(item.schema).child(item.name)
+    if item.signature is .Some(args) { object = object.child(args) }
+    if item.parent is .Some(parent) { object = object.child(parent) }
+    object.hash()
+}
+
+/// The previous frame can still show a different page after keyboard input.
+/// Leave the request pending until its actual target has layout geometry.
+fn Desk.reveal_tree(mut d: Desk,mut scene: ui.Scene<WindowMessage>) -> bool {
+    if !d.sidebar.reveal || !(d.panel is .None) { return false }
+    let cursor = d.sidebar.cursor
+    let id = desk_root().child("work").child("explorer").child("catalog")
+    let row = ui.Rect.zero()
+    if cursor%EXPLORER_PAGE != 0 {
+        let page = d.tree(d.page)
+        let at = cursor%EXPLORER_PAGE
+        if cursor < page.first || cursor-page.first >= page.items.len() { d.sidebar.reveal = false; return false }
+        row = scene.rect_of(id.index(d.tree_index(page.items[at],cursor))) ?? return false
+    }
+    d.sidebar.reveal = false
+    let rect = scene.rect_of(id) ?? return false
+    let range = scene.scroll_range(rect.x+rect.w/2.0,rect.y+rect.h/2.0) ?? return false
+    let dy = if cursor%EXPLORER_PAGE == 0 { -scene.scroll_of(id) } else {
+        if row.y < rect.y { row.y-rect.y }
+        else { std.num.max(0.0,row.y+row.h-rect.y-rect.h) }
+    }
+    if dy == 0.0 { return false }
+    let time = scene.now_ns
+    scene.eph.scroll_by(id,dy,range.most,time)
+}
+
+fn tree_header(mut v: ui.View<Msg>,d: Desk,p: Palette,index: u64,count: u64) {
+    let group = d.sidebar.groups[index]
+    let busy = d.sidebar.loading is .Some(loading) && loading.group == index
+    let title = upper(group_name(index))
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(p.hover)),radius: 5.0 })
+    v.row("title$index",ui.Box { h: .Fixed(32.0),gap: 3.0,align: .Center }) { mut v =>
+        v.row("group",ui.Box { style,h: .Fill,gap: 6.0,pad: ui.Insets.xy(5.0,0.0),align: .Center }) { mut v =>
+            v.on_click(.Desk(.Group(index,false)))
+            p.label(mut v,"toggle",if group.expanded { "⌄" } else { "›" },p.muted,14.0)
+            p.label(mut v,"heading",title,p.muted,11.0,ui.FACE_SEMIBOLD)
+            if busy { p.label(mut v,"busy","…",p.accent,12.0) }
+            else if group.loaded || index < 2 { p.label(mut v,"count","$count",p.muted,11.0) }
+        }
+        if index >= 2 && (group.loaded || !group.problem.is_empty()) {
+            chip(mut v,"reload","↻",.Desk(.Group(index,true)),p,false,.Fixed(28.0))
+            v.describe(0,"Reload ${group_name(index)}")
+        }
+    }
+    if group.expanded && !group.problem.is_empty() {
+        chip(mut v,"retry$index","Load failed · retry",.Desk(.Group(index,true)),p)
+    }
+}
+
+fn tree_entry(mut v: ui.View<Msg>,d: Desk,p: Palette,r: TreeRow,pos: u64,small: u64) {
+    let selected = d.explorer_focus && pos == d.sidebar.cursor
+    let relation = r.group < 2
+    let active = relation && d.tabs[d.active].table is .Some(t) && t == d.explorer.tables[r.index].table
+    let color = if selected || active { p.accent } else { p.body }
+    let style = v.style(ui.Style { bg: if selected { .Some(rgb(p.active)) } else if active { .Some(rgb(p.panel)) }
+        else { .None },hover_bg: .Some(rgb(p.hover)),radius: 5.0 })
+    v.row_ix(d.tree_index(r,pos),ui.Box { h: .Fixed(30.0),gap: 10.0,align: .Center,pad: ui.Insets.xy(8.0,0.0),style }) { mut v =>
+        if relation {
+            let item = d.explorer.tables[r.index]
+            v.describe(0,item.table.quoted())
+            table_icon(mut v,"icon",if r.group == 0 { p.muted } else { p.purple })
+            p.label(mut v,"name",short_text(item.table.name,small),color,13.0)
+        } else {
+            let id = d.sidebar.groups[r.group].names[r.index]
+            v.on_click(.Object(.Open(id.clone())))
+            let label = id.label()
+            v.describe(0,"${id.kind.label()} $label")
+            let kind = match id.kind { .Procedure => "P",.Function => "ƒ",.Trigger => "T",_ => "#" }
+            p.label(mut v,"icon"," $kind",p.purple,13.0,ui.FACE_MONO)
+            p.label(mut v,"name",short_text(label,small),color,13.0)
+        }
+    }
+    // Raw input is attached to the most recently *closed* node. The row
+    // owns the whole hit area, including the whitespace after its label.
+    if relation {
+        v.on_input { move e =>
+            if e.kind is .Down { button: .Left,.. } || e.kind is .Key { key: .Enter,.. } {
+                .Send(.Desk(.Relation(d.explorer.tables[r.index].table.clone(),e.mods.opt)))
+            } else { .Pass }
+        }
+    }
+}
+
+fn explorer_tree(mut v: ui.View<Msg>,d: Desk,p: Palette,small: u64) {
+    light_field(mut v,"search","Filter objects…",d.search,p,.Fill) { move text => .Desk(.Search(move text)) }
+    for key in [ui.KeyIn.Up,.Down,.Home,.End,.PageUp,.PageDown] { v.on_key(key,ui.Mods {},.Desk(.TreeMove(key))) }
+    v.on_key(.Enter,ui.Mods {},.Desk(.TreeOpen(false)))
+    v.on_key(.Enter,ui.Mods { opt: true },.Desk(.TreeOpen(true)))
+    let rows = d.tree(d.page)
+    if rows.total > EXPLORER_PAGE || d.page > 0 {
+        v.row("pages",ui.Box.row(5.0)) { mut v =>
+            p.label(mut v,"total","${rows.total} · p${d.page+1}",p.muted,12.0)
+            v.space()
+            if d.page > 0 { chip(mut v,"prev","‹",.Desk(.ExplorerPage(false)),p) }
+            if rows.total > rows.first+EXPLORER_PAGE { chip(mut v,"next","›",.Desk(.ExplorerPage(true)),p) }
+        }
+    }
+    v.scroll("catalog",ui.Box { h: .Fill,gap: 2.0 }) { mut v =>
+        if d.discovery is .Reading(_) {
+            p.label(mut v,"loading","Loading objects…",p.muted)
+            activity_signal(mut v,p)
+            return
+        }
+        if !d.explorer.warning.is_empty() { p.label(mut v,"warning","Explorer unavailable",p.amber) }
+        if rows.total == 0 && !d.search.is_empty() { p.label(mut v,"empty","No matching objects",p.muted) }
+        let n: u64 = 0
+        for group in 0..d.tree_groups() {
+            if !tree_group(d.engine.descriptor(),group) { continue }
+            if group < 2 && rows.counts[group] == 0 { continue }
+            tree_header(mut v,d,p,group,rows.counts[group])
+            while n < rows.items.len() && rows.items[n].group == group {
+                tree_entry(mut v,d,p,rows.items[n],rows.first+n,small)
+                n += 1
+            }
+        }
+    }
+}

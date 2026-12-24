@@ -1,0 +1,3 @@
+Workspace {
+    members: [".", "ctl", "desktop", "pkg/ui", "pkg/ui-app", "pkg/ui/upstream/*", "pkg/pg"]
+}

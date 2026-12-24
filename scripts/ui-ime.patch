@@ -1,0 +1,124 @@
+--- a/slab/slab.blood
++++ b/slab/slab.blood
+@@ -872,6 +872,7 @@
+     lists: Vec<ui.ListAt>
+     shares: Vec<ui.engine.Share>
+     marks: Vec<ui.engine.Mark>
++    input_cursors: Vec<(u32,u64,ui.ImeCursor)> = []
+     slides: Vec<ui.engine.TextSlide>
+     live_boxes: Vec<ui.engine.LiveAt> = []
+     paints: Vec<ui.engine.PaintAt> = []
+@@ -1054,6 +1055,7 @@
+     d.lists.clear()
+     d.shares.clear()
+     d.marks.clear()
++    d.input_cursors.clear()
+     d.slides.clear()
+     d.live_boxes.clear()
+     d.paints.clear()
+@@ -1223,6 +1225,7 @@
+     field_text: Vec<u8> = []
+     field_preedit_node: u32 = ui.NO_NODE
+     ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
++    input_owner: ui.Id = ui.Id.none()
+     /// Lazy snapshots of `fade_exit` text/button payloads: `0..ghost_texts_from` for live rows,
+     /// `ghost_texts_from..` for exiting ghosts (evicted ghost slots set `node = ui.NO_NODE`).
+     fade_texts: Vec<ui.engine.FadeText> = []
+--- a/slab/field.blood
++++ b/slab/field.blood
+@@ -218,6 +218,7 @@
+     shown.field_text.clear()
+     shown.field_preedit_node = ui.NO_NODE
+     shown.ime_cursor = ui.ImeCursor.inactive()
++    input_chrome(decl,mut shown,eph.focus)
+     if fields.len == 0 { return }
+     let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
+     for f in fields {
+--- a/window/core.blood
++++ b/window/core.blood
+@@ -165,6 +165,7 @@
+     cancel_ime: bool = false
+     /// Committed IME cursor snapshot from the latest encoded frame.
+     ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
++    input_owner: ui.Id = ui.Id.none()
+     ime_dirty: bool = false
+     a11y_updates: u64
+     last_kind: ui.engine.FrameKind
+@@ -269,6 +270,10 @@
+ /// Grow for a new high-water mark before entering the zero-allocation encoder.
+ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown, kind: ui.engine.FrameKind) {
+     c.cancel_ime = c.cancel_ime || shown.cancel_ime
++    if c.input_owner != shown.input_owner {
++        if c.ime_cursor.active != 0u32 { c.cancel_ime = true }
++        c.input_owner = shown.input_owner
++    }
+     if c.ime_cursor != shown.ime_cursor {
+         c.ime_cursor = shown.ime_cursor
+         c.ime_dirty = true
+--- a/linux/shell_linux.h
++++ b/linux/shell_linux.h
+@@ -150,6 +150,9 @@
+ #if UI_LINUX_HAS_TEXT_INPUT
+     struct zwp_text_input_manager_v3 *ti_mgr;
+     struct zwp_text_input_v3         *ti;
++    UiImeCursor                       ti_cursor;
++    bool                              ti_entered;
++    bool                              ti_enabled;
+     bool                              ti_pending_preedit;
+     bool                              ti_pending_commit;
+     char                              ti_preedit_pend[UI_IME_BUF_CAP];
+--- a/linux/wayland_linux.c
++++ b/linux/wayland_linux.c
+@@ -637,11 +637,16 @@
+ }
+ 
+ static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
+-    (void)d; (void)ti; (void)surf;
++    LinuxShell *s = d;
++    if (s->ti != ti || s->wl_surf != surf) return;
++    s->ti_entered = true;
++    if (s->ti_cursor.active) (void)wayland_sync_ime_cursor(s, s->ti_cursor);
+ }
+ static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
+     (void)ti; (void)surf;
+     LinuxShell *s = d;
++    s->ti_entered = false;
++    s->ti_enabled = false;
+     s->ti_pending_preedit = false;
+     s->ti_preedit_pend_len = 0u;
+     s->ti_pending_commit = false;
+@@ -673,6 +678,11 @@
+ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
+     (void)ti; (void)serial;
+     LinuxShell *s = d;
++    if (!s->ti_enabled) {
++        s->ti_pending_preedit = false;
++        s->ti_pending_commit = false;
++        return;
++    }
+     uint64_t ts = mono_ns();
+     pthread_mutex_lock(&s->mu);
+     if (s->ti_pending_commit) {
+@@ -1053,9 +1063,12 @@
+ #if UI_LINUX_HAS_TEXT_INPUT
+ UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
+     if (!s->ti) return 0u;
++    s->ti_cursor = next;
++    if (!s->ti_entered) return 1u;
+     if (next.active != 0u) {
+         float ui_sc = ui_scale_of(s);
+-        zwp_text_input_v3_enable(s->ti);
++        if (!s->ti_enabled) zwp_text_input_v3_enable(s->ti);
++        s->ti_enabled = true;
+         float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+         float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+         float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
+@@ -1067,6 +1080,8 @@
+             (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
+         );
+     } else {
++        if (!s->ti_enabled) return 1u;
++        s->ti_enabled = false;
+         zwp_text_input_v3_disable(s->ti);
+     }
+     zwp_text_input_v3_commit(s->ti);

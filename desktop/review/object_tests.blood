@@ -1,0 +1,245 @@
+namespace rowboat
+
+test "explorer groups load lazily, search signatures and parents, share pagination and reject retired replies" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let d = Desk.new(1,p.clone(),Explorer { selected: "public",schema: "public" },true)
+        let state = State {}
+        d.explorer.tables.push(Relation { kind: "VIEW",table: Table { schema: "public",name: "accounts" } })
+        for i in 0..199 {
+            d.explorer.tables.push(Relation { kind: "TABLE",table: Table { schema: "public",name: "tab$i" } })
+        }
+        assert d.tree(0).items[0] == (TreeRow { group: 0,index: 1 })
+        assert d.tree(0).total == EXPLORER_PAGE && pool.inputs[1].try_recv().is_err()
+        d.toggle_group(3,false,pool)?
+        let request = pool.inputs[1].try_recv()?
+        assert request.work is .ObjectList("public",.Function)
+        let numeric = ObjectIdentity { engine: d.engine.wire(),kind: .Function,schema: "public",name: "calculate",signature: .Some("n integer") }
+        let other = numeric.clone()
+        other.signature = .Some("amt numeric")
+        let _ = d.finish(Finished { key: request.key,answer: .ObjectList("public",.Function,[numeric.clone(),other.clone()]) },mut state)
+        assert d.tree(1).items.len() == 2
+        d.tree_move(.End)
+        assert d.page == 1 && d.sidebar.cursor == 201 && d.sidebar.reveal
+        d.tree_open(pool,state,false)?
+        let open = pool.inputs[1].try_recv()?
+        assert open.work is .InspectObject(id) && id == other
+        let _ = d.finish(Finished { key: open.key,answer: .Failed(.Deadline) },mut state)
+        d.panel = .None
+        d.search = "INTEger"
+        assert d.tree(0).items == [TreeRow { group: 3,index: 0 }]
+        d.toggle_group(3,false,pool)?
+        assert d.tree(0).total == 0
+        d.toggle_group(3,false,pool)?
+        assert d.tree(0).total == 1 && d.running == 0
+        d.toggle_group(4,false,pool)?
+        let triggers = pool.inputs[1].try_recv()?
+        let trigger = ObjectIdentity { engine: d.engine.wire(),kind: .Trigger,schema: "public",name: "stamp",parent: .Some("Café") }
+        let _ = d.finish(Finished { key: triggers.key,answer: .ObjectList("public",.Trigger,[trigger.clone()]) },mut state)
+        d.search = "CAFÉ"
+        assert d.tree(0).items == [TreeRow { group: 4,index: 0 }]
+        d.toggle_group(4,true,pool)?
+        let refresh = pool.inputs[1].try_recv()?
+        d.generation += 1
+        let _ = d.finish(Finished { key: refresh.key,answer: .ObjectList("public",.Trigger,[trigger.clone()]) },mut state)
+        assert d.tree(0).total == 0 && !d.sidebar.groups[4].loaded
+        d.search = ""
+        d.transaction = .Active
+        assert (try d.toggle_group(4,true,pool)).is_err()
+        d.clear_relations()
+        assert d.tree(0).total == 200 && !d.sidebar.groups[3].expanded
+        d.engine = .SQLite
+        assert d.tree_groups() == 2
+    }
+}
+
+test "object editor constructs only exact patches and the SQL review freezes the underlying draft" {
+    provide { std.sys.Host,ui.WindowHost,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let d = Desk.new(1,p,Explorer { selected: "s",schema: "s",database: "work" },true)
+        let f = ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "s",name: "price",kind: .Function,signature: .Some("n numeric") },
+            catalog: load_json(r#"{"record":{"prosrc":"SELECT n","prosecdef":true},"language":"sql","comment":"Previous"}"#)?,
+            origin: .Null,definition: r"CREATE FUNCTION s.price(n numeric) RETURNS numeric LANGUAGE sql AS $x$SELECT n$x$" }
+        let form = ObjectPanel.inspected(d.management_target(),f.clone())
+        form.draft = form.draft_for(.Security)?
+        assert form.patch()? == (ObjectPatch.RoutineSecurity { definer: true })
+        form.draft = form.draft_for(.Comment)?
+        assert form.patch()? == (ObjectPatch.RoutineComment { comment: "Previous" })
+        form.draft = form.draft_for(.Body)?
+        assert form.patch()? == (ObjectPatch.RoutineBody { body: "SELECT n" })
+        assert (try form.draft_for(.Options)).is_err()
+        let seq = ObjectPanel.inspected(d.management_target(),ObjectSnapshot {
+            identity: ObjectIdentity { engine: "Postgres",schema: "s",name: "counter",kind: .Sequence },
+            definition: "",catalog: .Null,origin: .Null })
+        seq.draft = seq.draft_for(.Options)?
+        seq.draft.values[0] = " -7 "
+        seq.draft.values[3] = "120"
+        seq.draft.cycle = .Some(false)
+        assert seq.patch()? == (ObjectPatch.Sequence { patch: SequencePatch {
+            increment: .Some(-7),start: .Some(120),cycle: .Some(false) } })
+        seq.draft.values[2] = "12.2"
+        assert (try seq.patch()).is_err()
+        d.panel = .Object(move form)
+        d.object_action(.Edit(.Comment),pool,0)?
+        d.object_action(.Review,pool,0)?
+        let job = pool.inputs[1].try_recv()?
+        assert job.work is .PrepareChange(.Object(orig,patch)) && orig == f && patch is .RoutineComment { .. }
+        assert d.approval is .Some(page) && page.current(d) && page.ready.is_none()
+        let state = State {}
+        let _ = d.finish(Finished { key: job.key,answer: .Failed(.Conflict("Stale object")) },mut state)
+        assert d.approval.is_none() && d.problem && d.panel is .Object(form) && form.page is .Edit
+        d.profile.read_only = true
+        assert (try d.object_action(.Review,pool,0)).is_err()
+        assert d.running == 0 && d.approval.is_none() && pool.inputs[1].try_recv().is_err()
+    }
+}
+
+test "object drafts use projected view text and only provider-approved trigger modes" {
+    provide { std.sys.Host } {
+        let d = designer_desk(.PostgreSQL)
+        let obj = ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "public",name: "names",kind: .View },
+            definition: "",origin: .Null,catalog: load_json(r#"{"columns":[{"name":"n"}],"query":"  SELECT ';' AS n;  "}"#)? }
+        let view = ObjectPanel.inspected(d.management_target(),obj.clone())
+        assert view.edits.query == "SELECT ';' AS n"
+        view.draft = view.draft_for(.Query)?
+        assert view.patch()? == (ObjectPatch.ViewQuery { query: "SELECT ';' AS n" })
+
+        obj.identity.kind = .Trigger
+        obj.identity.parent = .Some("items")
+        obj.catalog = load_json(r#"{"record":{"tgenabled":"R"}}"#)?
+        let trigger = ObjectPanel.inspected(d.management_target(),obj.clone())
+        trigger.page = .Edit
+        trigger.draft = trigger.draft_for(.Mode)?
+        assert trigger.patch()? == (ObjectPatch.TriggerEnabled { state: .Replica })
+        assert trigger.accepts(.Mode(.Always))
+        trigger.edits.modes = [.Replica,.Disabled]
+        assert !trigger.accepts(.Mode(.Always)) && trigger.accepts(.Mode(.Disabled))
+        trigger.draft.mode = .Always
+        assert !trigger.accepts(.Review) && (try trigger.patch()).is_err()
+
+        obj.catalog = load_json(r#"{"record":{"tgenabled":"?"}}"#)?
+        let invalid = ObjectPanel.inspected(d.management_target(),move obj)
+        assert invalid.edits.fields.is_empty() && (try invalid.draft_for(.Mode)).is_err()
+    }
+}
+
+test "object inspection requires the displayed page, overload, parent and workspace" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = designer_desk(.PostgreSQL)
+        let rows: Vec<ObjectIdentity> = []
+        for i in 0..101 {
+            rows.push(ObjectIdentity { engine: "Postgres",schema: "public",name: "price_$i",kind: .Function,signature: .Some("numeric") })
+        }
+        let first = rows[0].clone()
+        let last = rows[100].clone()
+        let overload = first.clone()
+        overload.signature = .Some("integer")
+        d.open_tool(.Object(ObjectPanel { target: d.management_target(),kind: .Function,names: move rows }))
+        assert d.document_input(.Object(.Open(first.clone()))) && !d.document_input(.Object(.Open(overload.clone())))
+        assert !d.document_input(.Object(.List(.Role))) && !d.document_input(.Object(.Open(last.clone())))
+        d.object_action(.Open(overload),pool,0)?
+        d.object_action(.Page(true),pool,0)?
+        assert d.document_input(.Object(.Open(last.clone()))) && !d.document_input(.Object(.Page(true)))
+        d.object_action(.Open(first.clone()),pool,0)?
+        d.object_action(.Filter("PRICE_100"),pool,0)?
+        d.object_action(.Open(first),pool,0)?
+        assert d.running == 0 && pool.inputs[1].try_recv().is_err()
+        d.object_action(.Open(last.clone()),pool,0)?
+        let job = pool.inputs[1].try_recv()?
+        assert job.work is .InspectObject(id) && id == last
+        let state = State {}
+        let obj = ObjectSnapshot { identity: last,definition: r"CREATE FUNCTION public.price_100(numeric) RETURNS int LANGUAGE sql AS $$SELECT 1$$",catalog: load_json(r#"{"language":"sql"}"#)?,origin: .Null }
+        let _ = d.finish(Finished { key: job.key,answer: .InspectedObject(obj) },mut state)
+        assert !d.document_input(.Object(.Edit(.Mode))) && d.document_input(.Object(.Edit(.Body)))
+        assert !d.document_input(.Object(.List(.Trigger)))
+        d.profile.read_only = true
+        assert !d.document_input(.Object(.Edit(.Body)))
+        d.profile.read_only = false
+        let trigger = ObjectIdentity { engine: "Postgres",schema: "public",name: "audit",kind: .Trigger,parent: .Some("items") }
+        d.open_tool(.Object(ObjectPanel { target: d.management_target(),kind: .Trigger,names: [trigger.clone()] }))
+        let other = trigger.clone()
+        other.parent = .Some("customers")
+        assert !d.document_input(.Object(.Open(other)))
+        d.host_epoch += 1
+        assert (try d.object_action(.Open(trigger),pool,0)) is .Err(.Conflict(_))
+        assert d.running == 0 && pool.inputs[1].try_recv().is_err()
+    }
+}
+
+test "routine inspection admits metadata independently of quoted body replacement" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = designer_desk(.PostgreSQL)
+        for (language,definition) in [("plpython3u",r"CREATE FUNCTION f() RETURNS int LANGUAGE plpython3u AS $$return 1$$"),
+            ("sql","CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1"),
+            ("sql",r"AS $$SELECT 1$$ AS $$SELECT 2$$")] {
+            let obj = ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "public",name: "f",kind: .Function,signature: .Some("") },
+                definition: definition.clone(),catalog: load_json("{\"language\":\"$language\"}")?,origin: .Null }
+            assert (try object_plan(obj,.RoutineBody { body: "SELECT 2" })) is .Err(.Unsupported(_))
+            let form = ObjectPanel.inspected(d.management_target(),obj.clone())
+            assert form.edits.fields == [ObjectField.Comment,.Security]
+            assert (try form.draft_for(.Body)).is_err()
+            form.page = .Edit
+            form.draft = ObjectDraft { field: .Body }
+            assert !form.accepts(.Review) && (try form.patch()).is_err()
+            for field in form.edits.fields {
+                form.draft = form.draft_for(field)?
+                assert form.accepts(.Review) && (try object_plan(obj,form.patch()?)).is_ok()
+            }
+            d.panel = .Object(move form)
+            let serial = d.tool_serial
+            d.object_action(.Edit(.Body),pool,0)?
+            assert d.tool_serial == serial && d.panel is .Object(f) && f.draft.field is .Security
+            assert d.running == 0 && pool.inputs[1].try_recv().is_err()
+        }
+    }
+}
+
+test "materialized view replacement and concurrent refresh follow snapshot evidence" {
+    provide { std.sys.Host } {
+        let d = designer_desk(.PostgreSQL)
+        let obj = ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "public",name: "summary",kind: .MaterializedView },
+            definition: "",origin: .Null,catalog: load_json(r#"{"query":"SELECT 1 AS id;","columns":[{"name":"id"}],"indexes":[],"dependencies":[{}]}"#)? }
+        let f = ObjectPanel.inspected(d.management_target(),obj.clone())
+        assert f.edits.fields == [ObjectField.Refresh,.Index] && !f.accepts(.Edit(.Query))
+        assert (try object_plan(obj,.MaterializedQuery { query: "SELECT 1 AS id" })) is .Err(.Unsupported(_))
+        f.page = .Edit
+        f.draft = f.draft_for(.Refresh)?
+        assert f.accepts(.Populate) && !f.accepts(.Concurrent) && (try object_plan(obj,f.patch()?)).is_ok()
+        f.draft.concurrent = true
+        assert !f.accepts(.Review) && (try f.patch()).is_err()
+        obj.catalog = load_json(r#"{"query":"SELECT 1 AS id;","columns":[{"name":"id"}],"dependencies":[],"replacement_limits":[],
+            "owner":{"is_current":true},"record":{"relispopulated":true},"indexes":[{"name":"idx","definition":"CREATE UNIQUE INDEX idx ON summary(id)",
+            "record":{"indisunique":true,"indisvalid":true,"indisready":true,"indisclustered":false,"indisreplident":false}}]}"#)?
+        let ready = ObjectPanel.inspected(d.management_target(),obj.clone())
+        assert ready.edits.fields == [ObjectField.Refresh,.Index,.Query]
+        assert ready.draft_for(.Index)?.values[0] == "summary_idx"
+        ready.page = .Edit
+        ready.draft = ready.draft_for(.Refresh)?
+        assert ready.accepts(.Concurrent)
+        ready.draft.concurrent = true
+        assert (try object_plan(obj,ready.patch()?)).is_ok()
+        ready.draft = ready.draft_for(.Query)?
+        assert ready.patch()? == (ObjectPatch.MaterializedQuery { query: "SELECT 1 AS id" })
+        assert (try object_plan(obj,ready.patch()?)).is_ok()
+    }
+}
+
+test "partial object providers advertise and match only their admitted kinds" {
+    let d = Engine.PostgreSQL.descriptor()
+    d.tools.objects = .Some(.PgCatalog(ObjectKinds { procedures: true,sequences: true }))
+    assert object_description(d) == "Inspect and edit procedures, sequences"
+    let pick = Pick { target: .Command(.Objects),title: "Database objects…",aliases: object_aliases(d) }
+    for word in ["procedures","routines","sequences","object definition"] { assert ranked([pick.clone()],word,State {}).len() == 1 }
+    for word in ["functions","triggers","materialized views","views"] { assert ranked([pick.clone()],word,State {}).is_empty() }
+    d.tools.objects = .Some(.PgCatalog(ObjectKinds { materialized_views: true }))
+    assert object_description(d) == "Inspect and edit materialized views"
+    assert object_aliases(d) == "objects|object definition|materialized views"
+}

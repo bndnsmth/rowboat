@@ -1,0 +1,243 @@
+namespace rowboat
+
+priv fn framed(input: [u8],format: Format,width: u64) -> BatchReader fails { Error } {
+    read_records(input,format,.Stream,width)?
+}
+
+test "ordinary imports and guarded transfers enforce their own record contracts" {
+    let table = Table { schema: "main",name: "a\"b" }
+    for sql in ["","[]"] {
+        let format: Format = if sql.is_empty() { .Csv } else { .Json }
+        assert parse_inserts(sql,format)?.rows.is_empty()
+        assert (try framed(sql,format,3)).is_err()
+    }
+    let defaults = parse_inserts("[{},{}]",.Json)?
+    let stmt = "INSERT INTO \"main\".\"a\"\"b\" DEFAULT VALUES;"
+    assert preview_inserts(defaults,table,.SQLite)? == "$stmt\n$stmt"
+    assert (try parse_inserts("[{},{\"extra\":1}]",.Json)).is_err()
+    assert (try framed("[{}]",.JsonArray,1)).is_err()
+    let csv = "v\nab\"c\n\"value\"tail\n\"unterminated"
+    let parsed = parse_inserts(csv,.Csv)?
+    assert parsed.rows == [[Cell.Text("ab\"c")],[Cell.Text("valuetail")],[Cell.Text("unterminated")]]
+    for source in ["v\nab\"c","v\n\"value\"tail\n","v\n\"unterminated"] {
+        assert (try framed(source,.Csv,2)).is_err()
+    }
+    let raw = r#"[{"b":{"$binary":"00","$binary":"ff"}}]"#
+    assert parse_inserts(raw,.Json)?.rows == [[Cell.Binary([255])]]
+    assert (try framed(raw,.JsonArray,1)).is_err()
+    for invalid in [r#"[{"x":1,"\u0078":2}]"#,r#"[{"x":"\ud800"}]"#,r#"[{"\udc00":1}]"#,
+                    r#"[{"x":1},]"#,r#"[{"x":1} {"x":2}]"#,r#"[{"x":[] }]"#] {
+        assert (try framed(invalid,.JsonArray,1)).is_err()
+        assert (try parse_inserts(invalid,.Json)).is_err()
+    }
+    let exact = r#"[{"c":-0,"a":1.000E08,"b":1e400,"d":-0.12345678901234567890123456789}]"#
+    let numbers = framed(exact,.JsonArray,3)?
+    assert numbers.columns == ["a","b","c","d"]
+    assert numbers.retained == [[Cell.Text("1.000e+08"),.Text("1e+400"),.Text("-0"),.Text("-0.12345678901234567890123456789")]]
+    assert parse_inserts(exact,.Json)?.rows == numbers.retained
+}
+
+test "reused JSON slots follow decoded names across permutations and split lines" {
+    let a = r#"{"z":null,"a":"first","b":"1"}"#
+    let b = r#"{"\u0062":"2","z":"second","a":null}"#
+    let c = r#"{"b":"3","z":null,"\u0061":"last"}"#
+    let lines = "$a\r\n$b\r$c\n$a"
+    let expected: Vec<Vec<Cell>> = [[.Text("first"),.Text("1"),.Null],[.Null,.Text("2"),.Text("second")],
+        [.Text("last"),.Text("3"),.Null],[.Text("first"),.Text("1"),.Null]]
+    for width in [1u64,7,a.len(),a.len()+1,65536] {
+        assert framed(lines,.Jsonl,width)?.retained == expected
+        assert framed("[$a,$b,$c,$a]",.JsonArray,width)?.retained == expected
+    }
+    for bad in [r#"{"z":null,"\u007a":null,"b":1}"#,r#"{"b":1,"a":2}"#,
+        r#"{"a":1,"b":2,"x":3}"#,r#"{"a":1,"b":2,"z":3,"x":4}"#] {
+        assert (try framed("$lines\n$bad",.Jsonl,13)).is_err()
+    }
+    let padded = "$a${" ".repeat(MIB-a.len()-1)}"
+    assert framed("$padded\n",.Jsonl,65536)?.rows == 1
+    assert (try framed("$padded\r\n",.Jsonl,65536)).is_err()
+}
+
+test "CSV and JSON retain every scalar and separator across arbitrary byte boundaries" {
+    let chars = ["a","'","\"","🛶","中",",","}","[","\\","\n","\r","\r\n","é","\t","\\N","\\x00","\u{feff}"]
+    verify.property(name: "record_boundary",seed: 0xa9ec52u64,trials: 480u64,shrink_replays: 80u64) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(32) { text.push(chars[t.pick(chars.len())]) }
+        let width = t.pick(11)+1
+        let formats = [Format.Csv,.JsonArray,.Jsonl]
+        let format = formats[t.pick(3)]
+        let row: Vec<Cell> = [.Text(text.clone()),.Binary([0,255]),.Null]
+        let columns: Vec<Column> = [Column { name: "a" },Column { name: "b" },Column { name: "c" }]
+        let bytes = std.bytes.Bytes.new()
+        if format is .Csv { bytes.push_str("a,b,c\r\n") }
+        if format is .JsonArray { bytes.push_byte('[') }
+        let ok = (try render_row(mut bytes,if format is .JsonArray { .Json } else { format },.SQLite,"",columns,row)).is_ok()
+        if format is .JsonArray { bytes.push_byte(']') }
+        t.show("value",text)
+        t.show("chunk",width)
+        ok && (try framed(bytes.view_of(),format,width)) is .Ok(r) &&
+            r.rows == 1 && r.retained.len() == 1 && r.retained[0] == row
+    }
+}
+
+test "single-byte import reads strip one file signature and preserve last-value binary wrappers only in ordinary JSON" {
+    let source = "\u{feff}\"v\"\r\n\u{feff}\n"
+    for mode in [ImportMode.Stream,.Changes] {
+        let data = read_records(source,.Csv,mode,1)?
+        assert data.columns == ["v"] && data.retained == [[Cell.Text("\u{feff}")]]
+        assert read_records("\u{fefe}\ntext",.Csv,mode,1)?.columns == ["\u{fefe}"]
+    }
+    for depth in [0u64,1,124,125] {
+        let old = "${"[".repeat(depth)}null${"]".repeat(depth)}"
+        let json = r#"[{"b":{"$binary":"#
+        json.push(old)
+        json.push(r#","\u0024binary":"ff"}}]"#)
+        if depth <= 124 { assert read_records(json,.Json,.Changes,1)?.retained == [[Cell.Binary([255])]] }
+        else { assert (try parse_inserts(json,.Json)).is_err() }
+        assert (try framed(json,.JsonArray,1)).is_err()
+    }
+    for bad in [r#"[{"b":{"$binary":"ff","$binary":null}}]"#,r#"[{"b":{"$binary":[1,],"$binary":"ff"}}]"#,
+                r#"[{"b":{"$binary":{"a":"\ud800"},"$binary":"ff"}}]"#] {
+        assert (try parse_inserts(bad,.Json)).is_err()
+    }
+}
+
+test "streaming budgets cover the complete encoding including CRLF and never truncate a sample cell" {
+    let data = "x".repeat(MIB-2)
+    let preview = framed("v\r\n$data\r\nv2\r\n",.Csv,65536)?
+    assert preview.rows == 2 && preview.retained == [[Cell.Text("v2")]]
+    assert (try framed("v\n${data}x\r\n",.Csv,65537)).is_err()
+    assert (try framed("v\n${data}xx\n",.Csv,65536)).is_err()
+    let latest = framed("v\n${data}xx",.Csv,65536)?
+    assert latest.rows == 1 && latest.retained.is_empty()
+    let items = framed("v\n${"item\n".repeat(301)}",.Csv,5)?
+    assert items.rows == 301 && items.retained.len() == 50
+}
+
+test "ordinary insert changes run per-row triggers and roll back together; streaming never replaces existing rows" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-import-modes")?
+        defer dir.close_quiet()
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("db")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        let path = dir.join("data.csv")?
+        let table = Table { schema: "main",name: "NOTES" }
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE notes(id INTEGER PRIMARY KEY ON CONFLICT REPLACE,v TEXT UNIQUE DEFAULT 'start')")?
+            let _ = select_sql("CREATE TABLE audit(id INT)")?
+            let _ = select_sql("CREATE TRIGGER noticed AFTER INSERT ON notes BEGIN INSERT INTO audit VALUES(new.id); END")?
+            commit_inserts(parse_inserts("[{}]",.Json)?,table)?
+            assert scalar("SELECT v FROM notes")? == "start"
+            let bad = parse_inserts("id,v\n2,later\n3,start",.Csv)?
+            assert (try commit_inserts(bad,table)).is_err()
+            assert scalar("SELECT count(*) FROM audit")? == "1" && Database.transaction() is .Idle
+            save_private(path,"id,v\n2,later\n1,override\n")?
+            let preview = preview_import(path,.Csv,t)?
+            assert (try apply_import(table,preview,t)).is_err()
+            let _ = select_sql("DROP TRIGGER noticed")?
+            assert (try apply_import(table,preview,t)).is_err()
+            assert scalar("SELECT group_concat(v) FROM notes")? == "start" && Database.transaction() is .Idle
+            commit_inserts(parse_inserts(read_text(path)?,.Csv)?,table)?
+            assert scalar("SELECT v FROM notes WHERE id=1")? == "override"
+            save_private(path,"id,v\n4,original\n")?
+            let fresh = preview_import(path,.Csv,t)?
+            fresh.sample[0][1] = .Text("edited sample")
+            fresh.rows += 1
+            assert (try apply_import(table,fresh,t)) is .Err(.Conflict(_))
+            assert Database.transaction() is .Idle && scalar("SELECT count(*) FROM notes WHERE id=4")? == "0"
+            fresh.rows -= 1
+            apply_import(table,fresh,t)?
+            assert scalar("SELECT v FROM notes WHERE id=4")? == "original"
+        }
+    }
+}
+
+priv layer CancelAtImportCommit(t: Ticket): Progress needs { Native } {
+    fn update(info: ProgressInfo) {
+        if info.phase is .Committing { Native.cancel(t.token) }
+    }
+}
+
+test "import decisions respect immediate and deferred constraints across decoder batches" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-import-boundaries")?
+        defer dir.close_quiet()
+        let t = Ticket.new(10000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("db")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        let path = dir.join("rows.csv")?
+        let direct = Table { schema: "main",name: "direct" }
+        let later = Table { schema: "main",name: "later" }
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE direct(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES direct)")?
+            let _ = select_sql("CREATE TABLE later(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES later DEFERRABLE INITIALLY DEFERRED)")?
+            save_private(path,"id,parent\n1,2\n2,\\N\n")?
+            let preview = preview_import(path,.Csv,t)?
+            assert (try apply_import(direct,preview,t)) is .Err(.Query(reason)) && reason.starts_with("Importing row 1:")
+            assert Database.transaction() is .Idle && scalar("SELECT count(*) FROM direct")? == "0"
+            apply_import(later,preview,t)?
+            assert scalar("SELECT count(*) FROM later")? == "2"
+            save_private(path,"id,parent\n3,1\n4,999\n")?
+            let rejected = preview_import(path,.Csv,t)?
+            assert (try apply_import(later,rejected,t)) is .Err(.Query(_))
+            assert Database.transaction() is .Idle && scalar("SELECT count(*) FROM later")? == "2"
+            let csv = "id,parent\n"
+            for i in 1..275 { csv.push("$i,\\N\n") }
+            save_private(path,"${csv}1,\\N\n")?
+            let duplicate = preview_import(path,.Csv,t)?
+            assert (try apply_import(direct,duplicate,t)) is .Err(.Query(reason)) && reason.starts_with("Importing row 275:")
+            assert Database.transaction() is .Idle && scalar("SELECT count(*) FROM direct")? == "0"
+            save_private(path,csv)?
+            let valid = preview_import(path,.Csv,t)?
+            let stop = Ticket.new(10000)?
+            defer stop.close()
+            provide { Connected(db,stop),CancelAtImportCommit(stop) } {
+                assert (try apply_import(direct,valid,stop)) is .Err(.Cancelled(_))
+            }
+            assert Database.transaction() is .Idle && scalar("SELECT count(*) FROM direct")? == "0"
+            apply_import(direct,valid,t)?
+            assert scalar("SELECT count(*) FROM direct")? == "274"
+        }
+    }
+}
+
+test "an import cannot take over a caller transaction or a replaced SQLite namespace" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-import-owner")?
+        defer dir.close_quiet()
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("db")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        let path = dir.join("rows.csv")?
+        let table = Table { schema: "aux",name: "notes" }
+        provide { Connected(db,t) } {
+            let _ = select_sql("ATTACH ':memory:' AS aux")?
+            let _ = select_sql("CREATE TABLE aux.notes(id INTEGER PRIMARY KEY)")?
+            save_private(path,"id\n2\n")?
+            let preview = preview_import(path,.Csv,t)?
+            let before = sqlite_edit_target(table)?
+            Database.begin(.Manual)?
+            let _ = select_sql("INSERT INTO aux.notes VALUES(1)")?
+            assert (try apply_import(table,preview,t)) is .Err(.Conflict(_))
+            assert (try commit_inserts(parse_inserts("id\n2\n",.Csv)?,table)) is .Err(.Conflict(_))
+            assert Database.transaction() is .Active && scalar("SELECT id FROM aux.notes")? == "1"
+            Database.finish(false)?
+            let _ = select_sql("DETACH aux")?
+            let _ = select_sql("ATTACH ':memory:' AS aux")?
+            let _ = select_sql("CREATE TABLE aux.notes(id INTEGER PRIMARY KEY)")?
+            Database.begin(.Write)?
+            assert (try plan_inserts(table,preview.columns,.Stream,"",.Some(before))) is .Err(.Conflict(_))
+            Database.finish(false)?
+            apply_import(table,preview,t)?
+            assert scalar("SELECT id FROM aux.notes")? == "2"
+            db.retire()
+            db.retire()
+            assert Database.transaction() is .Unknown
+            assert (try select_sql("SELECT 1")) is .Err(.Conflict(_))
+            assert (try Database.begin(.Read)) is .Err(.Conflict(_))
+        }
+    }
+}

@@ -1,0 +1,244 @@
+namespace rowboat
+
+fn filter_value(v: Cell) -> str {
+    match v {
+        .Binary(b) => "<${quantity(b.len(),"byte")}>"
+        .Null => "NULL"
+        .Text(text) => "'${short_text(text,64).replace("'","''")}'"
+    }
+}
+
+/// This is display text only. The server receives page_sql's bound values.
+fn describe_predicate(expr: Predicate) -> str {
+    match expr {
+        .Leaf(c) => {
+            let op = rule_op(c.op)
+            let label = rule_labels()[ui.Choice.index(op)]
+            let value = if op.arity() == 0 { "" } else { " ${filter_value(c.value)}" }
+            "${short_text(c.column,48)} $label$value"
+        }
+        .Group { all,children } => {
+            if children.is_empty() { return if all { "TRUE" } else { "FALSE" } }
+            let parts: Vec<str> = []
+            for c in children {
+                if parts.len() == 10 { parts.push("…"); break }
+                parts.push(short_text(describe_predicate(c),180))
+            }
+            let joined = std.text.join(parts,if all { " AND " } else { " OR " })
+            if children.len() == 1 { joined } else { "($joined)" }
+        }
+        .In { column,values,negated } => {
+            let parts: Vec<str> = []
+            for v in values {
+                if parts.len() == 4 { parts.push("…"); break }
+                parts.push(filter_value(v))
+            }
+            let op = if negated { "NOT IN" } else { "IN" }
+            "${short_text(column,48)} $op (${std.text.join(parts,", ")})"
+        }
+        .Between { column,low,high,negated } => {
+            let op = if negated { "NOT BETWEEN" } else { "BETWEEN" }
+            "${short_text(column,48)} $op ${filter_value(low)} AND ${filter_value(high)}"
+        }
+    }
+}
+
+fn predicate_chips(mut v: ui.View<Msg>,expr: Predicate,d: Desk,tab: Tab,p: Palette,state: State,width: f32) {
+    let title = "Temporary filter"
+    if tab.table is .Some(t) && tab.filter_id is .Some(id) && state.table_filter(d.profile.id,t,id) == tab.page.filter {
+        if (try state.exact_filter(d.profile.id,t,id)) is .Ok(f) { title = short_text(f.name,23) }
+    }
+    let text = describe_predicate(expr)
+    let detail = "$title · $text"
+    let label = fitted_label(mut v,if width >= 380.0 { detail.clone() } else { text.clone() },width-55.0,p.font(13.0,ui.FACE_MEDIUM))
+    chip(mut v,"edit",label,.Filter(.Open),p,true)
+    v.describe(0,"Edit table filter · ${text_prefix(detail,1024)}")
+    chip(mut v,"clear","×",.Filter(.Clear),p,false,.Fixed(26.0))
+    v.describe(0,"Clear table filter")
+}
+
+fn filter_panel(mut v: ui.View<Msg>,d: Desk,f: FilterForm,state: State,p: Palette,frame: DialogFrame) {
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() { return }
+    let columns = tab.results[tab.index].source.columns
+    let subtitle = "${d.profile.name}  ·  ${f.table.quoted()}  ·  ${f.rules.len()} of 256 conditions and groups"
+    let problem = if d.problem { panel_problem(d) } else { f.status.clone() }
+    panel(mut v,frame,if f.library { "Saved filters" } else { "Table filters" },subtitle,p,problem) { mut v,footer =>
+        if footer { filter_footer(mut v,f,p,frame.size.w) }
+        else if f.deleting && f.saved is .Some(saved) {
+            let text = describe_predicate(saved.expression)
+            removal_body(mut v,"Delete the saved filter? The loaded rows will stay visible.",saved.name,text,p,frame.content.w)
+        }
+        else if f.library { filter_library(mut v,f,state,p,frame.content.w) }
+        else { filter_builder(mut v,f,columns,p,frame.content.w) }
+    }
+    if !f.library && !f.deleting { v.key(.Enter,ui.Mods { cmd: true },.Filter(.Apply)) }
+}
+
+fn filter_footer(mut v: ui.View<Msg>,f: FilterForm,p: Palette,width: f32) {
+    if f.library {
+        chip(mut v,"back","Back to draft",.Filter(.Saved),p)
+        return
+    }
+    if f.deleting {
+        chip(mut v,"keep","Cancel",.Filter(.CancelDelete),p)
+        v.space()
+        action(mut v,"delete","Delete filter",.Filter(.Delete(true)),p,true)
+        return
+    }
+    chip(mut v,"cancel","Cancel",.Dismiss,p)
+    chip(mut v,"clear","Clear filter",.Filter(.Clear),p)
+    if f.saved.is_some() { chip(mut v,"delete","Delete saved…",.Filter(.Delete(false)),p) }
+    v.space()
+    if width > 904.0 { p.label(mut v,"keys",host_hint("Ctrl+Enter"),p.muted,12.0) }
+    action(mut v,"apply","Apply filter",.Filter(.Apply),p,true)
+}
+
+fn filter_library(mut v: ui.View<Msg>,f: FilterForm,state: State,p: Palette,width: f32) {
+    let list = state.table_filters(f.owner,f.table)
+    let preview = positive((width-199.0)/7.2)
+    p.label(mut v,"note","Load replaces the current draft. Apply when ready to fetch rows.",p.muted)
+    v.scroll("saved",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+        if list.is_empty() { p.label(mut v,"empty","No saved filters for this table and connection.",p.body) }
+        for i in 0..list.len() {
+            let item = list[i]
+            let text = describe_predicate(item.expression)
+            v.row("saved$i",ui.Box.row(12.0)) { mut v =>
+                v.col("labels",ui.Box { gap: 5.0 }) { mut v =>
+                    p.label(mut v,"name",short_text(item.name,54),p.text,14.0,ui.FACE_MEDIUM)
+                    p.label(mut v,"expression",short_text(text,preview),p.muted,12.0,ui.FACE_MONO)
+                }
+                chip(mut v,"load","Load",.Filter(.Load(item.id.clone())),p,true)
+            }
+            rule(mut v,"line$i",p)
+        }
+    }
+}
+
+fn filter_builder(mut v: ui.View<Msg>,f: FilterForm,columns: Vec<Column>,p: Palette,width: f32) {
+    v.row("saved",ui.Box.row(8.0)) { mut v =>
+        light_field(mut v,"name","Filter name",f.name,p,.Fill) { move text => .Filter(.Name(move text)) }
+        if f.saved.is_some() { chip(mut v,"copy","Save as new",.Filter(.Save(true)),p) }
+        action(mut v,"save",if f.saved.is_some() { "Update" } else { "Save" },.Filter(.Save(false)),p)
+        chip(mut v,"saved","Saved filters…",.Filter(.Saved),p)
+    }
+    p.label(mut v,"hint","Saving stores values in this connection’s local library. Temporary values stay in memory.",p.muted,12.0)
+    rule(mut v,"top",p)
+    v.row("builder",ui.Box { h: .Fill,gap: 18.0 }) { mut v =>
+        filter_tree(mut v,f,p,width)
+        rule(mut v,"line",p,true)
+        v.col("edit",ui.Box { gap: 12.0,h: .Fill }) { mut v =>
+            if f.picking { filter_columns(mut v,f,columns,p) }
+            else { filter_editor(mut v,f,p) }
+        }
+    }
+}
+
+fn filter_tree(mut v: ui.View<Msg>,f: FilterForm,p: Palette,area: f32) {
+    let width = clamp(area*0.313,201.0,304.0)
+    let labels = rule_labels()
+    v.scroll("tree",ui.Box { h: .Fill,w: .Fixed(width),gap: 5.0 }) { mut v =>
+        for i in 0..f.rules.len() {
+            let node = f.rules[i]
+            let indent = std.num.min(node.depth,8u64).to_f32()*11.0
+            let label = if node.group {
+                if node.all { "AND  ·  Match all" } else { "OR  ·  Match any" }
+            } else { "${node.column}  ${labels[ui.Choice.index(node.op)]}" }
+            let room = positive((width-indent-28.0)/7.2)
+            let style = v.style(ui.Style { bg: .Some(rgb(if i == f.selected { p.active } else { p.side })),
+                color: .Some(rgb(if i == f.selected { p.accent } else if node.group { p.text } else { p.body })),
+                hover_bg: .Some(rgb(p.hover)),font: p.font(13.0,if node.group { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                radius: 5.0,pad: ui.Insets.xy(9.0,5.0),text_align: .Some(.Left) })
+            v.row("node$i",ui.Box.row(3.0)) { mut v =>
+                if indent > 0.0 { v.spacer("indent",.Fixed(indent),.Fixed(1.0)) }
+                v.button_box("select",short_text(label,room),.Fill,.Fixed(34.0),style,.Filter(.Select(i)))
+            }
+        }
+    }
+}
+
+fn filter_columns(mut v: ui.View<Msg>,f: FilterForm,columns: Vec<Column>,p: Palette) {
+    light_field(mut v,"search","Find a column…",f.search,p,.Fill) { move text => .Filter(.Search(move text)) }
+    let needle = search_key(f.search)
+    v.scroll("cols",ui.Box { h: .Fill,gap: 5.0 }) { mut v =>
+        let shown = 0u64
+        for i in 0..columns.len() {
+            let c = columns[i]
+            if !search_key(c.name).contains(needle) { continue }
+            let title = "${short_text(c.name,28)}  ·  ${short_text(c.data_type,16)}"
+            chip(mut v,"col$i",title,.Filter(.Column(c.name.clone())),p,c.name == f.rules[f.selected].column,.Fill)
+            shown += 1
+            if shown == 100 { p.label(mut v,"more","First 100 matches · refine your search",p.muted); break }
+        }
+        if shown == 0 { p.label(mut v,"none","No matching column",p.muted) }
+    }
+    chip(mut v,"cancel","Back",.Filter(.Pick),p)
+}
+
+fn filter_editor(mut v: ui.View<Msg>,f: FilterForm,p: Palette) {
+    let r = f.rules[f.selected]
+    v.row("title",ui.Box.row(8.0)) { mut v =>
+        p.label(mut v,"title",if r.group { "Group" } else { "Condition" },p.text,16.0,ui.FACE_SEMIBOLD)
+        v.space()
+        if f.selected > 0 { chip(mut v,"remove",if r.group { "Remove group" } else { "Remove" },.Filter(.Remove),p) }
+    }
+    if r.group {
+        ui.kit.segments(mut v,"join",["All  ·  AND","Any  ·  OR"],if r.all { 0 } else { 1 },221.0,p.theme()) { i => .Filter(.Group(i == 0)) }
+        p.label(mut v,"note",if r.all { "Every condition in this group must match." } else { "At least one condition must match." },p.body)
+        v.row("add",ui.Box.row(8.0)) { mut v =>
+            action(mut v,"condition","+ Condition",.Filter(.Add(false)),p,true)
+            action(mut v,"group","+ Group",.Filter(.Add(true)),p)
+        }
+        if f.after(f.selected) == f.selected+1 {
+            p.label(mut v,"empty",if r.all { "Empty AND matches every row." } else { "Empty OR matches no rows." },p.amber,12.5)
+        }
+        return
+    }
+    action(mut v,"column","${short_text(r.column,38)}   ·   Change column…",.Filter(.Pick),p,false,.Fill)
+    v.scroll("options",ui.Box { h: .Fill,gap: 9.0 }) { mut v =>
+        filter_operators(mut v,r.op,p)
+        rule(mut v,"rule",p)
+        filter_inputs(mut v,r,f.first,p)
+    }
+}
+
+fn filter_operators(mut v: ui.View<Msg>,op: RuleOp,p: Palette) {
+    let labels = rule_labels()
+    for (start,end) in [(0u64,6u64),(6u64,8u64),(8u64,10u64),(10u64,14u64)] {
+        v.row("ops$start",ui.Box.row(4.0)) { mut v =>
+            for j in start..end {
+                let kind = ui.Choice.from_index<RuleOp>(j) ?? continue
+                chip(mut v,"op$j",labels[j],.Filter(.Op(kind)),p,op == kind,.Fill)
+            }
+        }
+    }
+}
+
+fn filter_inputs(mut v: ui.View<Msg>,r: FilterRule,first: u64,p: Palette) {
+    if r.op.list() {
+        v.row("list",ui.Box.row(6.0)) { mut v =>
+            p.label(mut v,"count","${r.values.len()} values",p.muted)
+            if first > 0 { chip(mut v,"prev","Previous",.Filter(.Page(false)),p) }
+            if first+8 < r.values.len() { chip(mut v,"next","Next",.Filter(.Page(true)),p) }
+            v.space()
+            chip(mut v,"add","+ Value",.Filter(.Append),p,true)
+        }
+    }
+    for j in first..std.num.min(r.values.len(),first+8) {
+        let value = r.values[j]
+        v.row("kind$j",ui.Box.row(6.0)) { mut v =>
+            let title = if r.op.list() { "${j+1}" } else if r.values.len() < 2 { "Value" } else if j == 0 { "From" } else { "To" }
+            p.label(mut v,"position",title,p.muted,12.0)
+            ui.kit.segments(mut v,"type",["Text","NULL","Hex"],ui.Choice.index(value.kind)-1,204.0,p.theme()) { i =>
+                .Filter(.Kind(j,ui.Choice.from_index<ValueKind>(i+1) ?? .Text))
+            }
+            v.space()
+            if r.op.list() { chip(mut v,"drop","Remove",.Filter(.Drop(j)),p) }
+        }
+        if !(value.kind is .Null) {
+            light_field(mut v,"input$j",if value.kind is .Hex { "Hex bytes" } else { "Empty text" },value.text,p,.Fill) { move text =>
+                .Filter(.Value(j,move text))
+            }
+        }
+    }
+}

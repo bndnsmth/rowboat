@@ -1,0 +1,203 @@
+namespace rowboat
+
+/// The definition mapper only emits verified identifiers, scalar literals
+/// and a small set of operators. It never searches and replaces schema text.
+priv struct ScalarScope {
+    engine: Engine
+    names: Vec<str>
+    arguments: u64 = 0
+    table: Option<Table> = .None
+    alias: Option<str> = .None
+}
+
+priv fn definition_tokens(engine: Engine,text: str) -> Vec<Token> fails { Error } {
+    if text.len() > 65536 { fail .Limit("Definition exceeds 64 KiB") }
+    if text.contains("\\") || text.contains("\r") || text.contains("\0") { fail .Unsupported("Mode-dependent escapes or control characters in definition") }
+    let tokens = lex(text,engine,.Format)?
+    for t in tokens {
+        if t.depth > 64 { fail .Limit("Definition nesting exceeds 64 levels") }
+        if t.kind is .Comment && t.raw(text).starts_with("/*+") { fail .Unsupported("Optimizer hints are outside definition scope") }
+        if t.kind is .Literal && text.byte(t.start) != '\'' { fail .Unsupported("Unsupported string literal form") }
+        if t.kind is .Number {
+            for i in t.start..t.stop {
+                if !digit(text.byte(i)) && text.byte(i) != '.' { fail .Unsupported("Unsupported numeric literal") }
+            }
+        }
+    }
+    tokens.retain { t => !(t.kind is .Comment) }
+    if tokens.len() > 8192 { fail .Limit("Definition exceeds 8192 tokens") }
+    if !tokens.is_empty() && tokens[tokens.len()-1].sym(";") { let _ = tokens.pop() ?? fail .Input("Missing terminator") }
+    if tokens.is_empty() { fail .Input("Expected a definition") }
+    tokens
+}
+
+priv fn ScalarScope.reference(scope: ScalarScope,sql: str,tokens: [Token],mut at: u64) -> str fails { Error } {
+    if at >= tokens.len || !tokens[at].identifier() { fail .Unsupported("Expected a scalar or a known column or parameter") }
+    let parts: Vec<str> = [tokens[at].name(sql,scope.engine)]
+    at += 1
+    while at < tokens.len && tokens[at].sym(".") {
+        at += 1
+        if at >= tokens.len || parts.len() >= 3 || !tokens[at].identifier() { fail .Input("Invalid qualified name") }
+        parts.push(tokens[at].name(sql,scope.engine))
+        at += 1
+    }
+    let name = parts[parts.len()-1]
+    if !scope.names.contains(name) || (at < tokens.len && tokens[at].sym("(")) {
+        fail .Unsupported("Unknown column, parameter or function in definition")
+    }
+    if scope.table is .Some(t) {
+        let alias = scope.alias ?? t.name.clone()
+        if (parts.len() == 2 && parts[0] != alias) ||
+            (parts.len() == 3 && (scope.alias.is_some() || parts[0] != t.schema || parts[1] != t.name)) {
+            fail .Unsupported("Column qualifier does not match the base relation")
+        }
+        return "${scope.engine.quote("rb6")}.${scope.engine.quote(name)}"
+    }
+    if parts.len() != 1 { fail .Unsupported("Routine parameters must be unqualified") }
+    scope.engine.quote(name)
+}
+
+priv fn binding_power(t: Token) -> u64 {
+    if t.word("OR") { return 1 }
+    if t.word("AND") { return 2 }
+    if t.word("IS") { return 3 }
+    if !(t.kind is .Symbol) { return 0 }
+    match t.key {
+        "=" | ">" | "<" | ">=" | "<=" | "<>" | "!=" => 3
+        "+" | "-" => 4
+        "*" | "/" | "%" => 5
+        "::" => 7
+        _ => 0
+    }
+}
+
+priv fn parse_scalar(scope: ScalarScope,sql: str,tokens: [Token],mut at: u64,min: u64,depth: u64) -> str fails { Error } {
+    if depth > 64 { fail .Limit("Expression nesting exceeds 64 levels") }
+    if at >= tokens.len { fail .Input("Missing expression operand") }
+    let token = tokens[at]
+    at += 1
+    let left = if token.sym("(") {
+        let value = parse_scalar(scope,sql,tokens,mut at,1,depth+1)?
+        if at >= tokens.len || !tokens[at].sym(")") { fail .Input("Expected a closing parenthesis") }
+        at += 1
+        value
+    } else if token.sym("+") || token.sym("-") || token.word("NOT") {
+        let value = parse_scalar(scope,sql,tokens,mut at,if token.word("NOT") { 3 } else { 6 },depth+1)?
+        "(${token.key} $value)"
+    } else if token.kind is .Literal || token.kind is .Number { token.raw(sql) }
+    else if token.word("NULL") || token.word("TRUE") || token.word("FALSE") { token.key.clone() }
+    else if token.kind is .Parameter {
+        let index = std.num.parse_u64(sql[token.start+1..token.stop]) ?? fail .Input("Invalid argument position")
+        if index == 0 || index > scope.arguments || scope.table.is_some() { fail .Input("Parameter position outside inspected arguments") }
+        "$$$index"
+    } else {
+        at -= 1
+        scope.reference(sql,tokens,mut at)?
+    }
+    while at < tokens.len {
+        let op = tokens[at]
+        let power = binding_power(op)
+        if power < min { break }
+        at += 1
+        if op.sym("::") {
+            if at >= tokens.len || !tokens[at].identifier() { fail .Input("Missing cast type") }
+            let ty = tokens[at].name(sql,scope.engine)
+            match ty {
+                "int2" | "smallint" | "int4" | "integer" | "bigint" | "int8" | "numeric" | "text" | "bool" | "boolean" => ()
+                _ => fail .Unsupported("Only built-in scalar casts are supported")
+            }
+            at += 1
+            left = "($left)::$ty"
+        } else if op.word("IS") {
+            let negate = at < tokens.len && tokens[at].word("NOT")
+            if negate { at += 1 }
+            if at >= tokens.len || !tokens[at].word("NULL") { fail .Unsupported("Only IS [NOT] NULL is supported") }
+            at += 1
+            left = if negate { "($left IS NOT NULL)" } else { "($left IS NULL)" }
+        } else {
+            let rhs = parse_scalar(scope,sql,tokens,mut at,power+1,depth+1)?
+            left = "($left ${op.key} $rhs)"
+        }
+    }
+    left
+}
+
+priv fn bounded_scalar(scope: ScalarScope,sql: str,tokens: [Token],projection: bool = false) -> str fails { Error } {
+    let at: u64 = 0
+    let value = parse_scalar(scope,sql,tokens,mut at,1,0)?
+    if projection && at+2 == tokens.len && tokens[at].word("AS") && tokens[at+1].identifier() { at += 2 }
+    if at != tokens.len { fail .Unsupported("Unsupported expression, subquery or routine call") }
+    value
+}
+
+fn Engine.mapped_view(engine: Engine,text: str,own_schema: str,target_schema: str,relation: Option<Table>,columns: Vec<str>,outputs: Vec<str>) -> str fails { Error } {
+    let provider = engine.comparison_provider()?
+    provider.validate_name(own_schema)?
+    provider.validate_name(target_schema)?
+    let tokens = definition_tokens(engine,text)?
+    if !tokens[0].word("SELECT") { fail .Unsupported("Expected a single SELECT view") }
+    let end = tokens.len()
+    let filter = end
+    let from_at = end
+    let cuts: Vec<u64> = [1]
+    for i in 1..end {
+        let t = tokens[i]
+        if t.depth != 0 { continue }
+        if t.word("FROM") {
+            if from_at != end || filter != end { fail .Unsupported("Expected one base table before WHERE") }
+            from_at = i
+        } else if t.word("WHERE") {
+            if filter != end { fail .Unsupported("Multiple WHERE clauses") }
+            filter = i
+        } else if t.sym(",") && from_at == end && filter == end { cuts.push(i+1) }
+    }
+    if cuts.len() != outputs.len() { fail .Conflict("Projection count does not match the catalog") }
+    let scope = ScalarScope { engine,names: columns.clone(),table: relation.clone() }
+    let from_sql = ""
+    if from_at < end {
+        let table = relation ?? fail .Conflict("No base table proven by the catalog")
+        if table.schema != own_schema { fail .Unsupported("The view uses an external namespace") }
+        let i = from_at+1
+        if i >= filter || !tokens[i].identifier() { fail .Input("Expected a table") }
+        if i+1 < filter && tokens[i+1].sym(".") {
+            if tokens[i].name(text,engine) != own_schema { fail .Conflict("FROM namespace does not match") }
+            i += 2
+        }
+        if i >= filter || !tokens[i].identifier() || tokens[i].name(text,engine) != table.name {
+            fail .Conflict("FROM relation differs from the native dependency")
+        }
+        i += 1
+        if i < filter {
+            if tokens[i].word("AS") { i += 1 }
+            if i+1 != filter || !tokens[i].identifier() { fail .Unsupported("Joins, table functions and subqueries are unsupported") }
+            scope.alias = .Some(tokens[i].name(text,engine))
+        }
+        provider.validate_name(table.name)?
+        from_sql = " FROM ${engine.quote(target_schema)}.${engine.quote(table.name)} AS ${engine.quote("rb6")}"
+    } else if relation.is_some() { fail .Conflict("Constant view has unrepresented dependencies") }
+    let projections: Vec<str> = []
+    for i in 0..cuts.len() {
+        let limit = if i+1 < cuts.len() { cuts[i+1]-1 } else { std.num.min(from_at,filter) }
+        let value = bounded_scalar(scope,text,tokens.view_of()[cuts[i]..limit],true)?
+        provider.validate_name(outputs[i])?
+        projections.push("$value AS ${engine.quote(outputs[i])}")
+    }
+    let sql = "SELECT ${std.text.join(projections,", ")}$from_sql"
+    if filter < end { sql.push(" WHERE ${bounded_scalar(scope,text,tokens.view_of()[filter+1..end])?}") }
+    sql
+}
+
+fn Engine.mapped_routine(engine: Engine,text: str,language: str,names: Vec<str>,count: u64) -> str fails { Error } {
+    let _ = engine.comparison_provider()?
+    let tokens = definition_tokens(engine,text)?
+    let scope = ScalarScope { engine,names: names.clone(),arguments: count }
+    let end = tokens.len()
+    if language == "sql" && tokens[0].word("SELECT") {
+        return "SELECT ${bounded_scalar(scope,text,tokens.view_of()[1..end])?}"
+    }
+    if language == "plpgsql" && end >= 5 && tokens[0].word("BEGIN") && tokens[1].word("RETURN") &&
+        tokens[end-2].sym(";") && tokens[end-1].word("END") {
+        return "BEGIN RETURN ${bounded_scalar(scope,text,tokens.view_of()[2..end-2])?}; END"
+    }
+    fail .Unsupported("Expected SQL SELECT or a plain PL/pgSQL BEGIN RETURN body")
+}

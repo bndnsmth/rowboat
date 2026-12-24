@@ -1,0 +1,289 @@
+namespace rowboat
+
+const DOCUMENT_LIMIT: u64 = 8388608
+
+/// A baseline is a snapshot, not a pointer into mutable application state. Two
+/// windows can edit the same name without silently replacing each other's SQL.
+@derive(Eq,std.Json)
+struct LibraryCopy { snippet: SavedQuery, metadata: QueryMetadata }
+
+@derive(Eq,std.Json)
+struct FileStamp {
+    sha256: str
+    device: u64
+    inode: u64
+    modified_seconds: i64
+    modified_nanos: i64
+    changed_seconds: i64
+    changed_nanos: i64
+}
+
+@derive(Eq,std.Json)
+enum SqlDocument {
+    Saved { baseline: LibraryCopy }
+    File { path: str, baseline: FileStamp }
+}
+
+fn digest_text(text: str) -> str { std.enc.hex_str(std.crypto.sha256(text)) }
+
+fn is_digest(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+fn SqlDocument.validate(doc: SqlDocument) fails { Error } {
+    match doc {
+        .File { path,baseline } => if !path.starts_with("/") || path.contains("\0") || !is_digest(baseline.sha256) {
+            fail .Input("Invalid recovered SQL file binding")
+        }
+        .Saved { baseline } => if baseline.snippet.id.is_empty() || baseline.snippet.sql.len() > DOCUMENT_LIMIT {
+            fail .Input("Invalid recovered saved query")
+        }
+    }
+}
+
+fn SqlDocument.dirty(doc: SqlDocument, text: str) -> bool {
+    match doc {
+        .File { baseline,.. } => baseline.sha256 != digest_text(text)
+        .Saved { baseline } => baseline.snippet.sql != text
+    }
+}
+
+fn SqlDocument.stale(doc: SqlDocument, state: State) -> bool needs { std.sys.Fs } {
+    match doc {
+        .File { .. } => !doc.file_current()
+        .Saved { baseline } => state.saved_copy(baseline.snippet.id) != .Some(baseline.clone())
+    }
+}
+
+fn SqlDocument.file_current(doc: SqlDocument) -> bool needs { std.sys.Fs } {
+    let .File { path,baseline } = doc else { return false }
+    let (_,now) = read_sql_file(path) ?? return false
+    now == baseline
+}
+
+/// SQL files require only filesystem access. A file task cannot acquire a
+/// database connection, run the SQL it reads or change application settings.
+enum DocumentTask { Open(str), Create(str,str), Save(SqlDocument,str), Check(SqlDocument) }
+enum DocumentReply { Opened(str,SqlDocument), Written(SqlDocument), Current(bool) }
+
+fn DocumentTask.write(task: DocumentTask) -> bool {
+    task is .Save(_,_) || task is .Create(_,_)
+}
+
+fn DocumentTask.run(task: DocumentTask) -> DocumentReply needs { std.sys.Fs } fails { Error } {
+    match task {
+        .Open(path) => {
+            let (sql,doc) = open_document(path)?
+            .Opened(move sql,move doc)
+        }
+        .Create(path,sql) => .Written(create_document(path,sql)?)
+        .Save(doc,sql) => .Written(doc.save(sql)?)
+        .Check(doc) => .Current(doc.file_current())
+    }
+}
+
+fn State.saved_copy(state: State, id: str) -> Option<LibraryCopy> {
+    for q in state.snippets {
+        if q.id == id {
+            return .Some(LibraryCopy { snippet: q.clone(),metadata: state.query_metadata.lookup(id) ?? QueryMetadata {} })
+        }
+    }
+    .None
+}
+
+fn State.save_query(mut state: State, item: LibraryCopy, expected: Option<LibraryCopy>) fails { Error } {
+    let q = item.snippet
+    if q.id.is_empty() || trim_space(q.name).is_empty() { fail .Input("Enter a saved query name") }
+    if q.name.len() > 512 || item.metadata.folder.len() > 512 { fail .Limit("Query names and folders are limited to 512 bytes") }
+    if q.sql.len() > DOCUMENT_LIMIT { fail .Limit("SQL exceeds 8 MiB") }
+    if state.saved_copy(q.id) != expected { fail .Conflict("Saved query changed or was removed. Reopen it or use Save As.") }
+    let _ = state.query_metadata.put(q.id.clone(),item.metadata.clone())
+    for i in 0..state.snippets.len() {
+        if state.snippets[i].id == q.id { state.snippets[i] = q.clone(); return }
+    }
+    state.snippets.push(q.clone())
+}
+
+fn State.remove_query(mut state: State, expected: LibraryCopy) fails { Error } {
+    let id = expected.snippet.id
+    if state.saved_copy(id) != .Some(expected.clone()) { fail .Conflict("Saved query changed. Review it again before removing it.") }
+    let _ = state.query_metadata.remove(id)
+    state.snippets.retain(|q: SavedQuery| -> bool { q.id != id })
+}
+
+fn matches_words(text: str, search: str) -> bool {
+    if search.is_empty() { return true }
+    let haystack = search_key(text)
+    for w in search_words(search_key(search)) { if !haystack.contains(w) { return false } }
+    true
+}
+
+fn SavedQuery.matches(q: SavedQuery,folder: str,text: str) -> bool {
+    text.is_empty() || matches_words("${q.name}\n${q.sql}\n$folder",text)
+}
+
+fn LibraryCopy.matches(q: LibraryCopy, text: str) -> bool {
+    q.snippet.matches(q.metadata.folder,text)
+}
+
+@derive(Copy,Eq,std.Json)
+enum HistoryStatus { All, Success, Failure }
+
+@derive(Eq,std.Json)
+struct HistoryFilter {
+    text: str = ""
+    connection_id: Option<str> = .None
+    start: str = ""
+    through: str = ""
+    status: HistoryStatus = .All
+}
+
+/// The list, delete preview and delete receipt share this parsed predicate.
+/// Prepare it once per change so invalid dates never expose actionable rows.
+@derive(Eq)
+struct HistorySelection {
+    text: str
+    words: Vec<str>
+    connection_id: Option<str>
+    start: Option<i64>
+    through: Option<i64>
+    status: HistoryStatus
+}
+
+fn HistoryFilter.prepare(f: HistoryFilter) -> HistorySelection fails { Error } {
+    let start = history_bound(f.start)?
+    let through = history_bound(f.through)?
+    if start is .Some(a) && through is .Some(b) && a > b { fail .Input("The start date is after the end date") }
+    HistorySelection { text: f.text.clone(),words: search_words(search_key(f.text)),
+        connection_id: f.connection_id.clone(),start,through,status: f.status }
+}
+
+fn HistorySelection.matches(f: HistorySelection, h: HistoryEntry) -> bool {
+    if f.connection_id is .Some(id) && id != h.connection_id { return false }
+    if f.status is .Success && h.error.is_some() || f.status is .Failure && h.error.is_none() { return false }
+    if f.start.is_some() || f.through.is_some() {
+        let stamp = history_stamp(h.executed_at) ?? return false
+        let day = std.time.days_from_civil(stamp.utc.date)
+        if f.start is .Some(a) && day < a { return false }
+        if f.through is .Some(b) && day > b { return false }
+    }
+    if f.words.is_empty() { return true }
+    let haystack = search_key("${h.sql}\n${h.error ?? ""}")
+    for w in f.words { if !haystack.contains(w) { return false } }
+    true
+}
+
+@derive(Eq)
+struct HistoryReview { filter: HistorySelection, count: u64, fingerprint: str }
+
+fn State.review_history(state: State, filter: HistoryFilter) -> HistoryReview fails { Error } {
+    let selected = filter.prepare()?
+    let count: u64 = 0
+    for entry in state.history { if selected.matches(entry) { count += 1 } }
+    if count == 0 { fail .Input("No matching history entries") }
+    HistoryReview { filter: move selected,count,fingerprint: digest_text(std.json.encode(state.history)) }
+}
+
+fn State.remove_history(mut state: State, filter: HistoryFilter, review: HistoryReview) fails { Error } {
+    if state.review_history(filter)? != review { fail .Conflict("History or filters changed. Review matches again.") }
+    state.history.retain(|h: HistoryEntry| -> bool { !review.filter.matches(h) })
+}
+
+fn State.record(mut state: State, move entry: HistoryEntry) {
+    // Evict before appending so a full snapshot can reuse its allocation.
+    if state.history.len() >= HISTORY_LIMIT { state.history.drop_front(1) }
+    state.history.push(move entry)
+}
+
+priv fn stamp_parts(ns: i64) -> (i64,i64) {
+    let sec = ns/1000000000
+    let rem = ns%1000000000
+    if rem < 0 { (sec-1,rem+1000000000) } else { (sec,rem) }
+}
+
+priv fn sql_stamp(text: str, stat: std.sys.Stat) -> FileStamp {
+    let (modified_seconds,modified_nanos) = stamp_parts(stat.modified.ns)
+    let (changed_seconds,changed_nanos) = stamp_parts(stat.changed.ns)
+    FileStamp { sha256: digest_text(text),device: stat.dev,inode: stat.inode,
+        modified_seconds,modified_nanos,changed_seconds,changed_nanos }
+}
+
+priv fn sql_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    check_text(path,"SQL file path")?
+    let name = std.path.file_name(path) ?? fail .Input("SQL path requires a file name")
+    let dir = std.path.parent(path) ?? "."
+    let parent = std.sys.Fs.resolve(if dir.is_empty() { "." } else { dir }) ?? fail .Storage("Cannot resolve SQL file parent")
+    std.path.join(parent,name)
+}
+
+priv fn read_sql_file(path: str) -> (str,FileStamp) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail .Storage("Cannot open SQL file; symlinks are not accepted")
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .Storage("Cannot inspect SQL file")
+    if !(st.kind is .File) { fail .Input("SQL document must be a regular file") }
+    if st.len > DOCUMENT_LIMIT { fail .Limit("SQL file exceeds 8 MiB") }
+    let bytes = std.sys.Fs.read_exact_at(fd,0,st.len) ?? fail .Storage("Cannot read SQL file")
+    let after = std.sys.Fs.stat_fd(fd) ?? fail .Storage("Cannot recheck SQL file")
+    if st != after { fail .Conflict("SQL file changed while reading. Retry opening it.") }
+    let text = std.text.from_utf8(bytes) ?? fail .Input("SQL file must contain UTF-8")
+    let stamp = sql_stamp(text,st)
+    (move text,stamp)
+}
+
+fn open_document(path: str) -> (str,SqlDocument) needs { std.sys.Fs } fails { Error } {
+    let absolute = sql_path(path)?
+    let (text,baseline) = read_sql_file(absolute)?
+    (move text,.File { path: absolute,baseline })
+}
+
+priv fn check_baseline(path: str, baseline: FileStamp) needs { std.sys.Fs } fails { Error } {
+    let (_,actual) = read_sql_file(path)?
+    if actual != baseline { fail .Conflict("File changed externally. Your draft is preserved. Reopen the disk copy or use Save As.") }
+}
+
+/// Keep the written descriptor while publishing, so we never take another
+/// writer's content as the new baseline. Rename is only for a checked Save.
+priv fn write_document(path: str, text: str, expected: Option<FileStamp>, mode: u16) -> SqlDocument
+    needs { std.sys.Fs } fails { Error } {
+    if text.len() > DOCUMENT_LIMIT { fail .Limit("SQL exceeds 8 MiB") }
+    let file = std.sys.AtomicFile.create(path,384) ?? fail .Storage("Cannot create a temporary SQL file")
+    let (tmp,fd) = file.into_parts()
+    defer std.sys.close_quiet(move fd)
+    let target = std.path.OsPath.from_str(path)
+    {
+        errdefer { let _ = try std.sys.Fs.remove_os(tmp) }
+        std.sys.Fs.write_all(fd,text) ?? fail .Storage("Could not write SQL file")
+        if std.sys.Fs.native_fd(fd).is_some() { std.sys.set_file_mode(fd,(mode & 511).to_u32()) ?? fail .Storage("Could not preserve SQL file permissions") }
+        std.sys.Fs.sync(fd,.Stable) ?? fail .Storage("Could not flush SQL file")
+        if expected is .Some(old) {
+            check_baseline(path,old)?
+            std.sys.Fs.rename_os(tmp,target) ?? fail .Storage("Could not replace SQL file")
+        } else {
+            std.sys.Fs.link_os(tmp,target) ?? fail .Conflict("Save As requires a new file name")
+            std.sys.Fs.remove_os(tmp) ?? fail .Storage("File published, but the temporary name could not be removed")
+        }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? ".")) ?? fail .Storage("File published; directory sync failed")
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .Storage("File written; could not confirm new baseline")
+    .File { path: path.clone(),baseline: sql_stamp(text,st) }
+}
+
+fn create_document(path: str, text: str) -> SqlDocument needs { std.sys.Fs } fails { Error } {
+    write_document(sql_path(path)?,text,.None,384)?
+}
+
+fn SqlDocument.save(doc: SqlDocument, text: str) -> SqlDocument needs { std.sys.Fs } fails { Error } {
+    let .File { path,baseline } = doc else { fail .Input("Choose a file-backed SQL tab") }
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail .Storage("Cannot open the existing SQL file")
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .Storage("Cannot inspect the existing SQL file")
+    if !(st.kind is .File) { fail .Conflict("SQL document is no longer a regular file") }
+    std.sys.Fs.lock(fd,.ExclusiveNonBlocking) ?? fail .Conflict("Another writer is saving this file")
+    check_baseline(path,baseline)?
+    write_document(path,text,.Some(baseline.clone()),st.mode)?
+}

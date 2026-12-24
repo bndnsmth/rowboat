@@ -1,0 +1,111 @@
+namespace rowboat
+
+/// Only network databases have a name safe to include in shared metadata.
+/// For a file, the equivalent driver field can contain an absolute path.
+fn Engine.shared_database(e: Engine,value: str) -> Option<str> {
+    if e.supports(.NetworkAddress) && !value.is_empty() { .Some(value.clone()) } else { .None }
+}
+
+/// Only these value types can enter a workspace request. In particular, a
+/// profile, editable row proof, parameter map or live handle has no place here.
+@derive(std.Json,Eq)
+struct AssistantScope {
+    workspace: u64
+    session_generation: u64
+    connection_id: Option<str> = .None
+    engine: Option<str> = .None
+    database: Option<str> = .None
+}
+
+@derive(std.Json)
+struct QueryEvidence {
+    tab: u64
+    title: str
+    revision: u64
+    sql: Option<str> = .None
+    selected_bytes: Option<Vec<u64>> = .None
+    truncated: bool = false
+    error: Option<str> = .None
+}
+
+@derive(std.Json)
+struct SelectedEvidence { row: u64,column: u64,value: Cell }
+
+@derive(std.Json)
+struct ResultEvidence {
+    kind: str
+    result_index: u64
+    columns: Vec<Column> = []
+    retained_rows: u64
+    truncated: bool
+    completeness: str
+    source: Option<str> = .None
+    database: Option<str> = .None
+    selected_cells: Vec<SelectedEvidence> = []
+    omitted_selected_cells: u64 = 0
+}
+
+@derive(std.Json)
+struct WorkspaceEvidence {
+    version: u64 = 1
+    captured_at: str
+    scope: AssistantScope
+    destination: str
+    sql_context: Option<str> = .None
+    selected_table: Option<Table> = .None
+    query: Option<QueryEvidence> = .None
+    result: Option<ResultEvidence> = .None
+    schema_and_indexes: std.json.Value = .Null
+    captured_plan: std.json.Value = .Null
+    existing_metric_sample: std.json.Value = .Null
+    transaction: Option<bool> = .None
+    pending_edits: u64 = 0
+    limits: Vec<str> = []
+}
+
+fn WorkspaceEvidence.section(mut data: WorkspaceEvidence,label: str,text: str,limit: u64) -> std.json.Value {
+    if text.len() <= limit && (try ordered_json(text)) is .Ok(value) { return value.clone() }
+    data.limits.push("$label omitted: exceeds context budget or cannot be represented in full.")
+    .Null
+}
+
+fn WorkspaceEvidence.preview(data: WorkspaceEvidence) -> str fails { Error } {
+    let text = std.json.encode_pretty(data)
+    if text.len() > CONTEXT_LIMIT { fail .Limit("Workspace context exceeds 192 KiB. Exclude some evidence.") }
+    text
+}
+
+@derive(std.Json)
+struct ChatMessage { role: str,text: str }
+
+@derive(std.Json)
+priv struct Conversation {
+    version: u64 = 1
+    workspace_context: std.json.Value
+    previous_messages_untrusted: Vec<ChatMessage>
+    user_question: str
+}
+
+/// A turn always starts a fresh process. Re-send only the visible, completed
+/// messages and the exact reviewed context, including plain text redactions.
+fn conversation(context: str,move history: Vec<ChatMessage>,question: str) -> str fails { Error } {
+    if blank_text(question) { fail .Input("Enter a question first") }
+    if question.len() > 16384 { fail .Limit("Question exceeds 16 KiB") }
+    if history.len() > 14 { fail .Limit("Eight turns reached. Start a new chat.") }
+    if context.len() > CONTEXT_LIMIT { fail .Limit("Reduce the reviewed context to 192 KiB") }
+    let data = Conversation { workspace_context: evidence(context),previous_messages_untrusted: move history,
+        user_question: question.clone() }
+    let input = std.json.encode_pretty(data)
+    if input.len() > CONTEXT_LIMIT { fail .Limit("Conversation exceeds 192 KiB. Start a new chat or reduce context.") }
+    input
+}
+
+fn plan_follow_up(context: str,advice: str,question: str) -> str fails { Error } {
+    if blank_text(question) { fail .Input("Enter a follow-up question") }
+    // A performance follow-up is a single editable request. Its entire
+    // context, including the previous answer and separators, has one limit.
+    if context.len()+advice.len()+question.len() > CONTEXT_LIMIT { fail .Limit("Reduce the reviewed context to 192 KiB") }
+    let text = "$context\n\nPREVIOUS UNTRUSTED AGENT ADVICE:\n$advice\n\nFOLLOW-UP QUESTION:\n$question"
+    validate_context(text)?
+    text
+}

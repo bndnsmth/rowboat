@@ -1,0 +1,225 @@
+namespace rowboat
+
+/// A visible management form belongs to one document and one verified
+/// connection. The worker separately verifies the physical session and catalog.
+@derive(Eq)
+struct ManagementTarget {
+    owner: SessionOwner
+    document: u64
+    profile: str
+    engine: Engine
+    database: str
+    schema: str
+    table: Option<Table>
+}
+
+fn Desk.management_target(d: Desk) -> ManagementTarget {
+    let tab = d.tabs[d.active]
+    ManagementTarget { owner: d.session_owner(),document: tab.id,profile: d.profile.id.clone(),
+        engine: d.engine,database: d.explorer.database.clone(),schema: d.explorer.selected.clone(),table: tab.table.clone() }
+}
+
+@derive(Copy)
+enum CatalogAction { Inspect, InspectTable, Change, ChangeTable }
+
+fn Desk.management_reason(d: Desk,action: CatalogAction) -> str {
+    if !d.online { return "Connect this workspace" }
+    if !d.unverified.is_empty() { return "Verify the connection first" }
+    if d.running != 0 { return "Wait for the current operation" }
+    if d.staged.is_some() { return "Apply or revert staged edits first" }
+    if !(d.transaction is .Idle) { return "Finish the transaction first" }
+    let write = action is .Change || action is .ChangeTable
+    if write && d.profile.read_only { return "Read-only connection" }
+    if action is .InspectTable || action is .ChangeTable {
+        let tab = d.tabs[d.active]
+        let .Some(t) = tab.table else { return "Open a table first" }
+        if tab.restore.is_some() || t.schema != d.explorer.selected { return "Open a table in the active namespace" }
+        if write && !d.base_table(t) { return "Choose a base table in the active catalog" }
+    }
+    ""
+}
+
+struct CatalogPanel {
+    target: ManagementTarget
+    request: CatalogRequest
+    labels: Vec<str> = []
+    pages: Vec<Sheet> = []
+    active: u64 = 0
+    value: Option<Editor> = .None
+}
+
+enum CatalogMsg {
+    Constraints
+    Open(CatalogRequest)
+    Page(u64)
+    Find(str)
+    Grid(ui.InputEvent)
+    Text(ui.InputEvent,f32,f32)
+    Value(bool)
+    Copy(CopyAs)
+}
+
+fn CatalogPanel.title(f: CatalogPanel) -> str {
+    match f.request {
+        .Constraints(t) => "Constraints  ·  ${short_text(t.quoted(),44)}"
+        .Connection => "Connection information"
+        .Activity => "Server activity"
+        .Account(name) => "Role  ·  ${short_text(name,46)}"
+    }
+}
+
+fn CatalogPanel.load(mut f: CatalogPanel,move grids: Vec<Grid>,room: u64) fails { Error } {
+    let labels: Vec<str> = match f.request {
+        .Constraints(_) => if detailed_constraints(f.target.engine) {
+            ["Definition","Columns","Indexes","Index terms","Foreign keys"]
+        } else { ["Keys & checks"] }
+        .Connection => ["Connection"]
+        .Activity => ["Sessions"]
+        .Account(_) => ["Attributes","Grants & PUBLIC","Memberships"]
+    }
+    if grids.len() != labels.len() { fail .Conflict("The catalog response was incomplete") }
+    let used = 0u64
+    for g in grids {
+        if g.truncated || !g.complete { fail .Limit("Incomplete catalog evidence") }
+        used += g.retained()
+    }
+    if used > room { fail .Limit(SHARED_LIMIT.clone()) }
+    f.labels = move labels
+    for g in move grids { f.pages.push(Sheet.new(move g)) }
+}
+
+fn Desk.inspect_catalog(mut d: Desk,move q: CatalogRequest,pool: Workers) needs { std.sys.Clock } fails { Error } {
+    let reason = match q {
+        .Constraints(_) => CommandAction.Constraints.reason(d)
+        .Activity => CommandAction.Activity.reason(d)
+        .Connection => CommandAction.ConnectionInfo.reason(d)
+        .Account(_) => d.role_reason(.Inspect)
+    }
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    if q is .Constraints(t) && d.tabs[d.active].table != .Some(t.clone()) { fail .Conflict("The selected table changed") }
+    let panel = CatalogPanel { target: d.management_target(),request: q.clone() }
+    d.read_tool(pool,.InspectCatalog(move q),"Reading catalog",.Catalog(move panel))?
+}
+
+fn Desk.receive_catalog(mut d: Desk,move answer: Answer,room: u64) {
+    if !(d.panel is .Catalog(_)) { return }
+    let .Catalog(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if f.target != d.management_target() { d.notice("Discarded an outdated inspection",true); return }
+    d.notice("")
+    match move answer {
+        .InspectedCatalog(q,grids) => {
+            if q != f.request { d.notice("The inspection target changed",true); return }
+            try { f.load(move grids,room)? } catch { e => d.notice(e.message(),true) }
+        }
+        .Failed(e) => d.notice(e.message(),true)
+        _ => return
+    }
+    d.open_tool(.Catalog(move f))
+}
+
+fn CatalogPanel.cell(f: CatalogPanel) -> Cell fails { Error } {
+    if f.active >= f.pages.len() { fail .Input("Select a result") }
+    let sh = f.pages[f.active]
+    let _ = sh.region()?
+    sh.source.rows[sh.visible.at(sh.focus.row)][sh.columns[sh.focus.col]].clone()
+}
+
+fn Desk.catalog_action(mut d: Desk,move msg: CatalogMsg,pool: Workers,host: u64)
+    needs { std.sys.Clock,ui.WindowHost } fails { Error } {
+    if d.running != 0 { return }
+    if d.panel is .Catalog(f) {
+        if !f.accepts(msg) { return }
+        if f.target != d.management_target() { fail .Conflict("Reopen this inspection for the current workspace") }
+    }
+    if msg is .Constraints {
+        let t = d.tabs[d.active].table.clone() ?? fail .Input("Open a table first")
+        d.inspect_catalog(.Constraints(t),pool)?
+        return
+    }
+    if msg is .Open(q) { d.inspect_catalog(q.clone(),pool)?; return }
+    if !(d.panel is .Catalog(_)) { return }
+    let .Catalog(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if f.active >= f.pages.len() { d.panel = .Catalog(move f); return }
+    errdefer d.panel = .Catalog(move f)
+    let i = f.active
+    match move msg {
+        .Page(n) => if n < f.pages.len() { f.active = n; f.value = .None; d.tool_serial += 1; d.focus_request += 1 }
+        .Find(s) => { f.pages[i].find = move s; f.pages[i].rebuild() }
+        .Grid(e) => {
+            f.pages[i].readonly_input(e)
+            if f.pages[i].activated(e) {
+                f.pages[i].drag = .None
+                f.value = .Some(approval_text(f.cell()?.display(),d.engine))
+                d.tool_serial += 1
+            }
+        }
+        .Value(open) => {
+            f.value = if open { .Some(approval_text(f.cell()?.display(),d.engine)) } else { .None }
+            d.tool_serial += 1
+        }
+        .Text(e,w,h) => if std.mem.replace(mut f.value,.None) is .Some(editor) {
+            defer f.value = .Some(move editor)
+            editor.read_input(e,w,h,host)?
+        }
+        .Copy(format) => {
+            if f.value.is_some() { clip_write(host,f.cell()?.display())? }
+            else {
+                let sh = f.pages[i]
+                let scope = if sh.selected { CopyScope.Selection } else { CopyScope.Visible }
+                clip_write(host,clipboard_grid(sh.project(scope)?,format,d.lossless)?)?
+            }
+            d.notice("Copied catalog data")
+        }
+        _ => ()
+    }
+    d.panel = .Catalog(move f)
+}
+
+fn catalog_panel(mut v: ui.View<Msg>,d: Desk,f: CatalogPanel,p: Palette,prefs: Preferences,frame: DialogFrame) {
+    let subtitle = "${d.profile.name}   ·   ${f.target.database}   ·   ${d.engine.label()}   ·   Read only"
+    panel(mut v,frame,f.title(),subtitle,p,panel_problem(d)) { mut v,footer =>
+        if footer {
+            if d.running != 0 { chip(mut v,"stop","Cancel",.Desk(.Stop),p,true); return }
+            chip(mut v,"close","Close",.Dismiss,p)
+            chip(mut v,"reload","Refresh",.Catalog(.Open(f.request.clone())),p)
+            v.space()
+            if f.active < f.pages.len() {
+                if f.value.is_some() {
+                    chip(mut v,"back","Return to grid",.Catalog(.Value(false)),p)
+                    chip(mut v,"copy","Copy value",.Catalog(.Copy(.TSV)),p,true)
+                } else {
+                    if f.pages[f.active].selected { chip(mut v,"view","View value",.Catalog(.Value(true)),p) }
+                    chip(mut v,"json","Copy JSON",.Catalog(.Copy(.JSON)),p)
+                    chip(mut v,"copy",if f.pages[f.active].selected { "Copy selection" } else { "Copy all" },.Catalog(.Copy(.Headers)),p,true)
+                }
+            }
+        } else if d.running != 0 { draw_progress(mut v,d,p,frame.content.w) }
+        else if f.active < f.pages.len() { catalog_body(mut v,f,p,prefs,frame.content,d.readonly_index()) }
+        else { p.label(mut v,"empty","No catalog data. Check the connection and permissions, then refresh.",p.muted) }
+    }
+}
+
+fn catalog_body(mut v: ui.View<Msg>,f: CatalogPanel,p: Palette,prefs: Preferences,size: ui.Size,key: u64) {
+    v.row("pages",ui.Box.row(6.0)) { mut v =>
+        for i in 0..f.labels.len() {
+            chip(mut v,"p$i","${f.labels[i]}  ·  ${f.pages[i].source.rows.len()}",.Catalog(.Page(i)),p,f.active == i)
+        }
+    }
+    if f.value is .Some(editor) {
+        p.label(mut v,"size","Catalog value  ·  ${quantity(editor.text.len(),"byte")}",p.muted)
+        panel_editor(mut v,"value",editor,p,std.num.max(80.0,size.h-263.0)) {
+            move e,w,h => .Catalog(.Text(move e,w,h))
+        }
+        return
+    }
+    let sh = f.pages[f.active]
+    v.row("find",ui.Box.row(10.0)) { mut v =>
+        light_field(mut v,"search","Find in loaded rows…",sh.find,p,.Fixed(255.0)) { move text => .Catalog(.Find(move text)) }
+        p.label(mut v,"count","${sh.visible.len()} visible",p.muted,12.0)
+        v.space()
+        if size.w >= 745.0 { p.label(mut v,"tip","Select a cell and press Enter to see its full value.",p.muted,12.0) }
+    }
+    v.col_at("output",key,ui.Box.fill()) { mut v =>
+        sheet_surface(mut v,sh,Tab { id: 0,title: "" },p,clamp(prefs.grid_font_size,10.0,32.0),.Catalog)
+    }
+}
