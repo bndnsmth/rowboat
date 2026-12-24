@@ -1,0 +1,541 @@
+namespace rowboat
+
+@derive(Copy, Eq, Show)
+struct Timeout { ms: u64 }
+
+type BatchRows = u32 where 1 <= self && self <= 4096
+type PrincipalLimit = u16 where 1 <= self && self <= 500
+type CompletionLimit = u16 where 1 <= self && self <= 200
+
+impl cli.Value for Timeout {
+    fn kind() -> cli.Kind { .One }
+    fn choices() -> Vec<str> { [] }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text = cli.internal.last(texts)
+        if text == "0" { return Timeout { ms: 0 } }
+        let factor: u64 = if text.ends_with("ms") { 1 } else if text.ends_with("s") {
+            1000
+        } else if text.ends_with("m") { 60000 } else {
+            fail cli.ValueError { text, expected: "an unsigned integer with ms, s or m, or 0 to disable" }
+        }
+        let end = text.len() - (if factor == 1 { 2 } else { 1 })
+        for i in 0..end {
+            if !digit(text.byte(i)) { fail cli.ValueError { text, expected: "an unsigned duration" } }
+        }
+        let n = std.num.parse_u64(text[0..end]) ?? std.u64.MAX
+        if end == 0 || n > 604800000 / factor { fail cli.ValueError { text, expected: "a duration of at most 7 days" } }
+        Timeout { ms: n * factor }
+    }
+}
+
+/// Format is shared by the row codecs. Derive help and argument decoding
+/// from the smaller set of choices supported by each command.
+@derive(Copy, Eq, Show)
+enum Format { Table, Csv, Json, Sql, JsonEnvelope, Jsonl, JsonArray }
+
+@derive(Copy, Eq, cli.Value)
+enum QueryFormat { Table, Csv, Json, Sql, JsonEnvelope }
+@derive(Copy, Eq, cli.Value)
+enum PageFormat { Table, Csv, Json, Sql }
+@derive(Copy, Eq, cli.Value)
+enum PlanFormat { Raw, Json, Tree }
+@derive(Copy, Eq, cli.Value)
+enum ReviewFormat { Json, Sql }
+@derive(Copy, Eq, cli.Value)
+enum ExportFormat { Csv, Jsonl, Sql }
+@derive(Copy, Eq, cli.Value)
+enum ImportFormat { Csv, Json }
+@derive(Copy, Eq, cli.Value)
+enum StreamImportFormat { Csv, Jsonl, @cli.Value(alias: "json") JsonArray }
+
+fn QueryFormat.codec(f: QueryFormat) -> Format {
+    match f { .Table => .Table, .Csv => .Csv, .Json => .Json, .Sql => .Sql, .JsonEnvelope => .JsonEnvelope }
+}
+fn PageFormat.codec(f: PageFormat) -> Format {
+    match f { .Table => .Table, .Csv => .Csv, .Json => .Json, .Sql => .Sql }
+}
+fn ExportFormat.codec(f: ExportFormat) -> Format {
+    match f { .Csv => .Csv, .Jsonl => .Jsonl, .Sql => .Sql }
+}
+
+struct SnippetValue { name: str, value: str }
+
+impl cli.Value for SnippetValue {
+    fn kind() -> cli.Kind { .One }
+    fn choices() -> Vec<str> { [] }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let pair = cli.internal.last(texts)
+        let at = pair.find("=") ?? 0
+        if at == 0 { fail cli.ValueError { text: "[placeholder]",expected: "NAME=VALUE" } }
+        SnippetValue { name: pair[0..at].clone(),value: pair[at+1..pair.len()].clone() }
+    }
+}
+
+@derive(Copy, Eq, Show, cli.Value, std.Json)
+enum ObjectKind { Function, Procedure, Trigger, View, MaterializedView, Role, Sequence }
+
+@derive(Copy,Eq,Show,cli.Value,std.Json)
+enum DefinitionScope { ViewQuery,RoutineBody }
+
+@derive(cli.Command)
+struct Target {
+    @cli.Command(last_wins: true,help: "Saved connection name or exact ID") connection: Option<str>
+    @cli.Command(last_wins: true,help: "postgresql://user@host:port/database [env: ROWBOAT_URL]") url: Option<str>
+    @cli.Command(last_wins: true,help: "Open an existing SQLite file") database_file: Option<std.path.OsPath>
+    @cli.Command(help: "Allow creating a missing SQLite file") create: bool
+    @cli.Command(help: "Enforce read-only database access") read_only: bool
+    @cli.Command(last_wins: true,help: "Existing OpenSSH trust file [env: ROWBOAT_SSH_KNOWN_HOSTS]") ssh_known_hosts: Option<std.path.OsPath>
+}
+
+@derive(cli.Command)
+enum Skills {
+    @cli.Command(help: "List offline guides") List { json: bool }
+    @cli.Command(help: "Read an embedded guide") Get {
+        @cli.Command(positional: true) id: str
+        full: bool
+    }
+}
+
+@derive(cli.Command)
+enum Profiles {
+    @cli.Command(help: "Save an existing-file profile without opening the database")
+    AddFile {
+        @cli.Command(positional: true) path: std.path.OsPath
+        name: str
+        @cli.Command(default: "Imported") group: str
+    }
+    @cli.Command(help: "Save a PostgreSQL URL from stdin or ROWBOAT_URL without its password")
+    AddUrl {
+        name: str
+        @cli.Command(default: "Imported") group: str
+        stdin: bool
+    }
+    @cli.Command(help: "Share portable password-free profiles")
+    Export { profile: Option<str>, output: Option<std.path.OsPath> }
+    @cli.Command(help: "Import a portable file with fresh IDs")
+    Import { @cli.Command(positional: true) file: std.path.OsPath, preview: bool }
+    @cli.Command(help: "Print a connection URL without credentials")
+    Url { @cli.Command(positional: true) profile: str }
+}
+
+@derive(cli.Command)
+struct AgentArgs {
+    @cli.Command(help: "Select and enable this installed agent for one invocation")
+    agent: Option<AgentProvider>
+    executable: Option<str>
+    model: Option<str>
+    @cli.Command(help: "Request deadline in seconds (15–600)")
+    deadline: Option<u64>
+}
+
+@derive(cli.Command)
+enum Ai {
+    @cli.Command(help: "Check the installed agent's automation controls")
+    Check { agent: AgentArgs }
+    @cli.Command(help: "Package existing files for review, without sending anything")
+    Context {
+        engine: Engine
+        sql: std.path.OsPath
+        plan: std.path.OsPath
+        schema: Option<std.path.OsPath>
+        metrics: Option<std.path.OsPath>
+        output: Option<std.path.OsPath>
+    }
+    @cli.Command(help: "Send a reviewed context file to an installed agent")
+    Analyze {
+        context: std.path.OsPath
+        @cli.Command(help: "I reviewed this file and consent to sharing it with this agent and its provider")
+        confirm_share: bool
+        agent: AgentArgs
+        output: Option<std.path.OsPath>
+    }
+}
+
+@derive(cli.Command,Copy)
+struct Timing {
+    @cli.Command(default: "0", help: "Execution and output deadline (ms, s, m, or 0 to disable)") timeout: Timeout
+    @cli.Command(default: "10s", help: "Connection and setup deadline") connect_timeout: Timeout
+}
+
+@derive(cli.Command)
+struct Source {
+    @cli.Command(conflicts: "file", help: "SQL to execute immediately") sql: Option<str>
+    @cli.Command(help: "Read UTF-8 SQL from a file") file: Option<std.path.OsPath>
+}
+
+@derive(cli.Command)
+struct TableArgs {
+    @cli.Command(positional: true) table: str
+    schema: Option<str>
+}
+
+@derive(cli.Command)
+struct ObjectArgs {
+    @cli.Command(positional: true) kind: ObjectKind
+    @cli.Command(positional: true) name: str
+    schema: Option<str>
+    @cli.Command(help: "Exact identity arguments reported by the PostgreSQL catalog") signature: Option<str>
+    @cli.Command(help: "Parent table of a trigger; required for ambiguous names") table: Option<str>
+}
+
+@derive(cli.Command,Eq)
+struct AccessArgs {
+    @cli.Command(positional: true) account: str
+    schema: Option<str>
+    table: Option<str>
+    @cli.Command(require: "table") column: Option<str>
+    @cli.Command(default: "default-roles") context: AccessContext
+}
+
+@derive(cli.Command)
+struct Comparison {
+    source_connection: Option<str>
+    @cli.Command(help: "Separate source URL [env: ROWBOAT_SOURCE_URL, ROWBOAT_SOURCE_PASSWORD]") source_url: Option<str>
+    @cli.Command(help: "Independent OpenSSH trust file [env: ROWBOAT_SOURCE_SSH_KNOWN_HOSTS]") source_ssh_known_hosts: Option<std.path.OsPath>
+    source_schema: str
+    destination_schema: str
+    drop_destination_only: bool
+    object_kind: Option<ObjectKind>
+    object_name: Option<str>
+    definition_scope: Option<DefinitionScope>
+    signature: Option<str>
+    parent_table: Option<str>
+    @cli.Command(default: "json") format: ReviewFormat
+    output: Option<std.path.OsPath>
+}
+
+@derive(cli.Command)
+struct ImportArgs {
+    relation: TableArgs
+    @cli.Command(positional: true) file: std.path.OsPath
+    @cli.Command(help: "Recheck the file and insert every row in one transaction")
+    apply: bool
+}
+
+@derive(cli.Command)
+enum Command {
+    @cli.Command(help: "Serve read-only MCP tools for all saved connections on stdio")
+    Mcp {
+        @cli.Command(default: "30s",help: "Per-tool deadline including connection setup; 1ms to 2m") timeout: Timeout
+        @cli.Command(default: "10s",help: "Setup deadline; 1ms to 2m, bounded by the tool deadline") connect_timeout: Timeout
+    }
+    @cli.Command(help: "Review performance evidence with an installed agent")
+    Ai { command: Ai }
+    @cli.Command(help: "Read embedded agent guides offline")
+    Skills { command: Skills }
+    @cli.Command(help: "Read live schema definitions and native evidence")
+    SchemaSnapshot { schema: str, output: Option<std.path.OsPath> }
+    @cli.Command(help: "Compare two live schemas and review a migration")
+    CompareLive { args: Comparison }
+    @cli.Command(help: "List saved profiles without passwords")
+    Connections
+    @cli.Command(help: "Manage and share profiles offline")
+    Profiles { command: Profiles }
+    @cli.Command(help: "Report database server version")
+    Ping
+    @cli.Command(help: "Execute SQL or a file and show every result")
+    Query {
+        source: Source
+        @cli.Command(default: "1000",help: "Rows to retain per result; zero still executes the SQL") limit: u64
+        @cli.Command(default: "table") format: QueryFormat
+        timing: Timing
+    }
+    @cli.Command(help: "Stream progressive NDJSON events")
+    QueryStream {
+        source: Source
+        @cli.Command(help: "Maximum emitted rows per result (default: 10000); zero still executes the SQL") limit: Option<u64>
+        @cli.Command(conflicts: "limit",help: "Remove total row and byte limits while keeping bounded batches") unlimited: bool
+        @cli.Command(default: "256",help: "Rows per batch (1–4096)") batch_rows: BatchRows
+        timing: Timing
+    }
+    @cli.Command(help: "Browse a table with a nested typed filter")
+    Browse {
+        relation: TableArgs
+        filter: Option<std.path.OsPath>
+        @cli.Command(default: "100") limit: u32
+        @cli.Command(default: "0") offset: u64
+        @cli.Command(default: "json") format: PageFormat
+    }
+    @cli.Command(help: "Inspect declared incoming and outgoing foreign keys")
+    Relationships { relation: TableArgs }
+    @cli.Command(help: "Stream an entire table into a new private file")
+    ExportStream { relation: TableArgs, @cli.Command(default: "csv") format: ExportFormat, output: std.path.OsPath }
+    @cli.Command(help: "Preview or atomically apply CSV, JSONL or JSON arrays")
+    ImportStream { args: ImportArgs, format: StreamImportFormat }
+    @cli.Command(help: "List tables and views")
+    Tables
+    @cli.Command(help: "List catalog objects by kind")
+    Objects { @cli.Command(positional: true) kind: ObjectKind }
+    @cli.Command(help: "Get one exact definition and catalog evidence")
+    ObjectDefinition { object: ObjectArgs, output: Option<std.path.OsPath> }
+    @cli.Command(help: "Review a typed object patch without executing it")
+    ObjectReview { object: ObjectArgs, patch: std.path.OsPath, @cli.Command(default: "json") format: ReviewFormat, output: Option<std.path.OsPath> }
+    @cli.Command(help: "List active server sessions")
+    Activity
+    @cli.Command(help: "Sample database counters and gauges")
+    Metrics
+    @cli.Command(help: "Run one bounded scalar SELECT read-only")
+    MetricSample { @cli.Command(positional: true) sql: str }
+    @cli.Command(help: "Inspect connection, server and database")
+    Info
+    @cli.Command(help: "Inspect role grants")
+    Grants { @cli.Command(positional: true) account: str }
+    @cli.Command(help: "Show non-secret account settings")
+    AccountInfo { @cli.Command(positional: true) account: str }
+    @cli.Command(help: "List visible roles and accounts")
+    Principals { @cli.Command(default: "0") offset: u32, @cli.Command(default: "100",help: "Roles per page (1–500)") limit: PrincipalLimit }
+    @cli.Command(help: "Inspect effective access and inheritance")
+    Access { args: AccessArgs }
+    @cli.Command(help: "Review proposed privilege changes")
+    AccessReview { args: AccessArgs, change: std.path.OsPath, @cli.Command(default: "json") format: ReviewFormat }
+    @cli.Command(help: "Inspect a table's native constraints")
+    Constraints { relation: TableArgs }
+    @cli.Command(help: "Estimate a plan; --analyze runs SQL")
+    Explain {
+        @cli.Command(positional: true) sql: str
+        @cli.Command(default: "raw",help: "Native result, normalized JSON with native evidence, or human-readable tree") format: PlanFormat
+        @cli.Command(help: "Execute EXPLAIN ANALYZE once. Functions can have external side effects.") analyze: bool
+    }
+    @cli.Command(help: "Get schema-aware SQL candidates")
+    Complete { @cli.Command(positional: true) prefix: str }
+    @cli.Command(help: "Complete in scope at a SQL byte offset")
+    CompleteSql {
+        @cli.Command(positional: true) sql: str
+        @cli.Command(help: "UTF-8 byte offset (defaults to end of SQL)") caret: Option<u64>
+        @cli.Command(help: "Additional schema to include alongside the SQL search path") schema: Option<str>
+        @cli.Command(default: "80",help: "Maximum candidates (1–200)") limit: CompletionLimit
+    }
+    @cli.Command(help: "Expand a saved snippet without running it")
+    SnippetExpand { @cli.Command(positional: true) name: str, @cli.Command(help: "Repeat for each NAME=VALUE") value: Vec<SnippetValue> }
+    @cli.Command(help: "Preview typed DDL operations offline")
+    Ddl { @cli.Command(positional: true) file: std.path.OsPath, engine: Engine }
+    @cli.Command(help: "Compare two schema designs offline")
+    Diff { @cli.Command(positional: true) current: std.path.OsPath, @cli.Command(positional: true) desired: std.path.OsPath, engine: Engine }
+    @cli.Command(help: "Inspect columns, indexes, keys and creation SQL")
+    Structure { relation: TableArgs }
+    @cli.Command(help: "Export a bounded page")
+    Export {
+        relation: TableArgs
+        @cli.Command(default: "csv") format: PageFormat
+        @cli.Command(default: "10000") limit: u32
+        @cli.Command(default: "0") offset: u64
+        output: Option<std.path.OsPath>
+    }
+    @cli.Command(help: "Preview imports; --apply inserts all rows atomically")
+    Import { args: ImportArgs, format: ImportFormat }
+    @cli.Command(help: "Write a SQLite snapshot or a PostgreSQL plain SQL backup")
+    Backup { @cli.Command(positional: true) output: std.path.OsPath, image: Option<str> }
+    @cli.Command(help: "Restore a snapshot or a PostgreSQL SQL backup")
+    Restore { @cli.Command(positional: true) file: std.path.OsPath, image: Option<str> }
+    @cli.Command(help: "Format a SQL file offline")
+    Format { @cli.Command(positional: true) file: std.path.OsPath }
+}
+
+@derive(cli.Command)
+@cli.Command(name: "rowboatctl", about: "Rowboat PostgreSQL and SQLite command-line workbench",
+    version: "0.6.0", after_help: "Agent guide (offline): rowboatctl skills get core --full")
+struct CommandLine {
+    target: Target
+    command: Command
+}
+
+/// A global option may be repeated in a child command, but each level has
+/// its own requirements and conflicts. Keep presence only, never a second
+/// copy of credentials, when the derived decoder combines the values.
+@derive(Copy)
+struct TargetScope {
+    connection: bool = false
+    url: bool = false
+    file: bool = false
+    create: bool = false
+    read_only: bool = false
+    trust: bool = false
+}
+
+fn TargetScope.record(mut s: TargetScope, field: str) {
+    match field {
+        "connection" => s.connection = true
+        "url" => s.url = true
+        "database_file" => s.file = true
+        "create" => s.create = true
+        "read_only" => s.read_only = true
+        "ssh_known_hosts" => s.trust = true
+        _ => ()
+    }
+}
+
+fn TargetScope.validate(s: TargetScope, defaults: TargetScope) fails { Error } {
+    if s.connection && (s.url || defaults.url || s.file) { fail .Input("--connection cannot be used with --url or --database-file") }
+    if s.file && (s.trust || defaults.trust || s.url || defaults.url) { fail .Input("--database-file cannot be used with --url or --ssh-known-hosts") }
+    if s.create && (!s.file || s.read_only) { fail .Input("--create requires --database-file in the same command and cannot be used with --read-only") }
+}
+
+struct Args { target: Target, command: Command, scopes: Vec<TargetScope> }
+
+priv fn command_group(name: str) -> bool {
+    name == "rowboatctl" || name == "ai" || name == "skills" || name == "profiles"
+}
+
+/// Empty SQL and empty profile selectors are valid string arguments. File
+/// operands, including optional `--output=`, must name a path when supplied.
+priv fn path_operand(command: str,field: str) -> bool {
+    match field {
+        "database_file" | "ssh_known_hosts" | "source_ssh_known_hosts" | "path" | "file" |
+        "output" | "filter" | "change" | "patch" | "current" | "desired" | "plan" | "metrics" => true
+        "sql" | "schema" => command == "context"
+        "context" => command == "analyze"
+        _ => false
+    }
+}
+
+priv fn command_help(spec: cli.Spec, parent: cli.CmdId, words: [std.bytes.Bytes]) -> cli.Usage {
+    let cmd = parent
+    let kind = cli.UsageKind.Help { level: .Long }
+    for i in 0..words.len() {
+        let word = words[i].to_str() ?? return cli.refuse("rowboatctl: Invalid help topic.\n")
+        if word == "help" && command_group(spec.command_name(cmd)) && i+1 == words.len() {
+            let name = spec.command_name(cmd)
+            let path = if name == "rowboatctl" { "rowboatctl" } else { "rowboatctl $name" }
+            let usage = "Usage: $path help [COMMAND]..."
+            return cli.Usage { message: "Print help for a command or subcommand.\n\n$usage\n",usage,code: 0,kind }
+        }
+        cmd = spec.find_child(cmd,word) ?? return cli.refuse("rowboatctl: Unknown help topic. See --help.\n")
+    }
+    cli.Usage { message: cli.help(spec,cmd,.Long),usage: cli.usage(spec,cmd),code: 0,kind }
+}
+
+/// The first help or version flag ends argument processing. Mark it as an
+/// early exit so the derived parser still validates values supplied *before*
+/// that flag, without requiring the remaining arguments or opening a store.
+priv fn info_flag(spec: cli.Spec,cmd: cli.CmdId,word: [u8]) -> Option<cli.Usage> fails { cli.Usage } {
+    if word.eq("--help-all") || word.eq("--completions") {
+        fail cli.refuse("rowboatctl: Unknown option. See --help.\n")
+    }
+    if word.eq("--help") || word.starts_with("-h") {
+        let level = if word.eq("--help") { cli.HelpLevel.Long } else { cli.HelpLevel.Short }
+        return .Some(cli.Usage { message: cli.help(spec,cmd,level),usage: cli.usage(spec,cmd),code: 0,
+            kind: .Help { level } })
+    }
+    if cmd == cli.ROOT_CMD && (word.eq("--version") || word.starts_with("-V")) {
+        return .Some(cli.Usage { message: "rowboatctl ${spec.version}\n",usage: cli.usage(spec,cmd),code: 0,kind: .Version })
+    }
+    .None
+}
+
+priv fn Command.check_options(c: Command) fails { cli.Usage } {
+    if c is .Mcp { timeout,connect_timeout } &&
+        (timeout.ms == 0 || timeout.ms > 120000 || connect_timeout.ms == 0 || connect_timeout.ms > 120000) {
+        fail cli.refuse("rowboatctl: MCP deadlines must be nonzero and at most 2m\n")
+    }
+    if c is .Ai { command } {
+        match command {
+            .Check { agent } | .Analyze { agent,.. } => {
+                if agent.deadline is .Some(seconds) && (seconds < 15 || seconds > 600) {
+                    fail cli.refuse("rowboatctl: --deadline must be 15–600 seconds\n")
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+// Build the derived schema at compile time. Each parse still has its own
+// version and early-exit marker; no arguments or environment are retained.
+priv const COMMAND_SPEC: cli.Spec = cli.describe<CommandLine>("rowboatctl")
+const ROWBOAT_VERSION: str = COMMAND_SPEC.version
+
+fn parse_raw_arguments(move args: Vec<std.bytes.Bytes>) -> Args fails { cli.Usage } {
+    // Resolve the command path from the derived spec. Only command positions
+    // recognize `help`; a file, SQL string or profile can itself be named help.
+    let spec = COMMAND_SPEC
+    let cmd = cli.ROOT_CMD
+    let boundaries: Vec<u64> = []
+    let topic: Option<u64> = .None
+    let path_only = true
+    let i: u64 = 0
+    while i < args.len() {
+        let end = std.bytes.find_byte(args[i],0,args[i].len(),'=')
+        let word = args[i].to_str_range(0,end) ?? break
+        if spec.find_option(cli.ROOT_CMD,word) is .Some(id) {
+            path_only = false
+            let field = spec.field(id)
+            i += if end < args[i].len() || field == "create" || field == "read_only" { 1 } else { 2 }
+            continue
+        }
+        if end < args[i].len() { break }
+        if word == "help" { topic = .Some(i); break }
+        cmd = spec.find_child(cmd,word) ?? break
+        boundaries.push(i+1)
+        spec.version = ""
+        i += 1
+        if !command_group(word) { break }
+    }
+    let info: Option<cli.Usage> = .None
+    for n in 0..args.len() {
+        if std.bytes.eq(args[n],"--") { break }
+        if topic == .Some(n) {
+            info = .Some(command_help(spec,cmd,args[n+1..args.len()]))
+        } else { info = info_flag(spec,cmd,args[n])? }
+        if info is .Some(page) {
+            // With only command names before this request there are no
+            // supplied values, duplicates or conflicts left to validate.
+            if path_only && n == boundaries.len() { fail page.clone() }
+            if topic == .Some(n) { boundaries.push(n+1) }
+            let _ = cli.arg(mut spec,cli.ROOT_CMD,"help",.Flag,cli.Attrs { opts: cli.ArgOptions { early_exit: true },hidden: true })
+            args.truncate(n)
+            let marker = std.bytes.Bytes.new()
+            marker.push_str("--help")
+            args.push(move marker)
+            break
+        }
+    }
+    let m = try { cli.matches_bytes(move spec,args)? } catch {
+        u => {
+            if info is .Some(page) && u.kind is .Error { err } && (err is .Conflict { .. } || err is .MissingDependency { .. }) {
+                fail page.clone()
+            }
+            fail u
+        }
+    }
+    // Global options may be overridden in a child command. Within a single
+    // scope only --value is repeatable. Use the matcher's actual token offsets:
+    // a value starting with '-' must use --key=value (or an operand after --).
+    let used = Set.new<cli.ArgId>()
+    let scopes = Vec.filled(boundaries.len()+1,TargetScope {})
+    let depth: u64 = 0
+    for hit in m.hits {
+        while depth < boundaries.len() && hit.arg_no > boundaries[depth] {
+            depth += 1
+            used.clear()
+        }
+        let field = m.spec.field(hit.arg)
+        let token = args[hit.arg_no-1].view_of()
+        let separate = if hit.text is .Some(value) { token.eq(value) }
+            else { path_operand(m.spec.command_name(cmd),field) && !token.starts_with("--") }
+        if separate && !hit.after_double_dash && token.len() > 1 && token.starts_with("-") {
+            fail cli.refuse("rowboatctl: Use --option=value for values beginning with a hyphen.\n")
+        }
+        // A separate parent option's final value is resolved only after the
+        // child returns. Child help exits before this pending value is read.
+        if info.is_some() && separate && depth < boundaries.len() && hit.arg_no+1 == boundaries[depth] { continue }
+        if !used.insert(hit.arg) && field != "value" {
+            fail cli.refuse("rowboatctl: An option cannot be used multiple times in one command.\n")
+        }
+        scopes[depth].record(field)
+        if hit.text is .Some(value) && value.is_empty() && path_operand(m.spec.command_name(cmd),field) {
+            fail cli.refuse("rowboatctl: File paths must not be empty.\n")
+        }
+    }
+    if info is .Some(page) && command_group(m.spec.command_name(cmd)) { fail page.clone() }
+    let CommandLine { target,command } = try { cli.Command.decode<CommandLine>(m,cli.ROOT_CMD)? } catch {
+        u => {
+            if info is .Some(page) && u.kind is .Error { err: .InvalidValue { arg,.. } } && !used.contains(arg) {
+                fail page.clone()
+            }
+            fail u
+        }
+    }
+    command.check_options()?
+    if info is .Some(page) { fail page }
+    Args { target,command,scopes }
+}

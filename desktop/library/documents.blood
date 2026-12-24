@@ -1,0 +1,312 @@
+namespace rowboat
+
+/// The tab may move or receive more edits while the worker is on disk.
+/// A write updates its original baseline only; a read must still belong to
+/// the same dialog or focused tab before it can change the visible document.
+@derive(Copy,Eq)
+enum FilePurpose { Choose(bool), Open, Create, Save, Verify }
+
+struct PendingFile {
+    key: TaskKey
+    generation: u64
+    dialog: u64
+    owner: Option<str>
+    prior: Option<SqlDocument>
+    purpose: FilePurpose
+}
+
+struct TabClose {
+    serial: u64
+    tab: u64
+    generation: u64
+    owner: Option<str>
+    text: str
+    binding: Option<SqlDocument>
+    prompt: str
+}
+
+/// Only one of these dialogs can own the displayed document at a time.
+@derive(Copy,Eq)
+enum DocumentPanel {
+    None, Library(u64), Snapshots(u64), Value(u64), Picker(u64), Login(u64), Diagram(u64), Links(u64)
+    Share(u64), Plan(u64), Settings(u64), Fill(u64), Paste(u64), Row(u64), Review(u64), Recovery(u64)
+    Tool(DialogKind,u64), Approval(u64,u64)
+}
+
+/// Independent of the dialog's saved size. Reopening the same tool or
+/// returning from a review must not revive controls from its previous page.
+fn Desk.open_tool(mut d: Desk,move panel: Panel) {
+    d.tool_serial += 1
+    d.panel = move panel
+}
+
+fn Desk.document_panel(d: Desk) -> DocumentPanel {
+    if d.approval is .Some(f) { return .Approval(f.serial,d.tool_serial) }
+    match d.panel {
+        .Library(_) => .Library(d.library_serial)
+        .Snapshots => .Snapshots(d.pins.serial)
+        .Value(_) => .Value(d.value_serial)
+        .Picker(_) => .Picker(d.picker_serial)
+        .Login(_) => .Login(d.login_serial)
+        .Diagram(f) => .Diagram(f.view.serial)
+        .Links(f) => .Links(f.view.serial)
+        .Share(_) => .Share(d.assistant.surface)
+        .Plan(f) => .Plan(f.serial)
+        .Settings(f) => .Settings(f.serial)
+        .Fill(f) => .Fill(f.serial)
+        .Paste(_) => .Paste(d.row_serial)
+        .Row(_) => .Row(d.row_serial)
+        .Review(_) => .Review(d.row_serial)
+        .Recovery(_) => .Recovery(d.row_serial)
+        _ => if d.panel.dialog() is .Some(kind) { .Tool(kind,d.tool_serial) } else { .None }
+    }
+}
+
+/// A direct Run or transaction button is drawn for one particular session
+/// state. Background completion reads do not change activity. A foreground
+/// statement or transaction does, even when it finishes between two clicks.
+/// Parameter submissions always advance tool_serial. Capture these counters
+/// instead of copying a potentially large SQL buffer into every UI binding.
+@derive(Copy,Eq)
+struct ExecutionView {
+    activity: u64
+    transaction: Transaction
+    tool: u64
+    revision: u64
+    selection: Span
+    caret: u64
+    second: bool
+}
+
+fn Desk.execution_view(d: Desk) -> ExecutionView {
+    let ed = d.tabs[d.active].editor
+    ExecutionView { activity: d.activity,transaction: d.transaction,tool: d.tool_serial,
+        revision: ed.document.rev(),selection: ed.span(),caret: ed.caret(),second: ed.second }
+}
+
+/// Keyboard shortcuts and buttons are queued before the workbench processes
+/// them. A second close/save from that frame still belongs to the first tab.
+@derive(Eq)
+struct DocumentView {
+    result: ResultTarget
+    mode: DocumentMode
+    execution: ExecutionView
+    connecting: u64
+    running: u64
+    panel: DocumentPanel
+    review: u64
+    file: u64
+    assistant: u64
+    plan: u64
+}
+
+fn Workbench.document_view(s: Workbench,workspace: u64) -> Option<DocumentView> {
+    let i = s.index(workspace) ?? return .None
+    let d = s.spaces[i]
+    if d.active >= d.tabs.len() { return .None }
+    .Some(DocumentView { result: d.result_target(),mode: d.tabs[d.active].mode,execution: d.execution_view(),
+        connecting: if workspace == s.target { s.pending } else { 0 },running: d.running,
+        panel: d.document_panel(),assistant: d.assistant.surface,plan: d.tabs[d.active].outline.serial,
+        review: if d.tab_close is .Some(f) { f.serial } else { 0 },
+        file: if d.file is .Some(f) { f.key.serial } else { 0 } })
+}
+
+fn Desk.file_input(d: Desk,action: DeskMsg) -> bool {
+    if action is .Stop { return true }
+    if action is .Edit(id,_,e,_,_) {
+        return e.kind is .Blur || d.panel is .None && id == d.tabs[d.active].id
+    }
+    false
+}
+
+fn Desk.document_input(d: Desk,action: Msg) -> bool {
+    if action is .CloseWorkspace || action is .Desk(.Edit(_,_,e,_,_)) && e.kind is .Blur { return true }
+    if d.tab_close.is_some() { return action is .Desk(.Answer(_,_)) }
+    if d.file.is_some() { return action is .Dismiss || action is .Desk(a) && d.file_input(a) }
+    if d.approval is .Some(f) {
+        if action is .Dismiss || action is .Desk(.Stop) { return true }
+        if d.running != 0 { return false }
+        if action is .Approval(.Apply(serial)) { return serial == f.serial && f.ready.is_some() }
+        return action is .Approval(_)
+    }
+    if d.panel is .Fill(f) { return action is .Dismiss || action is .Range(.Draft(n,_)) && n == f.serial }
+    if d.panel is .Paste(f) {
+        return action is .Dismiss || action is .Range(.Confirm) || f.header && action is .Range(.ToggleHeader)
+    }
+    if d.panel is .Row(f) {
+        if action is .Dismiss { return true }
+        if f.multiline.is_some() { return action is .Rows(.Write(_,_,_)) || action is .Rows(.Back) }
+        return action is .Rows(.Stage) || action is .Rows(.Page(_)) || !(f.op is .Delete) &&
+            (action is .Rows(.Kind(_,_)) || action is .Rows(.Input(_,_)) || action is .Rows(.Multiline(_)))
+    }
+    if d.panel is .Review(f) {
+        if action is .Dismiss || action is .Rows(.Discard(_)) { return true }
+        if action is .Picker(.Show(.Commands)) { return d.review_return().is_some() }
+        return !f.discard && (action is .Rows(.Undo) || action is .Rows(.Jump) || action is .Rows(.Review(_)) ||
+            action is .Rows(.CopyChange) || action is .Rows(.CopySql) || action is .Rows(.ToggleSql) || action is .Rows(.Apply(_)))
+    }
+    if d.panel is .Recovery(f) {
+        if action is .Dismiss || action is .Desk(.Stop) { return true }
+        if d.running != 0 { return false }
+        if f.discard { return action is .Rows(.Forget(_)) }
+        return action is .Rows(.Select(_,_)) || f.selected.is_some() && (action is .Rows(.Recovery) ||
+            action is .Rows(.Forget(false)) || action is .Rows(.Validate) || action is .Rows(.Compare(_)) || action is .Rows(.CopyChange))
+    }
+    if d.panel is .Library(_) { return action is .Library(_) || action is .Dismiss }
+    if d.panel is .Login(_) { return action is .Login(_) || action is .Dismiss }
+    if d.panel is .Share(f) { return action is .Dismiss || action is .Assistant(a) && f.accepts(a) }
+    if d.panel is .Plan(f) { return action is .Dismiss || action is .Explain(serial,_) && f.serial == serial }
+    if d.panel is .Settings(_) { return action is .Dismiss || action is .CheckAgent(_) ||
+        action is .Settings(change) && !(change is .Open(_)) }
+    if d.panel is .Diagram(_) { return action is .Diagram(a) && !(a is .Show) || action is .Dismiss }
+    if d.panel is .Links(f) {
+        return action is .Dismiss || action is .Links(a) && !(a is .History(_)) && (!(a is .Show) || !f.loaded && d.running == 0)
+    }
+    if d.panel is .Picker(_) { return action is .Picker(_) || action is .Dismiss || action is .Desk(.Stop) }
+    if d.panel is .Value(_) {
+        return action is .Dismiss || action is .Record(a) && (a is .Input(_,_,_) || a is .Format || a is .Copy)
+    }
+    if d.panel is .Snapshots {
+        return action is .Pins(event) && d.pins.accepts(event) || action is .Dismiss || action is .Desk(.Stop) ||
+            action is .Record(a) && a.pinned() && d.pins.page is .Grid && d.pins.running == 0 && d.pins.renaming.is_none() ||
+            action is .Assistant(.Open(.Snapshot(id))) && d.pins.page is .Grid && d.pins.active == id && d.pins.running == 0
+    }
+    if d.panel is .None && action is .Transfer(msg) {
+        return msg is .Show(_) || msg is .Preset(_,_) || msg is .Tools || msg is .Jobs
+    }
+    d.panel is .None || d.tool_input(action)
+}
+
+fn Desk.writing_sql(d: Desk) -> bool {
+    d.file is .Some(f) && (f.purpose is .Save || f.purpose is .Create)
+}
+
+fn Desk.library_reason(d: Desk) -> str {
+    if d.running != 0 || d.file.is_some() { return "Operation in progress" }
+    if d.staged.is_some() { return "Review your staged edits" }
+    if d.tab_close.is_some() || d.approval.is_some() || !(d.panel is .None || d.panel is .Library(_) || d.panel is .Picker(_)) {
+        return "Close the current dialog first"
+    }
+    ""
+}
+
+fn Desk.start_file(mut d: Desk,pool: Workers,move work: Work) needs { std.sys.Clock } fails { Error } {
+    let reason = d.library_reason()
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    let purpose: FilePurpose = match work {
+        .ChooseFile(save) => .Choose(save)
+        .Document(.Create(_,_)) => .Create
+        .Document(.Open(_)) => .Open
+        .Document(.Save(_,_)) => .Save
+        .Document(.Check(_)) => .Verify
+        _ => fail .Input("Expected a SQL file operation")
+    }
+    let tab = d.tabs[d.active]
+    let kind = operation_kind(work)
+    let serial = pool.queue(d.id,tab.id,move work)?
+    d.file = .Some(PendingFile { key: TaskKey { workspace: d.id,document: tab.id,serial },dialog: d.library_serial,
+        generation: d.generation,owner: d.owner(),prior: tab.binding.clone(),purpose })
+    d.dismiss_suggestions()
+    d.begin_job(serial,kind,kind.label())
+}
+
+fn Desk.finish_file(mut d: Desk,move done: Finished,pool: Workers,state: State,closing: bool)
+    needs { std.sys.Clock } fails { Error } {
+    if !(d.file is .Some(pending) && pending.key == done.key && done.key.serial == d.running) { return }
+    let f = std.mem.replace(mut d.file,.None) ?? return
+    let cancelled = d.jobs.cancelling
+    d.record_job(job_result(done.answer),done.elapsed_ms)
+    d.running = 0
+    d.focus_request += 1
+    if f.generation != d.generation || f.owner != d.owner() || f.key.workspace != d.id {
+        d.notice("The workspace changed during the file operation. Check the file before trying again.",true)
+        return
+    }
+    let i = d.tab_for(f.key.document) ?? return
+    if d.tabs[i].binding != f.prior {
+        d.notice("The document binding changed. The current draft was kept.",true)
+        return
+    }
+    let write = f.purpose is .Save || f.purpose is .Create
+    if cancelled && !write { d.notice("File operation cancelled"); return }
+    if done.answer is .Failed(e) { d.notice(e.message(),true); return }
+    let visible = i == d.active && !closing && d.approval.is_none() && d.tab_close.is_none() &&
+        d.actions.is_none() && d.popup.is_none()
+    let dialog = d.library_serial == f.dialog && d.panel is .Library(view) && view.tab == f.key.document &&
+        (view.page is .OpenFile && (f.purpose is .Open || f.purpose is .Choose(false)) ||
+         view.page is .SaveFile && (f.purpose is .Create || f.purpose is .Choose(true)))
+    match move done.answer {
+        .Chosen(path) => if dialog && visible && f.purpose is .Choose(_) {
+            let .Library(view) = std.mem.replace(mut d.panel,.None) else { return }
+            if move path is .Some(value) { view.path = move value }
+            d.panel = .Library(move view)
+            d.notice("")
+        } else { d.notice("File selection dismissed") }
+        .Document(.Opened(sql,doc)) => {
+            if !dialog || !visible || !(f.purpose is .Open) || d.staged.is_some() {
+                d.notice("The workspace changed. Choose the SQL file again.")
+                return
+            }
+            d.panel = .None
+            d.new_tab(sql)
+            d.tabs[d.active].bind(move doc)
+            d.notice("Opened SQL file for review")
+        }
+        .Document(.Written(doc)) => if write {
+            d.tabs[i].bind(move doc)
+            if dialog && i == d.active { d.panel = .None }
+            let tail = if d.tabs[i].dirty() { " · newer edits are still unsaved" } else { "" }
+            d.notice("Saved ${d.tabs[i].title}$tail")
+        }
+        .Document(.Current(current)) => {
+            d.notice("")
+            if visible && d.panel is .None && f.purpose is .Verify {
+                d.close_document(pool,state,.Some(current))?
+            }
+        }
+        _ => d.notice("Unexpected SQL file response. The draft was kept.",true)
+    }
+}
+
+fn Desk.close_reason(d: Desk) -> str {
+    if d.running != 0 || d.file.is_some() { return "Finish or cancel the active job first" }
+    let tab = d.tabs[d.active]
+    if tab.editor.composing() { return "Finish composing text" }
+    if d.staged is .Some(st) && (tab.table.is_some() || st.target.tab == tab.id) {
+        return "Apply or revert these staged edits before closing the tab"
+    }
+    ""
+}
+
+fn Desk.close_document(mut d: Desk,pool: Workers,state: State,current: Option<bool> = .None)
+    needs { std.sys.Clock } fails { Error } {
+    if d.tab_close.is_some() || d.approval.is_some() || !(d.panel is .None) || d.actions.is_some() || d.popup.is_some() { return }
+    let reason = d.close_reason()
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    d.dismiss_suggestions()
+    let tab = d.tabs[d.active]
+    match tab.close_action(state,current) {
+        .Quiet => d.close_current(state,pool)?
+        .Check(doc) => d.start_file(pool,.Document(.Check(move doc)))?
+        .Guard(prompt) => {
+            d.tab_close_serial += 1
+            d.tab_close = .Some(TabClose { serial: d.tab_close_serial,tab: tab.id,generation: d.generation,owner: d.owner(),
+                text: tab.editor.text.clone(),binding: tab.binding.clone(),prompt: move prompt })
+        }
+    }
+}
+
+fn Desk.answer_document(mut d: Desk,serial: u64,yes: bool,pool: Workers,state: State)
+    needs { std.sys.Clock } fails { Error } {
+    if !(d.tab_close is .Some(f) && serial == f.serial) { return }
+    let f = std.mem.replace(mut d.tab_close,.None) ?? return
+    d.focus_request += 1
+    if !yes { return }
+    let tab = d.tabs[d.active]
+    if f.tab != tab.id || f.generation != d.generation || f.owner != d.owner() || f.text != tab.editor.text || f.binding != tab.binding ||
+        !d.close_reason().is_empty() || !(d.panel is .None) || d.approval.is_some() || d.actions.is_some() || d.popup.is_some() {
+        d.notice("The document changed. Review it again before closing.")
+        return
+    }
+    d.close_current(state,pool)?
+}

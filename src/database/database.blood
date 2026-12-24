@@ -1,0 +1,479 @@
+namespace rowboat
+
+const MIB: u64 = 1048576
+const EDIT_BYTES: u64 = 64*MIB
+const EDIT_ROWS: u64 = 100000
+const EDIT_LIMIT: str = "Edit evidence exceeds 64 MiB or 100,000 rows. Use a smaller LIMIT."
+
+@derive(Copy, Eq, Show)
+enum Transaction { Idle, Active, Failed, Unknown }
+
+/// Manual transactions inherit the profile's policy. Owned writes reserve
+/// SQLite up front. Catalog snapshots use a fixed PostgreSQL search path.
+@derive(Copy,Eq)
+enum TransactionMode { Manual, Read, Write, Snapshot, Catalog }
+
+/// A temporary or in-memory namespace has no filesystem identity. Mutations
+/// still require the live namespace to exist and be writable.
+@derive(Copy,Eq)
+enum FileCheck { ReadIdentity, WriteIdentity, WriteEphemeral }
+
+fn FileCheck.write(path: str) -> FileCheck {
+    if path.is_empty() { .WriteEphemeral } else { .WriteIdentity }
+}
+
+/// Only these operations may use a cleanup ticket. In particular, the
+/// command to acknowledge is known before rendering a quoted savepoint.
+enum TransactionControl { Commit, Rollback, Savepoint(str), RollbackTo(str), Release(str) }
+
+fn TransactionControl.action(op: TransactionControl) -> Action {
+    match op {
+        .Commit => .End { commit: true,chain: false }
+        .Rollback => .End { commit: false,chain: false }
+        .Savepoint(_) => .Savepoint(.Create)
+        .RollbackTo(_) => .Savepoint(.RollbackTo)
+        .Release(_) => .Savepoint(.Release)
+    }
+}
+
+fn TransactionControl.sql(op: TransactionControl,e: Engine) -> str { op.render(e.descriptor()) }
+
+fn TransactionControl.render(op: TransactionControl,d: EngineDescriptor) -> str {
+    match op {
+        .Commit => "COMMIT"
+        .Rollback => "ROLLBACK"
+        .Savepoint(name) => "SAVEPOINT ${d.quote(name)}"
+        .RollbackTo(name) => "ROLLBACK TO SAVEPOINT ${d.quote(name)}"
+        .Release(name) => "RELEASE SAVEPOINT ${d.quote(name)}"
+    }
+}
+
+/// An editing stream retains one exact, bounded copy for optimistic checks.
+/// Ordinary streams, including exports, transfer ownership to the sink.
+@derive(Copy,Eq)
+enum Delivery { Buffered, Stream, EditStream }
+
+/// BeforeRead announces the schema of a server-checked read before any
+/// rows can arrive, including when execution itself subsequently fails.
+@derive(Copy,Eq)
+enum SchemaMode { Native, DescribeOnly, BeforeRead }
+
+@derive(Copy)
+struct Options {
+    limit: u64 = 1000
+    bytes: u64 = 67108864
+    collector: u64 = 67108864
+    max_cell: u64 = 16777216
+    max_batch: u64 = 33554432
+    batch_rows: u64 = 256
+    first_immediately: bool = false
+    delivery: Delivery = .Buffered
+    export: bool = false
+    plan: bool = false
+    schema: SchemaMode = .Native
+    sample: bool = false
+    storage_classes: bool = false
+    single: bool = false
+}
+
+/// A raw PostgreSQL command can finish without producing a row. Public
+/// query results then have no observed schema. Native consumers may still
+/// use libpq's field descriptors, e.g. to export an empty table's headings.
+@derive(Copy, Eq)
+enum Metadata { Complete, Unobserved }
+
+/// A failed sink aborts execution. No completion event is synthesized for
+/// an unfinished result.
+service Events {
+    fn schema(index: u64, columns: Vec<Column>, metadata: Metadata) fails { Error }
+    fn rows(index: u64, columns: Vec<Column>, move values: Vec<Vec<Cell>>) fails { Error }
+    fn end(index: u64, grid: Grid) fails { Error }
+}
+
+layer Buffered: Events {
+    fn schema(_index: u64, _columns: Vec<Column>, _metadata: Metadata) {}
+    fn rows(_index: u64, _columns: Vec<Column>, move _values: Vec<Vec<Cell>>) {}
+    fn end(_index: u64, _grid: Grid) {}
+}
+
+/// A workbench session can run batches with heterogeneous, dynamically typed
+/// results. Catalog queries and mutations use sql.Query and sql.Val bindings.
+service Database {
+    fn engine() -> Engine
+    fn session_id() -> u64
+    fn transaction() -> Transaction
+    fn epoch() -> u64
+    fn verify_file(schema: str,check: FileCheck) fails { Error }
+    fn verifier(role: str, password: str) -> str fails { Error }
+    fn read_only() -> bool
+    fn execute(text: str, params: [sql.Val], options: Options) -> Report
+    fn collect(text: str, options: Options) -> Report
+    fn sample(text: str) -> Grid fails { Error }
+    fn begin(mode: TransactionMode) fails { Error }
+    fn finish(commit: bool) fails { Error }
+    fn savepoint(name: str) fails { Error }
+    fn finish_savepoint(name: str, commit: bool) fails { Error }
+}
+
+@derive(Copy)
+enum CatalogRead { Page, Structure, Relationships, Context, LinkHints }
+@derive(Copy,Eq)
+enum ReadScope { Direct, Snapshot, Savepoint }
+@derive(Copy,Eq)
+enum EditScope { Owned, Savepoint }
+
+/// Single-statement lookups need no idle snapshot. An active transaction
+/// must survive a failed lookup, even when the caller can ignore its result.
+fn TransactionPolicy.read_scope(p: TransactionPolicy,tx: Transaction,purpose: CatalogRead) -> ReadScope fails { Error } {
+    match tx {
+        .Idle => if purpose is .Context || purpose is .LinkHints { .Direct } else { .Snapshot }
+        .Active => {
+            if p.failure is .Statement { return .Direct }
+            if p.savepoints is .Unsupported { fail .Unsupported("Finish the transaction before reading the catalog") }
+            .Savepoint
+        }
+        .Failed | .Unknown => fail .Conflict("Verify the transaction before reading the catalog")
+    }
+}
+
+/// A partial batch must always be reversible. Query evidence requires an
+/// owned write transaction even when the engine supports savepoints.
+fn TransactionPolicy.edit_scope(p: TransactionPolicy,tx: Transaction,query: bool) -> EditScope fails { Error } {
+    match tx {
+        .Idle => return .Owned
+        .Active => if !query && p.savepoints is .Supported { return .Savepoint }
+        .Failed | .Unknown => ()
+    }
+    fail .Conflict("Finish the current transaction before applying these changes")
+}
+
+fn EditScope.begin(scope: EditScope,name: str) needs { Database } fails { Error } {
+    match scope {
+        .Owned => Database.begin(.Write)?
+        .Savepoint => Database.savepoint(name)?
+    }
+}
+
+fn EditScope.finish(scope: EditScope,name: str,commit: bool) needs { Database } fails { Error } {
+    match scope {
+        .Owned => Database.finish(commit)?
+        .Savepoint => Database.finish_savepoint(name,commit)?
+    }
+}
+
+priv fn CatalogRead.name(purpose: CatalogRead) -> str {
+    match purpose {
+        .Page => "rowboat_page"
+        .Structure => "rowboat_structure"
+        .Relationships => "rowboat_relationships"
+        .Context => "rowboat_context"
+        .LinkHints => "rowboat_link_hints"
+    }
+}
+
+fn ReadScope.begin(scope: ReadScope,purpose: CatalogRead) needs { Database } fails { Error } {
+    match scope {
+        .Direct => ()
+        .Snapshot => Database.begin(.Snapshot)?
+        .Savepoint => Database.savepoint(purpose.name())?
+    }
+}
+
+fn ReadScope.rollback(scope: ReadScope,purpose: CatalogRead) needs { Database } fails { Error } {
+    match scope {
+        .Direct => ()
+        .Snapshot => Database.finish(false)?
+        .Savepoint => Database.finish_savepoint(purpose.name(),false)?
+    }
+}
+
+/// Roll back only what this scope owns, even if cancellation won the race.
+@inline
+fn with_catalog_read<T>(purpose: CatalogRead,body: || -> T from { body } fails E) -> T
+    needs { Database } fails { Error, E } {
+    let scope = Database.engine().descriptor().transactions.read_scope(Database.transaction(),purpose)?
+    scope.begin(purpose)?
+    defer scope.rollback(purpose)?
+    body()?
+}
+
+fn execute(text: str, options: Options = Options {}) -> Report needs { Database } {
+    Database.execute(text, [], options)
+}
+
+fn Report.single(move r: Report) -> Grid fails { Error } {
+    if r.error is .Some(e) { fail e.clone() }
+    if r.results.len() != 1 || !r.results[0].complete { fail .Query("Expected one complete result") }
+    r.results.pop() ?? fail .Query("No result")
+}
+
+fn select_sql(text: str, params: Vec<sql.Val> = [], limit: u64 = 10001) -> Grid needs { Database } fails { Error } {
+    let result = Database.execute(text, params, Options { limit })
+    Report.single(move result)?
+}
+
+fn select_query(query: sql.Query, limit: u64 = 10001) -> Grid needs { Database } fails { Error } {
+    let (text, params) = query.build(Database.engine().dialect()) ?? fail .Input("Invalid bound SQL or identifier")
+    select_sql(text, params, limit)?
+}
+
+fn Grid.value(g: Grid, row: u64, col: u64) -> str {
+    if row >= g.rows.len() || col >= g.rows[row].len() { return "" }
+    let cell = g.rows[row][col]
+    if cell is .Null { return "" }
+    cell.display()
+}
+
+fn scalar(text: str, params: Vec<sql.Val> = []) -> str needs { Database } fails { Error } {
+    let out = select_sql(text, params, 1)?
+    if out.rows.is_empty() || out.columns.is_empty() { fail .Query("Expected a value") }
+    out.value(0, 0)
+}
+
+fn elapsed(start: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_sub(std.sys.Clock.now(), start) / 1000000
+}
+
+/// One collector spans *all* statements, so a later SELECT cannot reset the
+/// byte budget. The per-statement row cap only controls retention, never SQL.
+struct Collector {
+    options: Options
+    start: u64
+    statement: u64 = 0
+    bytes: u64 = 0
+    storage: u64 = 0
+    pending: u64 = 0
+    pending_since: u64 = 0
+    previous_batch: u64 = 0
+    proof_rows: Vec<Vec<Cell>> = []
+    report: Report = Report {}
+}
+
+fn schema_bytes(columns: Vec<Column>) -> u64 {
+    let bytes = 0u64
+    for column in columns {
+        bytes += 80 + column.name.len() + column.data_type.len()
+        if column.default_value is .Some(value) { bytes += value.len() }
+    }
+    bytes
+}
+
+fn Collector.begin(mut c: Collector, move columns: Vec<Column>, move origins: Vec<Origin>, metadata: Metadata = .Complete)
+    needs { Events } fails { Error } {
+    let i = c.report.results.len()
+    if i >= 256 { fail .Query("More than 256 result sets") }
+    if columns.len() > 4096 { fail .Query("Result exceeds 4096 columns") }
+    let bytes = schema_bytes(columns)
+    if bytes > MIB { fail .Query("Result schema exceeds 1 MiB") }
+    c.storage += bytes
+    if c.storage > c.options.collector { fail .Limit("Result schema exceeds response budget") }
+    // PostgreSQL can do all of its work before returning the first schema.
+    // Count that wait, and measure each subsequent result from the last end.
+    if i == 0 { c.statement = c.start }
+    c.pending = 0
+    c.previous_batch = 0
+    if !(c.options.delivery is .Buffered) { Events.schema(i, columns, metadata)? }
+    c.report.results.push(Grid { columns: move columns, origins: move origins })
+}
+
+fn Collector.flush(mut c: Collector) needs { Events } fails { Error } {
+    if c.options.delivery is .Buffered || c.pending == 0 { return }
+    let i = c.report.results.len() - 1
+    let batch = std.mem.take(mut c.report.results[i].rows)
+    c.previous_batch = batch.len()
+    Events.rows(i, c.report.results[i].columns, move batch)?
+    c.pending = 0
+}
+
+fn Cell.bytes(cell: Cell) -> u64 {
+    match cell { .Null => 0, .Text(s) => s.len(), .Binary(b) => b.len() }
+}
+
+fn Collector.row(mut c: Collector, move row: Vec<Cell>) needs { Events, std.sys.Clock } fails { Error } {
+    let i = c.report.results.len() - 1
+    if c.options.sample && c.report.results[i].seen >= 2 { fail .Limit("Sampling exceeded two rows; sample discarded") }
+    if c.report.first_row_ms.is_none() { c.report.first_row_ms = .Some(elapsed(c.start)) }
+    c.report.results[i].seen += 1
+    let size: u64 = 24
+    for cell in row {
+        let n = cell.bytes()
+        if n > c.options.max_cell { fail .Query("Cell exceeds the response limit") }
+        size += 32 + n
+    }
+    if size > c.options.max_batch { fail .Query("Row exceeds the batch limit") }
+    // Retain a contiguous prefix. Once a row doesn't fit, accepting a
+    // smaller later row would fabricate a full page and skip the missing
+    // row when the caller advances its offset. Still drain and count it.
+    if c.report.results[i].truncated || c.report.results[i].emitted >= c.options.limit || size > c.options.bytes - c.bytes {
+        c.report.results[i].truncated = true
+        return
+    }
+    if !(c.options.delivery is .Buffered) {
+        if c.pending + size > c.options.max_batch { c.flush()? }
+        if c.pending == 0 {
+            c.pending_since = std.sys.Clock.now()
+            // Each sink takes ownership of the batch. Reserve only once a
+            // new row fits, using the last actual count so short byte- or
+            // timer-limited batches reduce the next reservation.
+            if c.previous_batch > 1 {
+                let remaining = c.options.limit-c.report.results[i].emitted
+                c.report.results[i].rows.reserve(std.num.min(c.previous_batch,remaining))
+            }
+        }
+        c.pending += size
+    }
+    if c.options.delivery is .Buffered {
+        if size > c.options.collector - c.storage { fail .Limit("Result exceeds response budget") }
+        c.storage += size
+    } else if c.options.delivery is .EditStream && c.report.results[i].edit_reason.is_empty() {
+        // Only the evidence is capped here. A caller may request a larger
+        // read-only result; release the entire proof at the first overflow.
+        if c.report.results[i].emitted >= EDIT_ROWS || c.bytes+size > EDIT_BYTES {
+            c.proof_rows = []
+            c.report.results[i].storage = []
+            c.report.results[i].edit_reason = EDIT_LIMIT
+        } else { c.proof_rows.push(row.clone()) }
+    }
+    c.bytes += size
+    c.report.results[i].rows.push(move row)
+    c.report.results[i].emitted += 1
+    if !(c.options.delivery is .Buffered) && (c.report.results[i].rows.len() >= c.options.batch_rows || c.pending >= c.options.max_batch ||
+        c.options.first_immediately && c.report.results[i].emitted == 1) { c.flush()? }
+}
+
+fn Collector.end(mut c: Collector, affected: u64) needs { Events, std.sys.Clock } fails { Error } {
+    c.flush()?
+    let i = c.report.results.len() - 1
+    c.report.results[i].affected = affected
+    let now = std.sys.Clock.now()
+    c.report.results[i].elapsed_ms = std.u64.saturating_sub(now,c.statement)/1000000
+    c.statement = now
+    c.report.results[i].complete = true
+    if !(c.options.delivery is .Buffered) { Events.end(i, c.report.results[i])? }
+    if c.options.delivery is .EditStream { c.report.results[i].rows = std.mem.take(mut c.proof_rows) }
+}
+
+/// An in-flight transaction control has its own deadline. Neither a stopped
+/// operation nor process signals may interrupt the protocol acknowledgement.
+priv fn Ticket.control(timeout_ms: u64) -> Ticket needs { Native } fails { Error } {
+    let token = Native.ticket(-1)
+    if token == 0 { fail .Limit("Cannot allocate a transaction control handle") }
+    Native.deadline(token,timeout_ms)
+    Ticket { token }
+}
+
+layer Connected(s: Session, t: Ticket): Database needs { Drivers, Events, std.sys.Clock } {
+    fn engine() -> Engine { s.engine }
+    fn session_id() -> u64 { s.serial }
+    fn transaction() -> Transaction { s.transaction() }
+    fn epoch() -> u64 { s.epoch() }
+    fn verify_file(schema: str,check: FileCheck) fails { Error } {
+        s.verify_file(schema,check)?
+    }
+    fn read_only() -> bool { s.readonly }
+    fn verifier(role: str, password: str) -> str fails { Error } {
+        let provider = s.engine.role_for(.SetPassword)?
+        if s.readonly { fail .Conflict("Password changes require a writable session") }
+        t.check()?
+        provider.password_verifier(s,role,password)?
+    }
+    fn begin(mode: TransactionMode) fails { Error } { s.begin(mode,t)? }
+    fn sample(text: str) -> Grid fails { Error } {
+        let provider = s.engine.metrics_provider()?
+        if !(s.transaction() is .Idle) { fail .Conflict("End the current transaction before sampling") }
+        let statements = read_statements(text,s.engine,.Sample)?
+        t.restart(5000)
+        defer t.restart(0)
+        let result = try provider.sample(s,t,statements[0].text)
+        if s.transaction() is .Active || s.transaction() is .Failed { s.finish(false,t)? }
+        t.check()?
+        if !(s.transaction() is .Idle) { fail .Conflict("Could not confirm sampling cleanup. Reconnect before continuing.") }
+        match move result { .Ok(g) => g, .Err(err) => fail err }
+    }
+    fn finish(commit: bool) fails { Error } { s.finish(commit,t)? }
+    fn savepoint(name: str) fails { Error } {
+        t.check()?
+        if !(s.transaction() is .Active) { fail .Conflict("Savepoints require an active transaction") }
+        // A successful SAVEPOINT shadows a caller's same-named savepoint.
+        // Resolve its reply even when Stop arrives. The body checks the
+        // original ticket, and will then unwind the scope that we just opened.
+        let control = Ticket.control(10000)?
+        defer control.close()
+        s.control(.Savepoint(name.clone()),control)?
+        if !(s.transaction() is .Active) {
+            s.retire()
+            fail .Conflict("Unexpected transaction state after creating a savepoint")
+        }
+    }
+    fn finish_savepoint(name: str,commit: bool) fails { Error } {
+        if commit { t.check()? }
+        if s.transaction() is .Idle || s.transaction() is .Unknown { fail .Conflict("The transaction is no longer available") }
+        errdefer { if !commit { s.retire() } }
+        let cleanup = Ticket.control(10000)?
+        defer cleanup.close()
+        if !commit { s.control(.RollbackTo(name.clone()),cleanup)? }
+        s.control(.Release(name.clone()),cleanup)?
+        if !(s.transaction() is .Active) { fail .Conflict("Unexpected transaction state after releasing savepoint") }
+    }
+    fn execute(text: str, params: [sql.Val], options: Options) -> Report {
+        s.run(t,text,params,options)
+    }
+    fn collect(text: str, options: Options) -> Report { bounded_query(s,t,text,options) }
+}
+
+/// Ownership starts before dispatch. Cancellation can arrive between the
+/// server accepting BEGIN and observing its reply. Clean that transaction
+/// up without touching one that was already open on entry.
+priv fn Session.begin(s: Session, mode: TransactionMode, t: Ticket) needs { Drivers, Events, std.sys.Clock } fails { Error } {
+    if mode is .Manual { s.engine.require(.ManualTransactions)? }
+    if !(s.transaction() is .Idle) { fail .Conflict("End the current transaction before starting another") }
+    if mode is .Write && s.readonly { fail .Conflict("This connection is read-only") }
+    try {
+        s.start_transaction(mode,t)?
+        t.check()?
+        if !(s.transaction() is .Active) { fail Error.Conflict("The database did not open a transaction") }
+    } catch { e => {
+        if s.transaction() is .Active || s.transaction() is .Failed { s.finish(false,t)? }
+        fail e
+    } }
+}
+
+fn Session.run(s: Session,t: Ticket,text: str,params: [sql.Val],options: Options) -> Report
+    needs { Drivers, Events, std.sys.Clock } {
+    let c = Collector { options, start: std.sys.Clock.now() }
+    try {
+        t.check()?
+        if text.contains("\0") { fail Error.Input("SQL contains NUL") }
+        s.query(t,text,params,mut c)?
+        t.check()?
+    } catch { err => c.report.error = .Some(move err) }
+    c.report.elapsed_ms = elapsed(c.start)
+    move c.report
+}
+
+fn Session.finish(s: Session, commit: bool, t: Ticket) needs { Drivers, Events, std.sys.Clock } fails { Error } {
+    if s.transaction() is .Unknown { fail .Conflict("Transaction outcome is unknown. Reconnect before continuing.") }
+    if commit {
+        t.check()?
+        if !(s.transaction() is .Active) { fail .Conflict("No healthy transaction to commit") }
+    }
+    if s.transaction() is .Idle { return }
+    // A failed rollback may leave an owned transaction in the session. It
+    // must never become the next user's transaction.
+    errdefer { if !commit { s.retire() } }
+    // Observe the actual commit response even if the initiating operation is
+    // cancelled. Rollback also needs a usable, bounded ticket after an interrupt.
+    let cleanup = Ticket.control(if commit { 30000 } else { 10000 })?
+    defer cleanup.close()
+    try { s.control(if commit { .Commit } else { .Rollback },cleanup)? } catch { e => {
+        if commit && (s.transaction() is .Unknown || e is .Deadline) {
+            s.retire()
+            fail .Unconfirmed("COMMIT outcome is unknown. Verify the database before retrying.")
+        }
+        fail e
+    } }
+    if !(s.transaction() is .Idle) {
+        s.retire()
+        fail .Unconfirmed("Transaction outcome is unknown. Verify the database before retrying.")
+    }
+}

@@ -1,0 +1,289 @@
+namespace rowboat
+
+const POSTGRES_CLIENT: str = "docker.io/library/postgres:18"
+
+@derive(Eq,Show)
+enum ClientRuntime { Native,Podman(str) }
+
+/// Give subprocesses an explicit environment. Authentication for unrelated
+/// services can be inherited; database configuration is always request-local.
+fn child_environment(agent: bool = false) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for (key,value) in std.sys.Env.vars() {
+        let k = upper(key)
+        if k.starts_with("ROWBOAT_") || k.starts_with("KEEL_") || k.starts_with("PG") || k.starts_with("MYSQL") ||
+            k.starts_with("SQLITE") || k.starts_with("DATABASE_") || k.starts_with("DB_") || k.starts_with("OPENCODE_") ||
+            k.starts_with("BLOOD_") || k == "CLAUDECODE" || (agent && (k == "TERM" || k == "NO_COLOR")) { continue }
+        entries.push("$key=$value")
+    }
+    if agent { entries.push("NO_COLOR=1"); entries.push("TERM=dumb") }
+    entries
+}
+
+fn installed(path: str) -> bool needs { std.sys.Fs } {
+    // Package managers often link a command to a versioned executable.
+    // Inspect its target, but keep the invoked name for multi-call programs.
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is .File && (st.mode & 73) != 0
+}
+
+fn executable(name: str) -> str needs { std.sys.Env,std.sys.Fs } fails { Error } {
+    if name.starts_with("/") {
+        if installed(name) { return name.clone() }
+        fail .Input("Configured executable does not exist or is not executable")
+    }
+    if name.is_empty() || name.contains("/") || name.starts_with("-") { fail .Input("Expected a command name or absolute executable path") }
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") {
+        if !dir.starts_with("/") { continue }
+        let candidate = std.path.join(dir,name)
+        if installed(candidate) { return candidate }
+    }
+    fail .Input("$name is unavailable. Select an installed executable or a cached client image.")
+}
+
+priv fn pgpass(value: str) -> str {
+    value.replace("\\","\\\\").replace(":","\\:").replace("*","\\*")
+}
+
+priv fn client_env(p: Profile,password: str,dir: str,container: bool,port: u16,forwarded: bool) -> Vec<str>
+    needs { std.sys.Fs } fails { Error } {
+    let root = if container { "/rowboat-private" } else { dir.clone() }
+    let host = postgres_host(p)?
+    let record = "${pgpass(host)}:$port:${pgpass(p.database)}:${pgpass(p.username)}:${pgpass(password)}\n"
+    save_private("$dir/pgpass",record)?
+    let vars: Vec<str> = ["PGHOST=$host","PGPORT=$port","PGUSER=${p.username}","PGDATABASE=${p.database}",
+        "PGAPPNAME=Rowboat backup/restore","PGCONNECT_TIMEOUT=15","PGSSLMODE=${p.ssl_mode}","PGGSSENCMODE=disable",
+        "PGREQUIREAUTH=$PG_AUTH","PGPASSFILE=$root/pgpass"]
+    if forwarded { vars.push("PGHOSTADDR=127.0.0.1") }
+    if p.ssl_mode == "disable" { return vars }
+    let ca = postgres_root(p)?
+    if p.ssl_cert.is_none() { vars.push("PGSSLCERTMODE=disable") }
+    let bundle: Option<str> = if ca == "system" || ca == NO_PG_FILE {
+        vars.push("PGSSLROOTCERT=$ca")
+        .None
+    } else { .Some(move ca) }
+    for (name,variable,file) in [("ca","PGSSLROOTCERT",bundle),("cert","PGSSLCERT",p.ssl_cert.clone()),("key","PGSSLKEY",p.ssl_key.clone())] {
+        if file is .Some(path) {
+            let bytes = std.sys.Fs.read_regular_bounded(path,16*MIB) ?? fail .Input("Cannot read TLS $name file")
+            let target = std.sys.AtomicFile.create("$dir/$name",384) ?? fail .Storage("Cannot create temporary TLS $name file")
+            try { target.write_all(bytes)? } catch { _ => { target.abort(); fail .Storage("Cannot stage TLS client files") } }
+            target.commit() ?? fail .Storage("Cannot stage TLS client files")
+            vars.push("$variable=$root/$name")
+        }
+    }
+    vars
+}
+
+priv struct ClientCommand {
+    cmd: std.sys.Command
+    tool: str
+    container: Option<str> = .None
+}
+
+priv fn client_command(runtime: ClientRuntime,restore: bool,dir: str,vars: Vec<str>,id: str) -> ClientCommand
+    needs { std.sys.Env,std.sys.Fs,std.sys.Random } fails { Error } {
+    let tool = if restore { "psql" } else { "pg_dump" }
+    let env = child_environment()
+    let container: Option<str> = .None
+    let cmd = match runtime {
+        .Native => {
+            for pair in vars { env.push(pair.clone()) }
+            std.sys.command(executable(tool)?)
+        }
+        .Podman(image) => {
+            check_text(image,"Podman client image")?
+            if image.starts_with("-") || image.contains(" ") || dir.contains(":") { fail .Input("Expected a cached Podman image and valid private directory") }
+            let name = "rowboat-client-${fresh_id()?}"
+            let command = std.sys.command(executable("podman")?)
+            command.args = ["run","--rm","--interactive","--pull=never","--network=host","--read-only","--cap-drop=ALL",
+                "--security-opt=no-new-privileges","--name",name.clone(),"--label","io.rowboat.client=true","--label",
+                "io.rowboat.connection-id=$id","--volume","$dir:/rowboat-private:ro"]
+            for pair in vars { command.args.push("--env"); command.args.push(pair.clone()) }
+            command.args.push("--entrypoint")
+            command.args.push(tool.clone())
+            command.args.push(image.clone())
+            container = .Some(move name)
+            move command
+        }
+    }
+    if restore {
+        for arg in ["-X","--no-password","--set=ON_ERROR_STOP=1","--single-transaction","--file=-"] { cmd.args.push(arg.clone()) }
+    } else { cmd.args.push("--format=plain"); cmd.args.push("--no-password") }
+    cmd.env = .Some(move env)
+    ClientCommand { cmd,tool,container }
+}
+
+priv fn ClientCommand.cleanup(c: ClientCommand) needs { std.sys.Process } fails { Error } {
+    let .Some(name) = c.container else { return }
+    let cmd = std.sys.command(c.cmd.program)
+    cmd.args = ["rm","--force","--ignore","--time=0",name.clone()]
+    cmd.env = c.cmd.env.clone()
+    cmd.timeout_ns = 15000000000
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let result = std.sys.Process.run(cmd) ?? fail .Output("Could not remove client container $name")
+    if !(result.status is .Code { code: 0 }) { fail .Output("Could not remove client container $name") }
+}
+
+fn write_child(mut child: std.sys.IoChild,data: [u8]) -> u64 fails { Error } {
+    try { child.write_some(data)? } catch {
+        e => if e.kind is .WouldBlock { 0 } else { fail .Output("Child stopped accepting input") }
+    }
+}
+
+fn wait_child(mut child: std.sys.IoChild,t: Ticket) -> std.sys.Exit needs { Native } fails { Error } {
+    loop {
+        t.check()?
+        let exit = child.wait_within(10000000) ?? fail .Output("Could not wait for child process")
+        if exit is .Some(status) { break status }
+    }
+}
+
+priv fn check_client(c: ClientCommand,mut child: std.sys.IoChild,t: Ticket,errors: std.bytes.Bytes,password: str)
+    needs { Native } fails { Error } {
+    let status = wait_child(mut child,t)?
+    if status is .Code { code: 0 } { return }
+    let detail = errors.clone().into_str_lossy()
+    if !password.is_empty() { detail = detail.replace(password,"[redacted]") }
+    if detail.len() > 8192 { detail = "Diagnostics exceed 8 KiB." }
+    fail .Query("${c.tool} failed: ${display_safe(detail.trim())}")
+}
+
+priv fn drain_errors(mut child: std.sys.IoChild,mut errors: std.bytes.Bytes,ns: u64) -> bool fails { Error } {
+    let eof = helper_stream(mut child,mut errors,false,ns)?
+    if errors.len() > 2*MIB { fail .Limit("Database client diagnostics exceeded 2 MiB") }
+    eof
+}
+
+priv fn run_dump(c: ClientCommand,path: std.path.OsPath,password: str,t: Ticket)
+    needs { std.sys.Process,std.sys.Fs,Native,Progress } fails { Error } {
+    let staged = std.sys.AtomicFile.create_os(path,384) ?? fail .Output("Cannot create a private backup")
+    let (temp,fd) = staged.into_parts()
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    defer std.sys.close_quiet(move fd)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let child = std.sys.spawn_io(c.cmd,options) ?? fail .Output("Unable to launch pg_dump")
+    defer child.abort()
+    let errors = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let total: u64 = 0
+    let eof = false
+    let done = false
+    while !eof || !done {
+        t.check()?
+        if !eof {
+            chunk.clear()
+            eof = helper_stream(mut child,mut chunk,true,10000000)?
+            if chunk.len() > 0 {
+                std.sys.Fs.write_all(fd,chunk) ?? fail .Output("Could not write backup")
+                total += chunk.len()
+                Progress.update(ProgressInfo { phase: .Reading,done: total })
+            }
+        }
+        if !done { done = drain_errors(mut child,mut errors,if eof { 10000000 } else { 0 })? }
+    }
+    check_client(c,mut child,t,errors,password)?
+    if total == 0 { fail .Output("pg_dump produced an empty backup") }
+    Progress.update(ProgressInfo { phase: .Committing,done: total })
+    publish_transfer(temp,fd,path,t,.Backup)?
+}
+
+priv fn run_restore(c: ClientCommand,path: std.path.OsPath,password: str,t: Ticket,confirmed: Option<std.sys.Stat>)
+    needs { std.sys.Process,std.sys.Fs,std.sys.Clock,Native,Progress } fails { Error } {
+    let file = std.sys.Fs.open_os(path,.ReadNonBlockNoFollow) ?? fail .Input("Cannot open SQL backup")
+    defer std.sys.close_quiet(move file)
+    let stamp = std.sys.Fs.stat_fd(file) ?? fail .Input("Cannot inspect SQL backup")
+    if !(stamp.kind is .File) { fail .Input("Expected a regular SQL backup file") }
+    if confirmed is .Some(original) && original != stamp { fail .Conflict("The SQL backup changed after review") }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    let child = std.sys.spawn_io(c.cmd,options) ?? fail .Output("Unable to launch psql")
+    defer child.abort()
+    let errors = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let total: u64 = 0
+    let done = false
+    while total < stamp.len {
+        t.check()?
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(file,mut chunk,std.num.min(stamp.len-total,65536u64)) ?? fail .Input("Reading backup failed")
+        if n == 0 { fail .Conflict("Backup shortened during restore") }
+        let at: u64 = 0
+        while at < n {
+            t.check()?
+            let written = write_child(mut child,chunk.view_of()[at..n])?
+            if !done { done = drain_errors(mut child,mut errors,if written == 0 { 2000000 } else { 0 })? }
+        if done && written == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+            at += written
+        }
+        total += n
+        Progress.update(ProgressInfo { phase: .Writing,done: total,total: stamp.len })
+    }
+    if (std.sys.Fs.stat_fd(file) ?? fail .Conflict("Lost backup file")) != stamp { fail .Conflict("Backup changed during restore") }
+    child.close_stdin()
+    while !done { t.check()?; done = drain_errors(mut child,mut errors,10000000)? }
+    check_client(c,mut child,t,errors,password)?
+}
+
+priv fn postgres_backup(r: Request,password: str,path: std.path.OsPath,restore: bool,runtime: ClientRuntime,t: Ticket,confirmed: Option<std.sys.Stat> = .None)
+    needs { std.sys.Env,std.sys.Random,std.sys.Clock,std.sys.Net,std.sys.Fs,std.sys.Process,Native,Progress } fails { Error } {
+    t.check()?
+    let p = r.profile
+    p.validate()?
+    if !(p.kind()?.descriptor().backup is .PgDump) { fail .Input("Expected PostgreSQL") }
+    if restore && p.read_only { fail .Input("Restore is disabled for read-only connections") }
+    if p.database.contains("=") || p.database.contains("://") { fail .Input("Expected a database name, not a connection string") }
+    if password.contains("\0") || password.contains("\r") || password.contains("\n") { fail .Input("Password contains a newline or NUL") }
+    if !restore && present_os(path)? { fail .Output("Backup destination already exists") }
+    Progress.update(ProgressInfo { phase: .Checking,done: 0 })
+    let forward = Forward.start(r,t,.BackupClient)?
+    defer close_forward(move forward)
+    let port = if forward is .Some(f) {
+        let .Client(port) = f.endpoint else { fail .Connect("Expected an SSH client port") }
+        port
+    } else { p.port }
+    let temp = std.r#test.TempDir.with_prefix("rowboat-client") ?? fail .Storage("Cannot create private client configuration")
+    defer temp.close_quiet()
+    let root = std.sys.Fs.resolve(temp.path()) ?? fail .Storage("Could not locate private client files")
+    let vars = client_env(p,password,root,runtime is .Podman(_),port,forward.is_some())?
+    let client = client_command(runtime,restore,root,vars,p.id)?
+    t.check()?
+    t.restart(0)
+    let outcome = try {
+        if restore { run_restore(client,path,password,t,confirmed)? } else { run_dump(client,path,password,t)? }
+    }
+    client.cleanup()?
+    if outcome is .Err(e) { fail e.clone() }
+}
+
+test "backup client disabled TLS ignores stale and readable credentials without staging them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("backup-tls")?
+        defer dir.close_quiet()
+        let source = dir.join("source")?
+        let p = Profile { host: "db.example",port: 5432,database: "db",username: "user",
+            ssl_ca: .Some(source.clone()),ssl_cert: .Some(source.clone()),ssl_key: .Some(source.clone()),..Profile.offline("db","pg") }
+        for container in [false,true] {
+            if container { save_private(source,"fixture")? }
+            let vars = client_env(p,"secret",dir.path(),container,1234,true)?
+            let disabled = false
+            let forwarded = false
+            for pair in vars {
+                if pair == "PGSSLMODE=disable" { disabled = true }
+                if pair == "PGHOSTADDR=127.0.0.1" { forwarded = true }
+                assert !pair.starts_with("PGSSL") || pair == "PGSSLMODE=disable"
+            }
+            assert disabled && forwarded && present(dir.join("pgpass")?)?
+            for name in ["ca","cert","key"] { assert !present(dir.join(name)?)? }
+            p.ssl_mode = "verify-full"
+            if !container { assert (try client_env(p,"secret",dir.path(),false,5432,false)) is .Err(.Input(_)) }
+            else {
+                let _ = client_env(p,"secret",dir.path(),true,5432,false)?
+                for name in ["ca","cert","key"] { assert std.sys.Fs.read_text(dir.join(name)?)? == "fixture" }
+            }
+            p.ssl_mode = "disable"
+        }
+    }
+}

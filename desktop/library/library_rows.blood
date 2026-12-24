@@ -1,0 +1,127 @@
+namespace rowboat
+
+/// Keep just indices and layout information. Filtering shared SQL is work for
+/// a change to the filter or the library, never a wheel event or a repaint.
+struct LibraryRows {
+    items: Vec<u64>
+    list: ui.VList
+    total: u64
+    problem: str = ""
+}
+
+fn Library.list_visible(f: Library) -> bool {
+    (f.page is .History || f.page is .Queries || f.page is .Templates) && f.choices.is_none()
+}
+
+fn Library.scroll_key(f: Library,d: Desk) -> str { "items:${d.id}:${d.library_serial}:${f.scroll_id}" }
+
+/// A pointer event can arrive after a filter edit. Never act on a row that
+/// dropped out of the projection, even when its identity is still in State.
+fn Library.includes(f: Library,s: State,id: str) -> bool {
+    let .Some(rows) = f.rows else { return false }
+    if !f.list_visible() { return false }
+    for i in rows.items {
+        match f.page {
+            .History => if i < s.history.len() && s.history[i].id == id { return true }
+            .Queries => if i < s.snippets.len() && s.snippets[i].id == id { return true }
+            .Templates => if i < s.snippet_templates.len() && s.snippet_templates[i].id == id { return true }
+            _ => return false
+        }
+    }
+    false
+}
+
+fn Library.project(mut f: Library,s: State) {
+    if !f.list_visible() || f.rows.is_some() { return }
+    let items: Vec<u64> = []
+    let heights: Vec<i64> = []
+    let history = f.page is .History
+    let saved = f.page is .Queries
+    let total = if history { s.history.len() } else if saved { s.snippets.len() } else { s.snippet_templates.len() }
+    let problem = ""
+    let selected: Option<HistorySelection> = if history {
+        try { .Some(f.filter.prepare()?) } catch { e => { problem = e.message(); .None } }
+    } else { .None }
+    let count = if problem.is_empty() { total } else { 0u64 }
+    for n in 0..count {
+        let i = if history { total-1-n } else { n }
+        let body: f32 = if selected is .Some(filter) {
+            let h = s.history[i]
+            if !filter.matches(h) { continue }
+            excerpt_height(h.sql)+30.0+if h.error.is_some() { 30.0 } else { 0.0 }
+        } else if saved {
+            let q = s.snippets[i]
+            if !f.search.is_empty() {
+                let meta = s.query_metadata.lookup(q.id) ?? QueryMetadata {}
+                if !q.matches(meta.folder,f.search) { continue }
+            }
+            excerpt_height(q.sql)+30.0
+        } else {
+            let t = s.snippet_templates[i]
+            if !f.search.is_empty() && !matches_words("${t.name}\n${t.trigger}\n${t.body}",f.search) { continue }
+            excerpt_height(t.body)
+        }
+        items.push(i)
+        // Two insets, action row, preview gap, then space to the next card.
+        heights.push(ui.engine.height_units(24.0+32.0+9.0+body+11.0))
+    }
+    let n = items.len()
+    let list = ui.VList.from(n,0,heights,Vec.filled(n,false),540.0,250.0)
+    f.rows = .Some(LibraryRows { items: move items,list: move list,total,problem })
+}
+
+/// An operation in another window can replace a library entry or evict the
+/// oldest History entry. Invalidate queued choices with the old list, and
+/// require a fresh review before accepting any destructive action.
+fn Workbench.refresh_libraries(mut s: Workbench,history_only: bool = false) {
+    for i in 0..s.spaces.len() {
+        if !history_only && s.spaces[i].panel is .Picker(p) && p.mode is .Quick {
+            // An updated snippet can retain its id and title. Queued Enter
+            // and clicks must belong to the newly displayed revision.
+            s.spaces[i].picker_serial += 1
+            s.recollect(i)
+            continue
+        }
+        if !(s.spaces[i].panel is .Library(f) && (f.page is .History || !history_only &&
+            (f.page is .Queries || f.page is .Templates || f.page is .Delete || f.page is .Rename))) { continue }
+        let .Library(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { continue }
+        if f.review.is_some() {
+            f.review = .None
+            s.spaces[i].notice("History or filters changed. Review matches again.",true)
+        }
+        f.reset_list()
+        f.project(s.state)
+        s.spaces[i].library_serial += 1
+        s.spaces[i].panel = .Library(move f)
+    }
+}
+
+/// Native Scroll owns the wheel, trackpad, clipping and scrollbar. VList
+/// supplies the visible range and the exact heights of undeclared rows.
+fn Desk.measure_library(mut d: Desk,mut scene: ui.Scene<WindowMessage>) -> bool {
+    if !(d.panel is .Library(view) && view.list_visible() && view.rows.is_some()) { return false }
+    let .Library(f) = std.mem.replace(mut d.panel,.None) else { return false }
+    defer d.panel = .Library(move f)
+    let id = field_target("library").child(f.scroll_key(d))
+    let rect = scene.rect_of(id) ?? return false
+    let rows = std.mem.replace(mut f.rows,.None) ?? return false
+    defer f.rows = .Some(move rows)
+    let h = ui.engine.height_units(rect.h)
+    let changed = rows.list.view != h
+    rows.list.view = h
+    let most = std.num.max(0.0,ui.engine.points(rows.list.rows.total())-rect.h)
+    let position = scene.scroll_of(id)
+    let to = match f.turn {
+        .Some(.First) => 0.0
+        .Some(.Last) => most
+        .Some(.Next) => position+std.num.max(32.0,rect.h-36.0)
+        .Some(.Previous) => position-std.num.max(32.0,rect.h-36.0)
+        .None => position
+    }
+    f.turn = .None
+    if to != position || position > most {
+        let now = scene.now_ns
+        if scene.eph.scroll_by(id,to-position,most,now) { changed = true }
+    }
+    rows.list.scroll_to(ui.engine.height_units(scene.scroll_of(id))) || changed
+}

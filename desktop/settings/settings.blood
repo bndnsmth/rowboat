@@ -1,0 +1,304 @@
+namespace rowboat
+
+@derive(Copy,Eq,ui.Choice)
+enum SettingsPage { Appearance, Results, Shortcuts, Assistant }
+@derive(Copy,Eq,ui.Choice)
+enum SizeKey { Interface, Editor, Grid, Height, Page, Rows, Budget, Timeout }
+@derive(Copy,Eq)
+enum SettingsList { None, Themes, Sans, Mono }
+@derive(Copy,Eq)
+enum AgentAccess { Advice(bool), Investigation(bool) }
+
+enum SettingsMsg {
+    Open(SettingsPage)
+    Page(SettingsPage)
+    List(SettingsList)
+    Search(str)
+    Step(MenuKey)
+    Jump(bool)
+    Choose(Option<str>)
+    Theme(str)
+    Font(str)
+    ResetFonts
+    Number(SizeKey,str)
+    Shortcut(Shortcut,str)
+    ResetKeys
+    Enable
+    Provider(AgentProvider)
+    Program(str)
+    Model(str)
+    Schema
+    Metrics
+    // Keep the full consent snapshot out of every unrelated UI message.
+    Access(std.Box<Profile>,AgentAccess)
+    Approve
+    Save
+}
+
+fn SettingsMsg.access_for(owner: Profile,access: AgentAccess) -> SettingsMsg {
+    .Access(std.Box.new(owner.clone()),access)
+}
+
+struct Settings {
+    page: SettingsPage
+    serial: u64 = 0
+    list: SettingsList = .None
+    return_to: SettingsList = .None
+    choices: SettingChoices = SettingChoices {}
+    preview: PreviewFaces = PreviewFaces {}
+    search: str = ""
+    original: str
+    draft: Preferences
+    numbers: Vec<str>
+    consent: Option<Profile> = .None
+    reviewed: Vec<Profile> = []
+    check: u64 = 0
+    checked: str = ""
+}
+
+fn Settings.new(p: Preferences,page: SettingsPage) -> Settings {
+    Settings { page,draft: p.clone(),original: std.json.encode(p),
+        numbers: ["${p.interface_font_size}","${p.editor_font_size}","${p.grid_font_size}","${p.grid_row_height}",
+            "${p.page_size}","${p.query_row_limit}","${p.query_result_limit_mib}","${p.ai.timeout_secs}"] }
+}
+
+fn Workbench.new_settings(mut s: Workbench,page: SettingsPage) -> Settings {
+    s.settings_serial += 1
+    let f = Settings.new(s.state.preferences,page)
+    f.serial = s.settings_serial
+    f
+}
+
+fn Settings.number(f: Settings,k: SizeKey) -> str { f.numbers[ui.Choice.index(k)].clone() }
+fn Settings.parsed(f: Settings,k: SizeKey) -> str { trim_space(f.numbers[ui.Choice.index(k)]) }
+
+fn Settings.agent_preferences(f: Settings) -> AiPreferences fails { Error } {
+    let p = f.draft.ai.clone()
+    p.executable = trim_space(p.executable)
+    p.model = trim_space(p.model)
+    p.timeout_secs = std.num.parse_u64(f.parsed(.Timeout)) ?? fail .Input("Enter an AI timeout in seconds")
+    p.validate()?
+    p
+}
+
+fn Settings.value(f: Settings) -> Preferences fails { Error } {
+    if !f.preview.fixed { fail .Input("Choose a fixed-width font for SQL and grid values.") }
+    let p = f.draft.clone()
+    p.interface_font_size = std.num.parse_f32(f.parsed(.Interface)) ?? fail .Input("Enter a valid interface size")
+    p.editor_font_size = std.num.parse_f32(f.parsed(.Editor)) ?? fail .Input("Enter a valid editor size")
+    p.grid_font_size = std.num.parse_f32(f.parsed(.Grid)) ?? fail .Input("Enter a valid grid size")
+    p.grid_row_height = std.num.parse_f32(f.parsed(.Height)) ?? fail .Input("Enter a valid minimum row height")
+    p.page_size = std.num.parse_u64(f.parsed(.Page)) ?? fail .Input("Enter a valid page size")
+    p.query_row_limit = std.num.parse_u64(f.parsed(.Rows)) ?? fail .Input("Enter a valid row limit")
+    p.query_result_limit_mib = std.num.parse_u64(f.parsed(.Budget)) ?? fail .Input("Enter a valid memory budget")
+    p.ai = f.agent_preferences()?
+    p.shortcuts.clear()
+    for b in bindings() {
+        let text = f.draft.shortcuts.get(b.id) ?? continue
+        let input = trim_space(text)
+        if input.is_empty() { continue }
+        let value = chord(b.action,input)?
+        let _ = p.shortcuts.put(b.id.clone(),move value.text)
+    }
+    validate_settings(p)?
+    p
+}
+
+fn Settings.accepts(f: Settings,msg: SettingsMsg) -> bool {
+    if msg is .Page(_) { return true }
+    if f.consent.is_some() { return msg is .Approve }
+    if !(f.list is .None) {
+        return msg is .Search(_) || msg is .Step(_) || msg is .Jump(_) || msg is .Choose(_) || msg is .List(.None)
+    }
+    match msg {
+        .List(kind) => f.page is .Appearance && !(kind is .None)
+        .Search(_) | .Shortcut(_,_) | .ResetKeys => f.page is .Shortcuts
+        .ResetFonts | .Theme(_) => f.page is .Appearance
+        .Number(k,_) => match k {
+            .Interface | .Editor | .Grid | .Height => f.page is .Appearance
+            .Rows | .Page | .Budget => f.page is .Results
+            .Timeout => f.page is .Assistant
+        }
+        .Enable | .Program(_) | .Model(_) | .Provider(_) | .Metrics | .Schema | .Access(_,_) => f.page is .Assistant
+        _ => false
+    }
+}
+
+fn Settings.change(mut f: Settings, move msg: SettingsMsg) {
+    if msg is .Provider(p) && p == f.draft.ai.provider { return }
+    if msg is .Program(_) || msg is .Model(_) || msg is .Provider(_) || msg is .Number(.Timeout,_) {
+        f.check = 0
+        f.checked = ""
+    }
+    match move msg {
+        .Page(page) => {
+            if !(page is .Assistant) { f.check = 0 }
+            f.page = page
+            f.search = ""
+            f.list = .None
+            f.return_to = .None
+            f.consent = .None
+        }
+        .List(list) => {
+            f.return_to = f.list
+            f.list = if f.list == list { .None } else { list }
+            f.search = ""
+        }
+        .Search(s) => f.search = move s
+        .Theme(id) => { f.draft.theme = move id; f.return_to = f.list; f.list = .None; f.search = "" }
+        .Font(name) => {
+            if f.list is .Mono { f.draft.mono_font = move name }
+            else if f.list is .Sans { f.draft.interface_font = move name }
+            f.return_to = f.list
+            f.list = .None
+            f.search = ""
+        }
+        .ResetFonts => {
+            f.draft.mono_font = ""
+            f.draft.interface_font = ""
+            f.numbers[0] = "13"
+            f.numbers[1] = "15"
+            f.numbers[2] = "13"
+            f.numbers[3] = "27"
+        }
+        .Number(k,text) => f.numbers[ui.Choice.index(k)] = move text
+        .Shortcut(k,text) => { let _ = f.draft.shortcuts.put(k.binding().id.clone(),move text) }
+        .ResetKeys => f.draft.shortcuts.clear()
+        .Enable => f.draft.ai.enabled = !f.draft.ai.enabled
+        .Program(s) => f.draft.ai.executable = move s
+        .Model(s) => f.draft.ai.model = move s
+        .Provider(p) => {
+            f.draft.ai.provider = p
+            f.draft.ai.executable = ""
+            f.draft.ai.model = ""
+        }
+        .Schema => f.draft.ai.include_schema = !f.draft.ai.include_schema
+        .Metrics => f.draft.ai.include_metrics = !f.draft.ai.include_metrics
+        .Approve => {
+            if f.consent is .Some(owner) && f.draft.ai.allowed(owner.id) {
+                f.draft.ai.investigation_connections.insert(owner.id)
+                if !f.reviewed.contains(owner) { f.reviewed.push(owner.clone()) }
+            }
+            f.consent = .None
+        }
+        _ => ()
+    }
+}
+
+priv fn Profile.require_saved(p: Profile,state: State) fails { Error } {
+    if p.engine is .Unsupported || select_profile(state.connections,p.id,true)? != p {
+        fail .Conflict("Connection changed. Review its AI permissions again.")
+    }
+}
+
+/// A second click from the same frame carries the same intent. In particular,
+/// it cannot turn a queued revocation into a new permission.
+priv fn Settings.access(mut f: Settings,owner: Profile,access: AgentAccess) {
+    let id = owner.id
+    match access {
+        .Advice(enable) => {
+            if f.draft.ai.disabled_connections.contains(id) != enable { return }
+            if enable { f.draft.ai.disabled_connections.remove(id) }
+            else {
+                f.draft.ai.investigation_connections.remove(id)
+                f.draft.ai.disabled_connections.insert(id)
+            }
+        }
+        .Investigation(enable) => {
+            if !f.draft.ai.allowed(id) || f.draft.ai.investigation_connections.contains(id) == enable { return }
+            if enable { f.consent = .Some(owner.clone()); return }
+            f.draft.ai.investigation_connections.remove(id)
+        }
+    }
+    if !f.reviewed.contains(owner) { f.reviewed.push(owner.clone()) }
+}
+
+fn Workbench.preview_theme(s: Workbench) -> bool {
+    if s.options is .Some(f) && f.draft.theme == "omarchy" { return true }
+    for d in s.spaces { if d.panel is .Settings(f) && f.draft.theme == "omarchy" { return true } }
+    false
+}
+fn Workbench.settings(mut s: Workbench,move msg: SettingsMsg, store: Store) needs { StatePublication } fails { Error } {
+    let i = s.active
+    let opening = msg is .Open(_)
+    let f = if msg is .Open(page) {
+            if s.browser && s.options.is_some() || !s.browser && (i >= s.spaces.len() || !s.spaces[i].can_navigate()) { return }
+            s.new_settings(page)
+        }
+        else if s.browser { std.mem.replace(mut s.options,.None) ?? return }
+        else if i < s.spaces.len() && s.spaces[i].panel is .Settings(_) {
+            let .Settings(form) = std.mem.replace(mut s.spaces[i].panel,.None) else { return }
+            move form
+        }
+        else { return }
+    // Keep the draft on validation/storage failure. Moving the form instead
+    // of cloning it makes arrow keys cheap with thousands of installed fonts.
+    let keep = true
+    defer {
+        if keep && s.browser { s.options = .Some(move f) }
+        else if keep { s.spaces[i].panel = .Settings(move f) }
+    }
+    if msg is .Save {
+        if !s.writable || s.headless { fail .Storage("Preferences are read-only. No changes were saved.") }
+        if f.original != std.json.encode(s.state.preferences) { fail .Conflict("Preferences changed in another window. Reopen them before saving.") }
+        if f.consent.is_some() { fail .Conflict("Resolve investigation consent first") }
+        if !(f.list is .None) { fail .Conflict("Choose a value or return to Appearance first.") }
+        for owner in f.reviewed { owner.require_saved(s.state)? }
+        let p = f.value()?
+        let old = s.state.preferences
+        let limits = old.query_result_limit_mib != p.query_result_limit_mib || old.query_row_limit != p.query_row_limit
+        let next = s.state.clone()
+        next.preferences = move p
+        s.publish(store,move next)?
+        keep = false
+        s.style_dirty = true
+        let status = if limits { "Preferences saved. Result limits apply on the next execution." } else { "Preferences saved" }
+        if s.browser { s.notice(status) }
+        else { s.spaces[i].notice(status) }
+        for d in mut s.spaces { d.size_rows(s.state.preferences) }
+        return
+    }
+    if !opening && !f.accepts(msg) { return }
+    let list = f.list
+    let page = f.page
+    let provider = f.draft.ai.provider
+    let consent = f.consent.is_some()
+    let refresh = msg is .Search(_) || msg is .List(_)
+    if msg is .Step(key) { f.choices.step(key); return }
+    if msg is .Jump(next) { f.choices.jump(next); return }
+    if msg is .Choose(item) {
+        let id = f.choices.choose(item) ?? return
+        msg = if list is .Themes { .Theme(move id) } else { .Font(move id) }
+    }
+    if msg is .Font(_) || msg is .ResetFonts || opening { s.style_dirty = true }
+    if msg is .Approve && f.consent is .Some(owner) { owner.require_saved(s.state)? }
+    if msg is .Access(snapshot,access) {
+        let owner = snapshot.view()
+        owner.require_saved(s.state)?
+        f.access(owner,access)
+    } else { f.change(move msg) }
+    if list != f.list || page != f.page || provider != f.draft.ai.provider || consent != f.consent.is_some() {
+        s.settings_serial += 1
+        f.serial = s.settings_serial
+    }
+    if f.list is .None { f.choices = SettingChoices {} }
+    else if refresh { f.populate(s.appearance) }
+    if s.browser { s.notice("") } else { s.spaces[i].notice("") }
+}
+
+fn Sheet.size_rows(mut sh: Sheet,prefs: Preferences) {
+    let pt = clamp(prefs.grid_font_size,10.0,32.0)
+    sh.row_h = std.num.max(clamp(prefs.grid_row_height,20.0,64.0),pt+8.0)
+    sh.header_h = clamp(prefs.interface_font_size*2.7,38.0,58.0)
+    sh.advance = pt*0.61
+    // A comparison can temporarily own both source grids while a different
+    // window saves the shared preferences. Only their display state is here.
+    if !sh.source.columns.is_empty() { sh.scroll(0.0,0.0) }
+}
+
+fn Desk.size_rows(mut d: Desk,prefs: Preferences) {
+    for tab in mut d.tabs {
+        for sh in mut tab.results { sh.size_rows(prefs) }
+    }
+    for pin in mut d.pins.items { pin.sheet.size_rows(prefs) }
+}

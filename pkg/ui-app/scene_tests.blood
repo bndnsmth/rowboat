@@ -1,0 +1,51 @@
+namespace ui.app
+
+/// Real sessions with closed host handles, so tests require no display or GPU.
+pub fn test_windows<Msg>() -> ui.app.Runner<u64,Msg> needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<u64,Msg>()
+    for id in [0u64,9u64] {
+        let spec = ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(640.0,480.0) } }
+        let sh = ui.Window.adopt(0,spec.theme,spec.kind.headless_mode(.Retina2x))
+        r.live.push(ui.app.WindowSlot { id,seq: id+1,sh: move sh,spec,
+            session: ui.Session.open_in<Msg>(id+1,16,640.0,480.0) })
+    }
+    move r
+}
+
+pub fn verify_shared_wait() needs { ui.WindowHost } {
+    let r = ui.app.test_windows<u64>()
+    defer r.close()
+    r.set_idle_wait_ms(1000)
+    r.use_appkit_queue([])
+    assert !r.shared_appkit_queue
+    for w in mut r.live {
+        w.session.dirty = false
+        w.session.scene.pending = .Idle
+    }
+    assert compute_wait_ms(r) == 16
+    r.headless = false
+    r.use_appkit_queue(["--headless-daemon"])
+    assert !r.shared_appkit_queue
+    r.use_appkit_queue(["--headless-render","out.png"])
+    assert !r.shared_appkit_queue
+    r.use_appkit_queue([])
+    assert r.shared_appkit_queue == std.os.macos()
+    r.shared_appkit_queue = true
+    assert compute_wait_ms(r) == 1000
+    r.set_idle_wait_ms(16)
+    assert compute_wait_ms(r) == 16
+    r.set_idle_wait_ms(1000)
+    r.degraded_fd = true
+    assert compute_wait_ms(r) == 4
+    r.degraded_fd = false
+    r.live[1].session.scene.later.push(ui.engine.Later { due_ns: 71000000, msg: 1u64 })
+    assert compute_wait_ms(r) == 71
+    r.live[1].session.scene.slab.v.springs.moving = true
+    assert compute_wait_ms(r) == 16
+    r.live[1].session.scene.slab.v.springs.moving = false
+    r.live[1].session.dirty = true
+    assert compute_wait_ms(r) == 0
+    r.live[1].session.dirty = false
+    r.wake_now()
+    assert compute_wait_ms(r) == 0
+}

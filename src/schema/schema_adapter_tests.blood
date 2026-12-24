@@ -1,0 +1,48 @@
+namespace rowboat
+
+test "a missing server origin provider rejects review before any catalog work" {
+    let state = std.sync.Mutex.new(CatalogProbe {})
+    defer { let _ = state.into_inner() }
+    provide { std.sys.Host } { check_absent_origin(state) }
+}
+
+priv fn check_absent_origin(state: std.sync.Mutex<CatalogProbe>) needs { std.test.Asserts,std.sys.Fs } {
+    provide { CatalogWire(state) } {
+        let d = Database.engine().descriptor()
+        d.origin = .None
+        let op = DdlOperation.DropTable { table: Table { schema: "public",name: "demo" },cascade: false }
+        assert d.plans_schema(op.tool()) && !d.has_schema_tool(op.tool())
+        assert (try d.review_tables([op])) is .Err(.Unsupported(_))
+        assert state.with { mut s => s.log.is_empty() && s.tx is .Idle }
+    }
+}
+
+test "schema providers preserve index qualification, column types and default literal semantics" {
+    let table = Table { schema: "a\"b",name: "owner" }
+    let index = IndexDesign { name: "i",columns: ["x"],unique: true }
+    assert index.sql(table,.SQLite)? == "CREATE UNIQUE INDEX \"a\"\"b\".\"i\" ON \"owner\" (\"x\")"
+    assert index.sql(table,.PostgreSQL)? == "CREATE UNIQUE INDEX \"i\" ON \"a\"\"b\".\"owner\" (\"x\")"
+    assert parse_type("float",.SQLite)?.sql(.SQLite)? == "REAL"
+    assert parse_type("float",.PostgreSQL)?.sql(.PostgreSQL)? == "DOUBLE PRECISION"
+    let nul = DefaultExpr.Literal(.Text("a\0b"))
+    assert nul.sql(.SQLite)? == "CAST(X'610062' AS TEXT)"
+    assert (try nul.sql(.PostgreSQL)).is_err()
+    let long = "${"a".repeat(57)}柱"
+    assert FILE_ENGINE.descriptor().ddl.primary_name(long) == "${long}_pkey"
+    assert URL_ENGINE.descriptor().ddl.primary_name(long) == "${"a".repeat(57)}_pkey"
+}
+
+test "schema admission checks namespace and cascade requests outside the desktop" {
+    let changes: Vec<NamespaceChange> = [.CreateSchema("x"),.RenameSchema("x","y"),.DropSchema("x",false),
+        .CreateDatabase("x"),.RenameDatabase("x","y"),.DropDatabase("x")]
+    for e in engines() {
+        for change in changes {
+            let expected = if change.database() { e.supports(.Databases) } else { e.supports(.Schemas) }
+            assert (try change.admit(e)).is_ok() == (expected && e.supports(.SchemaReview))
+        }
+        assert (try NamespaceChange.DropSchema("x",true).admit(e)).is_ok() ==
+            (e.supports(.SchemaReview) && e.supports(.Schemas) && e.supports(.Cascade))
+        let drop = DdlOperation.DropTable { table: Table { schema: e.schema(),name: "x" },cascade: true }
+        assert (try preview_ddl(e,[move drop])).is_ok() == e.supports(.Cascade)
+    }
+}

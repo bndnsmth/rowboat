@@ -1,0 +1,202 @@
+namespace rowboat
+
+/// Shared action vocabulary for offline planning, review and the desktop.
+/// CASCADE is a separate modifier, never implicit in a drop action.
+@derive(Copy,Eq,Show)
+enum SchemaTool {
+    Menu, CreateTable, RenameTable, DropTable,
+    AddColumn, RenameColumn, DropColumn, AlterColumn, SetType, SetNullable, SetDefault,
+    CreateIndex, CreateUniqueIndex, RenameIndex, DropIndex,
+    AddPrimary, DropPrimary, AddForeign, DropForeign, AddUnique, DropUnique, AddCheck, DropCheck,
+    CreateSchema, RenameSchema, DropSchema, CreateDatabase, RenameDatabase, DropDatabase
+}
+
+/// Offline rendering needs a dialect. Live review also needs a way to
+/// prove the destination during review and again under the Apply lock.
+fn EngineDescriptor.plans_schema(d: EngineDescriptor,op: SchemaTool) -> bool {
+    match op {
+        .Menu | .CreateTable | .RenameTable | .DropTable | .AddColumn | .RenameColumn |
+        .DropColumn | .CreateIndex | .CreateUniqueIndex | .DropIndex => true
+        .AlterColumn | .SetType | .SetNullable | .SetDefault => d.supports(.AlterColumn)
+        .RenameIndex => d.supports(.RenameIndex)
+        .AddPrimary | .DropPrimary | .AddForeign | .DropForeign |
+        .AddUnique | .DropUnique | .AddCheck | .DropCheck => d.supports(.AlterConstraints)
+        .CreateSchema | .RenameSchema | .DropSchema => d.supports(.Schemas)
+        .CreateDatabase | .RenameDatabase | .DropDatabase => d.supports(.Databases)
+    }
+}
+
+fn EngineDescriptor.has_schema_tool(d: EngineDescriptor,op: SchemaTool) -> bool {
+    d.supports(.SchemaReview) && d.plans_schema(op)
+}
+
+fn SchemaTool.supported(op: SchemaTool,e: Engine) -> bool { e.descriptor().has_schema_tool(op) }
+
+fn SchemaTool.can_cascade(op: SchemaTool,e: Engine) -> bool {
+    (op is .DropSchema || op is .DropTable) && op.supported(e) && e.supports(.Cascade)
+}
+
+fn DdlOperation.tool(op: DdlOperation) -> SchemaTool {
+    match op {
+        .CreateTable { .. } => .CreateTable
+        .DropTable { .. } => .DropTable
+        .RenameTable { .. } => .RenameTable
+        .AddColumn { .. } => .AddColumn
+        .DropColumn { .. } => .DropColumn
+        .RenameColumn { .. } => .RenameColumn
+        .AlterColumn { .. } => .AlterColumn
+        .SetColumnDefault { .. } => .SetDefault
+        .SetColumnNullable { .. } => .SetNullable
+        .SetColumnType { .. } => .SetType
+        .CreateIndex { index,.. } => if index.unique { .CreateUniqueIndex } else { .CreateIndex }
+        .DropIndex { .. } => .DropIndex
+        .RenameIndex { .. } => .RenameIndex
+        .AddForeignKey { .. } => .AddForeign
+        .DropForeignKey { .. } => .DropForeign
+        .AddPrimaryKey { .. } => .AddPrimary
+        .DropPrimaryKey { .. } => .DropPrimary
+        .AddCheck { .. } => .AddCheck
+        .DropCheck { .. } => .DropCheck
+        .AddUnique { .. } => .AddUnique
+        .DropUnique { .. } => .DropUnique
+    }
+}
+
+fn NamespaceChange.tool(op: NamespaceChange) -> SchemaTool {
+    match op {
+        .CreateSchema(_) => .CreateSchema
+        .RenameSchema(_,_) => .RenameSchema
+        .DropSchema(_,_) => .DropSchema
+        .CreateDatabase(_) => .CreateDatabase
+        .RenameDatabase(_,_) => .RenameDatabase
+        .DropDatabase(_) => .DropDatabase
+    }
+}
+
+fn NamespaceChange.admit(op: NamespaceChange,e: Engine) fails { Error } {
+    let tool = op.tool()
+    if !tool.supported(e) || (op is .DropSchema(_,true) && !tool.can_cascade(e)) {
+        fail .Unsupported("Server namespaces require PostgreSQL")
+    }
+}
+
+fn Engine.admit_ddl(e: Engine,op: DdlOperation,t: Table) fails { Error } {
+    let d = e.descriptor()
+    match d.ddl {
+        .NativeAlter => check_file_scope(op,t)?
+        .ServerDdl => ()
+    }
+    let tool = op.tool()
+    if !d.plans_schema(tool) {
+        if d.ddl is .ServerDdl { fail .Unsupported("This schema operation is unavailable for ${e.label()}") }
+        fail .Unsupported("SQLite requires a table rebuild for this operation. Only native ALTER operations are supported.")
+    }
+    if op is .DropTable { cascade,.. } && cascade && !d.supports(.Cascade) {
+        fail .Unsupported("${e.label()} does not support DROP TABLE CASCADE")
+    }
+}
+
+/// Only the index name is qualified for attached databases; on the server
+/// its namespace is inherited from the qualified owner.
+fn Engine.index_target(engine: Engine,t: Table,name: str) -> str fails { Error } {
+    let index = engine.ddl_name(name)?
+    let owner = t.ddl(engine)?
+    match engine.descriptor().ddl {
+        .NativeAlter => "${engine.ddl_name(t.schema)?}.$index ON ${engine.quote(t.name)}"
+        .ServerDdl => "$index ON $owner"
+    }
+}
+
+fn Engine.reference(engine: Engine,t: Table) -> str fails { Error } {
+    match engine.descriptor().ddl {
+        .NativeAlter => engine.ddl_name(t.name)?
+        .ServerDdl => t.ddl(engine)?
+    }
+}
+
+fn SchemaProvider.check_reference(p: SchemaProvider,t: Table,target: Table) fails { Error } {
+    if p is .NativeAlter && target.schema != t.schema { fail .Input("SQLite foreign keys must use the same namespace") }
+}
+
+fn Engine.inline_constraints(e: Engine,mut parts: Vec<str>,t: TableDesign,ops: Vec<DdlOperation>,mut next: u64) fails { Error } {
+    match e.descriptor().ddl {
+        .NativeAlter => file_inline_constraints(e,mut parts,t,ops,mut next)?
+        .ServerDdl => ()
+    }
+}
+
+fn Engine.render_alter(e: Engine,mut plan: DdlPlan,op: DdlOperation,alter: str) fails { Error } {
+    match e.descriptor().ddl {
+        .NativeAlter => fail .Unsupported("No native ALTER for this operation")
+        .ServerDdl => pg_render_alter(e,mut plan,op,alter)?
+    }
+}
+
+fn SchemaProvider.implicit_namespace(p: SchemaProvider,name: str) -> bool {
+    match p { .NativeAlter => name == "temp", .ServerDdl => false }
+}
+
+fn SchemaProvider.finish_plan(p: SchemaProvider,mut plan: DdlPlan) {
+    match p {
+        .NativeAlter => file_ddl_warning(mut plan)
+        .ServerDdl => ()
+    }
+}
+
+fn SchemaProvider.primary_name(p: SchemaProvider,name: str) -> str {
+    let end = name.len()
+    if p is .ServerDdl {
+        end = std.num.min(58u64,end)
+        while end > 0 && !name.is_char_boundary(end) { end -= 1 }
+    }
+    "${name[0..end]}_pkey"
+}
+
+fn SchemaProvider.id_type(p: SchemaProvider) -> str {
+    match p { .NativeAlter => "integer", .ServerDdl => "bigint" }
+}
+
+fn SchemaProvider.examples(p: SchemaProvider) -> str {
+    match p {
+        .NativeAlter => "integer, text, blob, real, decimal(12,2)"
+        .ServerDdl => "bigint, text, uuid, timestamptz, jsonb, decimal(12,2), text[]"
+    }
+}
+
+fn SchemaProvider.notice(p: SchemaProvider) -> str {
+    match p {
+        .NativeAlter => "SQLite native operations only. These tools never rebuild your table."
+        .ServerDdl => ""
+    }
+}
+
+enum TableReview {
+    File(FileCatalog)
+    Server(PgEvidence)
+}
+
+fn EngineDescriptor.review_tables(d: EngineDescriptor,ops: Vec<DdlOperation>) -> TableReview needs { Database,std.sys.Fs } fails { Error } {
+    if !d.supports(.SchemaReview) { fail .Unsupported("Cannot verify the schema change destination") }
+    match d.ddl {
+        .NativeAlter => .File(prepare_file_ddl(ops)?)
+        .ServerDdl => .Server(with_catalog_scope(.Snapshot) { pg_ddl_evidence(ops,false)? }?)
+    }
+}
+
+fn TableReview.current(proof: TableReview,ops: Vec<DdlOperation>) -> bool needs { Database,std.sys.Fs } fails { Error } {
+    match proof {
+        .File(before) => {
+            if before != file_catalog_evidence(before.identity.schema)? { return false }
+            validate_file_operations(ops)?
+            true
+        }
+        .Server(before) => pg_ddl_evidence(ops,true)? == before
+    }
+}
+
+fn SchemaProvider.before_statement(p: SchemaProvider,statement: str) needs { Database } fails { Error } {
+    match p {
+        .NativeAlter => ()
+        .ServerDdl => pg_ddl_strings(statement)?
+    }
+}

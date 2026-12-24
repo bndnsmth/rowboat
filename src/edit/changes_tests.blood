@@ -1,0 +1,265 @@
+namespace rowboat
+
+test "SQLite edits preserve long sibling names and reject a changed projection before any write" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-edit-names")?
+        defer dir.close_quiet()
+        let ticket = Ticket.new(10000)?
+        defer ticket.close()
+        let db = Session.open(file_profile(dir.join("db")?,.CreateIfMissing)?,"",ticket)?
+        defer db.close()
+        db.identify(7)?
+        provide { Connected(db,ticket) } {
+            let prefix = "雪".repeat(21)
+            let long = "$prefix.\" tail "
+            let table = Table { schema: "main",name: long.clone() }
+            let short = quote(prefix)
+            let q = quote(long)
+            for name in [short.clone(),q.clone()] {
+                let _ = select_sql("CREATE TABLE $name(id INTEGER PRIMARY KEY,$short TEXT,$q TEXT,\"true\" INT,\"false\" INT)")?
+                let _ = select_sql("INSERT INTO $name VALUES(1,'left','right',0,1)")?
+            }
+            let info = structure(table)?
+            assert info.columns[2].name == long
+            let empty = Page { filter: .Some(.In { column: long.clone(),values: [],negated: false }) }
+            assert browse(table,empty)?.rows.is_empty()
+            let page = Page { filter: .Some(.Group { all: true,children: [] }),sort: [Ordering { column: long.clone() }] }
+            let grid = browse_editable(table,page)?
+            let .Some(c) = grid.edits else { fail Error.Conflict("Expected editable page") }
+            let b = c.batch()
+            let bad: Vec<NamedCell> = [NamedCell { name: "${long}x",value: .Text("wrong") }]
+            assert (try b.stage(c,.Update,.Some(0),bad)).is_err()
+            assert (try b.stage(c,.Insert,.None,bad)).is_err() && b.rows.is_empty()
+            b.stage(c,.Insert,.None,[NamedCell { name: long.clone(),value: .Text("new") }])?
+            b.stage(c,.Delete,.Some(0),[])?
+            let changed = b.clone()
+            changed.spec.columns[2].name = prefix.clone()
+            changed.rows[0].intent.values[0].name = prefix.clone()
+            changed.rows[1].intent.original[2].name = prefix.clone()
+            assert changed.apply(1).state is .NotSubmitted
+            assert scalar("SELECT total_changes()")? == "2"
+            assert b.apply(2).affected == 2
+            let g = query_for_edit("SELECT $q AS $short,id FROM main.$q",Options {})?
+            let .Some(source) = g.edits else { fail Error.Conflict("Expected editable query") }
+            let update = source.batch()
+            assert (try update.stage(source,.Update,.Some(0),[NamedCell { name: prefix.clone(),value: .Text("wrong") }])).is_err()
+            update.stage(source,.Update,.Some(0),[NamedCell { name: long.clone(),value: .Text("changed") }])?
+            assert update.apply(3).affected == 1
+            assert scalar("SELECT $q FROM $q WHERE id=2 AND $short IS NULL")? == "changed"
+            assert scalar("SELECT $q FROM $short WHERE id=1 AND $short='left'")? == "right"
+        }
+    }
+}
+
+fn query_for_edit(text: str,options: Options) -> Grid needs { Database,std.sys.Clock } fails { Error } {
+    let timing = QueryTiming {}
+    Report.single(capture_select(text,options,mut timing))?
+}
+
+test "editing parses only one direct SELECT and tracks exactly the FROM identifier span" {
+    for engine in [Engine.PostgreSQL,Engine.SQLite] {
+        let text = "SELECT r.id AS k, r.part b, payload FROM \"Odd\".\"Test\" r WHERE r.id IN (1,2) AND (part BETWEEN 3 AND 8 OR flag IS NULL) ORDER BY b DESC LIMIT 10 OFFSET 2;"
+        let parsed = edit_select(text,engine)?
+        assert parsed.table == Table { schema: "Odd",name: "Test" }
+        assert text[parsed.start..parsed.stop] == "\"Odd\".\"Test\"" && parsed.projections.len() == 3
+        assert parsed.projections[1] == Projection { column: "part",label: "b" }
+        assert edit_select("select t.* from products AS t WHERE t.id >= -3",engine)?.projections.is_empty()
+        for sql in ["SELECT id+1 AS id FROM t","SELECT max(id) FROM t","SELECT DISTINCT * FROM t",
+            "SELECT * FROM t JOIN u ON t.id=u.id","SELECT * FROM t, u","SELECT * FROM t UNION SELECT * FROM u",
+            "WITH x AS (SELECT * FROM t) SELECT * FROM x","SELECT * FROM f()","SELECT * FROM t WHERE f(id)=1",
+            "SELECT * FROM t WHERE id IN (SELECT id FROM u)","SELECT * FROM t; UPDATE t SET x=1","SELECT * FROM t /*! x */",
+            "SELECT * FROM t /*+ hint */","SELECT x.id FROM t","SELECT *,id FROM t","SELECT * FROM t FOR UPDATE",
+            "SELECT * INTO other FROM t","SELECT CURRENT_USER AS id FROM t","SELECT * FROM t WHERE name='continued'\n'literal'"] {
+            assert (try edit_select(sql,engine)).is_err()
+        }
+    }
+}
+
+test "editing eligibility uses its own quote and comment vocabulary without changing ordinary execution" {
+    for engine in [Engine.PostgreSQL,Engine.SQLite] {
+        let r = edit_select("SELECT\u{b}t.id lateral FROM a /*meta*/ . b t WHERE x>=-0.34",engine)?
+        assert r.table == Table { schema: "a",name: "b" }
+        assert r.projections == [Projection { column: "id",label: "lateral" }]
+        for suffix in ["/*m! hint */","WHERE x='a'\n'b'","WHERE x = .5","WHERE x = 8.",
+            "WHERE x=E'foo'","WHERE x=$$name$$","WHERE x=3.4.5","JOIN u ON u.x=t.id"] {
+            assert (try edit_select("SELECT * FROM t $suffix",engine)).is_err()
+        }
+        assert edit_select("SELECT id FROM t -- note\n;",engine)?.table.name == "t"
+    }
+    assert edit_select("SELECT id FROM t --note",.PostgreSQL)?.table.name == "t"
+    assert edit_select("SELECT `id` FROM `T``s`",.SQLite)?.table.name == "T`s"
+    for sql in ["SELECT [id] FROM t","SELECT id FROM [t]","SELECT id FROM t --note","SELECT id FROM t WHERE id=1--2"] {
+        assert (try edit_select(sql,.SQLite)).is_err()
+        assert statement_ranges(sql,.SQLite)?.len() == 1
+    }
+}
+
+test "edits bind an exact execution, protect generated columns and preserve native SQLite values" {
+    provide { std.sys.Host, Drivers, Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-edit")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("native.db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let s = Session.open(p,"",t)?
+        defer s.close()
+        s.identify(1)?
+        provide { Connected(s,t) } {
+            let _ = select_sql("CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, n, r, t, payload, extra AS (n+1))")?
+            let _ = select_sql("INSERT INTO people VALUES(1,'Ben',42,3.0,CAST(X'80' AS TEXT),x'00ff'),(2,'Jo',5,NULL,'',NULL)")?
+            let grid = query_for_edit("SELECT p.id AS key_id, p.name AS label, n, r, t, payload, extra FROM people p ORDER BY id",Options {})?
+            let .Some(c) = grid.edits else { fail Error.Conflict("Expected execution evidence") }
+            assert grid.columns[0].name == "key_id" && grid.columns[0].primary_key
+            assert c.spec.columns[1].name == "name" && c.spec.query && !c.spec.writable[6]
+            let b = c.batch()
+            assert (try b.stage(c,.Insert,.None,[])).is_err()
+            assert (try b.stage(c,.Delete,.Some(0),[])).is_err()
+            assert (try b.stage(c,.Update,.Some(0),[NamedCell { name: "extra",value: .Text("3") }])).is_err()
+            assert (try b.stage(c,.Update,.Some(0),[NamedCell { name: "label",value: .Text("Wrong") }])).is_err()
+            b.stage(c,.Update,.Some(0),[NamedCell { name: "name",value: .Text("O'Brien\nλ") }])?
+            b.stage(c,.Update,.Some(0),[NamedCell { name: "payload",value: .Binary([255,0]) }])?
+            assert b.rows.len() == 1 && b.rows[0].intent.values.len() == 2
+            let preview = b.preview()?
+            assert preview.contains("O''Brien") && preview.contains("typeof(\"r\") = 'real'") && preview.contains("CAST(X'80' AS TEXT)")
+            let checkpoint = b.checkpoint(p,"one")?
+            assert checkpoint.phase is .Stale && read_changes(checkpoint.changes)?[0] == b.rows[0].intent
+            let _ = select_sql("BEGIN")?
+            assert b.apply(10).state is .NotSubmitted && Database.transaction() is .Active
+            Database.finish(false)?
+            let applied = b.apply(11)
+            if applied.error is .Some(e) { fail e.clone() }
+            assert applied.state is .Committed && applied.affected == 1
+            assert scalar("SELECT name FROM people WHERE id=1")? == "O'Brien\nλ"
+            assert scalar("SELECT hex(payload) FROM people WHERE id=1")? == "FF00"
+            assert b.apply(12).state is .RolledBack
+            let _ = select_sql("ALTER TABLE people ADD COLUMN more TEXT")?
+            assert b.apply(13).state is .NotSubmitted && Database.transaction() is .Idle
+            assert (try query_for_edit("SELECT name FROM people",Options {})).is_err()
+            assert (try query_for_edit("SELECT * FROM people; DELETE FROM people",Options {})).is_err()
+            assert Database.transaction() is .Idle && scalar("SELECT count(*) FROM people")? == "2"
+        }
+    }
+}
+
+test "a conflicting last row rolls back the complete batch and preserves a caller transaction" {
+    provide { std.sys.Host, Drivers, Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-conflict")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let s = Session.open(p,"",t)?
+        defer s.close()
+        s.identify(7)?
+        let table = Table { schema: "main",name: "t" }
+        provide { Connected(s,t) } {
+            let _ = select_sql("CREATE TABLE t(id INTEGER PRIMARY KEY, value COLLATE NOCASE)")?
+            let _ = select_sql("INSERT INTO t VALUES(1,'alpha'),(2,7)")?
+            let g = browse_editable(table,Page {})?
+            let .Some(c) = g.edits else { fail Error.Conflict("Expected a writable page") }
+            let b = c.batch()
+            b.stage(c,.Update,.Some(0),[NamedCell { name: "value",value: .Text("β") }])?
+            b.stage(c,.Delete,.Some(1),[])?
+            let check = b.checkpoint(p,"one")?
+            assert check.phase is .Staged && check.keys == ["id"] && read_changes(check.changes)?.len() == 2
+            assert check.profile.starts_with("{\"id\":") && !check.profile.contains("\"color\":")
+            let target = identify_target(p)?.target
+            let verified = validate_edits(check,p,target)?
+            assert verified.grid.rows.len() == 2 && verified.batch.json() == b.json()
+            let wrong = p.clone()
+            wrong.read_only = true
+            assert (try validate_edits(check,wrong,target)).is_err()
+            assert (try validate_edits(check,p,"wrong target")).is_err()
+            let started = check.clone()
+            started.phase = .ApplyStarted
+            assert (try validate_edits(started,p,target)).is_err()
+            assert (try compare_row(started,p,"wrong target",1)).is_err()
+            assert compare_row(started,p,target,1)?.grid.value(0,1) == "7"
+            let _ = select_sql("BEGIN")?
+            let _ = select_sql("UPDATE t SET value='7' WHERE id=2")?
+            let conflict = b.apply(41)
+            assert conflict.state is .RolledBack && conflict.conflict == .Some(1)
+            assert scalar("SELECT value FROM t WHERE id=1")? == "alpha"
+            assert scalar("SELECT typeof(value) FROM t WHERE id=2")? == "text"
+            Database.finish(false)?
+            let _ = select_sql("UPDATE t SET value='ALPHA' WHERE id=1")?
+            assert (try validate_edits(check,p,target)).is_err() && Database.transaction() is .Idle
+            assert b.apply(42).conflict == .Some(0)
+            let _ = select_sql("UPDATE t SET value='alpha' WHERE id=1")?
+            let _ = select_sql("BEGIN")?
+            assert b.apply(43).state is .InTransaction && scalar("SELECT count(*) FROM t")? == "1"
+            Database.finish(false)?
+            assert scalar("SELECT count(*) FROM t")? == "2"
+            let other = Session.open(p,"",t)?
+            defer other.close()
+            other.identify(8)?
+            provide { Connected(other,t) } { assert b.apply(44).state is .NotSubmitted }
+            b.stage(c,.Insert,.None,[NamedCell { name: "value",value: .Text("x'); DROP TABLE t;--") }])?
+            assert b.checkpoint(p,"two")?.phase is .Stale
+            assert b.apply(45).affected == 3 && scalar("SELECT count(*) FROM t")? == "2"
+        }
+    }
+}
+
+test "a nullable SQLite primary key permits inserts without authorizing updates or deletes" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-null-keys")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(11)?
+        let table = Table { schema: "main",name: "notes" }
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE notes(k TEXT PRIMARY KEY,v TEXT)")?
+            let _ = select_sql("INSERT INTO notes VALUES(NULL,'x'),(NULL,'y'),('a','z')")?
+            let page = browse_editable(table,Page {})?
+            let .Some(c) = page.edits else { fail Error.Input("Missing insert source") }
+            assert c.spec.insert_only() && page.rows.len() == 3
+            let b = c.batch()
+            assert (try b.stage(c,.Delete,.Some(0),[])).is_err()
+            assert (try b.stage(c,.Update,.Some(2),[NamedCell { name: "v",value: .Text("edit") }])).is_err()
+            assert (try query_for_edit("SELECT * FROM notes",Options {})).is_err()
+            b.stage(c,.Insert,.None,[NamedCell { name: "k",value: .Text("new") }])?
+            let checkpoint = b.checkpoint(p,"added")?
+            let target = identify_target(p)?.target
+            let verified = validate_edits(checkpoint,p,target)?
+            assert verified.batch.apply(8).state is .Committed
+            assert scalar("SELECT count(*) FROM notes")? == "4"
+            assert (try validate_edits(checkpoint,p,target)).is_err()
+        }
+    }
+}
+
+test "a detached row cannot be identified by a partial or collation-equivalent key" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-key-conflict")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(11)?
+        let table = Table { schema: "main",name: "notes" }
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE notes(k TEXT PRIMARY KEY NOT NULL COLLATE NOCASE, v TEXT)")?
+            let _ = select_sql("INSERT INTO notes VALUES('KEY','a')")?
+            let page = browse_editable(table,Page {})?
+            let .Some(c) = page.edits else { fail Error.Input("Missing update source") }
+            let b = c.batch()
+            b.stage(c,.Delete,.Some(0),[])?
+            let checkpoint = b.checkpoint(p,"deleted",.ApplyStarted)?
+            let target = identify_target(p)?.target
+            assert compare_row(checkpoint,p,target,0)?.grid.value(0,0) == "KEY"
+            let _ = select_sql("UPDATE notes SET k='key'")?
+            assert (try compare_row(checkpoint,p,target,0)).is_err() && Database.transaction() is .Idle
+            let _ = select_sql("DROP TABLE notes")?
+            let _ = select_sql("CREATE TABLE notes(k TEXT NOT NULL,v TEXT NOT NULL,PRIMARY KEY(k,v))")?
+            let _ = select_sql("INSERT INTO notes VALUES('KEY','a')")?
+            assert (try compare_row(checkpoint,p,target,0)).is_err() && Database.transaction() is .Idle
+        }
+    }
+}

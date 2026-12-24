@@ -1,23 +1,23 @@
 # Contributing
 
-Use the runtimes and development tools declared in `mise.toml`. Start with the
-[architecture](docs/ARCHITECTURE.md), [engine adapter boundary](docs/ENGINE-ADAPTERS.md)
-and [testing guide](docs/TESTING.md).
+The desktop, CLI and MCP server use Blood 0.0.19. Install the
+[native dependencies](docs/DISTRIBUTION.md#source-build) for your platform,
+then use the tools in `mise.toml`. Read the [architecture](docs/ARCHITECTURE.md),
+[engine guide](docs/ENGINES.md) and [testing guide](docs/TESTING.md).
 
 ```sh
 mise trust
 mise install
-mise run dev
+make deps check test release
 mise run fmt
-mise run check
-mise run lint
 mise run lint:distribution
-mise run test
 ```
 
-Use the separate headless GUI suite when changing input, rendering, close/recovery
-or workspace behavior. Native GUI acceptance is still necessary: compilation and
-headless tests cannot establish platform integration or usability.
+`make check` runs the engine boundary checks, `blood check` and `blood lint`.
+Run compiler commands sequentially within a checkout. Use `mise run dev` to
+launch the development app with a dedicated `ROWBOAT_DATA_DIR`. Use the
+[native suites](docs/TESTING.md#native-desktop) for input, rendering, recovery
+and workspace changes. Record which platforms and interactions you verified.
 
 ## Database and data safety
 
@@ -30,11 +30,11 @@ headless tests cannot establish platform integration or usability.
 - Do not commit real profiles, credentials, query history, database files,
   private keys, raw logs or unreviewed screenshots.
 
-Generated builds, reports and fixture material belong under ignored `.local/` or
-`target/`. Keep documentation focused on current behavior and reproducible
-instructions rather than local run journals. Intentional launch screenshots use
-only the documented fictional demo.
+Keep generated files in ignored `.deps/`, `bin/`, `dist/` or `.local/`
+directories. Update `docs/FEATURES.md` for capability changes. Use only
+disposable, fictional data for screenshots. Rebuild generated dependencies
+from their pinned inputs and patches; edits to `pkg/*/upstream` are temporary.
 
 Before committing, stage the intended files, inspect the diff and run
-`mise run audit:secrets`. Secret scanning is a safeguard, not proof that every
-form of private data has been removed. See [SECURITY.md](SECURITY.md).
+`mise run audit:secrets`. Inspect new assets and generated reports separately
+for private material. See [SECURITY.md](SECURITY.md).

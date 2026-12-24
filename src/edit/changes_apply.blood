@@ -1,0 +1,172 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum ApplyState { NotSubmitted, RolledBack, InTransaction, Committed, Unknown }
+
+struct ApplyReport {
+    state: ApplyState = .NotSubmitted
+    conflict: Option<u64> = .None
+    affected: u64 = 0
+    error: Option<Error> = .None
+}
+
+priv fn Rendering.statement(mode: Rendering,spec: EditSpec,r: StagedRow) -> sql.Query fails { Error } {
+    let engine = spec.target.engine
+    let table = spec.target.table.sql_name(engine)
+    let fields = r.intent.values
+    let b = sql.begin(fields.len()+2*r.intent.original.len(),256)
+    match r.intent.op {
+        .Insert => {
+            b.lit("INSERT INTO $table ")
+            if fields.is_empty() { b.lit(engine.descriptor().edits.default_insert()) }
+            else {
+                b.lit("(")
+                for i in 0..fields.len() {
+                    if i != 0 { b.lit(", ") }
+                    b.lit(engine.quote(fields[i].name))
+                }
+                b.lit(") VALUES (")
+                for i in 0..fields.len() {
+                    if i != 0 { b.lit(", ") }
+                    mode.cell(mut b,engine,fields[i].value)
+                }
+                b.lit(")")
+            }
+        }
+        .Update => {
+            b.lit("UPDATE $table SET ")
+            for i in 0..fields.len() {
+                if i != 0 { b.lit(", ") }
+                b.lit("${engine.quote(fields[i].name)} = ")
+                mode.cell(mut b,engine,fields[i].value)
+            }
+            b.lit(" WHERE ")
+            mode.predicate(mut b,spec,r)?
+        }
+        .Delete => {
+            b.lit("DELETE FROM $table WHERE ")
+            mode.predicate(mut b,spec,r)?
+        }
+    }
+    if mode is .Review { b.lit(";") }
+    b.finish()
+}
+
+fn EditBatch.validate(b: EditBatch) fails { Error } {
+    b.spec.target.table.check()?
+    if b.rows.is_empty() || b.rows.len() > 200 { fail .Limit("Stage between 1 and 200 changes") }
+    let seen = Set.new<u64>()
+    let keys = b.spec.key_names()
+    for row in b.rows {
+        let op = row.intent.op
+        if b.spec.query && !(op is .Update) { fail .Input("Query results support updates only") }
+        if op is .Insert {
+            if row.index.is_some() || !row.intent.original.is_empty() { fail .Input("Invalid insert") }
+        } else {
+            if b.spec.insert_only() { fail .Input("Updates and deletes require a non-nullable primary key") }
+            let index = row.index ?? fail .Input("Missing original row")
+            if !seen.insert(index) { fail .Conflict("Merge changes to the same row before applying") }
+            let _ = row.intent.key_values(keys)?
+            if op is .Delete && !row.intent.values.is_empty() || op is .Update && row.intent.values.is_empty() {
+                fail .Input("Invalid update or deletion")
+            }
+        }
+        b.spec.validate_values(row.intent.values)?
+    }
+}
+
+fn EditBatch.preview(b: EditBatch) -> str fails { Error } {
+    b.validate()?
+    let lines = Vec.new<str>()
+    for r in b.rows {
+        let q = Rendering.Review.statement(b.spec,r)?
+        let (text,args) = q.build(b.spec.target.engine.dialect()) ?? fail .Input("Invalid SQL preview")
+        if !args.is_empty() { fail .Input("Incomplete SQL preview") }
+        lines.push(move text)
+    }
+    std.text.join(lines,"\n")
+}
+
+priv fn write_edits(b: EditBatch,mut report: ApplyReport) needs { Database } fails { Error } {
+    verify_edit_write(b.spec)?
+    let statements = [Rendering.Bound.statement(b.spec,row)? for row in b.rows]
+    for i in 0..statements.len() {
+        report.state = .Unknown
+        let result = select_query(statements[i],0)?
+        if result.affected != 1 {
+            report.conflict = .Some(i)
+            fail .Conflict("Original row ${i+1} changed or disappeared. Expected one match, got ${result.affected}.")
+        }
+    }
+}
+
+priv fn apply_edits(b: EditBatch,mut report: ApplyReport,serial: u64) needs { Database } fails { Error } {
+    b.validate()?
+    if Database.read_only() { fail .Conflict("This connection is read-only") }
+    if Database.session_id() == 0 || b.spec.target.session != Database.session_id() || b.spec.target.engine != Database.engine() {
+        fail .Conflict("The physical connection changed. Load fresh rows before editing.")
+    }
+    let scope = Database.engine().descriptor().transactions.edit_scope(Database.transaction(),b.spec.query)?
+    let name = "rowboat_edit_${Database.session_id()}_$serial"
+    scope.begin(name)?
+    try { write_edits(b,mut report)? } catch { e => {
+        let submitted = report.state is .Unknown
+        if Database.transaction() is .Idle || Database.transaction() is .Unknown { fail e }
+        scope.finish(name,false)?
+        if submitted { report.state = .RolledBack }
+        fail e
+    } }
+    try { scope.finish(name,true)? } catch { e => {
+        // After a lost COMMIT response, a second successful ROLLBACK would
+        // not prove anything. Only an open transaction can still be undone.
+        if Database.transaction() is .Active || Database.transaction() is .Failed {
+            scope.finish(name,false)?
+            report.state = .RolledBack
+        }
+        fail e
+    } }
+    report.state = if scope is .Savepoint { .InTransaction } else { .Committed }
+    report.affected = b.rows.len()
+}
+
+fn EditBatch.apply(b: EditBatch,serial: u64) -> ApplyReport needs { Database } {
+    let report = ApplyReport {}
+    try { apply_edits(b,mut report,serial)? } catch { e => report.error = .Some(move e) }
+    report
+}
+
+test "PostgreSQL bound row statements preserve exact identifiers and bind only values" {
+    let name = "a\".${"雪".repeat(20)}"
+    let quoted = quote(name)
+    let table = Table { schema: "S",name: name.clone() }
+    let spec = EditSpec { target: EditTarget { table,engine: URL_ENGINE,session: 1,identity: [] },
+        query: false,columns: [Column { name: name.clone(),primary_key: true,nullable: false }],writable: [true] }
+    let grid = Grid { columns: spec.columns.clone(),origins: [Origin {}],complete: true,
+        rows: [[.Text("old")]],emitted: 1 }
+    spec.labels = [name.clone()]
+    EditSpec.bind(move spec,mut grid)?
+    let .Some(c) = grid.edits else { fail Error.Conflict("Expected capture") }
+    for op in [RowOp.Insert,.Update,.Delete] {
+        let b = c.batch()
+        let index: Option<u64> = if op is .Insert { .None } else { .Some(0) }
+        let values = Vec.new<NamedCell>()
+        if !(op is .Delete) {
+            assert (try b.stage(c,op,index,[NamedCell { name: "${name}x",value: .Text("wrong") }])).is_err()
+            assert b.rows.is_empty()
+            values.push(NamedCell { name: name.clone(),value: .Text("new") })
+        }
+        b.stage(c,op,index,values)?
+        let (text,params) = Rendering.Bound.statement(b.spec,b.rows[0])?.build(b.spec.target.engine.dialect())?
+        let owner = "\"S\".$quoted"
+        if op is .Insert {
+            assert text == "INSERT INTO $owner ($quoted) VALUES ($$1)"
+            assert params == [sql.Val.Text("new")]
+        } else if op is .Update {
+            assert text.starts_with("UPDATE $owner SET $quoted = $$1 WHERE $quoted = $$2 AND ")
+            assert params == [sql.Val.Text("new"),.Text("old"),.Text("old")]
+        } else {
+            assert text.starts_with("DELETE FROM $owner WHERE $quoted = $$1 AND ")
+            assert params == [sql.Val.Text("old"),.Text("old")]
+        }
+    }
+}

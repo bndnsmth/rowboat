@@ -1,0 +1,66 @@
+--- a/runner.blood
++++ b/runner.blood
+@@ -377,6 +377,7 @@
+     priv next_win_seq: u64 = 1u64
+     priv last_now_ns: u64 = 0u64
+     priv host_clock_ns: u64 = 0u64
++    priv shared_appkit_queue: bool = false
+     priv headless: bool = false
+     priv headless_scale: ui.BackingScale = ui.BackingScale.Retina2x
+     priv quit_flag: bool = false
+@@ -522,6 +523,13 @@
+     r.idle_wait_ms = ms
+ }
+ 
++/// Opt in only for the native macOS host. Command-line headless modes
++/// bypass Runner.open_headless and use private per-window condition variables.
++pub fn Runner.use_appkit_queue<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, args: Vec<str>) {
++    r.shared_appkit_queue = std.os.target_os() == OS_MACOS && !r.headless &&
++        !args.contains("--headless-render") && !args.contains("--headless-daemon")
++}
++
+ /// Registers a font face on every live window and remembers it for windows opened later.
+ pub fn Runner.font<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, face: u8, spec: str, weight: u8 = 0u8) needs { ui.WindowHost } {
+     r.fonts.add(face, spec, weight)
+@@ -1196,7 +1204,8 @@
+         r.idle_wait_ms
+     }
+     // Cap multi-window wait so secondary windows without a shared wake queue do not stall indefinitely.
+-    if r.live.len() > 1u64 && cap > ui.app.ACTIVE_WAIT_MS {
++    // Native AppKit checks all inboxes before waiting on the shared NSApp queue.
++    if r.live.len() > 1u64 && !r.shared_appkit_queue && cap > ui.app.ACTIVE_WAIT_MS {
+         cap = ui.app.ACTIVE_WAIT_MS
+     }
+     let best = ui.Wakeup.wait_ms(r.sh.wakeup(), r.now_ns(), cap)
+@@ -2652,6 +2661,22 @@
+     draw: |WinId, S, mut ui.View<Msg>| -> (),
+     update: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
+ ) -> bool from {} needs { ui.WindowHost } {
++    r.next_with_windows(mut state,
++        |app, mut sh| { shell(app, mut sh) },
++        |id, app, mut view| { draw(id, app, mut view) },
++        |mut app, move msg, mut sink, _| { update(mut app, move msg, mut sink) })
++}
++
++/// Lend the current window registry to the update for host-dependent actions
++/// such as clipboard access. Do not retain a host handle across a turn.
++@inline
++pub fn Runner.next_with_windows<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg: std.Clone + std.Storable>(
++    mut r: ui.app.Runner<WinId, Msg>,
++    mut state: S,
++    shell: |S, mut ui.app.Shell<WinId, Msg>| -> (),
++    draw: |WinId, S, mut ui.View<Msg>| -> (),
++    update: |mut S, move Msg, mut ui.Cmds<Msg>, ui.app.Runner<WinId, Msg>| -> (),
++) -> bool from {} needs { ui.WindowHost } {
+     if r.should_exit() { return false }
+     let clean = false
+     defer { if !clean { r.abort_turn() } }
+@@ -2716,7 +2741,7 @@
+             }
+             .On { slot, msg } => {
+                 let sink = r.begin_on_any(slot)
+-                update(mut state, move msg, mut sink)
++                update(mut state, move msg, mut sink, r)
+                 pump = r.end_on_any(slot, move sink)
+             }
+             .ShellChange { slot, info } => {

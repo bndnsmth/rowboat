@@ -1,0 +1,109 @@
+namespace rowboat
+
+test "single-grid JSON preserves pretty layout, escaped names and binary objects" {
+    let g = Grid {
+        columns: [Column { name: "x\"\nλ" },Column { name: "\\b" }],
+        rows: [[.Text("\t\0🦀"),.Binary([0,255])],[.Null,.Binary([])]]
+    }
+    for grid in [g,Grid {},Grid { rows: [[],[]] }] {
+        let w = std.json.Writer.new()
+        w.array { mut list =>
+            for row in grid.rows { row_object(mut list,grid.columns,row) }
+        }
+        assert grid_json(grid)? == pretty(w.finish())
+    }
+}
+
+test "stream batches reserve after acceptance and flush at the original boundaries" {
+    provide { std.sys.Clock.Fixed, Buffered } {
+        let c = Collector { start: 0, options: Options { delivery: .Stream, batch_rows: 32, limit: 65 } }
+        c.begin([Column { name: "value" }], [])?
+        for _i in 0..32 { c.row([.Text("λ")])? }
+        assert c.pending == 0 && c.previous_batch == 32
+        c.row([.Text("雪")])?
+        assert c.report.results[0].rows.cap() >= 32 && c.report.results[0].rows.len() == 1
+        for _i in 0..31 { c.row([.Null])? }
+        assert c.pending == 0 && c.report.results[0].emitted == 64
+        c.row([.Text("last")])?
+        c.row([.Text("truncated")])?
+        assert c.report.results[0].rows.len() == 1 && c.report.results[0].truncated
+        c.end(0)?
+        assert c.previous_batch == 1 && c.report.results[0].emitted == 65
+    }
+}
+
+test "reused rows event buffer matches tagged JSON writer for every cell type" {
+    let out = std.bytes.Bytes.new()
+    let rows: Vec<Vec<Cell>> = [
+        [.Null,.Text(""),.Text("\"\\\n\t\0λ🦀"),.Binary([])],
+        [.Binary([0,1,128,255]),.Text("Null"),.Text("a longer string with a final \r"),.Null],
+        []
+    ]
+    for index in [0u64,17u64,std.u64.MAX] {
+        out.clear()
+        stream_line(mut out,index,rows)
+        let w = std.json.Writer.new()
+        w.object { mut event =>
+            event.field_str("event","rows")
+            event.field_u64("result_index",index)
+            event.key("rows")
+            json_rows(mut event,rows,true)
+        }
+        w.newline()
+        assert out.view_of().eq(w.view_of())
+    }
+}
+
+test "row writers append exact records and reject width changes before writing" {
+    let columns: Vec<Column> = [Column { name: "a" },Column { name: "b" },Column { name: "c" }]
+    let row: Vec<Cell> = [.Text("\\N,\"λ\"\t\n"),.Binary([0,255]),.Null]
+    let out = std.bytes.Bytes.new()
+    render_row(mut out,.Csv,.SQLite,"",columns,row)?
+    assert out.view_of().eq("\"\\\\N,\"\"λ\"\"\t\n\",\\x00ff,\\N\n")
+    out.clear()
+    render_row(mut out,.Table,.SQLite,"",columns,row)?
+    assert out.view_of().eq("\\N,\"λ\"\\t\\n\t0x00ff\tNULL\n")
+    out.clear()
+    let single: Vec<Column> = [Column { name: "v" }]
+    render_row(mut out,.Csv,.SQLite,"",single,[Cell.Text("")])?
+    assert out.view_of().eq("\"\"\n")
+    out.clear()
+    out.push_str("before\n")
+    render_row(mut out,.Jsonl,.SQLite,"",columns,row)?
+    assert (try render_row(mut out,.Jsonl,.SQLite,"",single,row)).is_err()
+    render_row(mut out,.Jsonl,.SQLite,"",single,[Cell.Text("")])?
+    let first = r#"{"a":"\\N,\"λ\"\t\n","b":{"$binary":"00ff"},"c":null}"#
+    assert out.view_of().eq("before\n$first\n{\"v\":\"\"}\n")
+}
+
+test "INSERT export uses the same literals as review for both dialects" {
+    let columns: Vec<Column> = [Column { name: "a" },Column { name: "b" },Column { name: "c" }]
+    for engine in [Engine.PostgreSQL,Engine.SQLite] {
+        for text in ["","λ","a'b","a\\b","a\\'b","a\0b","a\nb"] {
+            let row: Vec<Cell> = [.Text(text.clone()),.Binary([0,255]),.Null]
+            let out = std.bytes.Bytes.new()
+            render_row(mut out,.Sql,engine,"VALUES (",columns,row)?
+            assert out.view_of().eq("VALUES (${row[0].literal(engine)}, ${row[1].literal(engine)}, NULL);\n")
+        }
+    }
+}
+
+test "streaming JSONL counts the newline in each record and discards the entire failed export" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-jsonl")?
+        defer dir.close_quiet()
+        let t = Ticket.new(10000)?
+        defer t.close()
+        let db = Session.open(file_profile(dir.join("source")?,.CreateIfMissing)?,"",t)?
+        defer db.close()
+        let table = Table { schema: "main",name: "wide" }
+        let path = std.path.OsPath.from_str(dir.join("out.jsonl")?)
+        let overhead = "{\"v\":\"\"}\n".len()
+        let text = "SELECT 'ok' AS v UNION ALL SELECT printf('%.*c',?,'x')"
+        let stats = stream_select(db,t,table,text,[.Int((MIB-overhead).to_i64())],.Jsonl,path)?
+        assert stats.rows == 2 && stats.bytes == MIB+overhead+2
+        std.sys.Fs.remove_os(path)?
+        assert (try stream_select(db,t,table,text,[.Int((MIB-overhead+1).to_i64())],.Jsonl,path)) is .Err(.Limit(_))
+        assert !present_os(path)?
+    }
+}

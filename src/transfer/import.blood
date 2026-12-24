@@ -1,0 +1,496 @@
+namespace rowboat
+
+/// The ordinary CLI import represents a list of individual row changes.
+/// File transfers in the GUI and import-stream use the stricter interchange
+/// contract: bounded records, a required schema, and insert-only semantics.
+@derive(Copy,Eq)
+priv enum ImportMode { Stream, Changes }
+
+/// Only the file and its fingerprint authorize an Apply. The sample is a
+/// disposable display projection and is never submitted to a database.
+struct ImportPreview {
+    path: std.path.OsPath
+    format: Format
+    stamp: std.sys.Stat
+    priv fingerprint: str
+    columns: Vec<str> = []
+    sample: Vec<Vec<Cell>> = []
+    rows: u64 = 0
+}
+
+/// A complete ordinary import is the only decoded document that can be
+/// applied directly. A streaming sample cannot be passed in its place.
+priv struct Inserts {
+    columns: Vec<str>
+    rows: Vec<Vec<Cell>>
+}
+
+service ImportRows {
+    fn batch(offset: u64, columns: Vec<str>, rows: Vec<Vec<Cell>>) fails { Error }
+}
+
+/// The preview scanner has no database capability.
+layer PreviewRows: ImportRows {
+    fn batch(_offset: u64, _columns: Vec<str>, _rows: Vec<Vec<Cell>>) {}
+}
+
+fn csv_cell(move text: str) -> Cell fails { Error } {
+    if text == "\\N" { return .Null }
+    if text.starts_with("\\\\") { return .Text(text[1..text.len()].clone()) }
+    if text.starts_with("\\x") {
+        return .Binary(std.enc.hex_decode_vec(text[2..text.len()]) ?? fail .Input("Invalid hex binary CSV field"))
+    }
+    .Text(move text)
+}
+
+priv fn import_cell(mut p: std.json.Pull,mode: ImportMode) -> Cell fails { Error } {
+    let kind = p.peek_kind() ?? fail .Input("Invalid JSON value")
+    match kind {
+        .Null => { p.read_null() ?? fail .Input("Invalid JSON null"); .Null }
+        .Str => .Text(p.read_str() ?? fail .Input("Invalid JSON string"))
+        .Bool => {
+            let v = p.read_bool() ?? fail .Input("Invalid JSON boolean")
+            .Text(if v { "true" } else { "false" })
+        }
+        .Number => {
+            let raw = p.read_raw() ?? fail .Input("Invalid JSON number")
+            .Text(decimal_text(std.text.from_utf8_slice(raw) ?? fail .Input("Invalid JSON number")))
+        }
+        .Object => {
+            p.enter_object() ?? fail .Input("Expected a binary value")
+            let scratch = std.bytes.Bytes.new()
+            let hex: Option<str> = .None
+            while true {
+                let key = p.next_field_key_bytes(mut scratch) ?? fail .Input("Invalid binary field")
+                let .Some(name) = key else { break }
+                if !name.eq(r"$binary") || (mode is .Stream && hex.is_some()) { fail .Input("Expected a single binary field") }
+                // Ordinary imports first decode this wrapper as a JSON object:
+                // a later occurrence replaces the previous value, even if it
+                // had another type. Validate discarded tokens without retaining
+                // a nested tree. Streaming requires one string from the start.
+                if mode is .Changes && !((p.peek_kind() ?? fail .Input("Invalid binary field")) is .Str) {
+                    p.skip_value() ?? fail .Input("Invalid binary value")
+                    hex = .None
+                } else { hex = .Some(p.read_str() ?? fail .Input("Expected a binary hex string")) }
+            }
+            let value = hex ?? fail .Input("Missing binary field")
+            .Binary(std.enc.hex_decode_vec(value) ?? fail .Input("Invalid binary hex string"))
+        }
+        .Array => fail .Input("Nested JSON arrays are unavailable for import")
+    }
+}
+
+fn validate_names(names: Vec<str>,mode: ImportMode = .Stream) fails { Error } {
+    if mode is .Stream && (names.is_empty() || names.len() > 1024) { fail .Input("Expected 1 to 1024 columns") }
+    let seen = Set.new<str>()
+    for name in names {
+        if name.is_empty() || (mode is .Stream && (name.len() > 256 || name.contains("\0"))) || !seen.insert(name.clone()) {
+            fail .Input("Invalid or duplicate import column name")
+        }
+    }
+}
+
+/// Cache the last wire order. Matching decoded keys borrow the parser's
+/// bytes; a reordered key falls back to the sorted schema. Mark slots by
+/// row number so a JSON null is distinct from a missing or duplicate field.
+priv struct JsonSlots {
+    order: Vec<u64> = []
+    seen: Vec<u64> = []
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn JsonSlots.decode(mut slots: JsonSlots, raw: [u8], columns: Vec<str>, index: u64, mode: ImportMode) -> Vec<Cell> fails { Error } {
+    let p = std.json.Pull.with_surrogates(raw,.Reject)
+    p.enter_object() ?? fail .Input("Expected a JSON row object")
+    let row = Vec.filled(columns.len(),Cell.Null)
+    let count = 0u64
+    while true {
+        let key = p.next_field_key_bytes(mut slots.scratch) ?? fail .Input("Invalid JSON row")
+        let .Some(bytes) = key else { break }
+        if count >= (if mode is .Stream { 1024 } else { 65535 }) { fail .Limit("Too many JSON columns") }
+        if mode is .Stream && bytes.len > 256 { fail .Limit("Import column name exceeds 256 bytes") }
+        if count >= columns.len() { fail .Input("Inconsistent JSON column names") }
+        let slot = slots.order[count]
+        if !bytes.eq(columns[slot]) {
+            let name = std.text.from_utf8_slice(bytes) ?? fail .Input("Invalid JSON column name")
+            let lo = 0u64
+            let hi = columns.len()
+            while lo < hi {
+                let mid = (lo+hi)/2
+                if columns[mid] < name { lo = mid+1 } else { hi = mid }
+            }
+            if lo == columns.len() || columns[lo] != name { fail .Input("Inconsistent JSON column names") }
+            slot = lo
+            slots.order[count] = slot
+        }
+        if slots.seen[slot] == index { fail .Input("Duplicate JSON column") }
+        slots.seen[slot] = index
+        row[slot] = import_cell(mut p,mode)?
+        count += 1
+    }
+    if !p.at_end() { fail .Input("Unexpected content after JSON row") }
+    if count != columns.len() { fail .Input("Inconsistent JSON column names") }
+    row
+}
+
+priv fn first_json_record(raw: [u8],mut columns: Vec<str>,mode: ImportMode) -> Vec<Cell> fails { Error } {
+    let p = std.json.Pull.with_surrogates(raw,.Reject)
+    p.enter_object() ?? fail .Input("Expected a JSON row object")
+    let scratch = std.bytes.Bytes.new()
+    let fields = Map.new<str,Cell>()
+    while true {
+        let key = p.next_field_key_bytes(mut scratch) ?? fail .Input("Invalid JSON row")
+        let .Some(bytes) = key else { break }
+        if fields.len() >= (if mode is .Stream { 1024 } else { 65535 }) { fail .Limit("Too many JSON columns") }
+        if mode is .Stream && bytes.len > 256 { fail .Limit("Import column name exceeds 256 bytes") }
+        let name = std.text.from_utf8_slice(bytes) ?? fail .Input("Invalid JSON column name")
+        if fields.contains(name) { fail .Input("Duplicate JSON column") }
+        columns.push(name.clone())
+        let _ = fields.put(move name,import_cell(mut p,mode)?)
+    }
+    if !p.at_end() { fail .Input("Unexpected content after JSON row") }
+    validate_names(columns,mode)?
+    columns.sort()
+    let row = Vec.with_capacity<Cell>(columns.len())
+    for name in columns {
+        let value = fields.remove(name) ?? fail .Input("Inconsistent JSON column names")
+        row.push(move value)
+    }
+    row
+}
+
+priv fn decode_csv(raw: [u8], mut columns: Vec<str>, mut rec: csv.OwnedRecord, mode: ImportMode) -> Option<Vec<Cell>> fails { Error } {
+    let options = if mode is .Stream { csv.Options { strict_quotes: true, max_field_bytes: MIB, max_fields_per_row: 1024 } }
+        else { csv.Options { max_field_bytes: 64*MIB, max_fields_per_row: 65535 } }
+    let parsed = csv.parse_record(raw, 0, options, 1, mut rec) ?? fail .Input("Malformed CSV record")
+    if parsed.is_none() { return .None }
+    let header = columns.is_empty()
+    if !header && rec.len() != columns.len() { fail .Input("Ragged CSV record") }
+    let cells = Vec.with_capacity<Cell>(if header { 0 } else { rec.len() })
+    for i in 0..rec.len() {
+        let text = std.text.from_utf8_slice(rec.field(i)) ?? fail .Input("CSV input must contain UTF-8")
+        if header { columns.push(move text) } else { cells.push(csv_cell(move text)?) }
+    }
+    if header { validate_names(columns,mode)?; return .None }
+    .Some(move cells)
+}
+
+priv struct BatchReader {
+    csv_record: csv.OwnedRecord = csv.OwnedRecord.new()
+    slots: JsonSlots = JsonSlots {}
+    format: Format
+    mode: ImportMode
+    applying: bool = false
+    rows: u64 = 0
+    columns: Vec<str> = []
+    retained: Vec<Vec<Cell>> = []
+    sample_bytes: u64 = 0
+    batch: Vec<Vec<Cell>> = []
+    batch_bytes: u64 = 24
+}
+
+priv fn BatchReader.flush(mut reader: BatchReader) needs { ImportRows } fails { Error } {
+    if reader.batch.is_empty() { return }
+    ImportRows.batch(reader.rows-reader.batch.len(), reader.columns, reader.batch)?
+    reader.batch.clear()
+    reader.batch_bytes = 24
+}
+
+priv fn BatchReader.record(mut r: BatchReader, raw: [u8]) needs { ImportRows } fails { Error } {
+    if raw.len == 0 { return }
+    if r.format is .Jsonl {
+        for b in raw { if b != ' ' && b != '\t' && b != '\n' && b != '\r' { break } } else { return }
+    }
+    let row = if r.format is .Csv {
+        decode_csv(raw,mut r.columns,mut r.csv_record,r.mode)? ?? return
+    } else if r.rows == 0 {
+        let first = first_json_record(raw,mut r.columns,r.mode)?
+        for i in 0..r.columns.len() { r.slots.order.push(i); r.slots.seen.push(0) }
+        move first
+    } else { r.slots.decode(raw,r.columns,r.rows,r.mode)? }
+    let size: u64 = 24
+    for i in 0..row.len() { size += 56 + row[i].bytes() + r.columns[i].len() }
+    if r.mode is .Stream && size+24 > 4 * MIB { fail .Limit("Decoded record exceeds the import batch budget") }
+    if r.applying {
+        if r.batch.len() >= 256 || r.batch_bytes + size > 4 * MIB { r.flush()? }
+        r.batch.push(move row)
+        r.batch_bytes += size
+    } else if r.mode is .Changes || (r.retained.len() < 50 && r.sample_bytes + size <= MIB) {
+        r.retained.push(move row)
+        r.sample_bytes += size
+    }
+    r.rows += 1
+}
+
+@derive(Copy, Eq)
+priv enum ArrayPosition { Opening, First, Object, Body, Separator, Done }
+
+@derive(Copy, Eq)
+priv enum CsvPosition { Start, Plain, Quoted, Closing, Trailing }
+
+/// Frame records across read boundaries, including CSV quoted CRLF and JSON
+/// escape sequences. csv and std.json decode one bounded record at a time.
+priv struct Framer {
+    position: ArrayPosition = .Opening
+    field: CsvPosition = .Start
+    csv_start: bool = true
+    cr_at_limit: bool = false
+    quoted: bool = false
+    slash: bool = false
+    depth: u64 = 0
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn Framer.array_byte(mut f: Framer, b: u8,mode: ImportMode) -> bool fails { Error } {
+    if !(f.position is .Body) && (b == ' ' || b == '\t' || b == '\r' || b == '\n') { return false }
+    match f.position {
+        .Opening => {
+            if b != '[' { fail .Input("Expected a JSON array") }
+            f.position = .First
+            return false
+        }
+        .First | .Object => {
+            if b == ']' && f.position is .First { f.position = .Done; return false }
+            if b != '{' { fail .Input("Expected a JSON row object") }
+            f.position = .Body
+        }
+        .Separator => {
+            if b == ',' { f.position = .Object }
+            else if b == ']' { f.position = .Done }
+            else { fail .Input("Expected comma or closing array bracket") }
+            return false
+        }
+        .Done => fail .Input("Trailing data after JSON array")
+        .Body => ()
+    }
+    f.raw.push_byte(b)
+    if f.quoted {
+        if f.slash { f.slash = false }
+        else if b == '\\' { f.slash = true }
+        else if b == '"' { f.quoted = false }
+    } else if b == '"' { f.quoted = true }
+    else if b == '{' || b == '[' {
+        f.depth += 1
+        if mode is .Stream && (b == '[' || f.depth > 2) { fail .Input("Nested JSON data cannot be imported") }
+        // The outer array uses one of the document's 127 container levels.
+        // Pull checks delimiter pairing and whether the final cell is scalar.
+        if f.depth > 126 { fail .Limit("JSON import exceeds the document nesting limit") }
+    } else if b == '}' || b == ']' {
+        if f.depth == 0 { fail .Input("Invalid JSON record boundary") }
+        f.depth -= 1
+        if f.depth == 0 { f.position = .Separator; return true }
+    }
+    false
+}
+
+/// Preserve the ordinary importer's lenient quoted fields while the streaming
+/// contract rejects both bare quotes and junk following a closing quote. The
+/// native csv decoder still handles escaping, record width and field limits.
+priv fn Framer.csv_byte(mut f: Framer, b: u8, mode: ImportMode) -> bool fails { Error } {
+    if f.csv_start {
+        // Read a possible UTF-8 signature once, even across short reads. A
+        // partial prefix that proves to be ordinary text starts a plain field.
+        let bom = b"\xef\xbb\xbf"
+        if b == bom[f.raw.len()] {
+            f.raw.push_byte(b)
+            if f.raw.len() == 3 { f.raw.clear(); f.csv_start = false }
+            return false
+        }
+        if f.raw.len() != 0 { f.field = .Plain }
+        f.csv_start = false
+    }
+    let delimiter = b == ',' || b == '\n' || b == '\r'
+    if delimiter && !(f.field is .Quoted) {
+        if f.field is .Trailing { f.raw.push_byte('"') }
+        f.field = .Start
+        if b != ',' { return true }
+    } else {
+        match f.field {
+            .Start => f.field = if b == '"' { .Quoted } else { .Plain }
+            .Plain => if b == '"' && mode is .Stream { fail .Input("Quote inside an unquoted CSV field") }
+            .Quoted => if b == '"' { f.field = .Closing }
+            .Closing => {
+                if b == '"' { f.field = .Quoted }
+                else if mode is .Stream { fail .Input("Unexpected text after a closing CSV quote") }
+                else { f.raw.truncate(f.raw.len()-1); f.field = .Trailing }
+            }
+            .Trailing => if b == '"' { f.raw.push_byte('"') }
+        }
+    }
+    f.raw.push_byte(b)
+    false
+}
+
+/// Complete JSON lines borrow the read buffer. Only a split line needs
+/// storage across reads, including a possible CRLF at the byte limit.
+priv fn Framer.lines(mut f: Framer, bytes: [u8], mut r: BatchReader, limit: u64) needs { ImportRows } fails { Error } {
+    let start = 0u64
+    while start < bytes.len {
+        if f.cr_at_limit && bytes[start] == '\n' { fail .Limit("Import record including CRLF exceeds $limit bytes") }
+        f.cr_at_limit = false
+        let length = std.bytes.find_any2(bytes[start..bytes.len],'\r','\n') ?? (bytes.len-start)
+        let end = start+length
+        let size = f.raw.len()+length
+        if size > limit || (end < bytes.len && size == limit) { fail .Limit("Import record exceeds $limit bytes") }
+        if end == bytes.len { f.raw.push_bytes(bytes[start..end]); return }
+        f.cr_at_limit = bytes[end] == '\r' && size+1 == limit
+        if f.raw.len() == 0 { r.record(bytes[start..end])? }
+        else {
+            f.raw.push_bytes(bytes[start..end])
+            r.record(f.raw.view_of())?
+            f.raw.clear()
+        }
+        start = end+1
+    }
+}
+
+priv fn Framer.feed(mut f: Framer, bytes: [u8], mut r: BatchReader) needs { ImportRows } fails { Error } {
+    let format = r.format
+    let array = format is .Json || format is .JsonArray
+    let limit = if r.mode is .Stream { MIB } else { 64*MIB }
+    if format is .Jsonl { f.lines(bytes,mut r,limit)?; return }
+    for b in bytes {
+        if f.cr_at_limit && b == '\n' { fail .Limit("Import record including CRLF exceeds $limit bytes") }
+        f.cr_at_limit = false
+        let end = if array { f.array_byte(b,r.mode)? } else { f.csv_byte(b,r.mode)? }
+        let size = f.raw.len() + (if end && !array { 1 } else { 0 })
+        if size > limit { fail .Limit("Import record exceeds $limit bytes") }
+        if end {
+            f.cr_at_limit = b == '\r' && size == limit
+            r.record(f.raw.view_of())?
+            f.raw.clear()
+        }
+    }
+}
+
+priv fn Framer.finish(mut f: Framer,mut r: BatchReader) needs { ImportRows } fails { Error } {
+    if r.format is .Json || r.format is .JsonArray {
+        if !(f.position is .Done) { fail .Input("Unfinished JSON array") }
+    } else {
+        if f.field is .Quoted || f.field is .Trailing {
+            if r.mode is .Stream { fail .Input("Unterminated quoted CSV field") }
+            f.raw.push_byte('"')
+        }
+        r.record(f.raw.view_of())?
+    }
+    r.flush()?
+    if r.mode is .Stream && r.columns.is_empty() { fail .Input("Import file has no header or row schema") }
+}
+
+/// Decode a memory-backed source through the same incremental parser used by
+/// the file scanner. One-byte reads are valid, even inside a UTF-8 sequence.
+priv fn read_records(input: [u8],format: Format,mode: ImportMode,width: u64) -> BatchReader fails { Error } {
+    if width == 0 { fail .Input("Expected a positive read size") }
+    let reader = BatchReader { format,mode }
+    let frame = Framer {}
+    let start = 0u64
+    provide { PreviewRows } {
+        while start < input.len {
+            let end = start+std.num.min(width,input.len-start)
+            frame.feed(input[start..end],mut reader)?
+            start = end
+        }
+        frame.finish(mut reader)?
+    }
+    reader
+}
+
+priv fn parse_inserts(input: [u8], format: Format) -> Inserts fails { Error } {
+    if !(format is .Csv || format is .Json) { fail .Input("Expected CSV or a JSON array") }
+    let reader = read_records(input,format,.Changes,65536)?
+    Inserts { columns: move reader.columns,rows: move reader.retained }
+}
+
+priv fn scan_import(path: std.path.OsPath, format: Format, t: Ticket, expected: Option<std.sys.Stat>) -> ImportPreview
+    needs { Native, std.sys.Fs, ImportRows, Progress } fails { Error } {
+    if !(format is .Csv || format is .Json || format is .Jsonl || format is .JsonArray) { fail .Input("Unsupported import format") }
+    t.check()?
+    let fd = std.sys.Fs.open_os(path, .ReadNonBlockNoFollow) ?? fail .Input("Cannot open import file")
+    defer std.sys.close_quiet(move fd)
+    let stamp = std.sys.Fs.stat_fd(fd) ?? fail .Input("Cannot inspect import file")
+    if !(stamp.kind is .File) || stamp.len >= (1u64 << 61) { fail .Input("Expected a regular import file") }
+    if expected is .Some(old) && old != stamp { fail .Conflict("Import file metadata changed since preview") }
+    let reader = BatchReader { format,mode: .Stream,applying: expected.is_some() }
+    let framer = Framer {}
+    let bytes = std.bytes.Bytes.new()
+    let hash = std.crypto.Sha256.new()
+    let read: u64 = 0
+    while true {
+        t.check()?
+        bytes.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut bytes, 65536) ?? fail .Input("Reading import file failed")
+        if n == 0 { break }
+        if n > stamp.len - read { fail .Conflict("Import file grew during scan") }
+        hash.update(bytes.view_of())
+        framer.feed(bytes.view_range(0,n), mut reader)?
+        read += n
+        Progress.update(ProgressInfo { phase: if expected.is_some() { .Applying } else { .Scanning }, done: read, total: stamp.len, rows: reader.rows })
+    }
+    framer.finish(mut reader)?
+    let final_stamp = std.sys.Fs.stat_fd(fd) ?? fail .Input("Cannot check import file")
+    if read != stamp.len || stamp != final_stamp || (std.sys.Fs.stat_os(path) ?? fail .Conflict("Import file removed")) != stamp {
+        fail .Conflict("Import file changed during the scan")
+    }
+    let fingerprint = std.enc.hex_32(hash.finish())
+    t.check()?
+    ImportPreview { path: path.clone(),format,stamp,fingerprint,columns: move reader.columns,
+        rows: reader.rows,sample: move reader.retained }
+}
+
+/// Borrow the reviewed sample throughout Apply; only metadata is needed
+/// before reading, and the full content check still precedes COMMIT.
+priv fn replay_import(old: ImportPreview,t: Ticket)
+    needs { Native, std.sys.Fs, ImportRows, Progress } fails { Error } {
+    let fresh = scan_import(old.path,old.format,t,.Some(old.stamp))?
+    if old.fingerprint != fresh.fingerprint || old.rows != fresh.rows || old.columns != fresh.columns {
+        fail .Conflict("Import file content changed since preview")
+    }
+    t.check()?
+}
+
+fn preview_import(path: str, format: Format, t: Ticket) -> ImportPreview
+    needs { Native, std.sys.Fs, Progress } fails { Error } {
+    preview_import_os(std.path.OsPath.from_str(path),format,t)?
+}
+
+fn preview_import_os(path: std.path.OsPath, format: Format, t: Ticket) -> ImportPreview
+    needs { Native, std.sys.Fs, Progress } fails { Error } {
+    provide { PreviewRows } { scan_import(path, format, t, .None)? }
+}
+
+fn ImportPreview.json(p: ImportPreview) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field("columns", p.columns)
+        o.field_u64("rows", p.rows)
+        o.field_u64("bytes", p.stamp.len)
+        o.field_bool("sample_only", true)
+        o.field_bool("applied", false)
+        o.field_array("sample") { mut sample =>
+            for row in p.sample {
+                sample.array { mut pairs =>
+                    for i in 0..row.len() {
+                        pairs.array { mut pair =>
+                            pair.str(p.columns[i])
+                            json_cell(mut pair, row[i], true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pretty(w.finish())
+}
+
+priv fn preview_inserts(p: Inserts, target: Table, engine: Engine) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let name = target.sql_name(engine)
+    let columns = p.columns.map { key => Column { name: key.clone() } }
+    let prefix = insert_prefix(engine,target,columns)
+    for row in p.rows {
+        if columns.is_empty() { out.push_str("INSERT INTO $name DEFAULT VALUES;\n") }
+        else { render_row(mut out,.Sql,engine,prefix,columns,row)? }
+    }
+    if out.len() > 0 { out.truncate(out.len()-1) }
+    out.into_str() ?? fail .Output("Preview is not UTF-8")
+}

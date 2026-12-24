@@ -1,0 +1,336 @@
+namespace rowboat
+
+/// Inspection state is local to a result. The session archive carries only
+/// open/dock and pane sizes. Expansion is keyed by offset, even for duplicate keys.
+struct RecordState {
+    configured: bool = false
+    search: str = ""
+    page: Option<u64> = .None
+    expanded: Set<u64> = Set.new<u64>()
+    scroll: u64 = 0
+}
+
+/// A never-opened inspector has no entry in a version-6 workspace. Remember
+/// an explicitly closed dock without bringing back its search or selection.
+fn Sheet.inspector_layout(sh: Sheet) -> Option<InspectorLayout> {
+    if !sh.record.configured && !sh.inspect && !sh.bottom { return .None }
+    .Some(InspectorLayout { open: sh.inspect,bottom: sh.bottom })
+}
+
+fn Sheet.install_inspector(mut sh: Sheet,layout: Option<InspectorLayout>) {
+    sh.record.configured = layout.is_some()
+    let value = layout ?? InspectorLayout { open: false,bottom: false }
+    sh.inspect = value.open
+    sh.bottom = value.bottom
+}
+
+fn Desk.sql_inspector(d: Desk,tab: Tab) -> Option<InspectorLayout> {
+    if tab.index < tab.results.len() { tab.results[tab.index].inspector_layout() } else { d.query_inspector }
+}
+
+/// The Query page owns one dock. A choice made on any live SQL grid also
+/// applies to a blank tab, an incoming result or an older grid restored after
+/// a failed editing refresh. Search, selection and expanded fields stay local.
+fn Desk.query_dock_changed(mut d: Desk) {
+    let tab = d.tabs[d.active]
+    if !(tab.mode is .SQL) || !tab.has_grid() { return }
+    let layout = d.sql_inspector(tab)
+    if layout == d.query_inspector { return }
+    d.query_inspector = layout
+    for t in mut d.tabs {
+        if !(t.mode is .SQL) { continue }
+        for sh in mut t.results { sh.install_inspector(layout) }
+        if std.mem.replace(mut t.prior,.None) is .Some(prior) {
+            for sh in mut prior.results { sh.install_inspector(layout) }
+            t.prior = .Some(move prior)
+        }
+    }
+}
+
+/// Pins have an independent selection, projection and lifetime. A value
+/// dialog opened from a pin must never resolve to the underlying live grid.
+@derive(Eq)
+enum RecordOrigin {
+    Live(GridOrigin)
+    Pinned { workspace: u64,generation: u64,id: u64,serial: u64,projection: u64,point: Option<Point> }
+}
+
+fn RecordOrigin.point(origin: RecordOrigin) -> Option<Point> {
+    match origin { .Live(grid) => grid.physical,.Pinned { point,.. } => point }
+}
+
+/// A sorted stream may insert rows above an open read-only value. Keep the
+/// original physical cell when only its displayed position has changed.
+/// Inspector buttons outside the dialog still require the exact projection.
+fn RecordOrigin.same_value(origin: RecordOrigin,other: RecordOrigin) -> bool {
+    if origin is .Live(a) && other is .Live(b) {
+        return a.result == b.result && a.changes == b.changes && a.physical.is_some() && a.physical == b.physical
+    }
+    origin == other
+}
+
+fn Desk.pin_origin(d: Desk) -> RecordOrigin fails { Error } {
+    if !(d.pins.page is .Grid) || d.pins.running != 0 || d.pins.renaming.is_some() {
+        fail .Conflict("Return to the snapshot grid first")
+    }
+    let i = d.pins.index(d.pins.active) ?? fail .Conflict("Snapshot was closed")
+    let pin = d.pins.items[i]
+    .Pinned { workspace: d.id,generation: d.generation,id: pin.id,serial: d.pins.serial,
+        projection: pin.sheet.projection,point: pin.sheet.selected_point() }
+}
+
+@derive(Eq)
+struct FieldTarget {
+    origin: RecordOrigin
+    column: u64
+    staged: bool = false
+}
+
+@derive(Copy)
+enum FieldAction { Open, Copy, Path, Toggle(u64), Node(u64,bool) }
+
+@derive(Copy)
+struct RecordResize { kind: ui.DragKind,bottom: bool,size: f32,delta: f32 }
+
+enum RecordControl {
+    Show(bool)
+    Dock(bool)
+    Search(str)
+    Page(u64)
+    Resize(RecordResize)
+}
+
+enum RecordMsg {
+    Inspect
+    Pane(RecordOrigin,RecordControl)
+    Field(FieldTarget,FieldAction)
+    Format
+    Copy
+    Input(ui.InputEvent,f32,f32)
+}
+
+fn RecordMsg.pinned(m: RecordMsg) -> bool {
+    match m {
+        .Pane(origin,_) => origin is .Pinned { .. }
+        .Field(target,_) => target.origin is .Pinned { .. }
+        _ => false
+    }
+}
+
+fn RecordOrigin.control(origin: RecordOrigin,move op: RecordControl) -> Msg { .Record(.Pane(origin.clone(),move op)) }
+
+fn FieldTarget.action(target: FieldTarget,op: FieldAction) -> Msg { .Record(.Field(target.clone(),op)) }
+
+struct ValueView {
+    target: FieldTarget
+    title: str
+    description: str
+    body: Editor
+    formatted: bool = false
+    json: bool = false
+}
+
+fn FieldTarget.base(target: FieldTarget) -> u64 { (target.column*2+if target.staged { 1u64 } else { 0u64 }) * TREE_BYTES }
+
+fn RecordState.opened(state: RecordState,target: FieldTarget,tree: JsonTree) -> Set<u64> {
+    let offsets = Set.new<u64>()
+    for part in tree.parts {
+        if state.expanded.contains(target.base()+part.start) { let _ = offsets.insert(part.start) }
+    }
+    offsets
+}
+
+fn RecordState.toggle(mut state: RecordState,target: FieldTarget,start: u64) {
+    if start >= TREE_BYTES { return }
+    let key = target.base()+start
+    if state.expanded.contains(key) { let _ = state.expanded.remove(key) }
+    else {
+        if state.expanded.len() >= TREE_NODES { state.expanded = Set.new<u64>() }
+        let _ = state.expanded.insert(key)
+    }
+}
+
+fn readonly_text(move text: str) -> Editor {
+    let ed = Editor { text: move text,read_only: true }
+    ed.rebuild_lines(false)
+    ed
+}
+
+fn ValueView.new(target: FieldTarget,column: Column,value: Cell,formatted: bool) -> ValueView fails { Error } {
+    let title = short_text(column.name,46)
+    let detail = if target.origin is .Pinned { .. } { "Pinned · Original" } else if target.staged { "Staged" } else { "Original" }
+    let json = false
+    let preview = match value {
+        .Null => { detail.push(" · SQL NULL"); "SQL NULL (distinct from empty text and the text NULL)" }
+        .Binary(data) => {
+            detail.push(" · Binary · ${quantity(data.len(),"byte")} · hex / ASCII")
+            hex_preview(data)
+        }
+        .Text(text) => {
+            detail.push(if text.is_empty() { " · Empty text" } else { " · Text · ${quantity(text.len(),"byte")}" })
+            json = (try JsonTree.parse(text)).is_ok()
+            if formatted {
+                if !json { fail .Input("This value is not valid bounded JSON") }
+                std.json.format_pretty(text) ?? fail .Input("Could not format JSON")
+            } else {
+                let end = 0u64
+                let count = 0u64
+                while end < text.len() && count < TREE_BYTES {
+                    end += 1
+                    while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+                    count += 1
+                }
+                if end < text.len() { "${text[0..end]}\n… Preview shortened. Use Copy to get the full text." }
+                else { text.clone() }
+            }
+        }
+    }
+    if !column.data_type.is_empty() { detail.push(" · ${short_text(column.data_type,42)}") }
+    ValueView { target: target.clone(),title,description: move detail,json,formatted,body: readonly_text(move preview) }
+}
+
+/// Never pass through a mutating edit operation, including cut, paste,
+/// undo or an IME commit. Use the same selection/scroll behavior as SQL.
+fn Editor.read_input(mut ed: Editor,e: ui.InputEvent,advance: f32,line_h: f32,host: u64)
+    needs { ui.WindowHost } fails { Error } {
+    if e.kind is .Text { .. } || e.kind is .Composing { .. } { return }
+    if e.kind is .Key { key,.. } {
+        let chord = ui.edit_key(key,e.mods)
+        if chord is .Copy {
+            let selected = ed.selected_text()
+            if !selected.is_empty() { clip_write(host,selected)? }
+            return
+        }
+        if !(chord is .SelectAll || chord is .Move { .. } || key is .Up || key is .Down || key is .PageUp || key is .PageDown) { return }
+    }
+    ed.input(false,e,advance,line_h,FILE_ENGINE)
+}
+
+fn record_text(value: Cell,column: u64,action: FieldAction) -> str fails { Error } {
+    if action is .Path { return "/$column" }
+    if action is .Node(i,path) {
+        let .Text(raw) = value else { fail .Conflict("The JSON value changed") }
+        let tree = JsonTree.parse(raw)?
+        if i >= tree.parts.len() { fail .Conflict("The JSON value changed") }
+        return if path { "/$column${tree.pointer(i)}" } else { tree.parts[i].original(raw) }
+    }
+    if value.bytes() > CLIPBOARD_BYTES || value is .Binary(b) && 2+b.len()*2 > CLIPBOARD_BYTES { fail .Limit("Clipboard text exceeds 16 MiB") }
+    value.display()
+}
+
+/// Resolve the value without a clipboard or database effect. An expired
+/// field cannot accidentally copy another row, even at the same screen index.
+enum RecordResult { Updated, Focus, Value(ValueView), Copy(str,bool), Resize(RecordResize) }
+
+@derive(Copy)
+enum RecordSurface { Inspector, Value(bool) }
+
+priv fn field_result(target: FieldTarget,column: Column,value: Cell,action: FieldAction,formatted: bool) -> RecordResult fails { Error } {
+    if action is .Open { return .Value(ValueView.new(target,column,value,formatted)?) }
+    .Copy(record_text(value,target.column,action)?,action is .Path || action is .Node(_,true))
+}
+
+fn Sheet.field_action(mut sh: Sheet,target: FieldTarget,action: FieldAction,formatted: bool) -> RecordResult fails { Error } {
+    let point = target.origin.point() ?? fail .Input("Select a row")
+    let c = target.column
+    let r = point.row
+    if c >= sh.source.columns.len() || r >= sh.source.rows.len() || c >= sh.source.rows[r].len() ||
+        sh.selected_point() != .Some(point) || target.staged && target.origin is .Pinned { .. } {
+        fail .Conflict("The record is no longer visible")
+    }
+    if action is .Toggle(start) {
+        sh.record.toggle(target,start)
+        return .Updated
+    }
+    let col = sh.source.columns[c]
+    if target.staged {
+        let value = sh.assigned.get_view(sh.cell_index(r,c)) ?? fail .Conflict("This edit is no longer staged")
+        return field_result(target,col,value,action,formatted)?
+    }
+    field_result(target,col,sh.source.rows[r][c],action,formatted)?
+}
+
+fn Sheet.record_action(mut sh: Sheet,origin: RecordOrigin,move msg: RecordMsg,surface: RecordSurface = .Inspector)
+    -> RecordResult fails { Error } {
+    match move msg {
+        .Inspect => {
+            let point = origin.point() ?? fail .Input("Select a cell")
+            let staged = origin is .Live(_) && sh.assigned.get_view(sh.cell_index(point.row,point.col)).is_some()
+            return sh.field_action(FieldTarget { origin: origin.clone(),column: point.col,staged },.Open,false)?
+        }
+        .Pane(expected,op) => {
+            if expected != origin || !sh.inspect && !(op is .Show(true)) { return .Updated }
+            match move op {
+                .Show(open) => {
+                    sh.show_record(open)
+                    return .Focus
+                }
+                .Dock(bottom) => { sh.bottom = bottom; sh.reveal_focus(); return .Focus }
+                .Search(text) => { sh.record.search = move text; sh.record.page = .None }
+                .Page(n) => { sh.record.page = .Some(n); sh.record.scroll += 1 }
+                .Resize(e) => return .Resize(e)
+            }
+        }
+        .Field(target,action) => {
+            let current = if surface is .Inspector { sh.inspect && target.origin == origin }
+                else { target.origin.same_value(origin) }
+            if !current { fail .Conflict("The record has changed. Select it again.") }
+            return sh.field_action(target,action,surface is .Value(true))?
+        }
+        _ => ()
+    }
+    .Updated
+}
+
+fn Desk.record_input(mut d: Desk,move msg: RecordMsg,host: u64) needs { ui.WindowHost } fails { Error } {
+    let surface = RecordSurface.Inspector
+    let pinned = d.panel is .Snapshots
+    if d.panel is .Value(view) {
+        let target = view.target.clone()
+        pinned = target.origin is .Pinned { .. }
+        surface = .Value(false)
+        if msg is .Format && view.json {
+            surface = .Value(!view.formatted)
+            msg = .Field(move target,.Open)
+        } else if msg is .Copy { msg = .Field(move target,.Copy) }
+        else if move msg is .Input(e,advance,line_h) {
+            let .Value(f) = std.mem.replace(mut d.panel,.None) else { return }
+            defer d.panel = .Value(move f)
+            f.body.read_input(e,advance,line_h,host)?
+            return
+        } else { return }
+    } else if !(d.panel is .None || pinned) || msg.pinned() != pinned { return }
+    let result = if pinned {
+        let origin = d.pin_origin()?
+        let k = d.pins.index(d.pins.active) ?? return
+        d.pins.items[k].sheet.record_action(origin,move msg,surface)?
+    } else {
+        let i = d.active
+        if !d.tabs[i].has_grid() { return }
+        let origin = RecordOrigin.Live(d.grid_origin()?)
+        let j = d.tabs[i].index
+        d.tabs[i].results[j].record_action(origin,move msg,surface)?
+    }
+    match move result {
+        .Updated => ()
+        .Focus => {
+            if pinned { d.pins.serial += 1; d.focus_request += 1 }
+            else { d.query_dock_changed(); d.dock.shown = false; d.request_grid_focus() }
+        }
+        .Value(view) => { d.value_serial += 1; d.panel = .Value(move view); d.notice(""); d.focus_request += 1 }
+        .Copy(text,path) => {
+            clip_write(host,text)?
+            d.notice(if path { "Copied JSON Pointer" } else { "Copied value" })
+        }
+        .Resize(e) => {
+            if e.kind is .Start { d.drag = e.size }
+            if e.bottom {
+                let h = positive(clamp(d.drag-e.delta,RECORD_MIN,600.0)).to_u16()
+                if pinned { d.pins.panes.inspector_height = .Some(h) } else { d.panes.inspector_height = .Some(h) }
+            } else {
+                let w = positive(clamp(d.drag-e.delta,305.0,720.0)).to_u16()
+                if pinned { d.pins.panes.inspector_width = .Some(w) } else { d.panes.inspector_width = .Some(w) }
+            }
+        }
+    }
+}

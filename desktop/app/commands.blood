@@ -1,0 +1,572 @@
+namespace rowboat
+
+/// Only permanent engine limitations remove commands from discovery.
+/// Offline, busy and read-only commands keep their explanatory rows.
+fn CommandAction.feature(a: CommandAction) -> Option<Capability> {
+    match a {
+        .Analyze => .Some(.Analyze)
+        .Pick(.Databases) => .Some(.SwitchDatabase)
+        .Metrics(_) => .Some(.Metrics)
+        .Activity | .ConnectionInfo => .Some(.InspectServer)
+        .CompareLive => .Some(.Compare)
+        .Objects => .Some(.Objects)
+        .Role(_) => .Some(.Roles)
+        _ => .None
+    }
+}
+
+fn CommandAction.offered(a: CommandAction,adapter: EngineDescriptor) -> bool {
+    if a is .ConnectionUrl { return url_example_engine().is_some() }
+    if a is .Role(op) { return adapter.has_role(op) }
+    if a is .Schema(op) { return adapter.has_schema_tool(op) }
+    let feature = a.feature() ?? return true
+    adapter.supports(feature)
+}
+
+fn Desk.analysis_blocker(d: Desk) -> Option<Error> {
+    let reason = capability_reason(d.engine,.Analyze)
+    if !reason.is_empty() { return .Some(.Unsupported(move reason)) }
+    if d.assistant.pending != 0 { return .Some(.Conflict("Finish outstanding work and verify the plan target first.")) }
+    .None
+}
+
+fn Desk.edit_capture_reason(d: Desk) -> str {
+    if d.profile.read_only { return "Read-only connection" }
+    if !(d.transaction is .Idle) { return "Finish the transaction" }
+    ""
+}
+
+/// Buttons and keyboard bindings use these same commands. Availability is
+/// checked again when the picker dispatches, including after a worker reply.
+fn CommandAction.reason(a: CommandAction,d: Desk) -> str {
+    if a.feature() is .Some(feature) && !(feature is .Analyze) {
+        if a is .Role(op) { return d.role_reason(op) }
+        if feature is .SwitchDatabase { return d.picker_reason(.Databases) }
+        return d.database_reason(feature)
+    }
+    let tab = d.tabs[d.active]
+    let grid = tab.has_grid() && !(d.panel is .Snapshots)
+    let busy = if d.running != 0 { "Operation in progress" } else { "" }
+    let sql = if !(tab.mode is .SQL) { "Open a SQL tab" }
+        else if tab.editor.composing() { "Finish composing text" } else { "" }
+    let online = if !d.online { "Connect this workspace" } else if d.transaction is .Unknown || !d.unverified.is_empty() { "Verify the session first" } else { busy.clone() }
+    let run = if !a.executes() && !(a is .Key(.Definition)) { "" }
+        else if !sql.is_empty() { sql.clone() } else if tab.editor.blank { "Enter SQL" }
+        else if !online.is_empty() { online.clone() }
+        else if d.staged.is_some() { "Review your staged edits" }
+        else if d.transaction is .Failed { "Roll back the failed transaction" } else { "" }
+    let results = if !grid { "Show a result grid" } else { busy.clone() }
+    match a {
+        .Key(.Run) | .RunAll | .RunCurrent | .Explain => run
+        .RunForEditing | .RerunForEditing => {
+            if !run.is_empty() { return run }
+            let reason = d.edit_capture_reason()
+            if !reason.is_empty() { return reason }
+            if a is .RerunForEditing && d.matching_result_scope(true).is_none() { "No matching single-table SELECT" }
+            else { "" }
+        }
+        .EditRow(op) => d.row_reason(op)
+        .Fill | .Paste | .Clear => d.row_reason(.Update)
+        .Filters | .ClearFilter => d.filter_reason(false)
+        .Only(_) => d.filter_reason(true)
+        .ReviewRows => if d.staged.is_none() { "No staged changes" } else { busy }
+        .RecoverRows => if d.staged.is_some() { "Review the current batch" } else { busy }
+        .RunSelection => if tab.editor.span().start == tab.editor.span().end { "Select SQL to execute" } else { run }
+        .Analyze => if d.analysis_blocker() is .Some(e) { e.message() } else { run }
+        .Assistant(entry) => {
+            if entry is .Plan || entry is .Performance {
+                if tab.plan.is_none() { "Capture an execution plan first" } else { online }
+            } else { "" }
+        }
+        .Key(.Definition) => if !run.is_empty() { run } else { d.management_reason(.Inspect) }
+        .Key(.Complete) | .RefreshSuggestions => if !sql.is_empty() { sql } else if d.staged.is_some() { "Review staged edits first" }
+            else if tab.editor.linked.is_some() { "Finish the snippet first" }
+            else if tab.editor.scope() is .Selection { "Place the caret in SQL" } else { busy }
+        .Key(.Format) => if !sql.is_empty() { sql } else if d.staged.is_some() { "Review staged edits first" } else { busy }
+        .Key(.Comment) | .SelectStatement | .Parameters | .Split | .Mirror => sql
+        .Expand | .Save | .SaveNamed | .SaveFile | .SaveAs | .FileAs => if !sql.is_empty() { sql } else { d.library_reason() }
+        .OpenFile | .Saved | .History | .Templates => d.library_reason()
+        .Key(.Close) => d.close_reason()
+        .Key(.Reopen) => d.reopen_reason()
+        .Key(.New) => if d.staged.is_some() { "Review staged edits first" } else { busy }
+        .Pick(.Tables) => if d.staged.is_some() { "Review staged edits first" }
+            else if d.transaction is .Failed { "Roll back the failed transaction" } else { online }
+        .Explorer => if d.can_browse_session() { "" } else if d.transaction is .Failed { "Roll back the failed transaction" } else { online }
+        .ShowDatabase => if d.table_slot() is .Some(n) { d.tab_reason(d.tabs[n]) } else { CommandAction.Explorer.reason(d) }
+        .Pick(.Namespaces) => d.picker_reason(.Namespaces)
+        .Refresh => if !d.online { "Connect this workspace" } else if d.transaction is .Failed { "Roll back the failed transaction" }
+            else if d.transaction is .Unknown { "Reconnect to verify the session" }
+            else if d.staged.is_some() && !d.retry_staged_context() { "Review staged edits first" } else { busy }
+        .RefreshPage => d.navigation_reason()
+        .Find => if tab.mode is .Structure && tab.structure.is_some() || tab.mode is .SQL && grid { "" } else { results }
+        .Grid | .Inspect => if grid { "" } else { results }
+        .Pick(.Columns) => results
+        .Pin => d.pin_reason()
+        .Pins | .Compare => if d.pins.items.is_empty() { "Pin a result first" } else { "" }
+        .Related => d.links_reason()
+        .Diagram => d.navigation_reason()
+        .Transfer(mode) => d.transfer_reason(mode)
+        .Pick(.Export) => d.transfer_reason(.Loaded)
+        .Preset(mode,format) => if !mode.permits(format,tab.table.is_some()) { "Open a table" }
+            else { d.transfer_reason(mode) }
+        .Constraints => d.management_reason(.InspectTable)
+        .Schema(op) => op.reason(d)
+        .Travel(forward) => {
+            if forward && tab.trail.forward.is_empty() || !forward && tab.trail.back.is_empty() { "No further relationship history" }
+            else { d.navigation_reason() }
+        }
+        .Pick(.Results) => if !(tab.mode is .SQL) { "Open a SQL tab" }
+            else if tab.results.is_empty() { "Run a query first" } else if d.staged.is_some() { "Review staged edits first" } else { "" }
+        .QueryDetails => if tab.progress.phase is .Empty { "Run a query first" } else { "" }
+        .GoError => if tab.error_position(d.generation).is_none() { "No current error position" } else { "" }
+        .Key(.Copy) | .Copy(_) | .CopyRow | .SelectRow | .InspectValue => {
+            // Plain copy and inspection read only the delivered cells. Range
+            // formats, selection commands and exports require an idle grid.
+            if !grid || tab.results[tab.index].selected_point().is_none() { "Select grid cells" }
+            else if a is .Copy(_) || a is .SelectRow { busy } else { "" }
+        }
+        .Reconnect | .ConnectionSettings => if d.missing_owner() { "Original connection unavailable" }
+            else if a is .ConnectionSettings && d.profile.id.is_empty() { "Select a saved connection" }
+            else if d.staged.is_some() && !(d.transaction is .Unknown) { "Apply or revert staged edits first" }
+            else if d.transaction is .Active || d.transaction is .Failed { "End the transaction first" } else { busy }
+        .ConnectionUrl => if url_example_engine().is_some() { busy } else { "URL connections unavailable" }
+        .ImportProfiles | .ExportProfiles => busy
+        .Disconnect => if d.staged.is_some() { "Apply or revert staged edits first" }
+            else if !(d.transaction is .Idle) { "End the transaction first" } else { online }
+        .Cancel => d.stop_reason()
+        _ => ""
+    }
+}
+
+fn shortcut_action(key: Shortcut) -> Msg {
+    match key {
+        .Run => .Desk(.Run(true))
+        .New => .Desk(.New)
+        .Format => .Desk(.Format)
+        .Comment => .Desk(.Comment)
+        .Definition => .Desk(.Definition)
+        .Quick => .Picker(.Show(.Quick))
+        .Commands => .Picker(.Show(.Commands))
+        .Connection => .New
+        .Copy => .Desk(.Copy(.TSV))
+        .Complete => .Desk(.Complete(.Manual))
+        .Close => .Desk(.Close)
+        .Reopen => .Desk(.Reopen)
+        .Settings => .Settings(.Open(.Appearance))
+    }
+}
+
+fn CommandAction.action(a: CommandAction,d: Desk) -> Msg {
+    match a {
+        .Key(key) => shortcut_action(key)
+        .Pick(mode) => .Picker(.Show(mode))
+        .RunAll => .Desk(.Run(false))
+        .RunCurrent => .Desk(.Scope(.Current))
+        .RunSelection => .Desk(.Scope(.Selection))
+        .RunForEditing => .Desk(.Capture(.None))
+        .RerunForEditing => .Desk(.Capture(.Some(d.result_target())))
+        .QueryDetails => .Desk(.Details(d.tabs[d.active].id,d.tabs[d.active].execution))
+        .GoError => .Desk(.GoError)
+        .EditRow(op) => .Rows(.Open(op))
+        .Fill => .Range(.Fill)
+        .Paste => .Range(.Paste)
+        .Clear => .Range(.Clear)
+        .Lossless => .Range(.Lossless)
+        .Filters => .Filter(.Open)
+        .Only(exclude) => .Filter(.Cell(exclude))
+        .ClearFilter => .Filter(.Clear)
+        .ReviewRows => .Rows(.Review(0))
+        .RecoverRows => .Rows(.Recovery)
+        .SelectStatement => .Desk(.SelectStatement)
+        .Parameters => .Param(.Show)
+        .Explain => .Desk(.Plan(false))
+        .Analyze => .Desk(.Plan(true))
+        .Split => .Desk(.Split)
+        .Mirror => .Desk(.Mirror)
+        .OpenFile => .Library(.Show(.OpenFile))
+        .FileAs => .Library(.Show(.SaveFile))
+        .Save => .Library(.Save)
+        .SaveNamed => if d.tabs[d.active].binding is .Some(.Saved { .. }) { .Library(.Save) } else { .Library(.Show(.Name)) }
+        .SaveFile => if d.tabs[d.active].binding is .Some(.File { .. }) { .Library(.Save) } else { .Library(.Show(.SaveFile)) }
+        .SaveAs => .Library(.Show(.Name))
+        .Saved => .Library(.Show(.Queries))
+        .History => .Library(.Show(.History))
+        .Templates => .Library(.Show(.Templates))
+        .Expand => .Desk(.Expand)
+        .RefreshSuggestions => .Desk(.Complete(.Refresh))
+        .Refresh => .Desk(.Refresh(d.explorer.selected.clone()))
+        .RefreshPage => .Desk(.RefreshPage)
+        .Find => .Desk(.OpenFind)
+        .Grid => .Desk(.FocusGrid)
+        .Inspect => .Desk(.Inspect)
+        .InspectValue => .Record(.Inspect)
+        .Pin => .Pins(.Pin(d.result_target()))
+        .Pins => .Pins(.Show)
+        .Compare => .Pins(.Map)
+        .Related => .Links(.Show)
+        .Diagram => .Diagram(.Show)
+        .Tools => .Transfer(.Tools)
+        .Jobs => .Transfer(.Jobs)
+        .Metrics(raw) => .Metrics(.Show(raw))
+        .Objects => {
+            let kind = object_choices(d.engine.descriptor()).get(0) ?? return .Handled
+            .Object(.List(kind))
+        }
+        .Constraints => .Catalog(.Constraints)
+        .Schema(op) => .Design(.Open(op,""))
+        .Role(op) => .Role(.Open(op,""))
+        .CompareLive => .Live(.Open)
+        .Assistant(entry) => .Assistant(.Open(entry))
+        .ConnectionInfo => .Catalog(.Open(.Connection))
+        .Activity => .Catalog(.Open(.Activity))
+        .Transfer(mode) => .Transfer(.Show(mode))
+        .Preset(mode,format) => .Transfer(.Preset(mode,format))
+        .Travel(forward) => .Links(.History(forward))
+        .Copy(format) => .Desk(.Copy(format))
+        .CopyRow => .Desk(.CopyRow)
+        .SelectRow => .Desk(.SelectRow)
+        .ConnectionSettings => .Manage(.Settings)
+        .ConnectionUrl => .Manage(.StartUrl)
+        .ImportProfiles => .Manage(.Import)
+        .ExportProfiles => .Manage(.Export(false))
+        .Drafts => .Offline
+        .Reconnect => .ConnectWorkspace(d.online)
+        .Disconnect => .Desk(.Disconnect)
+        .Connections => .Browser
+        .Cancel => .Desk(.Stop)
+        .Move => .MoveWindow
+        .Explorer => .Desk(.FocusExplorer)
+        .ShowEditor => .Desk(.Tab(TabTarget { tab: d.sql_id }))
+        .ShowDatabase => if d.table_slot() is .Some(n) { .Desk(.Tab(d.tabs[n].target())) } else { .Desk(.FocusExplorer) }
+    }
+}
+
+/// Capture the displayed cell and projection for commands which can act on
+/// them. A result number by itself does not identify a filtered selection.
+fn CommandAction.uses_grid(a: CommandAction) -> bool {
+    match a {
+        .Key(.Copy) | .Copy(_) | .CopyRow | .SelectRow | .InspectValue | .Inspect | .Related |
+        .Only(_) | .EditRow(_) | .Fill | .Paste | .Clear | .Pick(.Columns) | .Pick(.Export) |
+        .Preset(_,_) => true
+        .Transfer(mode) => !mode.database()
+        _ => false
+    }
+}
+
+fn export_choices(d: Desk) -> Vec<Pick> {
+    let rows: Vec<Pick> = []
+    let table = d.tabs[d.active].table.is_some()
+    let list: Vec<(CommandAction,str,str)> = [
+        (.Preset(.Loaded,.Csv),"CSV","Loaded rows"),
+        (.Preset(.Loaded,.Json),"JSON","Loaded rows"),
+        (.Preset(.Loaded,.Sql),"SQL inserts","Loaded rows"),
+        (.Transfer(.Selection),"Selection","Displayed values"),
+        (.Transfer(.Matching),"All matching","Run with filters and sort"),
+        (if table { CommandAction.Transfer(.Entire) } else { .Transfer(.Select) },
+            if table { "Entire table" } else { "Rerun SELECT" },"Run read-only SQL")
+    ]
+    for (a,title,detail) in list {
+        rows.push(Pick { target: .Command(a),title: title.clone(),detail: detail.clone(),disabled: a.reason(d) })
+    }
+    rows
+}
+
+fn Workbench.command_reason(s: Workbench,d: Desk,a: CommandAction) -> str {
+    if a is .Key(.Connection) || a is .ConnectionSettings || a is .ConnectionUrl ||
+        a is .ImportProfiles || a is .ExportProfiles {
+        let why = s.profile_reason(a is .ExportProfiles)
+        if !why.is_empty() { return why }
+    }
+    if a is .Pick(.Workspaces) && s.spaces.len() < 2 { return "No other open workspaces" }
+    if a is .Drafts && s.owner("").is_none() { return "No unassigned drafts" }
+    a.reason(d)
+}
+
+fn object_aliases(d: EngineDescriptor) -> str {
+    let kinds = object_choices(d)
+    let aliases: Vec<str> = ["objects","object definition"]
+    for kind in kinds { aliases.push("${search_key(kind.label())}s") }
+    if kinds.contains(.Function) || kinds.contains(.Procedure) {
+        aliases.push("routines")
+        if kinds.contains(.View) { aliases.push("views, routines & objects") }
+    }
+    std.text.join(aliases,"|")
+}
+
+fn object_description(d: EngineDescriptor) -> str {
+    let names = ["${search_key(kind.label())}s" for kind in object_choices(d)]
+    if names.is_empty() { return "" }
+    "Inspect and edit ${std.text.join(names,", ")}"
+}
+
+fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    let selection = d.tabs[d.active].editor.scope() is .Selection
+    for b in bindings() {
+        if b.action is .Commands || b.action is .Quick { continue }
+        let aliases = match b.action {
+            .Run => if selection { "run|execute|execute sql|run query|run query in active sql pane|execute selected sql" }
+                else { "run|execute|execute sql|run query|run query in active sql pane|execute statement" }
+            .New => "new query|new tab|new editor"
+            .Format => "format|format selection|pretty print|prettify|beautify|fmt|format query|format active sql editor"
+            .Comment => "comment|uncomment|toggle sql comment|comment selection|toggle line comments"
+            .Complete => "autocomplete|complete identifiers"
+            .Definition => "go to definition|goto definition|jump to definition|structure|show table structure|view structure|inspect table|describe table|jump to table|indexes"
+            .Connection => "new saved connection|add database"
+            .Close => "close active tab|close tab"
+            .Reopen => "undo close|restore tab|reopen last closed tab"
+            .Settings => "settings|prefs|options|shortcuts|keybindings|fonts|typography|open preferences"
+            _ => ""
+        }
+        let title = match b.action {
+            .Run => if selection { "Run selection" } else { "Run current statement" }
+            .Format => if selection { "Format selection" } else { "Format SQL" }
+            _ => b.label.clone()
+        }
+        let detail = if b.action is .Definition { "Structure at cursor" } else { "" }
+        out.push(Pick { target: .Command(.Key(b.action)),title,aliases,detail,keys: shortcut_label(s.keys,b.action) })
+    }
+    let list: Vec<(CommandAction,str,str)> = [
+        (.Pick(.Tables),"Open table…","table|open view|browse table|find table|search objects"),
+        (.Pick(.Documents),"All documents…","open tabs|list tabs|switch tab|switch document"),
+        (.ShowEditor,"Show SQL editor","back to sql|show query|focus editor|query editor"),
+        (.ShowDatabase,"Show database","back to table|show table|database view|database"),
+        (.Pick(.Workspaces),"Switch workspace…",if d.online && d.engine.supports(.SwitchDatabase) {
+            "switch|workspace|switch connection|jump to workspace|ws"
+        } else { "switch|workspace|switch connection|change database|jump to workspace|ws" }),
+        (.Pick(.Databases),ExplorerScope.Connection.command(),"change database|open database in new workspace|list databases"),
+        (.Pick(.Namespaces),ExplorerScope.for_adapter(d.engine.descriptor()).command(),
+            "switch schema|change schema|switch namespace|explorer filter|attached databases"),
+        (.Pick(.Columns),"Columns…","grid columns|hide column|show columns|freeze primary keys|jump field|clear sort"),
+        (.Pick(.Results),"Switch result…","next result|previous result"),
+        (.QueryDetails,"Query details…","query timing|execution timing|time to first row|show query error"),
+        (.GoError,"Go to error","locate sql error|jump to error"),
+        (.Pick(.Themes),"Change theme…","theme|color scheme|appearance|dark mode|light mode|palette"),
+        (.RunAll,"Run all","execute all|run script|entire buffer"),
+        (if selection { CommandAction.RunCurrent } else { .RunSelection },
+            if selection { "Run current statement" } else { "Run selection" },
+            if selection { "execute statement" } else { "execute selected sql" }),
+        (.RunForEditing,"Run for editing","capture editable query|edit query results|editable query|edit results"),
+        (.RerunForEditing,"Rerun this SELECT for editing","rerun for editing"),
+        (.EditRow(.Update),"Edit row…","update row"),
+        (.Fill,"Edit cell or fill selection…","edit cell|fill range|fill cells|edit / fill selected cells"),
+        (.Paste,"Paste cells","paste tsv|paste selection"),
+        (.Clear,"Set selection to NULL","clear cells|clear selection|set null|set null → staged"),
+        (.Lossless,if d.lossless { "Switch to plain TSV" } else { "Switch to Rowboat lossless TSV" },"clipboard format|toggle lossless|lossless tsv copy / paste"),
+        (.EditRow(.Insert),"Insert row…","new record|add row|new row"),
+        (.EditRow(.Delete),"Delete row…","stage deletion"),
+        (.ReviewRows,"Review changes…","review staged edits|review staged changes|pending edits|staged changes|apply edits"),
+        (.RecoverRows,"Recover staged edits…","recovery|compare current row"),
+        (.SelectStatement,"Select current statement","select statement"),
+        (.Parameters,"Query parameters…","bindings|variables|params"),
+        (.Explain,"Explain","plan|query plan|performance|explain query"),
+        (.Analyze,"Explain Analyze…","actual plan"),
+        (.Assistant(.Workspace),"Open AI assistant…","ai assistant|ask ai|workspace assistant|chat|copilot"),
+        (.Assistant(.Plan),"Ask about captured plan…","ask about plan|attach plan|chat about plan"),
+        (.Assistant(.Performance),"AI performance review…","ai analysis|analyze plan with ai|performance review"),
+        (.Split,"Toggle split editor","split pane|split view|unsplit|split|toggle split editors"),
+        (.Mirror,"Mirror SQL pane","duplicate view"),
+        (.OpenFile,"Open SQL file…","open file"),
+        (.FileAs,"Save SQL file as…","save file as"),
+        (.Save,"Save SQL","save query"),
+        (.SaveNamed,"Save named query","update named query"),
+        (.SaveFile,"Save file","save sql file"),
+        (.SaveAs,"Save query as…","new saved query"),
+        (.Saved,"Saved queries…","favorites|library|bookmarks|show saved queries"),
+        (.History,"Query history…","show query history|recent queries|sql history|history"),
+        (.Templates,"Snippet templates…","templates|snippets"),
+        (.Expand,"Expand snippet trigger","insert snippet"),
+        (.RefreshSuggestions,"Refresh SQL suggestions","reload completions|refresh suggestions"),
+        (.Refresh,"Refresh catalog","reload schema|refresh explorer|refresh database catalog"),
+        (.RefreshPage,if d.tabs[d.active].mode is .Structure { "Refresh structure" } else { "Refresh table" },
+            "refresh table|reload table|reload current view"),
+        (.Filters,"Edit table filters…","filter|saved filters|filter builder|nested filters|filter rows|filter table|where"),
+        (.Only(false),"Filter by this value","only value|keep matching rows"),
+        (.Only(true),"Exclude this value","exclude value|hide matching rows"),
+        (.ClearFilter,"Clear table filter","clear filter|reset filter|show all rows"),
+        (.Find,if d.tabs[d.active].mode is .Structure { "Find in structure" } else { "Find in results" },
+            "find|search results|filter results|search loaded rows|search columns and keys|find in loaded rows"),
+        (.Grid,"Focus result grid","focus results|focus results grid|focus grid|data grid"),
+        (.Inspect,"Inspect record","record inspector|row details"),
+        (.InspectValue,"Inspect cell…","view cell|cell inspector|hex viewer|format json|inspect full cell"),
+        (.Pin,"Pin result","pin snapshot|capture result|pin database result|snapshot"),
+        (.Pins,"Pinned snapshots…","show pinned results|browse snapshots"),
+        (.Compare,"Compare snapshots…","compare results|result diff"),
+        (.Related,"Related rows…","foreign key|follow foreign key|parent|children|relationships"),
+        (.Diagram,"Relationship diagram…","diagram|table relationships|erd|schema graph|foreign key diagram|foreign keys|show table diagram|relationships diagram"),
+        (.Tools,"Database tools…","tools|utilities|import export|manage database|show database tools|file tools"),
+        (.Jobs,"Jobs and diagnostics…","jobs|diagnostics|operations|activity log|copy diagnostics|activity"),
+        (.Metrics(false),"Dashboards…","dashboard|metrics dashboards|monitor|custom sql metrics|metric cards|charts"),
+        (.Metrics(true),"Server metrics…","metrics|database counters|sample metrics"),
+        (.Objects,"Database objects…",object_aliases(d.engine.descriptor())),
+        (.Constraints,"Inspect constraints…","keys|checks|indexes|foreign keys|native definitions"),
+        (.Schema(.Menu),"Schema tools…","table actions|manage table|indexes|namespaces|alter table|edit schema"),
+        (.CompareLive,"Compare schemas…","compare live schemas|live diff|schema comparison|schema diff|compare definitions|compare attributes"),
+        (.ConnectionInfo,"Connection information…","server info|session info|connection details"),
+        (.Activity,"Server activity…","active sessions|pg_stat_activity|running queries"),
+        (.Pick(.Export),"Export results…","export|download|export csv|export json|export sql|save results"),
+        (.Transfer(.Loaded),"Export loaded rows…","export page"),
+        (.Transfer(.Selection),"Export selection…","save selection|export selected cells"),
+        (.Transfer(.Matching),"Export all matching…","matching|all matching rows|export filtered rows|stream matching"),
+        (.Transfer(.Entire),"Export entire table…","stream all rows|export whole table"),
+        (.Transfer(.Select),"Export by rerunning SELECT…","rerun select|stream query|stream sql|export query"),
+        (.Transfer(.Import),"Import rows…","import|preview import"),
+        (.Preset(.Import,.Csv),"Import CSV…",""),
+        (.Preset(.Import,.Jsonl),"Import JSON Lines…","import json|import jsonl"),
+        (.Preset(.Import,.JsonArray),"Import JSON array…",""),
+        (.Transfer(.Backup),"Back up database…",d.engine.descriptor().backup.aliases()),
+        (.Transfer(.Restore),"Restore database…","restore|restore snapshot|restore backup"),
+        (.Travel(false),"Back in table history","relationship back|return to origin|previous related table|previous relationship|back"),
+        (.Travel(true),"Forward in table history","relationship forward|next related table|next relationship|forward"),
+        (.Copy(.TSV),"Copy selection","copy range|tsv|copy selected range"),
+        (.SelectRow,"Select whole row","select row"),
+        (.CopyRow,"Copy row","copy record"),
+        (.Copy(.Headers),"Copy with headers","copy column names"),
+        (.Copy(.CSV),"Copy as CSV",""),
+        (.Copy(.JSON),"Copy as JSON",""),
+        (.Copy(.Markdown),"Copy as Markdown",""),
+        (.Connections,"Connections…","connection manager|open connection|manage saved connections"),
+        (.ConnectionSettings,"Connection settings…","edit connection"),
+        (.ConnectionUrl,"Connect from URL…","paste url|connection string"),
+        (.ImportProfiles,"Import connections…","import profiles"),
+        (.ExportProfiles,"Export connections…","export profiles"),
+        (.Drafts,"Unassigned SQL drafts","offline drafts"),
+        (.Reconnect,if d.online { "Reconnect…" } else { "Connect workspace…" },""),
+        (.Disconnect,"Disconnect","close connection|go offline"),
+        (.Move,if d.separate { "Move to main window" } else { "Move to separate window" },"move workspace|detach window|pop out|move to other window|move workspace to other window"),
+        (.Explorer,"Search explorer","focus explorer|sidebar|focus table explorer"),
+        (.Cancel,"Cancel operation","stop query|abort|cancel running query")
+    ]
+    let adapter = d.engine.descriptor()
+    for (a,title,aliases) in list {
+        if !a.offered(adapter) { continue }
+        let keys = match a {
+            .Grid => "F6"
+            .SelectRow => "Shift Space"
+            .Expand => if editor_default(s.keys,.Space) { host_hint("Ctrl Shift Space") } else { "" }
+            .RunAll => if editor_default(s.keys,.Enter) { host_hint("Ctrl Shift Enter") } else { "" }
+            _ => ""
+        }
+        let detail = if a is .RunAll { "Entire SQL buffer" } else { "" }
+        out.push(Pick { target: .Command(a),title: title.clone(),aliases: aliases.clone(),keys,detail })
+    }
+    let stream: TransferMode = if d.tabs[d.active].table.is_some() { .Entire } else { .Select }
+    for format in [Format.Csv,.Jsonl,.Sql] {
+        if format is .Sql && stream is .Select { continue }
+        let prefix = if stream is .Select { "Stream SELECT to" } else { "Entire table →" }
+        let detail = if stream is .Select { "Reruns SELECT" } else { "Ignores filters and sort" }
+        out.push(Pick { title: "$prefix ${transfer_format(format)}…",target: .Command(.Preset(stream,format)),detail })
+    }
+    for (section,items) in schema_groups(d.engine) {
+        for op in items {
+            let aliases = if op is .CreateTable { "table designer|design table|new table" } else { "" }
+            out.push(Pick { target: .Command(.Schema(op)),title: "${op.label()}…",aliases,detail: section.clone() })
+        }
+    }
+    for op in role_tools() {
+        if !CommandAction.Role(op).offered(adapter) { continue }
+        let aliases = match op {
+            .Directory => "list roles|principals|accounts|manage roles|access management"
+            .Matrix => "access matrix|effective permissions|inherited grants|acl|grants|privileges"
+            .Inspect => "role information|show grants|account info"
+            .Create => "create user|create account"
+            .Limits => "connection limit|password expiration|valid until"
+            _ => ""
+        }
+        out.push(Pick { target: .Command(.Role(op)),title: "${op.label()}…",aliases,detail: "${d.engine.label()} access" })
+    }
+    for i in 0..out.len() {
+        if out[i].target is .Command(a) {
+            out[i].disabled = s.command_reason(d,a)
+            if empty && out[i].disabled.is_empty() && a.executes() { out[i].disabled = "Type to enable" }
+        }
+    }
+    if empty {
+        let pos: u64 = 0
+        for a in s.recent {
+            for i in pos..out.len() {
+                if out[i].target == Destination.Command(a) {
+                    let item = out.remove(i) ?? break
+                    item.detail = "Recent"
+                    out.insert(pos,move item) ?? break
+                    pos += 1
+                    break
+                }
+            }
+        }
+        let disabled: Vec<Pick> = []
+        let enabled: Vec<Pick> = []
+        for row in move out {
+            if row.disabled.is_empty() { enabled.push(move row) } else { disabled.push(move row) }
+        }
+        for row in move disabled { enabled.push(move row) }
+        return enabled
+    }
+    out
+}
+
+fn CommandAction.executes(a: CommandAction) -> bool {
+    match a {
+        .Key(.Run) | .RunCurrent | .RunAll | .RunSelection | .RunForEditing | .RerunForEditing | .Explain | .Analyze | .Metrics(true) => true
+        _ => false
+    }
+}
+
+fn CommandAction.uses_editor(a: CommandAction) -> bool {
+    match a {
+        .Key(.Format) | .Key(.Comment) | .Key(.Complete) | .RefreshSuggestions | .SelectStatement |
+        .Expand | .Key(.Definition) => true
+        .Metrics(_) => false
+        _ => a.executes()
+    }
+}
+
+fn Workbench.remember(mut s: Workbench, a: CommandAction) {
+    s.recent.retain { prior => prior != a }
+    s.recent.insert(0,a) ?? return
+    s.recent.truncate(6)
+}
+
+priv fn editor_shortcut(key: Shortcut) -> bool {
+    match key {
+        .Run | .Complete | .Comment | .Definition => true
+        _ => false
+    }
+}
+
+// Editor-only defaults yield to any effective user binding. Never register
+// two actions for one chord: a navigation shortcut must not run a script.
+fn editor_default(keys: Vec<Chord>,key: ui.KeyIn) -> bool {
+    for k in keys {
+        if k.key == key && (k.mods == ui.Mods { cmd: true,shift: true }) { return false }
+    }
+    true
+}
+
+fn bind_editor(mut v: ui.View<Msg>,keys: Vec<Chord>,tab: u64,second: bool) {
+    for k in keys {
+        if k.action is .Run { v.on_key(k.key,k.mods,.Desk(.RunKey { tab,second,all: false })) }
+        else { v.on_key(k.key,k.mods,shortcut_action(k.action)) }
+    }
+    let mods = ui.Mods { cmd: true,shift: true }
+    if editor_default(keys,.Enter) { v.on_key(.Enter,mods,.Desk(.RunKey { tab,second,all: true })) }
+    if editor_default(keys,.Space) { v.on_key(.Space,mods,.Desk(.Expand)) }
+}
+
+fn bind_grid(mut v: ui.View<Msg>,keys: Vec<Chord>) {
+    for k in keys {
+        if editor_shortcut(k.action) { v.on_key(k.key,k.mods,.Handled) }
+        else { v.on_key(k.key,k.mods,shortcut_action(k.action)) }
+    }
+}
+
+fn bind_window(mut v: ui.View<Msg>,keys: Vec<Chord>) {
+    for k in keys { if !editor_shortcut(k.action) { v.key(k.key,k.mods,shortcut_action(k.action)) } }
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char('o'),cmd,.Library(.Show(.OpenFile)))
+    v.key(.Char('s'),cmd,.Library(.Save))
+    v.key(.Char('s'),ui.Mods { cmd: true,shift: true },.Library(.Show(.Name)))
+    v.key(.Char('f'),cmd,.Desk(.OpenFind))
+    v.key(.F(6),ui.Mods {},.Desk(.ToggleFocus))
+    v.key(.F(10),ui.Mods {},.Actions(.Show(.Workspaces)))
+}

@@ -1,0 +1,730 @@
+namespace rowboat
+
+fn row_fixture(p: Profile) -> Desk needs { Database,std.sys.Fs } fails { Error } {
+    let _ = select_sql("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, price INTEGER, cost AS (price*2))")?
+    let _ = select_sql("INSERT INTO items VALUES(1,'red',4),(2,'green',3),(3,NULL,7)")?
+    let table = Table { schema: "main",name: "items" }
+    let d = Desk.new(1,p.clone(),inspect_session(p,"")?,true)
+    d.last += 1
+    d.tabs.push(Tab { id: d.last,title: "items",table: .Some(table.clone()),mode: .Data })
+    d.active = 1
+    d.tabs[1].store(Report { results: [browse_editable(table,Page {})?] })
+    d.tabs[1].results[0].select(Point { col: 1 },false)
+    d
+}
+
+test "a stale press after horizontal scrolling cannot leave Delete or Paste targeting an earlier cell" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-scroll-edit")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        provide { Connected(db,ticket) } {
+            let d = row_fixture(p)?
+            let target = d.result_target()
+            let _ = d.tabs[1].results[0].resize_view(285.0,240.0)
+            for button in [ui.Button.Left,.Right] {
+                d.tabs[1].results[0].select(Point { row: 1,col: 1 },false)
+                d.tabs[1].results[0].scroll(-1000.0,0.0)
+                let event = d.tabs[1].results[0].press_at(175.0,57.0,button)
+                d.tabs[1].results[0].scroll(112.0,0.0)
+                d.act(.Grid(target,move event),pool,state,0)?
+                assert d.popup.is_none() && d.tabs[1].results[0].selected_point().is_none()
+                assert (try d.act(.Grid(target,input_at(.Key { key: .Delete,repeat: false },0.0,0.0)),pool,state,0)).is_err()
+                assert (try d.paste_text("9")).is_err() && d.staged.is_none()
+            }
+            let current = d.tabs[1].results[0].press_at(175.0,57.0)
+            d.act(.Grid(target,move current),pool,state,0)?
+            assert d.tabs[1].results[0].selected_point() == .Some(Point { col: 2 })
+            assert d.row_reason(.Update).is_empty()
+            d.paste_text("9")?
+            assert d.staged is .Some(st) && st.batch.rows.len() == 1 && st.batch.rows[0].index == .Some(0)
+            assert d.tabs[1].results[0].display_cell(0,2) == .Text("9")
+            assert scalar("SELECT price FROM items WHERE id=1")? == "4"
+        }
+    }
+}
+
+test "the unpainted strips around complete rows never select an editable cell or open its menu" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-blank-grid")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            let target = d.result_target()
+            let _ = d.tabs[1].results[0].resize_view(700.0,104.0)
+            for button in [ui.Button.Left,.Right] {
+                for y in [49.0f32,101.0] {
+                    d.tabs[1].results[0].select(Point { row: 1,col: 1 },false)
+                    d.tabs[1].results[0].scroll(0.0,-1000.0)
+                    d.tabs[1].results[0].scroll(0.0,14.0)
+                    let e = d.tabs[1].results[0].press_at(180.0,y,button)
+                    d.act(.Grid(target,move e),pool,state,0)?
+                    assert d.popup.is_none() && d.tabs[1].results[0].selected_point().is_none()
+                    assert (try d.paste_text("wrong")).is_err() && d.staged.is_none()
+                }
+            }
+            let hit = d.tabs[1].results[0].press_at(180.0,77.0)
+            d.act(.Grid(target,move hit),pool,state,0)?
+            assert d.tabs[1].results[0].selected_point() == .Some(Point { row: 1,col: 1 })
+            d.paste_text("amber")?
+            assert d.staged is .Some(st) && st.batch.rows[0].index == .Some(1)
+            assert scalar("SELECT name FROM items WHERE id=2")? == "green"
+        }
+    }
+}
+
+test "cell drafts own multiline input and reject stale Tab, invalid binary and changed row evidence" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-draft")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.fill_form()?
+            let serial = d.focus_request
+            assert d.panel is .Fill(f) && f.value.selected_text() == "red" && f.value.tokens.is_empty()
+            for event in [ui.InputKind.Text { text: "  space" },.Key { key: .Enter,repeat: false },.Text { text: "雪" }] {
+                d.cell_input(serial,.Write(input_at(event,0.0,0.0),8.0,22.0),0)?
+            }
+            assert d.panel is .Fill(f) && f.value.text == "  space\n雪" && d.staged.is_none()
+            d.cell_input(serial,.Expand,0)?
+            assert d.panel is .Fill(f) && f.expanded && f.serial == serial
+            d.cell_input(serial,.Stage(.Next),0)?
+            let next = d.focus_request
+            assert next > serial && d.panel is .Fill(f) && f.name == "price"
+            d.cell_input(serial,.Cancel,0)?
+            d.cell_input(serial,.Stage(.Next),0)?
+            assert d.panel is .Fill(f) && f.serial == next
+            assert d.tabs[1].results[0].display_cell(0,1) == .Text("  space\n雪")
+            assert d.tabs[1].results[0].source.rows[0][1] == .Text("red")
+            d.cell_input(next,.Kind(.Hex),0)?
+            assert (try d.cell_input(next,.Stage(.Grid),0)).is_err()
+            assert d.panel is .Fill(f) && f.value.text == "4" && f.kind is .Hex
+            d.cell_input(next,.Write(input_at(.Text { text: "\\x00FF" },0.0,0.0),8.0,22.0),0)?
+            d.tabs[1].execution += 1
+            assert (try d.cell_input(next,.Stage(.Grid),0)).is_err()
+            assert d.panel is .Fill(f) && f.value.text == "\\x00FF"
+            d.cell_input(next,.Cancel,0)?
+            assert d.panel is .None && d.grid_focus && d.staged is .Some(st) && st.batch.rows[0].intent.values.len() == 1
+            assert scalar("SELECT name FROM items WHERE id=1")? == "red"
+            for value in ["0x00ff","  \\x00FF  ","00Ff","\u{3000}0x00ff\u{2003}"] {
+                assert ValueKind.Hex.parse(value,"blob")? == .Some(.Binary([0u8,255u8]))
+                assert ValueKind.Text.parse(value,"text")? == .Some(.Text(value.clone()))
+            }
+        }
+    }
+}
+
+test "paste verifies displayed rows, header, prior draft, generated fields and selection before staging" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-paste")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.tabs[1].results[0].order(2,false)
+            d.tabs[1].results[0].select(Point { col: 1 },false)
+            d.paste_text("name\tprice\r\nBlue\t6\r\nPink\t8")?
+            assert d.panel is .Paste(f) && f.skip && f.target.rows == [1u64,0u64]
+            assert d.staged.is_none()
+            let origin = d.grid_origin()?
+            d.id += 1
+            assert origin != d.grid_origin()? && origin.result.field() != d.result_target().field()
+            assert (try d.range_input(.Confirm,0)).is_err() && d.staged.is_none()
+            d.id -= 1
+            d.tabs[1].results[0].select(Point { col: 1,row: 1 },false)
+            assert (try d.range_input(.Confirm,0)).is_err() && d.staged.is_none()
+            d.tabs[1].results[0].select(Point { col: 1 },false)
+            d.range_input(.ToggleHeader,0)?
+            assert d.panel is .Paste(f) && !f.skip && f.target.rows.len() == 3
+            d.range_input(.ToggleHeader,0)?
+            d.range_input(.Confirm,0)?
+            let .Some(st) = d.staged else { fail Error.Input("Missing paste batch") }
+            assert st.batch.rows.len() == 2 && st.batch.rows[0].index == .Some(1)
+            assert d.tabs[1].results[0].source.rows[1][1] == Cell.Text("green")
+            assert d.tabs[1].results[0].display_cell(1,1) == Cell.Text("Blue")
+            assert d.tabs[1].results[0].project(.Selection)?.rows[0][0] == Cell.Text("Blue")
+            assert d.tabs[1].results[0].project(.SelectedRows)?.rows[0][1] == Cell.Text("Blue")
+            assert d.tabs[1].results[0].project(.Visible)?.rows[0][0] == Cell.Text("2")
+            assert d.tabs[1].results[0].project(.Visible)?.rows[0][1] == Cell.Text("green")
+            let original = st.marker.clone()
+            assert (try d.paste_text("new\t2\t4")).is_err()
+            assert d.staged is .Some(now) && now.marker == original
+            let _ = d.tabs[1].results[0].hidden.insert(2)
+            d.tabs[1].results[0].arrange()
+            d.tabs[1].results[0].select(Point { col: 1 },false)
+            assert (try d.paste_text("a\tb")).is_err()
+            d.tabs[1].results[0].select(Point { col: 1,row: 1 },true)
+            d.range_input(.Clear,0)?
+            assert d.tabs[1].results[0].display_cell(0,1) is .Null && d.tabs[1].results[0].display_cell(1,1) is .Null
+            assert scalar("SELECT count(*) FROM items WHERE name IS NULL")? == "1"
+            let grid = d.tabs[1].results[0].project(.Selection)?
+            assert clipboard_grid(grid,.TSV,true)? == "\\N\n\\N" && clipboard_grid(grid,.TSV)? == "NULL\nNULL"
+            d.new_tab("SELECT 3")
+            d.review(1)?
+            assert d.active == 1 && d.panel is .Review(_)
+            d.review_input(.Undo,0)?
+            assert d.staged is .Some(now) && now.batch.rows.len() == 1
+            d.review_input(.Discard(false),0)?
+            assert (try d.prepare_batch()).is_err()
+            d.review_input(.Discard(true),0)?
+            assert d.staged.is_none() && d.tabs[1].results[0].assigned.is_empty()
+        }
+    }
+}
+
+test "row, paste and review messages expire on replacement, header changes, discard and recovery transitions" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-row-owner")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let s = Workbench { browser: false,spaces: [row_fixture(p)?] }
+            let previous = s.message(0,1,.Rows(.Open(.Delete)))
+            s.spaces[0].tabs[1].execution += 1
+            assert !s.current_message(previous)
+            s.spaces[0].row_form(.Update)?
+            assert !s.spaces[0].document_input(.Desk(.New)) && !s.spaces[0].document_input(.Range(.Paste))
+            let write = s.message(0,1,.Rows(.Input(1,"wrong")))
+            let stage = s.message(0,1,.Rows(.Stage))
+            let dismiss = s.message(0,1,.Dismiss)
+            s.spaces[0].form_input(.Input(3,"generated"),0)?
+            s.spaces[0].form_input(.Kind(3,.Omit),0)?
+            assert s.spaces[0].panel is .Row(f) && f.fields[3].text == "8" && f.fields[3].kind is .Text
+            assert s.current_message(stage)
+            s.spaces[0].form_input(.Multiline(1),0)?
+            assert !s.current_message(write) && !s.current_message(stage) && !s.current_message(dismiss)
+            assert !s.spaces[0].document_input(.Rows(.Stage))
+            let back = s.message(0,1,.Rows(.Back))
+            s.spaces[0].form_input(.Write(input_at(.Text { text: "雪\n" },0.0,0.0),8.0,22.0),0)?
+            assert s.spaces[0].panel is .Row(f) && f.multiline is .Some(ed) && ed.text == "雪\nred" && ed.tokens.is_empty()
+            let oversized = input_at(.Text { text: "x".repeat(MIB) },0.0,0.0)
+            assert (try s.spaces[0].form_input(.Write(move oversized,8.0,22.0),0)) is .Err(.Limit(_))
+            assert s.current_message(back)
+            s.spaces[0].form_input(.Back,0)?
+            assert !s.current_message(back) && !s.current_message(write) && !s.current_message(stage)
+            assert s.spaces[0].panel is .Row(f) && f.fields[1].text == "雪\nred"
+            s.spaces[0].panel = .None
+            s.spaces[0].row_form(.Delete)?
+            assert !s.current_message(stage) && !s.spaces[0].document_input(.Rows(.Input(1,"no")))
+            s.spaces[0].panel = .None
+            s.spaces[0].paste_text("name\norange\nblue")?
+            let confirm = s.message(0,1,.Range(.Confirm))
+            s.spaces[0].range_input(.ToggleHeader,0)?
+            assert !s.current_message(confirm)
+            s.spaces[0].range_input(.ToggleHeader,0)?
+            assert !s.current_message(confirm)
+            s.spaces[0].range_input(.Confirm,0)?
+            s.spaces[0].review(0)?
+            let undo = s.message(0,1,.Rows(.Undo))
+            let target = s.spaces[0].review_target(0) ?? fail Error.Input("Expected first review")
+            let apply = s.message(0,1,.Rows(.Apply(target)))
+            s.spaces[0].review(1)?
+            assert !s.current_message(undo)
+            s.spaces[0].review(0)?
+            assert !s.current_message(apply)
+            s.spaces[0].review_input(.Discard(false),0)?
+            let discard = s.message(0,1,.Rows(.Discard(true)))
+            assert !s.spaces[0].document_input(.Rows(.Apply(target))) && !s.spaces[0].document_input(.Rows(.Undo))
+            s.spaces[0].review_input(.Discard(false),0)?
+            assert !s.current_message(discard)
+            let duplicate = s.message(0,1,.Rows(.Apply(target)))
+            s.spaces[0].prepare_batch()?
+            s.spaces[0].complete_edits(ApplyReport { error: .Some(.Storage("unavailable")) })
+            s.storage_failure(.Storage("retry unavailable"))
+            assert !s.current_message(duplicate) && s.spaces[0].status.contains("No edits submitted")
+            let first_error = s.spaces[0].status.clone()
+            let _ = s.picker(.Show(.Commands),pool)?
+            let w = ArchiveWriter.new()
+            defer w.close()
+            let store = Store { path: dir.path() }
+            let snapshot = s.snapshot()
+            let n = s.queue_archive(w,move snapshot)?
+            let _ = w.incoming.try_recv()?
+            assert w.replies.try_send(ArchiveReceipt { serial: n,result: .Err(.Storage("retry failed in palette")) }) is .Ok(_)
+            assert s.autosave(w,store,pool,false)
+            let _ = s.picker(.Back,pool)?
+            assert s.spaces[0].panel is .Review(_) && s.spaces[0].status == first_error && s.spaces[0].problem
+            assert s.storage_error.contains("retry failed in palette") && s.close_review(1,w).storage
+            assert s.spaces[0].staged is .Some(st) && st.batch.rows.len() == 2
+            s.spaces[0].prepare_batch()?
+            s.spaces[0].complete_edits(ApplyReport { state: .Unknown })
+            let id = s.spaces[0].detached[0].id.clone()
+            s.spaces[0].recovery_form(.Some(id.clone()),0)?
+            s.spaces[0].recovery_input(.Forget(false),pool,0)?
+            let remove = s.message(0,1,.Rows(.Forget(true)))
+            assert !s.spaces[0].document_input(.Rows(.Validate))
+            s.spaces[0].recovery_input(.Forget(false),pool,0)?
+            s.spaces[0].recovery_form(.Some(id.clone()),1)?
+            s.spaces[0].recovery_input(.Forget(false),pool,0)?
+            assert !s.current_message(remove) && s.spaces[0].detached.len() == 1
+            assert scalar("SELECT name FROM items WHERE id=1")? == "red"
+        }
+    }
+}
+
+test "review palette retains the visible change, rejects hidden controls and expires on replacement" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-review-palette")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: dir.path() }
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.paste_text("name\norange\nblue")?
+            d.range_input(.Confirm,0)?
+            d.review(1)?
+            d.review_input(.ToggleSql,0)?
+            d.notice("No edits submitted",true)
+            d.separate = true
+            let s = Workbench { browser: true,spaces: [move d] }
+            for n in 0..4 {
+                let target = s.spaces[0].review_target(1) ?? fail Error.Input("Missing second change")
+                let apply = s.message(1,1,.Rows(.Apply(target)))
+                assert !s.spaces[0].document_input(.Desk(.ToggleFocus))
+                s.route(s.message(1,1,.Picker(.Show(.Commands))),pool,store,writer,0)?
+                assert s.spaces[0].panel is .Picker(f) && f.review.is_some() && f.input.is_none() && f.grid.is_none()
+                assert !s.current_message(apply) && !s.spaces[0].document_input(.Rows(.Apply(target)))
+                s.route(s.message(1,1,.Picker(.Switch)),pool,store,writer,0)?
+                for word in ["focus grid","run","copy selection","new query","switch workspace","export"] {
+                    s.route(s.message(1,1,.Picker(.Text(word.clone()))),pool,store,writer,0)?
+                    assert s.spaces[0].panel is .Picker(f) && f.mode is .Commands && f.selected.is_none() &&
+                        !f.items.is_empty() && !f.items[0].disabled.is_empty()
+                    s.route(s.message(1,1,.Picker(.Choose(.None,false))),pool,store,writer,0)?
+                }
+                let close = s.message(1,1,.Dismiss)
+                if n == 0 { s.route(s.message(1,1,.Picker(.Back)),pool,store,writer,0)? }
+                if n == 1 { s.route(s.message(1,1,.Dismiss),pool,store,writer,0)? }
+                if n >= 2 {
+                    s.route(s.message(1,1,.Picker(.Text("previous change"))),pool,store,writer,0)?
+                    if n == 3 { s.spaces[0].tabs[1].results[0].changes += 1 }
+                    s.route(s.message(1,1,.Picker(.Choose(.None,false))),pool,store,writer,0)?
+                }
+                assert !s.current_message(close) && !s.current_message(apply)
+                if n < 2 {
+                    assert s.spaces[0].panel is .Review(f) && f.index == 1 && !f.sql && !f.discard
+                    assert s.spaces[0].problem && s.spaces[0].status == "No edits submitted"
+                } else if n == 2 {
+                    assert s.spaces[0].panel is .Review(f) && f.index == 0
+                    s.spaces[0].review_input(.Discard(false),0)?
+                    assert !s.spaces[0].document_input(.Picker(.Show(.Commands)))
+                    s.spaces[0].review(1)?
+                } else { assert s.spaces[0].panel is .None && s.spaces[0].problem }
+                assert s.spaces[0].staged is .Some(st) && st.batch.rows.len() == 2 && s.recent.is_empty()
+                assert pool.inputs[1].try_recv().is_err() && scalar("SELECT name FROM items WHERE id=2")? == "green"
+            }
+        }
+    }
+}
+
+test "row edits can omit one assignment, reject stale field input, and show originals before replacing an update" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-row-types")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(21)?
+        provide { Connected(db,t) } {
+            let s = Workbench { browser: false,spaces: [row_fixture(p)?] }
+            s.spaces[0].row_form(.Update)?
+            s.spaces[0].form_input(.Input(1,"violet"),0)?
+            s.spaces[0].form_input(.Input(2,"9"),0)?
+            s.spaces[0].stage_form()?
+            assert s.spaces[0].staged is .Some(st) && st.batch.rows[0].intent.values.len() == 2
+            s.spaces[0].row_form(.Update)?
+            let stage = s.message(0,1,.Rows(.Stage))
+            let text = s.message(0,1,.Rows(.Input(1,"late")))
+            s.spaces[0].form_input(.Kind(1,.Omit),0)?
+            assert !s.current_message(stage) && !s.current_message(text)
+            s.spaces[0].form_input(.Kind(1,.Text),0)?
+            assert s.spaces[0].panel is .Row(f) && f.fields[1].text == "violet"
+            s.spaces[0].form_input(.Kind(1,.Omit),0)?
+            s.spaces[0].form_input(.Multiline(1),0)?
+            s.spaces[0].form_input(.Back,0)?
+            assert s.spaces[0].panel is .Row(f) && f.fields[1].kind is .Omit
+            s.spaces[0].stage_form()?
+            assert s.spaces[0].staged is .Some(st) && st.batch.rows[0].intent.values.len() == 1
+            assert s.spaces[0].tabs[1].results[0].display_cell(0,1) == .Text("red")
+            assert s.spaces[0].tabs[1].results[0].display_cell(0,2) == .Text("9")
+            s.spaces[0].row_form(.Delete)?
+            assert s.spaces[0].panel is .Row(f) && f.replaces_update && f.fields[2].text == "4"
+            s.spaces[0].stage_form()?
+            let .Some(st) = s.spaces[0].staged else { fail Error.Input("Missing deletion") }
+            assert st.batch.rows.len() == 1 && st.batch.rows[0].intent.op is .Delete
+            assert st.batch.rows[0].intent.original[2].value == .Text("4") && scalar("SELECT price FROM items WHERE id=1")? == "4"
+        }
+    }
+}
+
+test "failed row submission returns to the first invalid page and preserves binary, empty and omitted values" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-wide-row")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(30)?
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            let _ = select_sql("ALTER TABLE items ADD COLUMN payload BLOB")?
+            for i in 5..16 { let _ = select_sql("ALTER TABLE items ADD COLUMN g$i AS (price+$i)")? }
+            let _ = select_sql("ALTER TABLE items ADD COLUMN last TEXT")?
+            d.tabs[1].store(Report { results: [browse_editable(Table { schema: "main",name: "items" },Page {})?] })
+            let s = Workbench { browser: false,spaces: [move d] }
+            s.spaces[0].row_form(.Insert)?
+            s.spaces[0].form_input(.Input(0,"4"),0)?
+            s.spaces[0].form_input(.Kind(1,.Text),0)?
+            s.spaces[0].form_input(.Input(4,"0x0"),0)?
+            s.spaces[0].form_input(.Page(true),0)?
+            let cancel = ui.key("window").child("row").child("panel").child("foot").child("actions").child("cancel")
+            assert s.spaces[0].initial_key() == cancel
+            s.spaces[0].form_input(.Input(4,"ff"),0)?
+            s.spaces[0].form_input(.Input(11,"generated"),0)?
+            s.spaces[0].form_input(.Page(true),0)?
+            s.spaces[0].form_input(.Input(16,"last"),0)?
+            let retry = s.message(0,1,.Rows(.Stage))
+            assert (try s.spaces[0].stage_form()) is .Err(.Input(_))
+            assert !s.current_message(retry) && s.spaces[0].staged.is_none()
+            assert s.spaces[0].panel is .Row(f) && f.focus == 4 && f.first == 0 && f.fields[4].kind is .Hex &&
+                f.fields[4].text == "0x0" && f.fields[11].kind is .Omit && f.fields[16].text == "last"
+            s.spaces[0].form_input(.Input(4,"0X"),0)?
+            assert (try s.spaces[0].stage_form()) is .Err(.Input(_))
+            s.spaces[0].form_input(.Input(4,"0x00fF"),0)?
+            s.spaces[0].stage_form()?
+            let .Some(st) = s.spaces[0].staged else { fail Error.Input("Missing insert") }
+            let values = st.batch.rows[0].intent.values
+            assert values.len() == 4 && values[1].value == .Text("") && values[2].value == .Binary([0u8,255u8])
+            assert values[3].name == "last" && values[3].value == .Text("last")
+            assert scalar("SELECT count(*) FROM items")? == "3"
+        }
+    }
+}
+
+test "side review follows the original row and rejects stale drafts, sessions, transactions and covered controls" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-side-review")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.paste_text("tangerine")?
+            let first = d.review_target(0) ?? fail Error.Input("Missing review")
+            assert d.tabs[1].results[0].spoken_selection().contains("name: staged tangerine")
+            d.paste_text("gold")?
+            let gold = d.review_target(0) ?? fail Error.Input("Missing updated review")
+            assert gold != first && !d.dock_action(first,.Undo,0)? && !d.dock_action(first,.Apply,0)?
+            assert d.panel is .None && d.staged.is_some()
+            d.transaction = .Active
+            assert !d.dock_action(gold,.Apply,0)? && d.panel is .None
+            d.transaction = .Idle
+            d.id += 1
+            assert !d.dock_action(gold,.Apply,0)? && d.panel is .None
+            d.id -= 1
+            d.separate = true
+            assert d.review_target(0) == .Some(gold)
+            d.separate = false
+            d.generation += 1
+            assert !d.dock_action(gold,.Undo,0)? && d.staged.is_some()
+            d.generation -= 1
+            d.tabs[1].execution += 1
+            assert !d.dock_action(gold,.Apply,0)? && d.panel is .None
+            d.tabs[1].execution -= 1
+            d.assistant.open = true
+            assert d.review_width(1280.0) == 0.0 && !d.dock_action(gold,.Undo,0)?
+            d.assistant.open = false
+            assert !d.dock_action(gold,.Expand,0)? && d.panel is .Review(_)
+            assert !d.dock_action(gold,.Undo,0)? && d.staged.is_some()
+            d.panel = .None
+            d.tabs[1].results[0].order(2,false)
+            assert !d.dock_action(gold,.Jump,0)? && d.grid_focus && d.tabs[1].results[0].whole_rows
+            assert d.tabs[1].results[0].project(.Selection)?.value(0,1) == "gold"
+            assert !d.dock_action(gold,.Hide,0)? && !d.dock.shown
+            assert !d.dock_action(gold,.Apply,0)? && d.panel is .None
+            d.dock.shown = true
+            assert !d.dock_action(gold,.Undo,0)? && d.staged.is_none() && d.panel is .None
+            assert d.tabs[1].results[0].project(.Selection)?.value(0,1) == "red"
+            assert scalar("SELECT name FROM items WHERE id=1")? == "red"
+        }
+    }
+}
+
+test "native table review keeps the predicate, overflow and Apply reachable and yields to the record inspector" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-review-layout")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(6)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.tabs[1].page.filter = .Some(.Leaf(Condition { column: "name",op: .Eq,value: .Text("red") }))
+            d.paste_text("orange")?
+            d.tabs[1].results[0].inspect = true
+            let app = Workbench { browser: false,spaces: [move d] }
+            let work = desk_root().child("work")
+            let body = workspace_id(1)
+            let dock = work.child("review")
+            let inspector = app.spaces[0].result_target().output_id().child("inspector")
+            let grid = app.spaces[0].grid_id()
+            for (width,height,rows) in [(960.0f32,640.0f32,15u64),(1280.0,800.0,21u64),(1440.0,940.0,26u64)] {
+                let scene = ui.Scene.open<WindowMessage>(512,width,height)
+                scene.prefer(.Instant)
+                let shell = ui.FakeShell {}
+                let text = ui.OutlineText {}
+                let _ = scene.step_with(app,mut shell,text,feedback_draw)
+                let g = scene.rect_of(grid) ?? fail Error.Input("Missing grid")
+                let r = scene.rect_of(dock) ?? fail Error.Input("Missing review")
+                assert g.w >= 430.0 && g.x+g.w <= r.x && r.x+r.w <= width
+                assert positive((g.h-50.0)/27.0) >= rows
+                assert scene.rect_of(inspector).is_none()
+                for id in [body.child("documents").child("edit"),body.child("documents").child("clear"),
+                    body.child("resultbar").child("options")] {
+                    let b = scene.rect_of(id) ?? fail Error.Input("Missing table control")
+                    assert b.x >= g.x && b.x+b.w <= r.x && b.w >= 22.0 && b.y+b.h <= g.y
+                }
+                for id in [dock.child("steps").child("undo"),dock.child("apply")] {
+                    let b = scene.rect_of(id) ?? fail Error.Input("Missing review control")
+                    assert b.w > 30.0 && b.h >= 27.0 && b.x >= r.x && b.x+b.w <= width && b.y+b.h <= r.y+r.h
+                }
+                let apply = scene.rect_of(dock.child("apply")) ?? fail Error.Input("Missing Apply")
+                let x = apply.x+apply.w/2.0
+                let y = apply.y+apply.h/2.0
+                app.inbox.clear()
+                scene.input_with(mut app,.Down { x,y },feedback_draw,feedback_update)
+                scene.input_with(mut app,.Up { x,y },feedback_draw,feedback_update)
+                let click = app.inbox.pop() ?? fail Error.Input("Unreachable Apply")
+                let .Rows(.Dock(target,.Apply)) = click.action else { assert false; return }
+                assert app.spaces[0].review_target(0) == .Some(target)
+                app.spaces[0].act(.Inspect,pool,app.state,0)?
+                scene.invalidate()
+                let _ = scene.step_with(app,mut shell,text,feedback_draw)
+                assert scene.rect_of(dock).is_none() && scene.rect_of(inspector).is_some()
+                assert !app.spaces[0].dock_action(target,.Apply,0)? && app.spaces[0].panel is .None
+                app.spaces[0].dock.shown = true
+            }
+            assert app.spaces[0].sidebar_w == 244.0 && scalar("SELECT name FROM items WHERE id=1")? == "red"
+        }
+    }
+}
+
+test "Verify context can recover a staged batch only at its original destination and never retries Apply" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-recheck")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("orders")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.paste_text("revised")?
+            let .Some(st) = d.staged else { fail Error.Input("Missing staged edit") }
+            let marker = st.marker.clone()
+            let catalog = d.explorer.clone()
+            let review = d.review_target(0) ?? fail Error.Input("Missing review")
+            let s = Workbench { browser: false,spaces: [move d] }
+            let old = s.message(0,1,.Rows(.Dock(review,.Apply)))
+            assert s.current_message(old) && !CommandAction.Refresh.reason(s.spaces[0]).is_empty()
+            s.spaces[0].accept_context(.Unverified("Preflight failed"))
+            for n in 0..5 {
+                assert !s.spaces[0].apply_blocked().is_empty() && CommandAction.Refresh.reason(s.spaces[0]).is_empty()
+                assert (try s.spaces[0].queue(pool,.Refresh("other"),"Switch")).is_err()
+                s.spaces[0].act(.Refresh("main"),pool,s.state,0)?
+                let job = pool.inputs[1].try_recv()?
+                assert job.work is .Refresh(scope) && scope == "main"
+                let info = catalog.clone()
+                if n == 0 { info.target = "foreign" }
+                if n == 1 { info.selected = "other" }
+                if n == 2 { info.warning = "No access" }
+                if n == 2 || n == 3 { info.tables.clear() }
+                s.finish(Finished { key: job.key,answer: .Refreshed(move info) },pool)?
+                assert s.spaces[0].explorer.selected == "main" && s.spaces[0].explorer.target == catalog.target
+                assert s.spaces[0].staged is .Some(batch) && batch.marker == marker && !batch.submitting
+                assert s.spaces[0].tabs[1].results[0].display_cell(0,1) == .Text("revised")
+                assert s.spaces[0].running == 0 && pool.inputs[1].try_recv().is_err() && !s.current_message(old)
+                if n < 2 { assert s.spaces[0].session_status() is .Unverified }
+                else { assert s.spaces[0].session_status() is .Connected }
+            }
+            assert s.spaces[0].apply_blocked().is_empty() && !s.spaces[0].retry_staged_context()
+            assert scalar("SELECT name FROM items WHERE id=1")? == "red" && s.state.history.is_empty()
+        }
+    }
+}
+
+test "review persists ApplyStarted before dispatch; queue failure never authorizes recovery replay" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-barrier")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let store = Store { path: dir.path() }
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.paste_text("new name")?
+            let target = d.review_target(0) ?? fail Error.Input("Missing review")
+            let s = Workbench { browser: false,spaces: [move d],state: State { connections: [p.clone()] } }
+            s.writable = false
+            assert (try s.row_action(.Dock(target,.Apply),pool,0,store,w)).is_err() && s.spaces[0].running == 0
+            assert s.spaces[0].panel is .Review(_)
+            s.writable = true
+            s.spaces[0].transaction = .Active
+            s.row_action(.Apply(target),pool,0,store,w)?
+            assert s.spaces[0].running == 0
+            s.spaces[0].transaction = .Idle
+            s.spaces[0].panel = .None
+            s.row_action(.Dock(target,.Apply),pool,0,store,w)?
+            s.row_action(.Dock(target,.Apply),pool,0,store,w)?
+            let disk = store.recover()?
+            let marker = disk.workspaces[0].staged[0]
+            assert marker.phase is .ApplyStarted && (try validate_edits(marker,p,s.spaces[0].explorer.target)).is_err()
+            assert s.spaces[0].staged is .Some(submitted) && submitted.submitting
+            let job = pool.inputs[1].try_recv()?
+            assert job.work is .ApplyRows(_) && job.key.serial == s.spaces[0].running
+            assert scalar("SELECT name FROM items WHERE id=1")? == "red"
+            s.finish(Finished { key: job.key,answer: .Applied(ApplyReport { state: .Unknown }),transaction: .Unknown },pool)?
+            assert s.spaces[0].staged.is_none() && s.spaces[0].detached[0].phase is .ApplyStarted
+            assert !s.spaces[0].tabs[1].fresh && s.spaces[0].tabs[1].results[0].source.edits.is_none()
+            let next = row_fixture_clone(p,disk)?
+            next.review(0)?
+            s.spaces[0] = move next
+            pool.stop()
+            assert (try s.submit_rows(pool,store,w)).is_err()
+            assert s.spaces[0].staged is .Some(st) && st.marker.phase is .Staged && !st.submitting
+            assert store.recover()?.workspaces[0].staged[0].phase is .ApplyStarted
+        }
+    }
+}
+
+priv fn row_fixture_clone(p: Profile,a: SessionArchive) -> Desk needs { Database,std.sys.Fs,std.sys.Random } fails { Error } {
+    let d = Desk.new(1,p.clone(),inspect_session(p,"")?,true)
+    let table = a.workspaces[0].staged[0].table
+    d.last += 1
+    d.tabs.push(Tab { id: d.last,title: table.name.clone(),table: .Some(table.clone()),mode: .Data })
+    d.active = 1
+    d.tabs[1].store(Report { results: [browse_editable(table,Page {})?] })
+    d.tabs[1].results[0].select(Point { col: 1 },false)
+    d.paste_text("another name")?
+    d
+}
+
+test "only a rolled-back batch offers a new edit; Jump rechecks the row and leaves saved evidence detached" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-jump")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.paste_text("private draft")?
+            d.review(0)?
+            d.prepare_batch()?
+            d.complete_edits(ApplyReport { state: .Unknown })
+            let id = d.detached[0].id.clone()
+            d.recovery_form(.Some(id.clone()),0)?
+            d.check_saved_row(.Compare,pool)?
+            d.act(.Stop,pool,state,0)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.panel is .Recovery(f) && f.checked.is_none() && d.jobs.recent[0].outcome is .Cancelled
+            assert d.staged.is_none() && d.detached.len() == 1
+            d.check_saved_row(.Compare,pool)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.panel is .Recovery(f) && f.checked.is_some()
+            assert (try d.check_saved_row(.Edit,pool)).is_err() && d.running == 0
+            let _ = select_sql("UPDATE items SET name='new value' WHERE id=1")?
+            d.check_saved_row(.Jump,pool)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.problem && d.panel is .Recovery(_) && d.staged.is_none()
+            d.check_saved_row(.Compare,pool)?
+            complete_fixture(mut d,pool,mut state)?
+            d.check_saved_row(.Jump,pool)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.panel is .None && d.tabs[1].results[0].source.rows.len() == 1
+            assert d.tabs[1].results[0].source.value(0,1) == "new value" && d.tabs[1].trail.back.len() == 1
+            assert d.detached[0].phase is .ApplyStarted && d.staged.is_none()
+            d.detached[0].phase = .RolledBack
+            d.recovery_form(.Some(id.clone()),0)?
+            d.check_saved_row(.Compare,pool)?
+            complete_fixture(mut d,pool,mut state)?
+            d.check_saved_row(.Edit,pool)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.panel is .Row(f) && f.fields[1].text == "new value" && d.detached.len() == 1
+        }
+    }
+}

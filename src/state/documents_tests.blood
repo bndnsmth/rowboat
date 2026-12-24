@@ -1,0 +1,90 @@
+namespace rowboat
+
+test "document baselines protect replacement, deletion and save as" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-files")?
+        defer dir.close_quiet()
+        let path = dir.join("one.sql")?
+        let doc = create_document(path,"SELECT 'λ';")?
+        assert !(doc.stale(State {})) && !doc.dirty("SELECT 'λ';")
+        assert doc.dirty("") && (try create_document(path,"")).is_err()
+        assert (std.sys.Fs.lstat(path)?.mode & 511) == 384
+        let (text,opened) = open_document(path)?
+        assert opened == doc && text == "SELECT 'λ';"
+        let clean = doc.save("SELECT 2")?
+        assert !clean.stale(State {}) && doc.stale(State {})
+        assert (try doc.save("SELECT 3")).is_err()
+        assert read_text(path)? == "SELECT 2"
+        save_private(path,"SELECT 2")?
+        assert clean.stale(State {}) && (try clean.save("SELECT 4")).is_err()
+        let link = dir.join("link.sql")?
+        std.sys.Fs.symlink(path,link)?
+        assert (try open_document(link)).is_err()
+        assert (try create_document(link,"injected")).is_err()
+        let (_,again) = open_document(path)?
+        std.sys.Fs.remove(path)?
+        assert again.stale(State {}) && (try again.save("new")).is_err()
+        assert !present(path)?
+    }
+}
+
+test "library edits compare the live copy including metadata before changing one id" {
+    let state = State {}
+    let original = LibraryCopy { snippet: SavedQuery { id: "a",name: "Total",sql: "select 42" },
+        metadata: QueryMetadata { folder: "Billing" } }
+    assert original.matches("bill 42 tOT")
+    state.save_query(original,.None)?
+    let revised = original.clone()
+    revised.metadata.connection_id = .Some("db")
+    state.save_query(revised,.Some(original.clone()))?
+    assert (try state.save_query(original,.Some(original.clone()))).is_err()
+    assert (try state.remove_query(original)).is_err()
+    assert state.saved_copy("a") == .Some(revised.clone())
+    state.remove_query(revised)?
+    assert state.snippets.is_empty() && state.query_metadata.is_empty()
+    assert (try state.save_query(revised,.Some(revised.clone()))).is_err()
+}
+
+test "history uses inclusive UTC dates, keeps newest entries and detects changed deletion reviews" {
+    let state = State {}
+    let entry = HistoryEntry { id: "sql",connection_id: "a",sql: "SELECT 1",executed_at: "2026-04-01T01:00:00+02:00",error: .Some("oops") }
+    let filter = HistoryFilter { connection_id: .Some("a"),start: "2026-03-31",through: "2026-03-31",status: .Failure,text: "oops sele" }
+    assert filter.prepare()?.matches(entry)
+    assert !filter.prepare()?.matches(HistoryEntry { executed_at: "invalid" })
+    assert (try HistoryFilter { start: "2026-02-29" }.prepare()).is_err()
+    state.record(entry.clone())
+    let review = state.review_history(filter)?
+    assert review.count == 1
+    state.record(HistoryEntry { id: "other" })
+    assert (try state.remove_history(filter,review)).is_err()
+    let latest = state.review_history(filter)?
+    state.remove_history(filter,latest)?
+    assert state.history.len() == 1 && state.history[0].id == "other"
+    for i in 0..1001 { state.record(HistoryEntry { id: "$i" }) }
+    assert state.history.len() == 1000 && state.history[0].id == "1"
+}
+
+test "history compares calendar days, including leap seconds and timestamps outside the Unix nanosecond range" {
+    let old = "1600-03-01 01:10:60.123456789012+02:00"
+    assert history_label(old) == "1600-02-29 23:10:60 UTC"
+    assert history_label("9999-12-31t23:45:00−00:30") == "+10000-01-01 00:15:00 UTC"
+    assert history_label("0000-01-01T00:00:00+00:01") == "-0001-12-31 23:59:00 UTC"
+    let filter = HistoryFilter { start: "\u{2003}1600-2-29",through: "1600- 02-29\u{3000}" }
+    let selection = filter.prepare()?
+    assert selection.matches(HistoryEntry { executed_at: old.clone() })
+    assert !selection.matches(HistoryEntry { executed_at: "1600-03-01T00:00:00Z" })
+    for invalid in ["legacy","1600-02-29T22:30:10+24:00","1600-02-29T12:60:00Z","1600-02-29T12:00:00.Z",
+        "1600-02-29T12:00:00Z ","1600-02-29T12:00:01.01","1600-02-29T12:00:01.雪","1600-02-2雪00:00:00Z"] {
+        assert history_stamp(invalid).is_none() && history_label(invalid) == invalid
+        let entry = HistoryEntry { executed_at: invalid.clone() }
+        assert !selection.matches(entry) && HistoryFilter {}.prepare()?.matches(entry)
+    }
+    let state = State { history: [HistoryEntry { executed_at: old },HistoryEntry { executed_at: "invalid" }] }
+    let review = state.review_history(filter)?
+    filter.start = "1600-02-29"
+    filter.through = "1600-02-28"
+    assert (try state.remove_history(filter,review)).is_err() && state.history.len() == 2
+    filter.through = "1600-02-29"
+    state.remove_history(filter,review)?
+    assert state.history.len() == 1 && state.history[0].executed_at == "invalid"
+}

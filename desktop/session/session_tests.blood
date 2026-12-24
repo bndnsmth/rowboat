@@ -1,0 +1,442 @@
+namespace rowboat
+
+/// In-memory fixtures bypass Store.recover, so validate them here.
+fn Workbench.restore(mut s: Workbench,move archive: SessionArchive,reopen: Option<str> = .None) fails { Error } {
+    archive.validate()?
+    install_session(mut s,move archive,reopen)
+}
+
+test "snapshot copies large drafts and saved baselines once across live and archived workspaces" {
+    let s = Workbench {}
+    for i in 1..3 {
+        let d = Desk.new(i,Profile.offline("Shop $i","shop$i"),Explorer {},false)
+        d.tabs[0].editor = Editor.new("SELECT $i; --${"x".repeat(MIB)}",.SQLite)
+        d.tabs[0].editor.select(i,i)
+        d.tabs[0].editor.split = true
+        d.tabs[0].bind(.Saved { baseline: LibraryCopy {
+            snippet: SavedQuery { id: "q$i",name: "Baseline $i",sql: "SELECT $i; --${"y".repeat(MIB)}" },
+            metadata: QueryMetadata {} } })
+        if i == 1 { s.spaces.push(move d) }
+        else {
+            let a = d.capture(s.state)
+            a.layout.open = false
+            s.archived.push(move a)
+        }
+    }
+    let before = std.perf.heap_bytes()
+    let saved = s.snapshot()
+    let bytes = std.perf.heap_bytes()-before
+    // Four strings just over 1 MiB, each rounded up to a 2 MiB buffer.
+    // Leave room for metadata while catching even one extra large copy.
+    assert bytes < 9*MIB
+    saved.validate()?
+    for i in 0..2 {
+        let id = i+1
+        let w = saved.workspaces[i]
+        assert w.active_tab == id && w.view.mirrored == [id] && w.view.cursors.lookup("$id") == .Some(id)
+        assert w.documents.get_view("$id") is .Some(.Saved { baseline }) && baseline.snippet.id == "q$id"
+        assert saved.tabs[i].id == id && saved.tabs[i].sql.starts_with("SELECT $id;")
+    }
+    s.spaces[0].tabs[0].editor = Editor.new("changed",.SQLite)
+    s.archived.clear()
+    let next = Workbench {}
+    let expected = saved.clone()
+    let start = std.perf.heap_bytes()
+    next.restore(move saved)?
+    // Includes the serialized size check, editor document and indexes.
+    assert std.perf.heap_bytes()-start < 8*MIB
+    assert next.spaces.len() == 1 && next.archived.len() == 1
+    assert next.spaces[0].tabs[0].dirty() && next.snapshot() == expected
+}
+
+test "session remapping keeps overlapping local IDs separate and rejects invalid ownership before installation" {
+    let d = Desk.new(2,Profile.offline("Shop","shop"),Explorer {},false)
+    d.new_tab("SELECT 2")
+    d.other_sql = .Some(1)
+    d.tabs[0].editor.split = true
+    d.tabs[1].editor.select(3,3)
+    let s = Workbench { active: 1,spaces: [Desk.new(1,Profile.offline(),Explorer {},false),move d] }
+    let saved = s.snapshot()
+    let w = saved.workspaces[1]
+    assert w.active_tab == 3 && w.split_tab == .Some(2) && saved.active_tab == 3
+    assert w.view.mirrored == [2] && w.view.cursors.lookup("3") == .Some(3)
+    let next = Workbench {}
+    let invalid = saved.clone()
+    invalid.workspaces[1].split_tab = .Some(1)
+    assert (try next.restore(move invalid)) is .Err(.Storage(_))
+    assert next.spaces.is_empty() && next.archived.is_empty()
+    next.restore(saved.clone())?
+    assert next.snapshot() == saved
+}
+
+test "profile and column fingerprints include file identity and exact Unicode length" {
+    let cols: Vec<Column> = [Column { name: "id",data_type: "INTEGER",nullable: false,primary_key: true },
+        Column { name: "λ",data_type: "TEXT" }]
+    assert column_digest(cols) == "ca518752d894b856b3fef236235d62c1db2252b4825a0d72e6cddcf41c6daf36"
+    let file = std.sys.Stat { kind: .File,len: 0,modified: std.time.Timestamp { ns: 0 },dev: 42,inode: 313 }
+    let p = Profile { file: .Some(FileOptions { path: "/shop.sqlite",mode: .CreateIfMissing }), ..Profile.offline("Shop","abc") }
+    let target = target_digest(p,.Some(file))?
+    assert target == "cd736f375332e229ec6202ae7c9da5edd29c9f684dc45371ef925929b4f0eaba"
+    p.name = "Renamed"
+    assert target == target_digest(p,.Some(file))?
+    file.inode += 1
+    assert target != target_digest(p,.Some(file))?
+    assert (try target_digest(p,.None)).is_err()
+}
+
+test "unlisted workspaces follow the saved strip with unassigned drafts first and stable tab order" {
+    let tabs: Vec<TabBuffer> = [
+        TabBuffer { id: 15,connection_id: .Some("z"),title: "First",sql: "SELECT 1" },
+        TabBuffer { id: 1,connection_id: .Some("seen"),title: "Known",sql: "SELECT 2" },
+        TabBuffer { id: 0,connection_id: .Some("z"),title: "Second",sql: "SELECT 3" },
+        TabBuffer { id: 2,connection_id: .Some("é"),title: "Later",sql: "SELECT 4" },
+        TabBuffer { id: 3,connection_id: .Some("a"),title: "First profile",sql: "SELECT 5" },
+        TabBuffer { id: 17,title: "Scratch",sql: "SELECT 6" }
+    ]
+    for version in 1..7 {
+        let archive = SessionArchive { version,active_tab: 0,tabs: tabs.clone() }
+        if version > 1 { archive.workspaces.push(WorkspaceBuffer { active_tab: 1,connection_id: .Some("seen"),focused_pane: 0,open: true }) }
+        let s = Workbench {}
+        s.restore(move archive)?
+        assert s.spaces.len() == 5 && s.active == 3
+        let owners = Vec.new<str>()
+        for d in s.spaces { owners.push(d.profile.id.clone()); assert !d.online && d.running == 0 }
+        if version == 1 { assert owners == ["","a","seen","z","é"] }
+        else { assert owners == ["seen","","a","z","é"] }
+        let d = s.spaces[s.active]
+        assert d.active == 0 && d.tabs.len() == 2 && d.tabs[0].title == "First" && d.tabs[1].title == "Second"
+        let saved = s.snapshot()
+        saved.validate()?
+        assert saved.active_tab == saved.tabs[3].id && saved.tabs[4].sql == "SELECT 3"
+        let next = Workbench {}
+        next.restore(saved.clone())?
+        assert next.snapshot() == saved
+    }
+}
+
+test "offline inspector geometry survives SQL and table handoff without restoring a record or a search" {
+    let d = Desk.new(7,Profile.offline("Shop","shop"),Explorer {},false)
+    let layout = InspectorLayout { open: true,bottom: true }
+    d.panes.inspector_height = .Some(198)
+    d.query_inspector = .Some(layout)
+    let s = Workbench { spaces: [move d] }
+    let saved = s.snapshot()
+    assert saved.workspaces[0].view.query_inspector == .Some(layout)
+    let next = Workbench {}
+    next.restore(move saved)?
+    assert next.spaces[0].query_inspector == .Some(layout) && next.spaces[0].panes.inspector_height == .Some(198)
+    let columns: Vec<Column> = [Column { name: "v" }]
+    let sh = Sheet.new(Grid { columns: columns.clone(),rows: [[.Text("new value")]] })
+    let view = TableView.new(digest_text("shop"),Table { schema: "main",name: "items" },1,column_digest(columns))
+    sh.remember(mut view)
+    assert view.inspector.is_none()
+    view.inspector = .Some(layout)
+    sh.restore_layout(view)
+    assert sh.inspector_layout() == .Some(layout) && !sh.selected && sh.record.search.is_empty()
+    sh.show_record(false)
+    sh.remember(mut view)
+    assert view.inspector == .Some(InspectorLayout { bottom: true,open: false })
+}
+
+test "session file roundtrips offline ownership, table settings and bound drafts with no live data" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-recover")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let p = Profile { engine: .Postgres,host: "db.private",username: "admin",database: "private-database",port: 5432, ..Profile.offline("Reports","pg") }
+        let secret = "secret-session-pwd"
+        let d = Desk.new(1,p.clone(),Explorer { target: target_digest(p,.None)? },true)
+        d.session_secret = .Some(secret.clone())
+        d.tabs[0].editor = Editor.new("SELECT 'λ'",.PostgreSQL)
+        d.tabs[0].editor.select(10,10)
+        let binding = create_document(dir.join("daily.sql")?,d.tabs[0].editor.text)?
+        d.tabs[0].bind(move binding)
+        d.tabs[0].editor.split = true
+        d.new_tab("SELECT :id")
+        d.other_sql = .Some(1)
+        d.right_pane = true
+        let t = Table { schema: "public",name: "customers" }
+        let page = Page { sort: [Ordering { column: "id",ascending: false }],
+            filter: .Some(.Leaf(Condition { column: "id",op: .Eq,value: .Text("FilterSecret") })) }
+        let data = Grid { columns: [Column { name: "id" },Column { name: "name" }],rows: [[.Text("42"),.Text("ResultSecret")]] }
+        let sh = Sheet.new(move data)
+        sh.widths[0] = 155.0
+        sh.freeze = true
+        let _ = sh.hidden.insert(1)
+        d.last += 1
+        d.preview_tab = .Some(d.last)
+        d.tabs.push(Tab { id: d.last,title: "customers",table: .Some(t),mode: .Data,results: [move sh],page })
+        d.active = 2
+        let s = Workbench { state: State { connections: [p] },spaces: [move d,Desk.new(2,Profile.offline(),Explorer {},false)] }
+        let snap = s.snapshot()
+        store.checkpoint(snap)?
+        let path = dir.join("session.json")?
+        let disk = read_text(path)?
+        for private in [secret,"db.private","private-database","ResultSecret","FilterSecret"] { assert !disk.contains(private) }
+        assert (std.sys.Fs.lstat(path)?.mode & 511) == 384
+        assert !present(dir.join("state.json")?)?
+        let restored = store.recover()?
+        assert restored == snap
+        std.sys.Fs.remove(dir.join("daily.sql")?)?
+        let b = Workbench { state: s.state.clone() }
+        b.restore(move restored)?
+        assert b.spaces.len() == 2 && b.active == 0 && !b.browser
+        let r = b.spaces[0]
+        assert r.session_secret.is_none() && !r.online && r.running == 0
+        assert r.tabs[0].editor.text == "SELECT 'λ'" && r.tabs[0].editor.caret() == 10
+        assert r.tabs[0].editor.split && r.other_sql == .Some(1) && r.right_pane
+        assert r.tabs[0].close_action(b.state) is .Check(doc) && !doc.file_current()
+        assert r.tabs[0].close_action(b.state,.Some(false)) is .Guard(_)
+        assert r.tabs[2].results.is_empty() && r.active == 2 && r.preview_tab == .Some(3)
+        let v = r.tabs[2].restore ?? fail Error.Storage("missing table view")
+        assert v.widths[0] == 155 && v.hidden == [1] && v.freeze
+        assert v.filter is .Omitted && !v.order[0].ascending
+        assert b.snapshot() == snap
+        let invalid = snap.clone()
+        invalid.tabs[0].connection_id = .None
+        assert (try store.checkpoint(invalid)).is_err()
+        assert read_text(path)? == disk
+        let damaged = disk.replace("SELECT :id",r"SELECT \ud800")
+        assert damaged != disk
+        save_private(path,damaged)?
+        assert (try store.recover()).is_err() && read_text(path)? == damaged
+        save_private(path,r#"{"version":7,"active_tab":0,"tabs":[]}"#)?
+        assert (try store.recover()).is_err()
+    }
+}
+
+test "saved table resume checks original target, kind, schema and filter before any browse" {
+    provide { std.sys.Host, Drivers, Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-view")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        provide { Connected(db,ticket) } {
+            let _ = select_sql("CREATE TABLE sales(id INTEGER PRIMARY KEY, name TEXT)")?
+            let _ = select_sql("INSERT INTO sales VALUES (1,'alpha'),(2,'beta')")?
+            let target = inspect_session(p,"main")?.target
+            let t = Table { schema: "main",name: "sales" }
+            let cols = structure(t)?.columns
+            let v = TableView { kind: .Some("TABLE"),filter: .Saved("f1"),hidden: [0],widths: [101,102],
+                order: [Ordering { column: "id",ascending: false }],..TableView.new(target,t,2,column_digest(cols)) }
+            let subject = v.subject()
+            let check = subject.check(p,target)?
+            let filter = Predicate.Leaf(Condition { column: "id",op: .Eq,value: .Text("1") })
+            let state = State { connections: [p.clone()] }
+            let .Review(missing) = v.resume_plan(check,state,p.id)? else { fail Error.Storage("Expected missing filter") }
+            assert missing.cause is .Missing
+            state.add_filter(SavedFilter { id: "f1",name: "First",connection_id: p.id.clone(),table: t.clone(),expression: move filter },cols)?
+            assert (try v.resume_plan(check,state,p.id,.Some(missing))).is_err()
+            let .Ready(ok,page) = v.resume_plan(check,state,p.id)? else { fail Error.Storage("missing table data") }
+            let data = ok.load_page(page,target)?
+            assert data.rows.len() == 1 && data.value(0,1) == "alpha"
+            assert Database.transaction() is .Idle
+            v.structure = true
+            let .Ready(metadata,_) = v.resume_plan(check,state,p.id)? else { fail Error.Storage("missing table structure") }
+            assert metadata.structure && (try metadata.load_page(page,target)).is_err()
+            let _ = select_sql("ALTER TABLE sales ADD COLUMN more TEXT")?
+            assert (try ok.load_page(page,target)).is_err() && Database.transaction() is .Idle
+            let changed = subject.check(p,target)?
+            let .Review(reset) = v.resume_plan(changed,state,p.id)? else { fail Error.Input("Missing schema review") }
+            assert reset.cause is .Definition
+            v.structure = false
+            assert (try subject.check(p,"different")).is_err()
+            let .Ready(clean,fresh) = v.resume_plan(changed,state,p.id,.Some(reset.clone()))? else { fail Error.Input("Missing reset") }
+            assert clean.hidden.is_empty() && fresh.filter.is_none() && fresh.sort.is_empty()
+            assert clean.load_page(fresh,target)?.rows.len() == 2
+            let _ = select_sql("ALTER TABLE sales ADD COLUMN newer TEXT")?
+            assert v.resume_plan(subject.check(p,target)?,state,p.id,.Some(reset))? is .Review(_)
+            let _ = select_sql("DROP TABLE sales")?
+            assert (try subject.check(p,target)).is_err()
+        }
+    }
+}
+
+test "closed documents are bounded and retain neither result sets nor startup authority" {
+    provide { std.sys.Host, Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(7,Profile.offline(),Explorer {},false)
+        let state = State {}
+        for i in 0..26 {
+            d.new_tab("SELECT $i")
+            d.close_tab(state)
+        }
+        assert d.closed.len() == 24
+        d.reopen(pool,state)?
+        assert d.tabs[d.active].editor.text == "SELECT 25"
+        let start = StartupRun { workspace: 7,tab: d.tabs[d.active].id,text: "SELECT 25",revision: d.tabs[d.active].editor.document.rev() }
+        assert start.current(d)
+        d.tabs[d.active].editor.replace("-- changed",d.engine)
+        assert !start.current(d)
+        d.tabs[d.active].editor.splice(.Undo,d.engine)
+        assert !start.current(d)
+        assert (try Startup.parse(["--query"])).is_err()
+        assert Startup.parse(["--connection","local","--help","--bad"])?.action is .Help
+        assert Startup.parse(["--connection","--help"])?.connection == .Some("--help")
+        assert Startup.parse(["--connection","--headless-render"])?.action is .Open
+        let dir = std.r#test.TempDir.with_prefix("rowboat-startup")?
+        defer dir.close_quiet()
+        let path = dir.join("a.sql")?
+        assert (try Startup.parse(["--query",path.clone(),"-V"])).is_err()
+        save_private(path,"SELECT 1")?
+        let flags = Startup.parse(["--query",path.clone(),"--connection","local"])?
+        save_private(path,"SELECT 2")?
+        assert flags.connection == .Some("local") && flags.query is .Some(file) && file.sql == "SELECT 1"
+        pool.stop()
+    }
+}
+
+test "explicit SQL owns a new unsplit tab and never adopts the recovered blank or its mirror" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench {}
+        let i = s.space(Profile.offline())
+        s.spaces[i].tabs[0].title = "Untitled note"
+        s.spaces[i].tabs[0].editor.split = true
+        let saved = s.snapshot()
+        let sql = "SELECT 'file only';"
+        for archived in [false,true] {
+            let a = saved.clone()
+            a.workspaces[0].open = !archived
+            let w = Workbench {}
+            w.restore(move a)?
+            assert w.spaces.is_empty() == archived
+            w.startup(pool,Startup { query: .Some(StartupFile { title: "file.sql",sql: sql.clone() }) })?
+            assert !w.browser && w.archived.is_empty() && w.spaces.len() == 1
+            let d = w.spaces[w.active]
+            assert d.active == 1 && d.tabs.len() == 2 && d.sql_id == d.tabs[1].id
+            assert d.tabs[0].title == "Untitled note" && d.tabs[0].editor.text.is_empty() && d.tabs[0].editor.split
+            assert d.tabs[1].title == "file.sql" && d.tabs[1].editor.text == sql && !d.tabs[1].editor.split
+            assert d.tabs[1].binding.is_none() && w.autorun.is_none() && w.pending == 0
+            assert w.snapshot().workspaces[0].open
+        }
+        for q in pool.inputs { assert q.len() == 0 }
+    }
+}
+
+test "explicit startup reopens the archived owner in order and gives only the supplied SQL permission to run" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-startup-archive")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let p = file_profile(dir.join("shop.sqlite")?,.CreateIfMissing)?
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        store.save(s.state)?
+        let i = s.space(p)
+        s.spaces[i].tabs[0].editor.replace("DELETE FROM sales;",.SQLite)
+        s.spaces[i].tabs[0].editor.select(6,6)
+        s.spaces[i].new_tab("DROP TABLE sales;")
+        s.spaces[i].other_sql = .Some(1)
+        s.spaces[i].right_pane = true
+        let v = TableView.new(digest_text("shop"),Table { schema: "main",name: "sales" },2,digest_text("sales"))
+        s.spaces[i].saved_table(v,100)
+        s.spaces[i].active = 2
+        s.spaces[i].preview_tab = .Some(3)
+        let _ = s.space(Profile.offline())
+        let _ = s.space(Profile.offline("Closed","gone"))
+        let a = s.snapshot()
+        a.workspaces[0].open = false
+        a.workspaces[2].open = false
+        store.checkpoint(a)?
+        let sql = "SELECT 41; SELECT 42;"
+        for explicit in [true,false] {
+            let pool = Workers.new()
+            defer pool.close()
+            let w = Workbench {}
+            let flags = Startup { connection: .Some(p.name.clone()) }
+            if explicit { flags.query = .Some(StartupFile { title: "run.sql",sql: sql.clone() }) }
+            w.load_storage(store,.None,flags)?
+            assert w.archived.len() == 1 && w.archived[0].layout.connection_id == .Some("gone")
+            w.startup(pool,move flags)?
+            assert w.spaces.len() == 2 && w.active == 0 && w.spaces[1].profile.id.is_empty()
+            let id = w.spaces[0].id
+            let slot = id%pool.inputs.len()
+            let connect = pool.inputs[slot].try_recv()?
+            assert connect.work is .Open { request,.. } && request.profile == existing_profile(p)
+            assert w.pending == connect.key.serial && pool.inputs[slot].len() == 0
+            w.finish(Finished { key: connect.key,answer: .Open(existing_profile(p),Explorer { target: v.target.clone() },.None) },pool)?
+            let job = pool.inputs[slot].try_recv()?
+            let d = w.spaces[0]
+            assert d.tabs[0].editor.caret() == 6 && d.tabs[0].editor.text == "DELETE FROM sales;"
+            assert d.tabs[1].editor.text == "DROP TABLE sales;" && d.tabs[2].restore == .Some(v.clone())
+            assert d.preview_tab == .Some(3) && w.autorun.is_none() && w.state.history.is_empty()
+            if explicit {
+                assert d.active == 3 && d.tabs.len() == 4 && d.other_sql.is_none() && !d.right_pane
+                assert job.key.document == d.tabs[3].id && job.work is .Run { text,.. } && text == sql
+            } else {
+                assert d.active == 2 && d.tabs.len() == 3 && d.other_sql == .Some(1) && d.right_pane
+                assert job.key.document == d.tabs[2].id && job.work is .Resume(_)
+            }
+            for q in pool.inputs { assert q.len() == 0 }
+            w.snapshot().validate()?
+        }
+    }
+}
+
+test "invalid state leaves locked recovery readable offline and cannot authorize saves or startup SQL" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-state-offline")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let lock = store.lock()?
+        defer std.sys.close_quiet(move lock)
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let previous = Workbench {}
+        let i = previous.space(Profile.offline("Shop","shop"))
+        previous.spaces[i].tabs[0].editor.replace("SELECT 'unpublished';",.SQLite)
+        store.checkpoint(previous.snapshot())?
+        let recovery = read_text(dir.join("session.json")?)?
+        let path = dir.join("state.json")?
+        for invalid in ["{",r#"{"preferences":{"page_size":"wrong type"}}"#] {
+            save_private(path,invalid)?
+            let s = Workbench {}
+            s.load_storage(store)?
+            assert !s.writable && s.storage_error.contains("Application state unavailable")
+            assert s.spaces.len() == 1 && s.spaces[0].profile.id == "shop" && !s.spaces[0].online
+            assert s.spaces[0].missing_owner() && !CommandAction.Reconnect.reason(s.spaces[0]).is_empty()
+            assert !CommandAction.ConnectionSettings.reason(s.spaces[0]).is_empty()
+            assert s.spaces[0].tabs[0].editor.text == "SELECT 'unpublished';"
+            s.startup(pool,Startup { connection: .Some("shop"),query: .Some(StartupFile { title: "run.sql",sql: "DELETE FROM data;" }) })?
+            assert s.spaces.len() == 2 && s.active == 1 && s.spaces[1].profile.id.is_empty()
+            assert !s.spaces[1].missing_owner() && CommandAction.Reconnect.reason(s.spaces[1]).is_empty()
+            assert s.spaces[1].tabs[0].editor.text == "DELETE FROM data;" && s.spaces[1].status.contains("No SQL was submitted")
+            assert s.autorun.is_none() && s.pending == 0 && s.spaces[1].session_secret.is_none()
+            for q in pool.inputs { assert q.len() == 0 }
+            s.changed()
+            assert !s.recovery_pending && (try s.persist(writer,store)).is_err()
+            assert read_text(path)? == invalid && read_text(dir.join("session.json")?)? == recovery
+            let other = Workbench {}
+            other.load_storage(store,.Some(.Conflict("Locked by another owner")))?
+            assert other.storage_error.contains("Locked by another owner") && other.spaces.is_empty() && !other.writable
+            let preview = Workbench { headless: true }
+            assert (try preview.load_storage(store)).is_err()
+        }
+    }
+}
+
+test "a busy directory exposes valid profiles without importing another window's recovery" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-state-locked")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let p = file_profile(dir.join("db")?,.Existing)?
+        store.save(State { connections: [p.clone()] })?
+        save_private(dir.join("session.json")?,"not a session")?
+        let s = Workbench {}
+        s.load_storage(store,.Some(.Conflict("Locked by another owner")))?
+        assert s.spaces.is_empty() && !s.writable && s.state.connections == [p.clone()]
+        assert s.storage_error == "Locked by another owner"
+        let owner = Workbench {}
+        owner.load_storage(store)?
+        assert !owner.writable && owner.spaces.is_empty() && owner.storage_error.contains("Invalid SQL recovery")
+        assert owner.state.connections == [p.clone()] && read_text(dir.join("session.json")?)? == "not a session"
+    }
+}

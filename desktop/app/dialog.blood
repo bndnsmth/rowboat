@@ -1,0 +1,269 @@
+namespace rowboat
+
+/// Kept outside the session archive and preferences. The main window keeps
+/// its layout across workspace switches; a detached window has its own book.
+@derive(Copy,Eq,Show)
+enum DialogKind {
+    Connections,Login,Close,Approval,Parameters,Queries,History,Snippets,File,Name,Delete,
+    Settings,Picker,Definition,Row,Review,Recovery,Paste,Cell,Filters,Value,
+    Snapshots,Links,Diagram,Tools,Jobs,Metrics,Object,Catalog,Design,Role,Access,
+    Live,Share,Plan,Transfer,Execution
+}
+
+fn Panel.dialog(panel: Panel) -> Option<DialogKind> {
+    .Some(match panel {
+        .None => return .None
+        .Parameters(_) => .Parameters
+        .Library(f) => match f.page {
+            .OpenFile | .SaveFile => .File
+            .Name | .Rename => .Name
+            .Delete => .Delete
+            .History => .History
+            .Template | .Templates => .Snippets
+            .Queries => .Queries
+        }
+        .Settings(_) => .Settings
+        .Picker(_) => .Picker
+        .Login(_) => .Login
+        .Definition(_) => .Definition
+        .Row(_) => .Row
+        .Review(_) => .Review
+        .Recovery(_) => .Recovery
+        .Paste(_) => .Paste
+        .Fill(f) => if f.expanded { .Cell } else { return .None }
+        .Filters(_) => .Filters
+        .Value(_) => .Value
+        .Snapshots => .Snapshots
+        .Links(_) => .Links
+        .Diagram(_) => .Diagram
+        .Tools => .Tools
+        .Jobs => .Jobs
+        .Execution => .Execution
+        .Metrics(_) => .Metrics
+        .Object(_) => .Object
+        .Catalog(_) => .Catalog
+        .Design(_) => .Design
+        .Role(f) => if f.op is .Matrix { .Access } else { .Role }
+        .Live(_) => .Live
+        .Share(_) => .Share
+        .Plan(_) => .Plan
+        .Transfer(_) => .Transfer
+    })
+}
+
+fn DialogKind.spec(k: DialogKind) -> (str,f32,f32) {
+    match k {
+        .Connections => ("manager",652.0,436.0)
+        .Login => ("login",650.0,439.0)
+        .Close => ("close",570.0,314.0)
+        .Approval => ("approval",1100.0,780.0)
+        .Parameters => ("parameters",774.0,780.0)
+        .Queries | .History | .Snippets => ("library",868.0,780.0)
+        .File => ("file",660.0,345.0)
+        .Name => ("name",660.0,490.0)
+        .Delete => ("delete",660.0,490.0)
+        .Settings => ("settings",866.0,780.0)
+        .Picker => ("picker",793.0,780.0)
+        .Definition => ("definition",850.0,780.0)
+        .Row => ("row",832.0,780.0)
+        .Review => ("review",920.0,780.0)
+        .Recovery => ("recovery",934.0,780.0)
+        .Paste => ("paste",868.0,780.0)
+        .Cell => ("cell",724.0,780.0)
+        .Filters => ("filter",974.0,780.0)
+        .Value => ("value",928.0,780.0)
+        .Snapshots => ("pins",1180.0,780.0)
+        .Links => ("links",950.0,780.0)
+        .Diagram => ("diagram",1220.0,780.0)
+        .Tools => ("tools",840.0,780.0)
+        .Jobs => ("jobs",820.0,780.0)
+        .Execution => ("execution",700.0,640.0)
+        .Metrics => ("metrics",1140.0,780.0)
+        .Object => ("object",1100.0,780.0)
+        .Catalog => ("catalog",1150.0,780.0)
+        .Design => ("design",1010.0,780.0)
+        .Role => ("roles",980.0,780.0)
+        .Access => ("roles",1190.0,780.0)
+        .Live => ("live",1120.0,780.0)
+        .Share => ("share",1100.0,780.0)
+        .Plan => ("plan",1100.0,780.0)
+        .Transfer => ("transfer",906.0,780.0)
+    }
+}
+
+/// Dense forms retain a usable working area inside a smaller scroll viewport.
+/// Single-column pages and text viewers can use the entire available width.
+fn DialogKind.minimum(k: DialogKind) -> ui.Size {
+    let w = match k {
+        .File | .Value | .Plan | .Definition | .Close | .Name | .Delete | .Picker | .Connections | .Login | .Execution => 420.0
+        .Cell | .Share | .Tools | .Jobs | .Links | .Queries | .Snippets | .Settings | .Snapshots => 550.0
+        .Row | .Review | .Recovery | .Parameters | .Paste | .History | .Approval => 620.0
+        _ => 700.0
+    }
+    let h = match k {
+        .Close | .Connections => 240.0
+        .Value | .Plan | .Definition | .File | .Delete | .Share | .Approval => 320.0
+        .Cell | .Links | .Parameters | .Queries | .Picker | .Login | .Settings => 400.0
+        .Transfer | .Diagram | .Live | .Filters | .Metrics | .Design => 525.0
+        _ => 472.0
+    }
+    ui.Size { w,h }
+}
+
+@derive(Copy,Eq)
+struct DialogFrame {
+    kind: DialogKind
+    room: ui.Size
+    size: ui.Size
+    content: ui.Size
+    maximized: bool
+    pan: f32
+}
+
+@derive(Copy,Eq)
+struct DialogGeometry {
+    win: u64
+    kind: DialogKind
+    requested: Option<ui.Size> = .None
+    maximized: bool = false
+    pan: f32 = 0.0
+    drag: Option<ui.Size> = .None
+}
+
+struct DialogBook { entries: Vec<DialogGeometry> = [] }
+
+@derive(Copy,Eq)
+enum DialogMsg {
+    Zoom
+    Drag(ui.DragEvent)
+    Step(f32,f32)
+    Pan(bool)
+}
+
+fn dialog_clamp(size: ui.Size,room: ui.Size) -> ui.Size {
+    ui.Size { w: std.num.min(room.w,std.num.max(420.0,size.w)),h: std.num.min(room.h,std.num.max(240.0,size.h)) }
+}
+
+fn DialogBook.frame(book: DialogBook,win: u64,kind: DialogKind,viewport: ui.Size,natural: Option<ui.Size> = .None) -> DialogFrame {
+    let room = ui.Size { w: std.num.max(200.0,viewport.w-32.0),h: std.num.max(160.0,viewport.h-32.0) }
+    let (_,w,h) = kind.spec()
+    let size = natural ?? ui.Size { w: std.num.min(w,viewport.w-56.0),h: std.num.min(h,viewport.h-66.0) }
+    let maximized = false
+    let pan = 0.0
+    for g in book.entries {
+        if g.win != win || g.kind != kind { continue }
+        maximized = g.maximized
+        size = if maximized { room } else { g.requested ?? size }
+        pan = g.pan
+        break
+    }
+    size = dialog_clamp(size,room)
+    let min = kind.minimum()
+    let content = ui.Size { w: std.num.max(min.w,size.w),h: std.num.max(min.h,size.h) }
+    DialogFrame { kind,room,size,content,maximized,pan: clamp(pan,0.0,content.w-size.w) }
+}
+
+fn DialogBook.edit(mut book: DialogBook,win: u64,frame: DialogFrame,action: DialogMsg) {
+    let i = book.entries.len()
+    for j in 0..i {
+        if book.entries[j].win == win && book.entries[j].kind == frame.kind { i = j; break }
+    }
+    let g = if i < book.entries.len() { book.entries[i] } else { DialogGeometry { win,kind: frame.kind } }
+    match action {
+        .Zoom => { g.maximized = !g.maximized; g.drag = .None; g.pan = 0.0 }
+        .Pan(right) => {
+            let step = frame.size.w*0.7
+            g.pan = clamp(frame.pan+if right { step } else { -step },0.0,frame.content.w-frame.size.w)
+        }
+        .Step(dx,dy) => {
+            let at = if g.maximized { frame.room } else { dialog_clamp(g.requested ?? frame.size,frame.room) }
+            g.requested = .Some(dialog_clamp(ui.Size { w: at.w+dx,h: at.h+dy },frame.room))
+            g.maximized = false
+            g.drag = .None
+            g.pan = 0.0
+        }
+        .Drag(e) => match e.kind {
+            .Start => {
+                if g.maximized { g.requested = .Some(frame.size) }
+                g.maximized = false
+                g.drag = .Some(frame.size)
+            }
+            .Move | .End => {
+                let start = g.drag ?? return
+                // The center stays fixed as both edges move.
+                g.requested = .Some(dialog_clamp(ui.Size { w: start.w+2.0*e.dx,h: start.h+2.0*e.dy },frame.room))
+                g.pan = 0.0
+                if e.kind is .End { g.drag = .None }
+            }
+            .Cancel => g.drag = .None
+        }
+    }
+    if i == book.entries.len() { book.entries.push(g) }
+    else { book.entries[i] = g }
+}
+
+fn Workbench.dialog_kind(s: Workbench,win: u64,owner: u64) -> Option<DialogKind> {
+    if s.closing is .Some(req) { return if req.window == win && !req.silent { .Some(.Close) } else { .None } }
+    if win == 0 && s.browser && owner == 0 { return .Some(if s.options.is_some() { .Settings } else { .Connections }) }
+    let i = s.index(owner) ?? return .None
+    let d = s.spaces[i]
+    if d.separate && win != d.id || !d.separate && (win != 0 || s.browser || s.active != i) { return .None }
+    if d.approval.is_some() { .Some(.Approval) } else { d.panel.dialog() }
+}
+
+fn Workbench.prune_dialogs(mut s: Workbench) {
+    let i = s.dialogs.entries.len()
+    while i > 0 {
+        i -= 1
+        let g = s.dialogs.entries[i]
+        if g.win != 0 && !(s.index(g.win) is .Some(n) && s.spaces[n].separate) {
+            let _ = s.dialogs.entries.remove(i) ?? continue
+        } else if g.drag.is_some() {
+            let owner = if g.win != 0 { g.win } else if s.browser || s.active >= s.spaces.len() { 0u64 } else { s.spaces[s.active].id }
+            if s.dialog_kind(g.win,owner) != .Some(g.kind) { s.dialogs.entries[i].drag = .None }
+        }
+    }
+}
+
+fn dialog_zoom(mut v: ui.View<Msg>,frame: DialogFrame,p: Palette) {
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(p.hover)),pressed_bg: .Some(rgb(p.active)),radius: 5.0 })
+    v.col("zoom",ui.Box { w: .Fixed(29.0),h: .Fixed(29.0),style }) { mut v =>
+        v.on_click(.Dialog(frame,.Zoom))
+        v.describe(0,if frame.maximized { "Restore dialog size" } else { "Maximize dialog" })
+        if frame.maximized {
+            ink(mut v,11.0,7.0,11.0,1.25,p.body)
+            ink(mut v,20.75,7.0,1.25,11.0,p.body)
+        }
+        let x = if frame.maximized { 7.0 } else { 8.0 }
+        let y = if frame.maximized { 10.0 } else { 8.0 }
+        let w = if frame.maximized { 11.0 } else { 13.0 }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x,y,w,w),fill: ui.Color.clear(),radius: 1.6,border_w: 1.3,border_color: rgb(p.body) })
+    }
+}
+
+/// A sibling of the action row, so the grip takes no width from the actions.
+fn dialog_grip(mut v: ui.View<Msg>,frame: DialogFrame,p: Palette) {
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(p.hover)),pressed_bg: .Some(rgb(p.active)),radius: 4.0 })
+    v.col("corner",ui.Box { h: .Fill,align: .End,justify: .End,pad: ui.Insets.all(2.0) }) { mut v =>
+        v.col("grip",ui.Box { w: .Fixed(18.0),h: .Fixed(18.0),style }) { mut v =>
+            let target = v.scope_id()
+            v.on_click(.Focus(target))
+            v.on_drag { e => .Some(.Dialog(frame,.Drag(e))) }
+            v.describe(0,"Resize dialog. Use arrow keys, or Shift and an arrow for smaller steps.")
+            for small in [false,true] {
+                let step = if small { 8.0 } else { 32.0 }
+                let mods = ui.Mods { shift: small }
+                v.on_key(.Left,mods,.Dialog(frame,.Step(-step,0.0)))
+                v.on_key(.Right,mods,.Dialog(frame,.Step(step,0.0)))
+                v.on_key(.Up,mods,.Dialog(frame,.Step(0.0,-step)))
+                v.on_key(.Down,mods,.Dialog(frame,.Step(0.0,step)))
+            }
+            let color = if v.is_hovered(target) { p.accent } else { p.muted }
+            for row in 0..3 {
+                for col in 0..row+1 {
+                    ink(mut v,12.0-col.to_f32()*4.0,4.0+row.to_f32()*4.0,2.0,2.0,color)
+                }
+            }
+        }
+    }
+}

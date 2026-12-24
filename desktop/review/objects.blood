@@ -1,0 +1,237 @@
+namespace rowboat
+
+@derive(Copy,Eq)
+enum ObjectPage { List,Definition,Evidence,Edit }
+
+fn ObjectField.label(k: ObjectField) -> str {
+    match k {
+        .Query => "Query",.Body => "Body",.Comment => "Comment",.Security => "Security",
+        .Mode => "Enabled mode",.Options => "Options",.Refresh => "Refresh",.Index => "Add index"
+    }
+}
+
+struct ObjectDraft {
+    field: ObjectField = .Body
+    text: Editor = Editor {}
+    values: Vec<str> = ["","","","","",""]
+    mode: TriggerState = .Enabled
+    cycle: Option<bool> = .None
+    definer: bool = false
+    populated: bool = true
+    concurrent: bool = false
+    unique: bool = false
+}
+
+fn ObjectPanel.draft_for(panel: ObjectPanel,field: ObjectField) -> ObjectDraft fails { Error } {
+    if panel.original.is_none() { fail .Conflict("Load a definition first") }
+    let engine = panel.target.engine
+    if !panel.edits.fields.contains(field) { fail .Conflict("This operation is unavailable for the selected object") }
+    let f = ObjectDraft { field }
+    match field {
+        .Body => f.text = Editor.new(panel.edits.body,engine)
+        .Query => f.text = Editor.new(panel.edits.query,engine)
+        .Comment => f.text = Editor.new(panel.edits.routine.comment,engine)
+        .Security => f.definer = panel.edits.routine.definer
+        .Mode => f.mode = panel.edits.mode ?? fail .Query("Missing trigger mode")
+        .Index => { f.values[0] = panel.edits.index_name.clone(); f.values[1] = "[]" }
+        _ => ()
+    }
+    f
+}
+
+fn integer_option(text: str) -> Option<i64> fails { Error } {
+    let value = trim_space(text)
+    if value.is_empty() { return .None }
+    .Some(std.num.parse_i64(value) ?? fail .Input("Enter a signed whole number, or leave the field blank"))
+}
+
+fn ObjectPanel.valid_draft(panel: ObjectPanel) -> bool {
+    panel.edits.fields.contains(panel.draft.field) &&
+        (!(panel.draft.field is .Mode) || panel.edits.modes.contains(panel.draft.mode)) &&
+        (!panel.draft.concurrent || panel.edits.concurrent && panel.draft.populated)
+}
+
+fn ObjectPanel.patch(panel: ObjectPanel) -> ObjectPatch fails { Error } {
+    let kind = panel.kind
+    let f = panel.draft
+    if !panel.valid_draft() { fail .Conflict("The selected object changed") }
+    if f.text.text.len() > MIB { fail .Limit("An object patch may contain at most 1 MiB of text") }
+    match f.field {
+        .Body => .RoutineBody { body: f.text.text.clone() }
+        .Query => if kind is .View { .ViewQuery { query: f.text.text.clone() } }
+            else { .MaterializedQuery { query: f.text.text.clone() } }
+        .Comment => .RoutineComment { comment: f.text.text.clone() }
+        .Security => .RoutineSecurity { definer: f.definer }
+        .Mode => .TriggerEnabled { state: f.mode }
+        .Refresh => .MaterializedRefresh { concurrently: f.concurrent,with_data: f.populated }
+        .Index => {
+            let cols = design_list(f.values[1])?
+            .MaterializedIndex { index: IndexDesign { name: f.values[0].clone(),columns: cols,unique: f.unique } }
+        }
+        .Options => .Sequence { patch: SequencePatch {
+            increment: integer_option(f.values[0])?,min_value: integer_option(f.values[1])?,max_value: integer_option(f.values[2])?,
+            start: integer_option(f.values[3])?,cache: integer_option(f.values[4])?,restart: integer_option(f.values[5])?,cycle: f.cycle
+        } }
+    }
+}
+
+struct ObjectPanel {
+    target: ManagementTarget
+    kind: ObjectKind
+    page: ObjectPage = .List
+    names: Vec<ObjectIdentity> = []
+    query: str = ""
+    offset: u64 = 0
+    current: Option<ObjectIdentity> = .None
+    edits: ObjectEdits = ObjectEdits {}
+    original: Option<ObjectSnapshot> = .None
+    source: Editor = Editor {}
+    draft: ObjectDraft = ObjectDraft {}
+}
+
+fn ObjectPanel.inspected(move target: ManagementTarget,move snapshot: ObjectSnapshot) -> ObjectPanel {
+    let engine = target.engine
+    let edits = snapshot.edits(engine) ?? ObjectEdits {}
+    ObjectPanel { target,edits,kind: snapshot.identity.kind,page: .Definition,
+        current: .Some(snapshot.identity.clone()),source: approval_text(snapshot.definition.clone(),engine),original: .Some(move snapshot) }
+}
+
+fn ObjectPanel.matches(f: ObjectPanel) -> Vec<u64> {
+    let filter = search_key(f.query)
+    let indexes: Vec<u64> = []
+    for i in 0..f.names.len() {
+        if filter.is_empty() || search_key(f.names[i].label()).contains(filter) { indexes.push(i) }
+    }
+    indexes
+}
+
+enum ObjectMsg {
+    List(ObjectKind)
+    Filter(str)
+    Page(bool)
+    Open(ObjectIdentity)
+    Recheck
+    Definition(bool)
+    Edit(ObjectField)
+    Text(ui.InputEvent,f32,f32)
+    Value(u64,str)
+    Mode(TriggerState)
+    Cycle(Option<bool>)
+    Definer
+    Populate
+    Concurrent
+    Unique
+    Copy
+    Review
+}
+
+fn Desk.show_object(mut d: Desk,pool: Workers,id: ObjectIdentity) needs { std.sys.Clock } fails { Error } {
+    let reason = d.database_reason(.Objects)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    if id.schema != d.explorer.selected || id.engine != d.engine.wire() || !d.engine.descriptor().has_object(id.kind) {
+        fail .Conflict("Choose an object in the current Explorer schema")
+    }
+    let _ = id.provider(d.engine)?
+    let panel = ObjectPanel { target: d.management_target(),kind: id.kind,page: .Definition,current: .Some(id.clone()) }
+    d.read_tool(pool,.InspectObject(id.clone()),"Inspecting ${id.kind.label()}",.Object(move panel))?
+}
+
+fn Desk.object_action(mut d: Desk,move msg: ObjectMsg,pool: Workers,host: u64)
+    needs { std.sys.Clock,ui.WindowHost } fails { Error } {
+    if d.running != 0 || d.approval.is_some() { return }
+    if d.panel is .Object(f) {
+        if !f.accepts(msg) { return }
+        if f.target != d.management_target() { fail .Conflict("Reopen the object in the current session") }
+    }
+    if msg is .Open(id) { d.show_object(pool,id)?; return }
+    if msg is .List(kind) {
+        let reason = d.database_reason(.Objects)
+        if !reason.is_empty() { fail .Conflict(move reason) }
+        let schema = d.explorer.selected.clone()
+        d.engine.object_provider(kind)?.validate_schema(schema)?
+        let panel = ObjectPanel { target: d.management_target(),kind }
+        d.read_tool(pool,.ObjectList(move schema,kind),"Reading object names",.Object(move panel))?
+        return
+    }
+    if !(d.panel is .Object(_)) { return }
+    if msg is .Edit(_) || msg is .Review {
+        let reason = d.database_reason(.Objects,true)
+        if !reason.is_empty() { fail .Conflict(move reason) }
+    }
+    if msg is .Page(_) || msg is .Definition(_) || msg is .Edit(_) || msg is .Review { d.tool_serial += 1 }
+    let .Object(f) = std.mem.replace(mut d.panel,.None) else { return }
+    errdefer d.panel = .Object(move f)
+    if !(msg is .Text(_,_,_)) { d.notice("") }
+    match move msg {
+        .Open(_) | .List(_) => ()
+        .Filter(text) => { f.query = move text; f.offset = 0 }
+        .Page(next) => {
+            if !next { f.offset = std.u64.saturating_sub(f.offset,100) }
+            else if f.offset+100 < f.matches().len() { f.offset += 100 }
+        }
+        .Recheck => if f.current is .Some(id) { d.show_object(pool,id)?; return }
+        .Definition(evidence) => if f.original is .Some(obj) {
+            f.page = if evidence { .Evidence } else { .Definition }
+            f.source = if evidence { readonly_text(std.json.encode_pretty(obj)) } else { approval_text(obj.definition.clone(),d.engine) }
+            f.draft = ObjectDraft {}
+            d.focus_request += 1
+        }
+        .Edit(field) => {
+            f.draft = f.draft_for(field)?
+            f.page = .Edit
+            d.focus_request += 1
+        }
+        .Text(e,w,h) => {
+            if f.page is .Edit {
+                let rev = f.draft.text.document.rev()
+                f.draft.text.handle(false,e,w,h,d.engine,host)?
+                if f.draft.text.document.rev() != rev { d.notice("") }
+            }
+            else { f.source.read_input(e,w,h,host)? }
+        }
+        .Value(n,value) => if n < f.draft.values.len() { f.draft.values[n] = move value }
+        .Mode(mode) => f.draft.mode = mode
+        .Cycle(cycle) => f.draft.cycle = cycle
+        .Definer => f.draft.definer = !f.draft.definer
+        .Populate => { f.draft.populated = !f.draft.populated; if !f.draft.populated { f.draft.concurrent = false } }
+        .Concurrent => { f.draft.concurrent = !f.draft.concurrent; if f.draft.concurrent { f.draft.populated = true } }
+        .Unique => f.draft.unique = !f.draft.unique
+        .Copy => {
+            clip_write(host,if f.page is .Edit { f.draft.text.text } else { f.source.text })?
+            d.notice("Copied object text")
+        }
+        .Review => {
+            if !(f.page is .Edit) { fail .Conflict("Edit an object before review") }
+            if f.draft.text.composing() { fail .Conflict("Finish composing the definition first") }
+            let .Some(obj) = f.original else { fail .Conflict("Load a definition first") }
+            let change = f.patch()?
+            d.review_change(.Object(obj.clone(),move change),"${obj.identity.kind.label()} · ${obj.identity.quoted()}",pool)?
+        }
+    }
+    d.panel = .Object(move f)
+}
+
+fn Desk.receive_object(mut d: Desk,move a: Answer) {
+    if !(d.panel is .Object(_)) { return }
+    d.tool_serial += 1
+    let .Object(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if f.target != d.management_target() || !d.engine.descriptor().has_object(f.kind) { d.notice("Discarded an outdated object read",true); return }
+    d.notice("")
+    match move a {
+        .ObjectList(schema,kind,names) => {
+            if schema != f.target.schema || kind != f.kind || !(f.page is .List) { return }
+            for id in names {
+                if id.schema != schema || id.kind != kind || id.engine != d.engine.wire() { d.notice("Object list changed. Reload the catalog.",true); return }
+            }
+            f.names = move names
+        }
+        .InspectedObject(obj) => {
+            if f.current != .Some(obj.identity.clone()) { return }
+            d.panel = .Object(ObjectPanel.inspected(move f.target,move obj))
+            return
+        }
+        .Failed(e) => d.notice(e.message(),true)
+        _ => return
+    }
+    d.panel = .Object(move f)
+}

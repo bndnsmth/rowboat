@@ -1,0 +1,48 @@
+namespace rowboat
+
+priv fn identifier_roundtrip(engine: Engine,table: Table) -> bool {
+    let text = table.sql_name(engine)
+    let tokens = lex(text,engine) ?? return false
+    tokens.len() == 3 && tokens[0].kind is .Quoted && tokens[1].sym(".") && tokens[2].kind is .Quoted &&
+        tokens[0].name(text,engine) == table.schema && tokens[2].name(text,engine) == table.name
+}
+
+test "opaque identifiers round trip as exactly two quoted components" {
+    let parts = [".","\"","\".\"","'","`","[","]"," ","\t","\n","; --","/*","?","$1","Ж","名","é","🛶","SELECT","\\"]
+    verify.property(name: "opaque_identifiers",seed: 0x81ac5u64,trials: 512u64,shrink_replays: 64u64) { mut t =>
+        let schema = ""
+        let name = ""
+        for _ in 0..t.pick(16)+1 { schema.push(parts[t.pick(parts.len())]) }
+        for _ in 0..t.pick(16)+1 { name.push(parts[t.pick(parts.len())]) }
+        let table = Table { schema,name }
+        t.show("table",table)
+        identifier_roundtrip(.PostgreSQL,table) && identifier_roundtrip(.SQLite,table)
+    }
+}
+
+test "opaque identifiers keep exact browse export and completion spelling" {
+    let table = Table { schema: "a.b",name: "名\" 🛶" }
+    let column = " x.\"y "
+    let cols: Vec<Column> = [Column { name: column.clone(),primary_key: true }]
+    let owner = "\"a.b\".\"名\"\" 🛶\""
+    let field = "\" x.\"\"y \""
+    for engine in [Engine.SQLite,.PostgreSQL] {
+        let page = Page { filter: .Some(.Leaf(Condition { column: column.clone(),op: .IsNull,value: .Null })) }
+        let (text,args) = page_sql(engine,table,cols,page)?.build(engine.dialect())?
+        let cast = if engine is .SQLite { "" } else { "::text AS $field" }
+        assert args.is_empty()
+        assert text == "SELECT $field$cast FROM $owner AS \"__rowboat_source\" WHERE $field IS NULL ORDER BY \"__rowboat_source\".$field LIMIT 101 OFFSET 0"
+        assert insert_prefix(engine,table,cols) == "INSERT INTO $owner ($field) VALUES ("
+        assert Table { schema: "",name: column.clone() }.sql_name(engine) == field
+        provide { LocalColumns } {
+            let index = NameIndex { engine,path: [table.schema.clone()] }
+            index.add(table.clone())?
+            index.remember(0,[column.clone()])?
+            let draft = "SELECT * FROM 名"
+            let tables = complete_at(draft,draft.len(),10,mut index)?
+            assert tables.items.len() == 1 && tables.items[0].insert_text == owner
+            let suggestions = complete_at("SELECT t. FROM $owner t",9,10,mut index)?
+            assert suggestions.items.len() == 1 && suggestions.items[0].insert_text == field
+        }
+    }
+}

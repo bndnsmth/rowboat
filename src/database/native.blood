@@ -1,0 +1,237 @@
+namespace rowboat
+
+pub bundle Drivers = { Native, std.os.Libc }
+
+/// Only the two entry points receive this non-shareable capability. In
+/// particular a connection worker cannot change another session's defaults.
+extern service DriverSetup {
+    fn unset(name: std.ffi.CStr) -> i32 = "unsetenv"
+    fn no_prompt() = "rb_no_pem_prompt"
+}
+
+pub bundle StartupDrivers = { DriverSetup }
+
+/// libpq uses getenv even with a completely specified connection string:
+/// PGSERVICE takes effect before defaults and PGTZ is a startup packet field.
+/// Clear its inputs once, before starting threads. Rowboat reads its own
+/// options from Env.Snapshot, including opaque values and KEEL aliases.
+pub fn start_drivers() -> bool needs { DriverSetup,std.sys.Env,std.sys.Stdio } {
+    for entry in std.sys.Env.vars_bytes() {
+        if !entry.key.view_of().starts_with("PG") { continue }
+        let key = entry.key.to_str() ?? continue
+        let ok = provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(key) ?? return false
+            DriverSetup.unset(name) == 0
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("Cannot isolate PostgreSQL connection defaults")
+            return false
+        }
+    }
+    DriverSetup.no_prompt()
+    true
+}
+
+/// Only this service is allowed to cross the system driver boundary.
+shareable extern service Native {
+    fn length(p: u64) -> u64 = "rb_length"
+    fn copy(p: u64, mut dst: [u8]) = "rb_copy"
+    fn free(p: u64) = "rb_free"
+    fn watch_signals() -> i32 = "rb_watch_signals"
+    fn ticket(watch_pipe: i32) -> u64 = "rb_new_ticket"
+    fn deadline(token: u64, ms: u64) = "rb_deadline"
+    fn stopped(token: u64) -> i32 = "rb_stopped"
+    fn cancel(token: u64) = "rb_cancel"
+    fn ready(fd: i32, writing: i32, ms: i32) -> i32 = "rb_ready"
+    fn nonblocking(fd: i32) -> i32 = "rb_nonblocking"
+    fn restore_flags(fd: i32, flags: i32) = "rb_restore_flags"
+    fn write(fd: i32, data: [u8]) -> i64 = "rb_write"
+    fn single_file(path: std.ffi.CStr) -> i32 = "rb_single_file"
+    fn realpath(path: std.ffi.CStr, output: u64) -> u64 = "realpath"
+    fn keychain_read(id: std.ffi.CStr, mut data: [u8]) -> i64 = "rb_keychain_read"
+    fn keychain_set(id: std.ffi.CStr, data: [u8]) -> i32 = "rb_keychain_set"
+    fn keychain_remove(id: std.ffi.CStr) -> i32 = "rb_keychain_remove"
+    fn backup_init(dst: u64, to: std.ffi.CStr, src: u64, from: std.ffi.CStr) -> u64 = "sqlite3_backup_init"
+    fn backup_step(job: u64, pages: i32) -> i32 = "sqlite3_backup_step"
+    fn backup_finish(job: u64) -> i32 = "sqlite3_backup_finish"
+    fn remaining(job: u64) -> i32 = "sqlite3_backup_remaining"
+    fn pages(job: u64) -> i32 = "sqlite3_backup_pagecount"
+
+    fn open(file: std.ffi.CStr, mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    fn exec(db: u64, text: std.ffi.CStr, callback: u64, arg: u64, error: u64) -> i32 = "sqlite3_exec"
+    fn guard(db: u64, readonly: i32) -> u64 = "rb_guard_install"
+    fn watch(guard: u64, token: u64, exporting: i32) = "rb_guard_use"
+    fn epoch(guard: u64) -> u64 = "rb_epoch"
+    fn file_check(db: u64, schema: std.ffi.CStr, operation: i32, mut moved: i32) -> i32 = "sqlite3_file_control"
+    fn db_readonly(db: u64, schema: std.ffi.CStr) -> i32 = "sqlite3_db_readonly"
+    fn prepare(db: u64, guard: u64, text: [u8], mut st: u64, mut used: u64, mut rollback_to: u64) -> i32 = "rb_prepare"
+    fn readonly(st: u64) -> i32 = "sqlite3_stmt_readonly"
+    fn explain(st: u64) -> i32 = "sqlite3_stmt_isexplain"
+    fn step(st: u64) -> i32 = "sqlite3_step"
+    fn finalize(st: u64) -> i32 = "sqlite3_finalize"
+    fn error(db: u64) -> u64 = "sqlite3_errmsg"
+    fn offset(db: u64) -> i32 = "sqlite3_error_offset"
+    fn autocommit(db: u64) -> i32 = "sqlite3_get_autocommit"
+    fn total(db: u64) -> i64 = "sqlite3_total_changes64"
+    fn changes(db: u64) -> i64 = "sqlite3_changes64"
+    fn params(st: u64) -> i32 = "sqlite3_bind_parameter_count"
+    fn bind(st: u64, i: i32, blob: i32, data: [u8]) -> i32 = "rb_bind"
+    fn bind_null(st: u64, i: i32) -> i32 = "sqlite3_bind_null"
+    fn bind_int(st: u64, i: i32, n: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_real(st: u64, i: i32, n: f64) -> i32 = "sqlite3_bind_double"
+    fn width(st: u64) -> i32 = "sqlite3_column_count"
+    fn name(st: u64, i: i32) -> u64 = "sqlite3_column_name"
+    fn declared(st: u64, i: i32) -> u64 = "sqlite3_column_decltype"
+    fn database(st: u64, i: i32) -> u64 = "sqlite3_column_database_name"
+    fn table(st: u64, i: i32) -> u64 = "sqlite3_column_table_name"
+    fn origin(st: u64, i: i32) -> u64 = "sqlite3_column_origin_name"
+    fn storage(st: u64, i: i32) -> i32 = "sqlite3_column_type"
+    fn integer(st: u64, i: i32) -> i64 = "sqlite3_column_int64"
+    fn real(st: u64, i: i32) -> f64 = "sqlite3_column_double"
+    fn text(st: u64, i: i32) -> u64 = "sqlite3_column_text"
+    fn blob(st: u64, i: i32) -> u64 = "sqlite3_column_blob"
+    fn size(st: u64, i: i32) -> i32 = "sqlite3_column_bytes"
+
+    fn pg_version() -> i32 = "PQlibVersion"
+    fn pg_start(info: std.ffi.CStr) -> u64 = "PQconnectStart"
+    fn pg_notices(db: u64) = "rb_private_notices"
+    fn pg_poll(db: u64) -> i32 = "PQconnectPoll"
+    fn pg_fd(db: u64) -> i32 = "PQsocket"
+    fn pg_nonblocking(db: u64, flag: i32) -> i32 = "PQsetnonblocking"
+    fn pg_close(db: u64) = "PQfinish"
+    fn pg_transaction(db: u64) -> i32 = "PQtransactionStatus"
+    fn pg_error(db: u64) -> u64 = "PQerrorMessage"
+    fn pg_password(db: u64, password: std.ffi.CStr, role: std.ffi.CStr, algorithm: std.ffi.CStr) -> u64 = "PQencryptPasswordConn"
+    fn pg_free(ptr: u64) = "PQfreemem"
+    fn pg_send(db: u64, text: std.ffi.CStr) -> i32 = "PQsendQuery"
+    fn pg_pipeline(db: u64) -> i32 = "PQenterPipelineMode"
+    fn pg_sync(db: u64) -> i32 = "PQsendPipelineSync"
+    fn pg_exit_pipeline(db: u64) -> i32 = "PQexitPipelineMode"
+    fn pg_prepare(db: u64, name: std.ffi.CStr, text: std.ffi.CStr, n: i32, types: u64) -> i32 = "PQsendPrepare"
+    fn pg_describe(db: u64, name: std.ffi.CStr) -> i32 = "PQsendDescribePrepared"
+    fn pg_prepared(db: u64, name: std.ffi.CStr, count: i32, values: u64, lengths: u64, formats: u64, binary: i32) -> i32 = "PQsendQueryPrepared"
+    fn pg_bound(db: u64, text: std.ffi.CStr, n: i32, types: u64, @ptr values: [u64], lengths: u64, formats: u64, binary: i32) -> i32 = "PQsendQueryParams"
+    fn pg_rows(db: u64, limit: i32) -> i32 = "rb_pg_rows"
+    fn pg_tuples(result: u64) -> i32 = "PQntuples"
+    fn pg_flush(db: u64) -> i32 = "PQflush"
+    fn pg_busy(db: u64) -> i32 = "PQisBusy"
+    fn pg_read(db: u64) -> i32 = "PQconsumeInput"
+    fn pg_result(db: u64) -> u64 = "PQgetResult"
+    fn pg_status(result: u64) -> i32 = "PQresultStatus"
+    fn pg_clear(result: u64) = "PQclear"
+    fn pg_field(result: u64, field: i32) -> u64 = "PQresultErrorField"
+    fn pg_tag(result: u64) -> u64 = "PQcmdStatus"
+    fn pg_count(result: u64) -> i32 = "PQnfields"
+    fn pg_name(result: u64, i: i32) -> u64 = "PQfname"
+    fn pg_type(result: u64, i: i32) -> u32 = "PQftype"
+    fn pg_oid(result: u64, i: i32) -> u32 = "PQftable"
+    fn pg_number(result: u64, i: i32) -> i32 = "PQftablecol"
+    fn pg_null(result: u64, row: i32, i: i32) -> i32 = "PQgetisnull"
+    fn pg_value(result: u64, row: i32, i: i32) -> u64 = "PQgetvalue"
+    fn pg_size(result: u64, row: i32, i: i32) -> i32 = "PQgetlength"
+    fn pg_cancel(db: u64) -> u64 = "PQcancelCreate"
+    fn pg_cancel_start(cancel: u64) -> i32 = "PQcancelStart"
+    fn pg_cancel_poll(cancel: u64) -> i32 = "PQcancelPoll"
+    fn pg_cancel_fd(cancel: u64) -> i32 = "PQcancelSocket"
+    fn pg_cancel_close(cancel: u64) = "PQcancelFinish"
+}
+
+priv fn copy_bytes(addr: u64, n: u64) -> Vec<u8> needs { Native } {
+    let out = Vec.zeroed_u8(n)
+    if n != 0 { Native.copy(addr,mut out.view_of_mut()) }
+    out
+}
+
+/// Short strings fit inline. For longer strings transfer the owned buffer
+/// after validation. On malformed input into_str frees that buffer; callers
+/// can still copy the exact bytes before stepping or clearing the row.
+@inline
+priv fn native_utf8(addr: u64,n: u64) -> str needs { Native } fails { std.Malformed } {
+    if n == 0 { return "" }
+    if n <= 23 {
+        let small: [u8; 23] = [0; 23]
+        Native.copy(addr,mut small[..n])
+        return std.bytes.to_str(small[..n])?
+    }
+    copy_bytes(addr,n).into_str()?
+}
+
+priv fn c_text(addr: u64) -> str needs { Native } {
+    if addr == 0 { return "" }
+    let n = Native.length(addr)
+    native_utf8(addr,n) ?? std.text.from_utf8_lossy(copy_bytes(addr,n))
+}
+
+/// Fs.resolve works with text. POSIX realpath also preserves non-UTF-8
+/// components, including the target of a symbolic link.
+priv fn resolve_existing(path: std.path.OsPath) -> std.path.OsPath needs { Native, std.sys.Fs } fails { Error } {
+    if (try path.to_str()) is .Ok(text) && (try std.sys.Fs.resolve(text)) is .Ok(absolute) {
+        return std.path.OsPath.from_str(absolute)
+    }
+    let ptr = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_bytes(path.view_of()) ?? fail Error.Input("Invalid path")
+        Native.realpath(name,0)
+    }
+    if ptr == 0 { fail .Input("Cannot resolve path") }
+    defer Native.free(ptr)
+    std.path.OsPath.from_bytes(copy_bytes(ptr,Native.length(ptr)))
+}
+
+fn flag(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+/// Own the cancellation slot until both the caller and the native operation
+/// are done. A new operation always gets a fresh slot.
+linear struct Ticket { priv token: u64 }
+
+fn Ticket.new(timeout_ms: u64, pipe: bool = false) -> Ticket needs { Native } fails { Error } {
+    let token = Native.ticket(flag(pipe))
+    if token == 0 { fail .Limit("Could not allocate a cancellation handle") }
+    Native.deadline(token, timeout_ms)
+    Ticket { token }
+}
+
+fn Ticket.close(move t: Ticket) needs { Native } {
+    let Ticket { token } = move t
+    Native.free(token)
+}
+
+fn Ticket.check(t: Ticket) needs { Native } fails { Error } {
+    match Native.stopped(t.token) {
+        0 => ()
+        124 => fail .Deadline
+        1 => fail .Output("Standard output closed; query cancelled")
+        n => fail .Cancelled(n)
+    }
+}
+
+fn Ticket.restart(t: Ticket, ms: u64) needs { Native } {
+    Native.deadline(t.token, ms)
+}
+
+@derive(Copy)
+enum OutputPhase { Running, Terminal }
+
+/// Pipe output can stall midway through a JSON document. A failure after
+/// sending any prefix must not append a second document.
+fn write_interruptible(bytes: [u8], t: Ticket, mut partial: bool, phase: OutputPhase = .Running) needs { Native } fails { Error } {
+    let flags = Native.nonblocking(1)
+    if flags < 0 { fail .Output("Standard output unavailable") }
+    defer Native.restore_flags(1, flags)
+    let at: u64 = 0
+    let waits: u64 = 0
+    while at < bytes.len {
+        if phase is .Running { t.check()? }
+        let n = Native.write(1, bytes[at..std.num.min(at + 16384, bytes.len)])
+        if n < 0 { fail .Output("Standard output closed") }
+        if n == 0 {
+            if phase is .Terminal && waits >= 200 { fail .Output("Output timed out") }
+            let _ = Native.ready(1, 1, 10)
+            waits += 1
+            continue
+        }
+        partial = true
+        at += n.to_u64()
+    }
+    partial = false
+}

@@ -1,0 +1,39 @@
+namespace rowboat
+
+priv fn secondary_header(s: Workbench,mut v: ui.View<WindowMessage>) { desktop_draw(s.spaces[0].id,s,mut v) }
+
+test "native window buttons have a clear corner in the manager, workspace, connection and detached headers" {
+    let app = Workbench { browser: true,palette: Palette { base_size: 16.0 } }
+    let d = designer_desk(URL_ENGINE)
+    d.profile.name = "Sales – central ${"W".repeat(64)}"
+    d.profile.host = "office.".repeat(30)
+    app.spaces.push(move d)
+    app.project_profiles()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let top = desk_root().child("top")
+    let title = ui.key("window").child("manager").child("body").child("rail").child("title")
+    for width in [760.0f32,980.0,1000.0,1053.0,1280.0] {
+        for mode in 0..4 {
+            app.browser = mode == 0
+            app.spaces[0].separate = mode == 3
+            app.pending = if mode == 2 { 42 } else { 0 }
+            app.target = app.spaces[0].id
+            let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,width,540.0)
+            scene.prefer(.Instant)
+            if mode == 3 { let _ = scene.step_with(app,mut shell,text,secondary_header) }
+            else { let _ = scene.step_with(app,mut shell,text,feedback_draw) }
+            if mode == 0 {
+                let brand = scene.rect_of(title.child("brand")) ?? fail Error.Input("Missing connection title")
+                assert brand.y >= (if std.os.macos() { 32.0 } else { 16.0 })
+                continue
+            }
+            let first = scene.rect_of(top.child(if mode == 2 { "brand" } else { "home" })) ?? fail Error.Input("Missing workspace title")
+            let last = scene.rect_of(top.child(if mode == 2 { "cancel" } else { "menu" })) ?? fail Error.Input("Missing workspace action")
+            assert first.x >= (if std.os.macos() { 80.0 } else { 10.0 })
+            if last.x+last.w > width || last.w < 25.0 || last.x < first.x+first.w {
+                std.test.fail_msg("Window $width mode $mode: final control at ${last.x}+${last.w}")
+            }
+        }
+    }
+}

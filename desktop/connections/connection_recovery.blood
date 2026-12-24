@@ -1,0 +1,175 @@
+namespace rowboat
+
+/// A reconnect form can be open in the main window while the owner is
+/// still visible in another window. Consent belongs to the session and
+/// the result overlay that were shown when the warning was checked.
+@derive(Eq)
+struct ReplacementReview {
+    owner: SessionOwner
+    revision: u64
+    result: Option<ResultTarget> = .None
+    changes: u64 = 0
+    rows: u64 = 0
+}
+
+fn Workbench.replacement(s: Workbench) -> Option<ReplacementReview> {
+    let owner = s.reconnect ?? return .None
+    let i = s.index(owner.id) ?? return .None
+    let d = s.spaces[i]
+    if d.session_owner() != owner || !(d.transaction is .Unknown) { return .None }
+    let review = ReplacementReview { owner,revision: s.draft.recovery_revision }
+    if d.staged is .Some(st) {
+        review.result = .Some(st.target)
+        review.rows = st.batch.rows.len()
+        if d.tab_for(st.target.tab) is .Some(n) && d.tabs[n].execution == st.target.execution &&
+            st.target.index < d.tabs[n].results.len() {
+            review.changes = d.tabs[n].results[st.target.index].changes
+        }
+    }
+    .Some(review)
+}
+
+fn Workbench.confirmed_replacement(s: Workbench,id: str) -> u64 fails { Error } {
+    let review = s.replacement() ?? fail .Conflict("The old session changed. Reopen connection settings.")
+    if !(s.draft.acknowledged is .Some(accepted) && accepted == review) {
+        fail .Conflict("Acknowledge the unknown outcome before reconnecting.")
+    }
+    if s.headless || !s.writable { fail .Storage("Replacing this session requires writable recovery storage.") }
+    let i = s.index(review.owner.id) ?? fail .Conflict("The original workspace was closed.")
+    let d = s.spaces[i]
+    if d.profile.id != id || d.running != 0 || !d.can_navigate() || s.pending != 0 {
+        fail .Conflict("Return to the original workspace and finish its current operation.")
+    }
+    if d.staged is .Some(st) {
+        if st.submitting || st.target.workspace != d.id || st.target.generation != d.generation ||
+            review.changes == 0 || d.detached.len() >= 16 || st.batch.checkpoint(d.profile,st.marker.id)? != st.marker {
+            fail .Conflict("Cannot preserve the original staged edits. Review them before reconnecting.")
+        }
+    }
+    i
+}
+
+/// A failed write leaves the old overlay intact. Only a durable copy may
+/// replace it, and an uncertain session never lends proof to another one.
+fn Workbench.preserve_replacement(mut s: Workbench,id: str,writer: ArchiveWriter,store: Store)
+    needs { std.sys.Fs } fails { Error } {
+    let i = s.confirmed_replacement(id)?
+    s.persist(writer,store)?
+    if s.spaces[i].staged is .Some(st) {
+        let marker = st.recovery(.Unknown)
+        s.spaces[i].clear_edits()
+        s.spaces[i].detached.push(move marker)
+    }
+    s.draft.expire_replacement()
+}
+
+@derive(Copy,Eq)
+enum Remedy { Locate, Password, Retry, Settings(ConnectionSection) }
+
+/// A retry after Test must be another disposable probe. It must never
+/// advance to a reconnect, even in the session-only form.
+@derive(Copy)
+enum ManagerIssue { Probe(ConnectionIssue), Connect(ConnectionIssue) }
+
+fn ManagerIssue.cause(issue: ManagerIssue) -> ConnectionIssue {
+    match issue { .Probe(cause) | .Connect(cause) => cause }
+}
+
+fn Manager.retry_test(m: Manager) -> bool {
+    m.page is .Edit && (!m.session_only || m.issue is .Some(.Probe(_)))
+}
+
+fn remedy(issue: ConnectionIssue) -> Remedy {
+    match issue {
+        .File => .Locate
+        .Keyring | .Authentication => .Password
+        .Refused | .Dns | .Timeout | .Unknown => .Retry
+        .Database => .Settings(.General)
+        .Tls => .Settings(.Tls)
+        .SshIdentity | .SshTrust | .SshLogin | .SshForward | .Ssh => .Settings(.Ssh)
+    }
+}
+
+fn Remedy.enabled(action: Remedy,d: EngineDescriptor) -> bool {
+    match action {
+        .Retry => true
+        .Locate => Entry.Path.enabled(d)
+        .Password => Entry.Password.enabled(d)
+        .Settings(section) => d.supports(.NetworkAddress) && section.enabled(d)
+    }
+}
+
+fn Remedy.label(action: Remedy) -> str {
+    match action {
+        .Locate => "Locate file…"
+        .Password => "Enter password…"
+        .Retry => "Retry"
+        .Settings(_) => "Review settings…"
+    }
+}
+
+/// A failed start may leave SQL open. Recovery is an explicit new connection
+/// attempt, never an instruction to run that SQL or to persist a new password.
+fn Workbench.recover_connection(mut s: Workbench,pool: Workers,store: Store,writer: ArchiveWriter)
+    needs { StatePublication,std.sys.Fs,std.sys.Random } fails { Error } {
+    if s.pending != 0 || s.manager.job != 0 { fail .Conflict("Wait for the current connection operation.") }
+    let issue = if s.browser { (s.manager.issue ?? return).cause() } else {
+        if s.active >= s.spaces.len() || s.spaces[s.active].online { return }
+        s.spaces[s.active].connection_issue ?? return
+    }
+    let action = remedy(issue)
+    if action is .Retry {
+        s.autorun = .None
+        if !s.browser { s.connect_workspace(pool,false)? }
+        else if s.manager.page is .Details {
+            let p = existing_profile(s.current_profile()?)
+            s.open_saved(pool,Request { profile: move p })?
+        } else if s.manager.page is .Edit {
+            s.submit_form(pool,store,writer,if s.manager.retry_test() { .Test } else { .Connect })?
+        }
+        return
+    }
+    if !s.browser || s.manager.page is .Details {
+        let saved = if !s.browser {
+            let d = s.spaces[s.active]
+            let p = select_profile(s.state.connections,d.profile.id,true)?
+            p
+        } else { s.current_profile()? }
+        if !action.enabled(saved.kind()?.descriptor()) { fail .Conflict("The saved connection has changed.") }
+        let draft = ConnectForm.from(saved)?
+        if !s.browser { s.reconnect = .Some(s.spaces[s.active].session_owner()) }
+        s.form_serial += 1
+        s.manager = Manager { page: .Edit,session_only: !s.writable || !(action is .Settings(_)),focus: s.manager.focus+1 }
+        s.draft = move draft
+        s.browser = true
+    } else if !(s.manager.page is .Edit) || !action.enabled(s.draft.engine.descriptor()) { return }
+    s.autorun = .None
+    s.manager.issue = .None
+    s.draft.expire_replacement()
+    s.draft.verified = false
+    s.manager.focus += 1
+    s.notice("")
+    match action {
+        .Locate => {
+            s.draft.create = false
+            s.draft.show(.General)
+            s.manager.locating = s.manager.compact_session()
+            s.choose_existing(pool)?
+        }
+        .Password => {
+            s.draft.show(.General)
+            s.draft.focus = .Password
+            // Even an explicitly empty password must bypass a failing keyring.
+            if issue is .Authentication || !s.draft.net.password.supplied { s.draft.net.password.fill(.Some("")) }
+        }
+        .Settings(section) => {
+            if s.manager.compact_session() {
+                s.form_serial += 1
+                s.manager.session_fields = true
+            }
+            s.draft.show(section)
+            if issue is .Database { s.draft.focus = .Database }
+        }
+        .Retry => ()
+    }
+}

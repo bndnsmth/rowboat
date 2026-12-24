@@ -1,0 +1,173 @@
+/// libpq suppresses TLS on AF_UNIX, even for verify-full. Keep the OpenSSH
+/// forward private and let libpq negotiate with the original database name.
+/// Only a socket paired with the driver's live descriptor reaches OpenSSH.
+/// The session owner drives both directions while waiting for libpq, including
+/// during cancellation. No background proxy or process-wide socket hooks.
+namespace rowboat
+
+@derive(Copy)
+enum PgChannel { Connect, Query, Cancel }
+
+enum PgRoute {
+    Direct
+    Tunnel { port: u16, relay: std.sync.Shared<std.sync.Mutex<PgRelay>> }
+}
+
+struct PgRelay {
+    listener: std.os.Fd
+    path: str
+    database: Option<RelayPair> = .None
+    cancel: Option<RelayPair> = .None
+}
+
+priv struct RelayPair {
+    client: std.os.Fd
+    ssh: std.os.Fd
+    upload: RelayBuffer = RelayBuffer {}
+    download: RelayBuffer = RelayBuffer {}
+}
+
+struct RelayBuffer {
+    bytes: Vec<u8> = []
+    at: u64 = 0
+    end: u64 = 0
+    eof: bool = false
+}
+
+fn PgRoute.open(path: str) -> PgRoute needs { std.os.Libc } fails { Error } {
+    let socket = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 16 })
+        ?? fail .Connect("Cannot reserve a local SSH connection")
+    errdefer std.os.close_quiet(move socket)
+    std.os.set_nonblocking(socket) ?? fail .Connect("Cannot configure the SSH listener")
+    let port = std.os.port_of(socket) ?? fail .Connect("Cannot determine the SSH port")
+    let relay = std.sync.Shared.new_mutex(PgRelay { listener: move socket,path: path.clone() })
+    .Tunnel { port,relay: move relay }
+}
+
+priv fn close_pair(move pair: Option<RelayPair>) needs { std.os.Libc } {
+    match move pair {
+        .None => ()
+        .Some(stream) => {
+            let RelayPair { client,ssh,.. } = move stream
+            std.os.close_quiet(move client)
+            std.os.close_quiet(move ssh)
+        }
+    }
+}
+
+fn PgRoute.close(move route: PgRoute) needs { std.os.Libc } {
+    match move route {
+        .Direct => ()
+        .Tunnel { relay,.. } => relay.release_mutex_with { move r =>
+            let PgRelay { listener,database,cancel,.. } = move r
+            close_pair(move cancel)
+            close_pair(move database)
+            std.os.close_quiet(move listener)
+        }
+    }
+}
+
+fn PgRoute.end_cancel(route: PgRoute) needs { std.os.Libc } {
+    if route is .Tunnel { relay,.. } {
+        relay.with_mutex { mut r =>
+            close_pair(std.mem.replace(mut r.cancel,.None))
+        }
+    }
+}
+
+/// Read addresses without taking ownership of PQsocket or PQcancelSocket.
+priv fn tcp_address(fd: i32,peer: bool) -> std.sys.SocketAddr needs { std.os.Libc } fails { std.os.Errno } {
+    let address = std.os.sockaddr_in(0,0)
+    let size = std.os.SockLen { len: 128 }
+    if peer { let _ = std.os.Libc.getpeername(fd,mut address,mut size)? }
+    else { let _ = std.os.Libc.getsockname(fd,mut address,mut size)? }
+    std.os.sockaddr_decode(address,size.len)?
+}
+
+priv fn paired(fd: i32,accepted: std.os.Fd) -> bool needs { std.os.Libc } {
+    let other = accepted.borrow().raw_fd()
+    try {
+        tcp_address(fd,false)? == tcp_address(other,true)? && tcp_address(fd,true)? == tcp_address(other,false)?
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// libpq may retry with a new socket (sslmode=prefer), reusing the
+/// descriptor number. Recheck both endpoints until the handshake completes.
+priv fn admit(mut slot: Option<RelayPair>,listener: std.os.Fd,path: str,fd: i32)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if slot is .Some(s) && paired(fd,s.client) { return }
+    close_pair(std.mem.replace(mut slot,.None))
+    for _ in 0..16 {
+        let client = try { std.os.accept_nonblocking(listener)? } catch {
+            e => { if e.code == std.os.EAGAIN { return }; fail e }
+        }
+        if !paired(fd,client) { std.os.close_quiet(move client); continue }
+        errdefer std.os.close_quiet(move client)
+        let ssh = std.os.unix_connect_nonblocking(path)?
+        close_pair(std.mem.replace(mut slot,.Some(RelayPair { client: move client,ssh: move ssh })))
+        return
+    }
+}
+
+fn RelayBuffer.transfer(mut b: RelayBuffer,source: std.os.Fd,dest: std.os.Fd)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if b.eof { return }
+    try {
+        if b.at == b.end {
+            if b.bytes.is_empty() { b.bytes.resize_u8(65536,0) }
+            b.at = 0
+            b.end = 0
+            b.end = std.os.recv(source,mut b.bytes.slice_mut(0,65536))?
+            if b.end == 0 {
+                b.eof = true
+                std.os.shutdown_write(dest)?
+                return
+            }
+        }
+        b.at += std.os.send(dest,b.bytes[b.at..b.end])?
+    } catch { e => if e.code != std.os.EAGAIN { fail e } }
+}
+
+priv fn relay_poll(fd: std.os.Fd,read: RelayBuffer,write: RelayBuffer) -> std.os.PollFd {
+    let events = 0i16
+    if !read.eof && read.at == read.end { events |= std.os.POLLIN }
+    if write.at < write.end { events |= std.os.POLLOUT }
+    std.os.PollFd { fd: if events == 0 { -1 } else { fd.borrow().raw_fd() },events,revents: 0 }
+}
+
+priv fn RelayPair.ready(mut pair: RelayPair,fd: i32,writing: bool) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let poll = std.os.poll_batch(fd,if writing { std.os.POLLOUT } else { std.os.POLLIN })
+    poll.items[1] = relay_poll(pair.client,pair.upload,pair.download)
+    poll.items[2] = relay_poll(pair.ssh,pair.download,pair.upload)
+    let _ = std.os.Libc.poll(mut poll,std.ffi.CNfds.from_u64(3),10)?
+    if poll.items[1].revents != 0 || poll.items[2].revents != 0 {
+        pair.upload.transfer(pair.client,pair.ssh)?
+        pair.download.transfer(pair.ssh,pair.client)?
+    }
+    poll.items[0].revents != 0
+}
+
+priv fn relay_step(mut slot: Option<RelayPair>,listener: std.os.Fd,path: str,fd: i32,writing: bool,setup: bool)
+    -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if setup { admit(mut slot,listener,path,fd)? }
+    if std.mem.replace(mut slot,.None) is .Some(pair) {
+        defer close_pair(std.mem.replace(mut slot,.Some(move pair)))
+        return pair.ready(fd,writing)?
+    }
+    let poll = std.os.poll_batch(listener.borrow().raw_fd(),std.os.POLLIN)
+    let _ = std.os.Libc.poll(mut poll,std.ffi.CNfds.from_u64(1),10)?
+    false
+}
+
+fn PgRoute.ready(route: PgRoute,fd: i32,writing: bool,channel: PgChannel) -> bool needs { Drivers } fails { Error } {
+    let .Tunnel { relay,.. } = route else { return Native.ready(fd,flag(writing),10) != 0 }
+    try {
+        relay.with_mutex { mut r =>
+            if channel is .Cancel { relay_step(mut r.cancel,r.listener,r.path,fd,writing,true)? }
+            else { relay_step(mut r.database,r.listener,r.path,fd,writing,channel is .Connect)? }
+        }
+    } catch { e => {
+        if e.code == std.os.EINTR { return false }
+        fail .Connect("Lost the private SSH forwarding connection")
+    } }
+}

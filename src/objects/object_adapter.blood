@@ -1,0 +1,125 @@
+namespace rowboat
+
+/// Role listings belong to the account provider. They have no schema,
+/// signature or parent table and cannot be submitted to the object editor.
+fn ObjectProvider.kinds(p: ObjectProvider) -> ObjectKinds {
+    match p { .PgCatalog(kinds) => kinds }
+}
+
+fn ObjectKinds.any(k: ObjectKinds) -> bool {
+    k.views || k.materialized_views || k.functions || k.procedures || k.triggers || k.sequences
+}
+
+fn ObjectKinds.contains(k: ObjectKinds,kind: ObjectKind) -> bool {
+    match kind {
+        .View => k.views
+        .MaterializedView => k.materialized_views
+        .Function => k.functions
+        .Procedure => k.procedures
+        .Trigger => k.triggers
+        .Sequence => k.sequences
+        .Role => false
+    }
+}
+
+fn EngineDescriptor.has_object(d: EngineDescriptor,kind: ObjectKind) -> bool {
+    d.origin.is_some() && d.tools.objects is .Some(p) && p.kinds().contains(kind)
+}
+
+fn Engine.object_provider(e: Engine,kind: ObjectKind) -> ObjectProvider fails { Error } {
+    let d = e.descriptor()
+    if !d.has_object(kind) {
+        if kind is .Role { fail .Input("Use the access tools for roles") }
+        fail .Unsupported("Object catalog is unavailable for ${e.label()}: ${kind.label()}")
+    }
+    d.tools.objects ?? fail .Unsupported("Object provider unavailable")
+}
+
+/// Discovery, connection info and the editor have distinct public ordering.
+/// All three project the same supported kinds.
+fn Engine.object_kinds(e: Engine) -> Vec<ObjectKind> {
+    let d = e.descriptor()
+    [kind for kind in [ObjectKind.Function,.Procedure,.Trigger,.View,.MaterializedView,.Sequence] if d.has_object(kind)]
+}
+
+fn discover_object_kinds() -> Vec<ObjectKind> {
+    let all = engines()
+    let visible: Vec<ObjectKind> = []
+    for kind in [ObjectKind.View,.MaterializedView,.Procedure,.Function,.Trigger,.Sequence] {
+        for e in all {
+            if e.descriptor().has_object(kind) { visible.push(kind); break }
+        }
+    }
+    visible
+}
+
+fn Engine.admit_listing(e: Engine,kind: ObjectKind) fails { Error } {
+    if kind is .Role { let _ = e.role_for(.Directory)? }
+    else { let _ = e.object_provider(kind)? }
+}
+
+fn ObjectProvider.validate_schema(p: ObjectProvider,schema: str) fails { Error } {
+    match p { .PgCatalog(_) => CatalogNames.PgName.validate(schema)? }
+}
+
+fn ObjectProvider.validate_selector(p: ObjectProvider,kind: ObjectKind,name: str,signature: Option<str>,parent: Option<str>) fails { Error } {
+    match p { .PgCatalog(_) => pg_object_selector(kind,name,signature,parent)? }
+}
+
+/// A selector is unbound until the caller has resolved the actual profile.
+/// A snapshot identity always carries the engine that supplied the evidence.
+fn ObjectArgs.admit(args: ObjectArgs,e: Engine) -> ObjectProvider fails { Error } {
+    let p = e.object_provider(args.kind)?
+    if args.schema is .Some(ns) { p.validate_schema(ns)? }
+    p.validate_selector(args.kind,args.name,args.signature,args.table)?
+    p
+}
+
+fn ObjectArgs.bind(args: ObjectArgs,e: Engine) -> ObjectIdentity fails { Error } {
+    let _ = args.admit(e)?
+    ObjectIdentity { engine: e.wire(),schema: args.schema.clone() ?? e.schema(),kind: args.kind,name: args.name.clone(),
+        signature: args.signature.clone(),parent: args.table.clone() }
+}
+
+fn ObjectIdentity.provider(id: ObjectIdentity,e: Engine) -> ObjectProvider fails { Error } {
+    if id.engine != e.wire() { fail .Conflict("Object identity belongs to another database engine") }
+    let p = e.object_provider(id.kind)?
+    p.validate_schema(id.schema)?
+    p.validate_selector(id.kind,id.name,id.signature,id.parent)?
+    p
+}
+
+fn object_list(schema: str,kind: ObjectKind) -> Vec<ObjectIdentity> needs { Database } fails { Error } {
+    let e = Database.engine()
+    match e.object_provider(kind)? { .PgCatalog(_) => pg_object_list(e,schema,kind)? }
+}
+
+fn object_page(schema: str,kind: ObjectKind,offset: u64,limit: u64) -> (Vec<ObjectIdentity>,u64) needs { Database } fails { Error } {
+    let e = Database.engine()
+    if offset > 4294967295 || limit == 0 || limit > 500 { fail .Input("Invalid object page bounds") }
+    match e.object_provider(kind)? { .PgCatalog(_) => pg_object_page(e,schema,kind,offset,limit)? }
+}
+
+fn resolve_object(args: ObjectArgs) -> ObjectIdentity needs { Database } fails { Error } {
+    let e = Database.engine()
+    match args.admit(e)? { .PgCatalog(_) => pg_resolve_object(e,args)? }
+}
+
+fn inspect_object(id: ObjectIdentity) -> ObjectSnapshot needs { Database } fails { Error } {
+    match id.provider(Database.engine())? { .PgCatalog(_) => pg_inspect_object(id)? }
+}
+
+fn read_object(id: ObjectIdentity) -> ObjectSnapshot needs { Database } fails { Error } {
+    match id.provider(Database.engine())? {
+        .PgCatalog(_) => with_catalog_scope(.Snapshot) { pg_inspect_object(id)? }?
+    }
+}
+
+fn object_plan(original: ObjectSnapshot,patch: ObjectPatch) -> DdlPlan fails { Error } {
+    let e = Engine.from_wire(original.identity.engine)?
+    match original.identity.provider(e)? { .PgCatalog(_) => pg_object_plan(original,patch,e)? }
+}
+
+fn ObjectSnapshot.edits(obj: ObjectSnapshot,engine: Engine) -> ObjectEdits fails { Error } {
+    match obj.identity.provider(engine)? { .PgCatalog(_) => pg_object_edits(obj,engine)? }
+}

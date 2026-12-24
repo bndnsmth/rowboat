@@ -1,0 +1,184 @@
+namespace rowboat
+
+/// Returning from SQL or finishing a transaction can read a table that is
+/// not the focused tab. Bind publication to the original tab and requested
+/// page, including its private predicate, independently of keyboard focus.
+enum TableContent { Data(Page), Structure }
+struct TableRequest {
+    tab: u64
+    execution: u64
+    table: Table
+    content: TableContent
+}
+
+fn TableRequest.capture(t: Tab,work: Work) -> Option<TableRequest> {
+    match work {
+        .Browse { table,page } => .Some(TableRequest { tab: t.id,execution: t.execution,
+            table: table.clone(),content: .Data(page.clone()) })
+        .Describe(table) => .Some(TableRequest { tab: t.id,execution: t.execution,table: table.clone(),content: .Structure })
+        _ => .None
+    }
+}
+
+fn TableRequest.accepts(read: TableRequest,d: Desk,reply: Answer) -> bool {
+    let slot = d.tab_for(read.tab) ?? return false
+    let t = d.tabs[slot]
+    if d.generation != d.jobs.generation || t.execution != read.execution || t.restore.is_some() { return false }
+    if t.trail.pending.is_none() && (t.table != .Some(read.table.clone()) ||
+        (t.mode is .Structure) != (read.content is .Structure)) { return false }
+    match reply {
+        .Browsed(name,page,_) => name == read.table && read.content is .Data(expected) && page == expected
+        .Described(name,_) => name == read.table && read.content is .Structure
+        .Failed(_) => true
+        _ => false
+    }
+}
+
+fn Tab.retained_data(t: Tab) -> bool {
+    t.fresh && t.table.is_some() && t.restore.is_none() && t.index < t.results.len() &&
+        t.results[t.index].source.complete && !t.results[t.index].source.columns.is_empty()
+}
+
+fn Tab.retained_page(t: Tab,describe: bool) -> bool {
+    if describe { t.fresh && t.table.is_some() && t.restore.is_none() && t.structure.is_some() }
+    else { t.retained_data() }
+}
+
+/// Ordinary browsing and relationship navigation both publish the same pair.
+/// Validate it before deciding whether optional metadata fits alongside rows.
+fn check_table_page(mut data: TableData,budget: u64) fails { Error } {
+    if !data.grid.complete || data.grid.columns.is_empty() ||
+        data.info is .Some(info) && info.columns != data.grid.columns {
+        fail .Conflict("The table changed during loading. Refresh the page.")
+    }
+    for row in data.grid.rows {
+        if row.len() != data.grid.columns.len() { fail .Conflict("Incomplete table row. Refresh the page.") }
+    }
+    if !data.fit(budget) { fail .Limit(SHARED_LIMIT) }
+}
+
+/// An open batch prevents new reads but can never be displaced by a local
+/// look at its own column definitions. Keep its execution and origin intact.
+fn Desk.view_reason(d: Desk,describe: bool) -> str {
+    if d.running == 0 && d.staged is .Some(st) && !st.submitting && st.target == d.result_target() &&
+        d.tabs[d.active].retained_page(describe) { return "" }
+    d.navigation_reason()
+}
+
+@derive(Copy)
+enum TableVisit { Data, Structure, Refresh }
+
+/// Switching between two views of a loaded page is local. A Structure-only
+/// document has never authorized a row read. Refresh remains a distinct action.
+fn Desk.table_view_page(mut d: Desk,visit: TableVisit,pool: Workers,state: State)
+    needs { std.sys.Clock } fails { Error } {
+    if !d.can_navigate() { return }
+    let reload = visit is .Refresh
+    let describe = visit is .Structure || reload && d.tabs[d.active].mode is .Structure
+    let why = if reload { d.navigation_reason() } else { d.view_reason(describe) }
+    if !why.is_empty() { fail .Conflict(why) }
+    let i = d.active
+    if !reload && d.tabs[i].retained_page(describe) {
+        if d.tabs[i].has_grid() && describe { d.tabs[i].results[d.tabs[i].index].drag = .None }
+        d.tabs[i].mode = if describe { .Structure } else { .Data }
+        d.show_document_status()
+    } else if describe { d.show_structure(pool)? }
+    else { d.browse_page(pool,d.tabs[i].page.clone(),state.preferences.page_size)? }
+    d.explorer_focus = false
+    d.assistant.focus = false
+    d.show_find = false
+    d.grid_focus = !describe
+    d.focus_request += 1
+}
+
+/// A parked table owns its browse recipe, trail and at most one bounded
+/// selection witness. Only one table per physical session may own row data.
+/// SQL results and explicit pins have independent retention rules.
+fn Desk.park_others(mut d: Desk,state: State) {
+    for i in 0..d.tabs.len() {
+        if i != d.active { d.park_table(i,state) }
+    }
+}
+
+fn Desk.park_table(mut d: Desk,i: u64,state: State) {
+    let tab = d.tabs[i]
+    if tab.table.is_none() || tab.restore.is_some() || tab.results.is_empty() && tab.structure.is_none() { return }
+    let layout = tab.table_view(d.explorer,d.profile.id,state)
+    if tab.index < tab.results.len() {
+        let pos = tab.results[tab.index].position()
+        d.tabs[i].parked = .Some(move pos)
+    }
+    d.tabs[i].layout = move layout
+    d.tabs[i].results.clear()
+    d.tabs[i].structure = .None
+    d.tabs[i].fresh = false
+    d.tabs[i].execution += 1
+}
+
+fn Desk.after_write(mut d: Desk,pool: Workers,state: State) needs { std.sys.Clock } {
+    if !d.unverified.is_empty() { d.notice("${d.status} · ${d.unverified}",true); return }
+    if !(d.tabs[d.active].mode is .Data) { return }
+    let prior = d.outcome()
+    let page = d.tabs[d.active].page.clone()
+    try { d.browse_page(pool,move page,state.preferences.page_size)? }
+    catch { e => { d.notice("${prior.message}  ·  Refresh: ${e.message()}",true); return } }
+    d.refreshing(move prior)
+}
+
+/// A rejected COMMIT can end a transaction. Invalidate its page even when
+/// verification subsequently failed. Preserve the first error across refresh.
+fn Desk.after_transaction(mut d: Desk,changed: bool,pool: Workers,state: State) needs { std.sys.Clock } {
+    if !changed && !(d.transaction is .Idle || d.transaction is .Unknown) { return }
+    let prior = d.outcome()
+    for i in 0..d.tabs.len() {
+        let tab = d.tabs[i]
+        if tab.restore.is_some() || tab.table.is_none() || tab.results.is_empty() && tab.structure.is_none() { continue }
+        let table = tab.table.clone() ?? continue
+        let id = tab.id
+        let work: Work = if tab.mode is .Structure { .Describe(move table) }
+            else { .Browse { table: move table,page: Page.for_browse(tab.page.clone(),state.preferences.page_size) } }
+        d.park_table(i,state)
+        if d.transaction is .Unknown || !d.unverified.is_empty() {
+            d.notice("${prior.message}  ·  Verify the connection before reloading rows.",true)
+            return
+        }
+        try { d.queue(pool,move work,"Refreshing table",.Some(id))? } catch {
+            e => { d.notice("${prior.message}  ·  Refresh: ${e.message()}",true); return }
+        }
+        d.refreshing(move prior)
+        return
+    }
+}
+
+fn Desk.activate_table(mut d: Desk,n: u64,describe: bool,pool: Workers,state: State)
+    needs { std.sys.Clock } fails { Error } {
+    if d.running != 0 { fail .Conflict("Wait for the active operation before switching tables") }
+    if d.staged.is_some() { fail .Conflict("Apply or revert staged edits before switching tables") }
+    let old = d.active
+    d.active = n
+    errdefer d.active = old
+    if d.tabs[n].restore.is_some() { d.resume(pool,state)? }
+    else if d.online {
+        if describe { d.show_structure(pool)? }
+        else { d.browse_page(pool,d.tabs[n].page.clone(),state.preferences.page_size)? }
+        d.park_others(state)
+    }
+    d.assistant.focus = false
+    d.explorer_focus = false
+    d.grid_focus = false
+    d.show_find = false
+    d.focus_request += 1
+}
+
+fn Desk.close_current(mut d: Desk,state: State,pool: Workers) needs { std.sys.Clock } fails { Error } {
+    d.close_tab(state)
+    if d.tabs[d.active].table.is_none() { return }
+    if d.staged is .Some(st) {
+        if d.tab_for(st.target.tab) is .Some(i) { d.active = i }
+        return
+    }
+    let i = d.active
+    if d.tabs[i].has_grid() || d.tabs[i].mode is .Structure && d.tabs[i].structure.is_some() { return }
+    let describe = d.tabs[i].mode is .Structure
+    d.activate_table(i,describe,pool,state)?
+}

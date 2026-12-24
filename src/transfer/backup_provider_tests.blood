@@ -1,0 +1,75 @@
+namespace rowboat
+
+test "backup clients, images and command keywords follow the registered backup provider" {
+    let defaults = BackupDefaults { postgres: "fixture:18" }
+    for engine in engines() {
+        let provider = engine.descriptor().backup
+        assert !provider.image(defaults).is_empty() == engine.supports(.BackupClient)
+        if provider is .PgDump {
+            assert provider.image(defaults) == "fixture:18" && provider.aliases().contains("pg_dump")
+        } else {
+            assert provider.image(defaults).is_empty() && !provider.aliases().contains("pg_dump")
+        }
+    }
+}
+
+test "only streaming exports may use an active transaction on capable engines" {
+    for engine in engines() {
+        for streaming in [true,false] {
+            assert engine.permits_transfer(.Idle,streaming)
+            assert engine.permits_transfer(.Active,streaming) == (streaming && engine.supports(.ExportInTransaction))
+            assert !engine.permits_transfer(.Failed,streaming)
+            assert !engine.permits_transfer(.Unknown,streaming)
+        }
+    }
+}
+
+test "backup command handles only database transfers and rejects client images before touching a file" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("backup-command")?
+        defer dir.close_quiet()
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let p = file_profile(dir.join("source")?,.CreateIfMissing)?
+        let request = Request { profile: p.clone() }
+        let path = dir.join("copy")?
+        let output = std.path.OsPath.from_str(path)
+        assert !backup_command(.Connections,request,t)?
+        assert (try backup_command(.Backup { output: output.clone(),image: .Some("unused") },request,t)) is .Err(.Unsupported(_))
+        assert !present(path)?
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        provide { Connected(db,t) } { let _ = select_sql("PRAGMA user_version=135")? }
+        assert backup_command(.Backup { output: output.clone(),image: .None },request,t)?
+        assert review_restore(path,p.kind()?,t)?.preview.contains("User version: 135")
+        provide { Connected(db,t) } { let _ = select_sql("PRAGMA user_version=246")? }
+        assert backup_command(.Restore { file: output,image: .None },request,t)?
+        provide { Connected(db,t) } { assert scalar("PRAGMA user_version")? == "135" }
+    }
+}
+
+test "backup transport rejects SSH IP addresses and native forwarding before file access" {
+    provide { std.sys.Host,Drivers,SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("backup-admission")?
+        defer dir.close_quiet()
+        let path = std.path.OsPath.from_str(dir.path())
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let p = Profile { engine: .Postgres,host: "db.example",port: 5432,database: "db",username: "user",
+            ssh: .Some(Tunnel { host: "jump",port: 22,username: "user" }),..Profile.offline("db","pg") }
+        let provider = p.kind()?.descriptor().backup
+        provider.admit(p,false)?
+        let request = Request { profile: move p,password: .Some("") }
+        assert (try request.run_backup(path,.Save,.Native,"",t)) is .Err(.Unsupported(_))
+        for host in ["127.0.0.1","::1"] {
+            request.profile.host = host.clone()
+            assert (try backup_command(.Backup { output: path.clone(),image: .None },request,t)) is .Err(.Unsupported(_))
+            assert (try backup_command(.Restore { file: path.clone(),image: .None },request,t)) is .Err(.Unsupported(_))
+            assert (try request.run_backup(path,.Save,.Podman("cached"),"",t)) is .Err(.Unsupported(_))
+            let direct = request.profile.clone()
+            direct.ssh = .None
+            provider.admit(direct,true)?
+            provider.admit(direct,false)?
+        }
+    }
+}

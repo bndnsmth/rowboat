@@ -1,0 +1,115 @@
+--- a/linux/ui_linux.h
++++ b/linux/ui_linux.h
+@@ -34,8 +34,9 @@
+ #  if defined(UI_LINUX_HAS_SHELL) && __has_include(<wayland-util.h>)
+ #    define UI_LINUX_HAS_WAYLAND_PROTO 1
+ #  endif
+-#  if defined(UI_LINUX_HAS_SHELL) && __has_include(<dbus/dbus.h>)
++#  if defined(UI_LINUX_HAS_SHELL) && __has_include(<atk-bridge.h>) && __has_include(<atk/atk.h>)
+ #    define UI_LINUX_HAS_ATSPI 1
++#    define UI_LINUX_A11Y_ENABLED 1
+ #  endif
+ #  if defined(UI_LINUX_HAS_WAYLAND_PROTO) && __has_include("third_party/text-input-unstable-v3-client-protocol.h")
+ #    define UI_LINUX_HAS_TEXT_INPUT 1
+@@ -132,7 +133,12 @@
+ 
+ // Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
+ typedef struct UiLinuxA11y UiLinuxA11y;
+-UiLinuxA11y *ui_linux_a11y_create(const char *title);
++#include <poll.h>
++bool         ui_linux_a11y_available(void);
++int          ui_linux_a11y_poll(struct pollfd *fds, nfds_t count, int timeout);
++void         ui_linux_a11y_focus(UiLinuxA11y *a, bool active);
++void         ui_linux_a11y_title(UiLinuxA11y *a, const char *title);
++UiLinuxA11y *ui_linux_a11y_create(const char *title, uint64_t host, bool active);
+ bool         ui_linux_a11y_update(
+     UiLinuxA11y *a,
+     const UiA11yNode *nodes, uint64_t node_count,
+--- a/linux/shell_linux.c
++++ b/linux/shell_linux.c
+@@ -275,6 +275,7 @@
+ UI_LINUX_INTERNAL void set_focus(LinuxShell *s, bool on) {
+     if (s->focused == on) return;
+     s->focused = on;
++    ui_linux_a11y_focus(s->a11y, on);
+     push(s, (HostEvent){ .kind = on ? EV_FOCUS : EV_BLUR, .t_ns = mono_ns() });
+ }
+ 
+@@ -1126,10 +1127,8 @@
+ #endif
+ #if UI_LINUX_HAS_WGPU
+     uint64_t caps = UI_CAP_UI_SCALE;
+-    // UI_CAP_A11Y stays gated off until a real org.a11y.Bus AT-SPI2 adapter with object
+-    // registration and siiva{sv} signals is wired (UI_LINUX_A11Y_ENABLED == 0).
+ #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+-    caps |= UI_CAP_A11Y;
++    if (ui_linux_a11y_available()) caps |= UI_CAP_A11Y;
+ #endif
+ #if UI_LINUX_HAS_TEXT_INPUT
+     caps |= UI_CAP_IME;
+@@ -1251,6 +1250,7 @@
+         if (tl > 0u) memcpy(s->title, title, tl);
+     }
+     s->title[tl] = '\0';
++    ui_linux_a11y_title(s->a11y, s->title);
+     if (s->kind == UI_SURFACE_WAYLAND) wayland_set_title(s);
+     else if (s->kind == UI_SURFACE_XCB) x11_set_title(s);
+     return s->dead ? 0u : 1u;
+@@ -1522,7 +1522,7 @@
+     BORROW_SHELL(s, host);
+     if (!s || s->dead) return 0u;
+     pthread_mutex_lock(&g_linux_a11y_mu);
+-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
++    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title, host, s->focused);
+     uint64_t ok = 0u;
+     if (s->a11y) {
+         ok = ui_linux_a11y_update(
+@@ -1545,7 +1545,7 @@
+     BORROW_SHELL(s, host);
+     if (!s || s->dead || !text || text_len == 0u) return 0u;
+     pthread_mutex_lock(&g_linux_a11y_mu);
+-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
++    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title, host, s->focused);
+     uint64_t ok = 0u;
+     if (s->a11y) ok = ui_linux_a11y_announce(s->a11y, text, text_len, polite != 0uLL) ? 1u : 0u;
+     pthread_mutex_unlock(&g_linux_a11y_mu);
+--- a/linux/wayland_linux.c
++++ b/linux/wayland_linux.c
+@@ -932,7 +932,7 @@
+         { .fd = s->wake_fds[0], .events = POLLIN },
+     };
+     nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
+-    int n = poll(pfds, nfds, timeout);
++    int n = ui_linux_a11y_poll(pfds, nfds, timeout);
+     if (n < 0) {
+         wl_display_cancel_read(s->wl_dpy);
+         return errno == EINTR;
+--- a/linux/x11_linux.c
++++ b/linux/x11_linux.c
+@@ -1433,7 +1433,7 @@
+     };
+     nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
+     // A closed X server hangs its connection up and never sends another event.
+-    if (poll(pfds, nfds, timeout) > 0) {
++    if (ui_linux_a11y_poll(pfds, nfds, timeout) > 0) {
+         if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
+         if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) shell_die(s);
+     }
+--- a/step.blood
++++ b/step.blood
+@@ -1454,6 +1454,7 @@
+                 if w.authority.right(key.bits) is .Some(r) && r.enabled
+                     && r.target.window == w.routing.window
+                     && (r.target.action == ui.engine.Action.Press.to_u32() || r.target.action == ui.engine.Action.Field.to_u32()) {
++                    let _ = w.reveal_control(key)
+                     w.pending_focus = .Some(r.target)
+                     w.pending = w.pending.join(.Paint)
+                 } else if moved {
+@@ -3925,6 +3926,7 @@
+                 w.eph.focus_owner = .Some(pick.target.owner)
+                 let field_moved = ui.engine.place_field_focus(mut w, id)
+                 (paint_if(moved || field_moved), .Done)
++            } else if w.focus_clipped(id) { (ui.engine.FrameKind.Paint, .Done)
+             } else { (ui.engine.FrameKind.Idle, .Done) }
+         }
+         ui.Input.Voice { id } => (paint_if(w.eph.voice_to(id)), .Done)

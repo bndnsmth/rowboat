@@ -1,0 +1,161 @@
+--- a/linux/text_linux.c
++++ b/linux/text_linux.c
+@@ -67,6 +67,7 @@
+     uint32_t cluster;
+     float    adv, dx, dy;
+     bool     fb;
++    uint8_t  extra;
+ } Shaped;
+ 
+ struct UiText {
+@@ -74,6 +75,9 @@
+     float        scale;
+     FaceFile     faces[UI_FACE_SLOTS];
+     FaceFile     fallback;
++    FaceFile     wide;
++    SizedFont   *extra[2];
++    uint16_t     run_size;
+     SizedFont    fonts[FONT_CACHE];
+     uint64_t     clock;
+     GlyphEntry   glyphs[GLYPH_CAP];
+@@ -108,9 +112,9 @@
+ // FC_POSTSCRIPT_NAME) at 'weight'. With 'exact', only a face whose own name is 'name' counts:
+ // Fontconfig always answers something, so a substitute would otherwise pass for the family asked.
+ static bool fc_find(const char *object, const char *name, int weight, bool exact, FaceFile *out) {
+-    FcPattern *pat = FcPatternCreate();
++    FcPattern *pat = object ? FcPatternCreate() : FcNameParse((const FcChar8 *)name);
+     if (!pat) return false;
+-    FcPatternAddString(pat, object, (const FcChar8 *)name);
++    if (object) FcPatternAddString(pat, object, (const FcChar8 *)name);
+     FcPatternAddInteger(pat, FC_WEIGHT, weight);
+     FcConfigSubstitute(NULL, pat, FcMatchPattern);
+     FcDefaultSubstitute(pat);
+@@ -166,6 +170,7 @@
+         !fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &t->fallback)) {
+         t->fallback = t->faces[0];
+     }
++    fc_find(NULL, "sans-serif:charset=4e2d:scalable=true:outline=true", FC_WEIGHT_REGULAR, false, &t->wide);
+     if (!t->faces[0].set) {
+         fprintf(stderr, "ui text: Fontconfig found no sans-serif face\n");
+         ui_text_destroy(t);
+@@ -234,7 +239,10 @@
+     // A zero size is the invalid/non-positive sentinel: draw nothing, never clamp up to 6 pt.
+     if (!t || size_milli == 0u) return NULL;
+     const FaceFile *ff;
+-    if (slot == FALLBACK_SLOT) {
++    if (slot == FALLBACK_SLOT + 1u) {
++        if (!t->wide.set) return NULL;
++        ff = &t->wide;
++    } else if (slot == FALLBACK_SLOT) {
+         ff = &t->fallback;
+     } else {
+         if (slot >= UI_FACE_SLOTS || !t->faces[slot].set) slot = 0;
+@@ -385,6 +393,19 @@
+                 g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)fb->ft->glyph->advance.x / 64.0f, .fb = true };
+             }
+         }
++        // Resolve the private symbol face, then the CJK face, only on a miss.
++        // All four faces were just touched; none can be evicted in this run.
++        for (uint8_t j = 0; !g.gid && j < 2; ++j) {
++            uint32_t slot = j ? FALLBACK_SLOT + 1u : UI_FACE_SLOTS - 1u;
++            if (!(j ? t->wide.set : t->faces[slot].set)) continue;
++            if (!t->extra[j]) t->extra[j] = get_font(t, slot, t->run_size);
++            SizedFont *alt = t->extra[j];
++            FT_UInt gid = alt ? FT_Get_Char_Index(alt->ft, ui_utf8_scalar_at(s, len, g.cluster)) : 0;
++            if (gid && FT_Load_Glyph(alt->ft, gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
++                g = (Shaped){ .gid = gid, .cluster = g.cluster, .extra = j+1,
++                              .adv = (float)alt->ft->glyph->advance.x / 64.0f };
++            }
++        }
+         t->shaped[i] = g;
+         w += g.adv;
+     }
+@@ -433,7 +454,7 @@
+     float pen = x_px;
+     for (uint32_t i = i0; i < i1; i++) {
+         const Shaped *g = &t->shaped[i];
+-        emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
++        emit_glyph(t, em, g->extra ? t->extra[g->extra - 1] : (g->fb ? fb : f), g->gid, pen + g->dx, base_px, g->dy);
+         pen += g->adv;
+     }
+ }
+@@ -579,6 +600,8 @@
+         if (!isfinite(cx) || !isfinite(cy) || !(cw > 0.5f) || !(ch > 0.5f)) continue;
+         // Every text run requires a clip slot; fail closed (drop) when the clip table is full.
+         if (!clips || !clip_count || *clip_count >= clip_cap) continue;
++        t->extra[0] = t->extra[1] = NULL;
++        t->run_size = tr->size_milli;
+         SizedFont *fb = get_font(t, FALLBACK_SLOT, tr->size_milli);
+         SizedFont *f = get_font(t, tr->face, tr->size_milli);
+         if (!f) continue;
+--- a/linux/wgpu_linux.c
++++ b/linux/wgpu_linux.c
+@@ -1640,6 +1640,7 @@
+     hb_buffer_t      *buf;
+     MeasureFaceFile   sys_faces[UI_FACE_USER];
+     MeasureFaceFile   fallback;
++    MeasureFaceFile   wide;
+     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
+     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
+     uint64_t          clock;
+@@ -1663,9 +1664,9 @@
+ }
+ 
+ static bool ui_measure_fc_find(const char *object, const char *name, int weight, bool exact, MeasureFaceFile *out) {
+-    FcPattern *pat = FcPatternCreate();
++    FcPattern *pat = object ? FcPatternCreate() : FcNameParse((const FcChar8 *)name);
+     if (!pat) return false;
+-    FcPatternAddString(pat, object, (const FcChar8 *)name);
++    if (object) FcPatternAddString(pat, object, (const FcChar8 *)name);
+     FcPatternAddInteger(pat, FC_WEIGHT, weight);
+     FcConfigSubstitute(NULL, pat, FcMatchPattern);
+     FcDefaultSubstitute(pat);
+@@ -1736,6 +1737,7 @@
+         !ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
+         g_measure.fallback = g_measure.sys_faces[0];
+     }
++    ui_measure_fc_find(NULL, "sans-serif:charset=4e2d:scalable=true:outline=true", FC_WEIGHT_REGULAR, false, &g_measure.wide);
+     if (!g_measure.sys_faces[0].set) {
+         g_measure.failed = true;
+         return false;
+@@ -1954,6 +1956,8 @@
+     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
+     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
+     double w_px = 0.0;
++    MeasureSizedFont *symbols = NULL, *wide = NULL;
++    bool resolved_symbols = false;
+     for (unsigned int i = 0; i < count; i++) {
+         if (info[i].codepoint == 0u && fb && fb->used) {
+             FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
+@@ -1962,6 +1966,31 @@
+                 continue;
+             }
+         }
++        if (!info[i].codepoint) {
++            if (!resolved_symbols) {
++                resolved_symbols = true;
++                for (uint32_t k = 0; k < MEASURE_REG_CAP; ++k) {
++                    const MeasureRegFace *r = &g_measure.reg_faces[k];
++                    if (r->used && r->owner == t && r->face == UI_FACE_SLOTS - 1u) {
++                        symbols = ui_measure_get_sized_locked(&r->file, px_q4);
++                        break;
++                    }
++                }
++            }
++            FT_UInt gid = symbols ? FT_Get_Char_Index(symbols->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster)) : 0;
++            if (gid && FT_Load_Glyph(symbols->ft, gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
++                w_px += (double)symbols->ft->glyph->advance.x / 64.0;
++                continue;
++            }
++        }
++        if (info[i].codepoint == 0u && g_measure.wide.set) {
++            if (!wide) wide = ui_measure_get_sized_locked(&g_measure.wide, px_q4);
++            FT_UInt gid = wide ? FT_Get_Char_Index(wide->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster)) : 0;
++            if (gid && FT_Load_Glyph(wide->ft, gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
++                w_px += (double)wide->ft->glyph->advance.x / 64.0;
++                continue;
++            }
++        }
+         w_px += (double)pos[i].x_advance / 64.0;
+     }
+     float out_pt = w_px > 0.0 ? (float)(w_px / (double)sc) : 0.0f;

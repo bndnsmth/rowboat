@@ -1,0 +1,160 @@
+namespace rowboat
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+@derive(Eq)
+struct Palette {
+    bg: u32 = 0x111419
+    side: u32 = 0x161a21
+    panel: u32 = 0x1b2029
+    field: u32 = 0x12161d
+    line: u32 = 0x2d3440
+    hover: u32 = 0x292f3a
+    active: u32 = 0x21334f
+    text: u32 = 0xeff3fa
+    body: u32 = 0xcbd2df
+    muted: u32 = 0x919eb1
+    accent: u32 = 0x84b6ff
+    primary: u32 = 0x2769e5
+    green: u32 = 0x6dd8a4
+    amber: u32 = 0xffbc72
+    purple: u32 = 0xc4acff
+    error: u32 = 0xff8c8c
+    light: bool = false
+    reduced: bool = false
+    base_size: f32 = 13.0
+    sans: u8 = ui.FACE_REGULAR
+    mono: u8 = ui.FACE_MONO
+    emoji: Option<u8> = .None
+    on_primary: u32 = 0xffffff
+}
+
+fn Palette.theme(p: Palette) -> ui.tokens.Theme { if p.light { .Light } else { .Dark } }
+fn Palette.font(p: Palette, pt: f32, face: u8 = ui.FACE_REGULAR) -> ui.Font {
+    if face == ui.FACE_MONO { return ui.Font.sized(pt,p.mono) }
+    ui.Font.sized(pt+p.base_size-13.0,p.sans+face)
+}
+
+fn quantity(n: u64,what: str) -> str {
+    if n == 1 { "1 $what" } else { "$n ${what}s" }
+}
+
+fn row_label(n: u64) -> str { quantity(n,"row") }
+
+fn grid_size(rows: u64,columns: u64,separator: str = " × ") -> str {
+    "${row_label(rows)}$separator${quantity(columns,"column")}"
+}
+
+fn fitted_label(mut v: ui.View<Msg>,text: str,width: f32,font: ui.Font) -> str {
+    let cap = std.num.min(160u64,positive(width/3.0))
+    let label = short_text(text,cap)
+    while cap > 1 && v.measure_text(label,font) > width {
+        cap -= std.num.max(1u64,cap/6)
+        label = short_text(text,cap)
+    }
+    label
+}
+
+fn label_lines(mut v: ui.View<Msg>,text: str,width: f32,font: ui.Font,limit: u64 = 3) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    for word in std.text.split_whitespace(text) {
+        if !line.is_empty() && v.measure_text("$line $word",font) > width { lines.push(move line); line = "" }
+        if lines.len() >= limit { return lines }
+        if !line.is_empty() { line.push(" ") }
+        line.push(word)
+    }
+    if !line.is_empty() { lines.push(move line) }
+    lines
+}
+
+fn Palette.label(p: Palette, mut v: ui.View<Msg>, key: str, text: str, color: u32, pt: f32 = 13.0, face: u8 = ui.FACE_REGULAR) {
+    let style = p.ink(mut v,color,pt,face)
+    v.text(key,text,style)
+}
+
+/// A fixed-height bar cannot grow to fit wrapped text. Let the native text
+/// host ellipsize this line at its allocated width, after laying out actions.
+fn Palette.single(p: Palette,mut v: ui.View<Msg>,key: str,text: str,color: u32,
+    width: ui.Sizing = .Hug,pt: f32 = 12.0,face: u8 = ui.FACE_REGULAR) {
+    let style = p.ink(mut v,color,pt,face)
+    v.text_box(key,text,width,.Fixed(p.base_size+pt-7.0),style)
+}
+
+fn Palette.ink(p: Palette,mut v: ui.View<Msg>,color: u32,pt: f32 = 13.0,face: u8 = ui.FACE_REGULAR) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color)),font: p.font(pt,face) })
+}
+
+fn fill(mut v: ui.View<Msg>, color: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(color)) })
+}
+
+fn rule(mut v: ui.View<Msg>, key: str, p: Palette, vertical: bool = false) {
+    let style = fill(mut v, p.line)
+    if vertical {
+        v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style })
+    } else {
+        v.rect(key, ui.Box { h: .Fixed(1.0), style })
+    }
+}
+
+fn box_style(mut v: ui.View<Msg>, bg: u32, line: u32, radius: f32 = 8.0) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(bg)), border: .Some(rgb(line)), border_w: 1.0, radius, clip_children: true
+    })
+}
+
+/// Disabled controls provide their reason to assistive technology and
+/// register no activation target or keyboard focus stop.
+fn inactive_button(mut v: ui.View<Msg>,key: str,title: str,reason: str,p: Palette,width: ui.Sizing,h: f32,pad: f32) {
+    let style = v.style(ui.Style { color: .Some(rgb(p.muted)),text_align: .Some(.Center),
+        pad: ui.Insets.xy(pad,3.0),font: p.font(13.0,ui.FACE_MEDIUM) })
+    v.text_box(key,title,width,.Fixed(h),style)
+    v.describe(ui.DISABLED,"$title · $reason")
+}
+
+fn action(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg, p: Palette,
+    primary: bool = false, width: ui.Sizing = .Hug, height: f32 = 32.0,disabled: str = "") {
+    if !disabled.is_empty() { inactive_button(mut v,key,title,disabled,p,width,height,13.0); return }
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(if primary { p.primary } else { p.panel }))
+        hover_bg: .Some(rgb(if primary { blend(p.primary,p.on_primary,12) } else { p.hover }))
+        color: .Some(rgb(if primary { p.on_primary } else { p.text }))
+        border: .Some(rgb(if primary { p.primary } else { p.line }))
+        border_w: 1.0, radius: 7.0, text_align: .Some(.Center)
+        pad: ui.Insets.xy(13.0, 5.0), font: p.font(13.0, ui.FACE_MEDIUM)
+    })
+    v.button_box(key, title, width, .Fixed(height), style, move msg)
+}
+
+/// A single native switch target, like ui.kit.checkbox. The Linux host has
+/// no system "checkmark" symbol, so use the bundled glyph and palette here.
+fn check_box(mut v: ui.View<Msg>,key: str,text: str,checked: bool,move msg: Msg,p: Palette) {
+    v.stack(key,ui.Box { h: .Fixed(28.0) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,6.0,16.0,16.0),radius: 4.0,
+            fill: rgb(if checked { p.primary } else { p.field }),
+            border_w: if checked { 0.0 } else { 1.25 },border_color: rgb(p.muted) })
+        if checked {
+            print_at(mut v,"✓",0.0,5.0,16.0,17.0,p.on_primary,ui.Font.aligned(13.0,ui.FACE_SEMIBOLD,.Center))
+        }
+        let style = v.style(ui.Style { pad: ui.Insets { left: 24.0,right: 4.0,top: 4.0,bottom: 4.0 },
+            bg: .Some(ui.Color.clear()),font: p.font(13.0),color: .Some(rgb(p.text)),text_align: .Some(.Left) })
+        v.button_box("action",text,.Fill,.Fill,style,move msg)
+        v.describe_switch(checked)
+    }
+}
+
+fn mark(mut v: ui.View<Msg>, size: f32) {
+    let tile = v.style(ui.Style { bg: .Some(rgb(0x2367f4)), radius: size * 0.25, corners: .Squircle })
+    let white = v.style(ui.Style { bg: .Some(rgb(0xffffff)), radius: size * 0.032 })
+    let gold = v.style(ui.Style { bg: .Some(rgb(0xffb664)), radius: size * 0.032 })
+    v.col("brand", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, gap: size * 0.053, style: tile }) { mut v =>
+        v.row("cells", ui.Box { w: .Hug, gap: size * 0.05 }) { mut v =>
+            v.rect("a", ui.Box { w: .Fixed(size * 0.24), h: .Fixed(size * 0.125), style: white })
+            v.rect("b", ui.Box { w: .Fixed(size * 0.125), h: .Fixed(size * 0.125), style: gold })
+        }
+        v.rect("row", ui.Box { w: .Fixed(size * 0.55), h: .Fixed(size * 0.125), style: white })
+        let hull = v.style(ui.Style { bg: .Some(rgb(0xe2edff)), radius: size * 0.092 })
+        v.rect("boat", ui.Box { w: .Fixed(size * 0.70), h: .Fixed(size * 0.165), style: hull })
+    }
+}

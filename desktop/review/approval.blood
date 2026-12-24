@@ -1,0 +1,262 @@
+namespace rowboat
+
+/// The reviewed program is never exposed to an editable field. While this
+/// page is present its parent form cannot receive keyboard or pointer input.
+struct Approval {
+    serial: u64
+    target: ManagementTarget
+    title: str
+    ready: Option<ChangeReview> = .None
+    sql: Editor = Editor {}
+    details: Editor = Editor {}
+    show_details: bool = false
+    count: u64 = 0
+    warnings: u64 = 0
+    risk: u64 = 0
+    outside: bool = false
+    result: str = ""
+    success: bool = false
+    reload: bool = false
+    table: Option<Table> = .None
+    renamed: bool = false
+}
+
+enum ApprovalMsg { Apply(u64), Copy, Details(bool), Text(ui.InputEvent,f32,f32) }
+
+fn approval_text(move text: str,engine: Engine) -> Editor {
+    let view = readonly_text(move text)
+    if view.text.len() <= 262144 { highlight_sql(view.text,engine,mut view.tokens) }
+    view
+}
+
+fn Approval.current(f: Approval,d: Desk) -> bool {
+    d.online && d.management_target() == f.target && d.transaction is .Idle && d.unverified.is_empty() &&
+        d.staged.is_none() && !d.profile.read_only
+}
+
+fn Desk.review_change(mut d: Desk,move request: ChangeRequest,move title: str,pool: Workers)
+    needs { std.sys.Clock } fails { Error } {
+    if d.approval.is_some() || !(d.transaction is .Idle) || d.profile.read_only {
+        fail .Conflict("Review requires a writable, idle session")
+    }
+    let table: Option<Table> = .None
+    let renamed = false
+    if request is .Tables(ops) && !ops.is_empty() {
+        let t = ops[0].table()
+        if ops[0] is .RenameTable { new_name,.. } {
+            t.name = new_name.clone()
+            renamed = true
+        }
+        if !(ops[0] is .DropTable { .. }) { table = .Some(move t) }
+    }
+    d.queue(pool,.PrepareChange(move request),"Checking the proposed changes")?
+    d.tool_serial += 1
+    d.approval = .Some(Approval { serial: d.running,target: d.management_target(),title,table,renamed })
+    d.expect_tool()
+}
+
+fn Approval.reviewed(mut f: Approval,move review: ChangeReview,engine: Engine) {
+    let plan = review.preview()
+    f.count = plan.statements.len()
+    f.risk = plan.risk()
+    f.outside = plan.outside()
+    f.warnings = plan.warnings.len()
+    f.sql = approval_text(plan.sql(),engine)
+    let lines: Vec<str> = []
+    for w in plan.warnings { lines.push(w.clone()); lines.push("") }
+    for i in 0..plan.statements.len() {
+        let st = plan.statements[i]
+        let marker = if st.destructive { " · Destructive" } else { "" }
+        lines.push("Step ${i+1}$marker  ·  ${st.reason}")
+    }
+    f.details = readonly_text(std.text.join(lines,"\n"))
+    f.ready = .Some(move review)
+}
+
+fn outcome_summary(out: ChangeOutcome) -> str {
+    let label = match out.status {
+        .Stale => "Review expired · no changes submitted"
+        .Rejected => "No changes submitted"
+        .Failed => "Server rejected the statement"
+        .RolledBack => "Rolled back"
+        .Committed => "Committed"
+        .Unknown => "Outcome unknown · inspect before retrying"
+    }
+    if out.completed != 0 {
+        let unit = if out.completed == 1 { "step" } else { "steps" }
+        label.push("  ·  ${out.completed} $unit acknowledged")
+    }
+    if out.failed is .Some(step) { label.push("  ·  Failed at step $step") }
+    if out.object.is_some() { label.push("  ·  Object present") }
+    label
+}
+
+fn operation_error(err: Error) -> str {
+    match err {
+        .Cancelled(_) => "The operation was cancelled."
+        .Deadline => "The operation timed out."
+        _ => err.message()
+    }
+}
+
+fn Desk.invalidate_changes(mut d: Desk,state: State) {
+    d.clear_relations()
+    for i in 0..d.tabs.len() {
+        d.park_table(i,state)
+        d.tabs[i].fresh = false
+        d.tabs[i].editor.dismiss_suggestions()
+        for j in 0..d.tabs[i].results.len() {
+            d.tabs[i].results[j].source.edits = .None
+            d.tabs[i].results[j].retained = d.tabs[i].results[j].source.retained()
+        }
+    }
+}
+
+/// A completed write still needs a visible outcome after the initiating
+/// window goes away. Invalidate only data from the session that did the work.
+fn Desk.detached_outcome(mut d: Desk,out: ChangeOutcome,physical: bool,state: State) {
+    if physical && (out.status is .Committed || out.status is .Unknown) {
+        d.invalidate_changes(state)
+        d.databases.clear()
+    }
+    d.notice("${outcome_summary(out)}. Verify the original destination.",true)
+}
+
+fn Desk.receive_change(mut d: Desk,move answer: Answer,state: State) {
+    let .Some(f) = std.mem.replace(mut d.approval,.None) else { return }
+    d.tool_serial += 1
+    match move answer {
+        .PreparedChange(review) => {
+            if !(d.jobs.kind is .ReviewChange) || !f.current(d) { d.notice("The workspace changed during review",true); return }
+            f.reviewed(move review,d.engine)
+            d.notice("")
+        }
+        .AppliedChange(out) => {
+            f.ready = .None
+            f.success = out.status is .Committed
+            f.result = outcome_summary(out)
+            if out.status is .Committed || out.status is .Unknown {
+                d.invalidate_changes(state)
+                if f.target.schema != d.explorer.selected && d.explorer.warning.is_empty() { d.drop_table_tabs() }
+                d.databases.clear()
+                f.reload = true
+            }
+            let report = f.result.clone()
+            if out.error is .Some(err) {
+                report.push("\n\n${operation_error(err)}")
+            }
+            if !out.refresh_error.is_empty() { report.push("\n\nRefresh failed: ${out.refresh_error}") }
+            if !d.unverified.is_empty() { report.push("\n\nCatalog refresh failed: ${d.unverified}") }
+            if !d.explorer.warning.is_empty() { report.push("\n\nCatalog: ${d.explorer.warning}") }
+            if move out.access is .Some(snapshot) {
+                try { d.refresh_access(move snapshot)? } catch { e => report.push("\n\nAccess refresh failed: ${e.message()}") }
+            } else if move out.object is .Some(original) {
+                d.panel = .Object(ObjectPanel.inspected(d.management_target(),move original))
+            } else if f.reload || d.panel is .Object(_) || d.panel is .Role(form) && form.op is .Matrix { d.panel = .None }
+            f.details = readonly_text(move report)
+            f.show_details = true
+            d.notice(f.result.clone(),!f.success)
+        }
+        .Failed(err) => { d.notice(err.message(),true); return }
+        _ => { d.notice("Review response unavailable",true); return }
+    }
+    d.approval = .Some(move f)
+}
+
+fn Desk.refresh_active_table(mut d: Desk,pool: Workers,state: State) needs { std.sys.Clock } fails { Error } {
+    if d.online && d.transaction is .Idle && d.unverified.is_empty() &&
+        d.tabs[d.active].table is .Some(table) && d.tabs[d.active].restore.is_none() {
+        let exists = false
+        for r in d.explorer.tables { if r.table == table { exists = true } }
+        if exists || table.schema != d.explorer.selected {
+            d.activate_table(d.active,d.tabs[d.active].mode is .Structure,pool,state)?
+        } else if d.explorer.warning.is_empty() { d.close_current(state,pool)? }
+    }
+}
+
+fn Desk.approval_action(mut d: Desk,move msg: Msg,pool: Workers,state: State,host: u64)
+    needs { Native,ui.WindowHost,std.sys.Clock,std.sys.Random } fails { Error } {
+    if d.running != 0 {
+        if msg is .Dismiss || msg is .Desk(.Stop) { d.act(.Stop,pool,state,host)? }
+        return
+    }
+    let .Some(f) = std.mem.replace(mut d.approval,.None) else { return }
+    if msg is .Dismiss {
+        d.tool_serial += 1
+        if f.success && f.table is .Some(next) && d.online && d.transaction is .Idle && d.unverified.is_empty() &&
+            next.schema == d.explorer.selected && d.base_table(next) {
+            if f.renamed && d.tabs[d.active].id == f.target.document && d.tabs[d.active].table.is_some() {
+                // Filters, ordering, trails and edit witnesses refer to the old name.
+                d.tabs[d.active] = Tab { id: f.target.document,title: next.name.clone(),table: .Some(next.clone()),
+                    mode: .Structure,page: Page { limit: page_limit(state.preferences.page_size) } }
+            }
+            d.open_table(pool,next,true,state)?
+            return
+        }
+        if f.reload { d.refresh_active_table(pool,state)? }
+        d.focus_request += 1
+        return
+    }
+    errdefer d.approval = .Some(move f)
+    match move msg {
+        .Approval(.Apply(serial)) => {
+            if serial != f.serial || !f.current(d) { fail .Conflict("This review is no longer current") }
+            d.tool_serial += 1
+            let review = f.ready.clone() ?? fail .Conflict("Prepare a new review before applying")
+            d.queue(pool,.ApplyChange(move review),"Applying reviewed change")?
+            f.ready = .None
+        }
+        .Approval(.Copy) => { clip_write(host,f.sql.text)?; d.notice("Copied reviewed SQL") }
+        .Approval(.Details(details)) => { f.show_details = details; d.tool_serial += 1; d.focus_request += 1 }
+        .Approval(.Text(e,w,h)) => {
+            if f.show_details { f.details.read_input(e,w,h,host)? }
+            else { f.sql.read_input(e,w,h,host)? }
+        }
+        _ => ()
+    }
+    d.approval = .Some(move f)
+    if d.running != 0 { d.expect_tool() }
+}
+
+fn approval_panel(mut v: ui.View<Msg>,d: Desk,f: Approval,p: Palette,frame: DialogFrame) {
+    let title = if !f.result.is_empty() { "Change outcome" } else { "Review SQL" }
+    let subtitle = "${d.profile.name}  ·  ${f.target.database}  ·  ${f.title}"
+    panel(mut v,frame,title,subtitle,p,if d.running != 0 || !f.result.is_empty() { "" } else { panel_problem(d) }) { mut v,footer =>
+        if footer {
+            if d.running != 0 {
+                chip(mut v,"stop","Cancel operation",.Desk(.Stop),p,true)
+                p.label(mut v,"progress",d.status,p.muted)
+            } else {
+                chip(mut v,"back",if !f.result.is_empty() { "Done" } else { "Back" },.Dismiss,p)
+                chip(mut v,"copy","Copy SQL",.Approval(.Copy),p)
+                v.space()
+                if f.ready.is_some() {
+                    if frame.size.w >= 890.0 { p.label(mut v,"check","Apply rechecks the catalog and physical session.",p.muted,12.0) }
+                    action(mut v,"apply","Apply reviewed change",.Approval(.Apply(f.serial)),p,true)
+                }
+            }
+        } else if d.running != 0 { draw_progress(mut v,d,p,frame.content.w) }
+        else { approval_body(mut v,d,f,p,frame.content) }
+    }
+}
+
+fn approval_body(mut v: ui.View<Msg>,d: Desk,f: Approval,p: Palette,size: ui.Size) {
+    v.row("nav",ui.Box.row(9.0)) { mut v =>
+        chip(mut v,"sql","SQL  ·  ${f.count}",.Approval(.Details(false)),p,!f.show_details)
+        chip(mut v,"details",if !f.result.is_empty() { "Outcome" } else { "Steps & warnings  ·  ${f.warnings}" },.Approval(.Details(true)),p,f.show_details)
+        v.space()
+        if !f.result.is_empty() {
+            let limit = positive((size.w-344.0)/7.7)
+            p.label(mut v,"label",short_text(f.result,limit),if f.success { p.green } else { p.amber },13.0)
+        } else if f.outside { p.label(mut v,"label","Outside a transaction · cannot roll back",p.amber,13.0) }
+        else if f.risk > 0 {
+            let unit = if f.risk == 1 { "step" } else { "steps" }
+            p.label(mut v,"label","${f.risk} destructive $unit · review carefully",p.amber,13.0)
+        }
+        else { p.label(mut v,"label","Preview only  ·  No changes submitted",p.green,13.0) }
+    }
+    let h = size.h-226.0-if d.problem && f.result.is_empty() { 36.0 } else { 0.0 }
+    if f.show_details {
+        panel_editor(mut v,"details",f.details,p,h) { move e,w,line => .Approval(.Text(move e,w,line)) }
+    } else { panel_editor(mut v,"sql",f.sql,p,h) { move e,w,line => .Approval(.Text(move e,w,line)) } }
+}

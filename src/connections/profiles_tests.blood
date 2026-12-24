@@ -1,0 +1,173 @@
+namespace rowboat
+
+test "saved profile lookup resolves IDs before names and refuses ambiguous matches" {
+    let profiles: Vec<Profile> = [Profile.offline("same","one"),Profile.offline("same","two")]
+    assert (try select_profile(profiles,"same")) is .Err(.Input(_))
+    profiles.push(Profile.offline("unique","same"))
+    assert select_profile(profiles,"same")?.name == "unique"
+    assert select_profile(profiles,"unique")?.id == "same"
+    assert (try select_profile(profiles,"unique",true)) is .Err(.Input(_))
+    profiles.push(Profile.offline("other","same"))
+    for exact in [true,false] {
+        assert (try select_profile(profiles,"same",exact)) is .Err(.Input(_))
+    }
+}
+
+test "strict URL parsing keeps secrets out of connection documents and enforces read-only policy" {
+    provide { std.sys.Host } {
+        let r = parse_url("postgresql://a%40b:secret%23word@[::1]:5732/my%2Fdb?sslmode=verify-full&sslrootcert=%2Flocal%2Ftrust")?
+        assert r.password == Option.Some("secret#word")
+        assert r.profile.host == "::1" && r.profile.username == "a@b"
+        assert r.profile.url()? == "postgresql://a%40b@[::1]:5732/my%2Fdb?sslmode=verify%2Dfull&sslrootcert=%2Flocal%2Ftrust"
+        let p = move r.profile
+        p.read_only = true
+        let blocked = try p.url()
+        assert blocked.is_err()
+        let document = export_profiles([p.clone()])?
+        assert !document.contains("secret") && !document.contains("trust")
+        let imported = import_profiles(document)?
+        assert imported.len() == 1 && imported[0].read_only && imported[0].id != p.id
+        assert imported[0].database == "my/db"
+        for bad in ["postgres://a:secret@localhost/", "postgres://%qq@localhost/db", "postgres://a@x:0/d", "postgres://a@x/d?password=secret", "postgres://a@x/d?sslmode=prefer&sslmode=disable"] {
+            let failed = try parse_url(bad)
+            assert failed.is_err()
+        }
+    }
+}
+
+test "database and tunnel hosts use normalized DNS and IPv4 identities" {
+    assert canonical_host("BÜCHER.Example.")? == "xn--bcher-kva.example."
+    assert canonical_host("ab--cd.example")? == "ab--cd.example"
+    assert canonical_host("192.0.2.255")? == "192.0.2.255"
+    assert canonical_host("010.0.0.1")? == "8.0.0.1"
+    assert canonical_host("127.0.0.1.")? == "127.0.0.1"
+    assert canonical_host("127.1")? == "127.0.0.1"
+    assert canonical_host("0x7f000001")? == "127.0.0.1"
+    for host in ["","-host","host-.dev","a..b","1.2.3.256","a.3","a/b","a@b","[::1]","a%2eb","bad host","user\\host"] {
+        assert (try canonical_host(host)).is_err()
+    }
+    provide { std.sys.Host } {
+        assert parse_url("postgres://u@b%C3%BCcher.example/db")?.profile.host == "xn--bcher-kva.example"
+        assert (try parse_url("postgres://u@host:+95/db")).is_err()
+        assert (try parse_url("postgres://u@host/my db")).is_err()
+        assert parse_url("postgres://u@host/my%C2%A0db")?.profile.database == "my db"
+    }
+}
+
+test "international hosts normalize before Punycode and validate encoded labels under the same rules" {
+    assert canonical_host("bu\u{308}cher.Example")? == "xn--bcher-kva.example"
+    assert canonical_host("ＭＹＬＯＣＡＬ。ſerver")? == "mylocal.server"
+    assert canonical_host("a\u{ad}b.℡")? == "ab.tel"
+    assert canonical_host("가.test")? == canonical_host("\u{1100}\u{1161}.test")?
+    assert canonical_host("각.test")? == canonical_host("가\u{11a8}.test")?
+    for input in ["مثال.إختبار","straße.de","🗄️.test","क्‍ष.test","نامه‌ای.test","BÜCHER.de"] {
+        let ascii = canonical_host(input)?
+        assert ascii == canonical_host(ascii)?
+    }
+    assert canonical_host("xn--xn--a--gua.pt")? == "xn--xn--a--gua.pt"
+    assert canonical_host("xn--xn---epa.")? == "xn--xn---epa."
+    for host in ["aא.example","a\u{200d}b.com","fx\u{200c}.com","\u{301}x.com","123abc.١٢٣",
+        "xn--bucher-xyd.de","xn--bcher-2pa.de","xn--ab-5da.com","\u{200b}.test"] {
+        assert (try canonical_host(host)).is_err()
+    }
+}
+
+test "file arguments become absolute before validation and preserve filesystem semantics" {
+    provide { std.sys.Host } {
+        let cwd = std.sys.Fs.resolve(".")?
+        assert absolute_file("a/./b//db.sqlite")? == std.path.join(cwd,"a/b/db.sqlite")
+        assert absolute_file("a/../db.sqlite")? == std.path.join(cwd,"a/../db.sqlite")
+        assert absolute_file("///a//b/./")? == "/a/b/"
+        assert absolute_file("//a/./b")? == "//a/b"
+        assert absolute_file("foo/.")? == std.path.join(cwd,"foo")
+        assert (try file_profile("",.Existing)).is_err()
+        for literal in [":memory:","file:foo","sqlite:foo"] {
+            let p = file_profile(literal,.Existing)?
+            assert p.file is .Some(f) && f.path == std.path.join(cwd,literal)
+            let exported = export_profiles([p.clone()])?
+            assert (try import_profiles(exported.replace(std.path.join(cwd,literal),literal))).is_err()
+        }
+        assert (try check_text(" \u{2003}","Name")).is_err()
+        assert trim_space(" \u{2003}d b \n") == "d b"
+    }
+}
+
+test "a file operand uses its selected registration, access mode and path policy without opening it" {
+    provide { std.sys.Host } {
+        let path = std.path.OsPath.from_str("missing/subdir/../shop.sqlite")
+        for e in engines() {
+            assert e.supports(.DatabaseFile) == (e.descriptor().connection is .File)
+            assert e.supports(.NetworkAddress) == (e.descriptor().connection is .Network)
+            if !e.supports(.DatabaseFile) {
+                assert (try e.file_argument(path,.OpenExisting,false)) is .Err(.Unsupported(_))
+                assert (try e.bind_file("id","shop.sqlite",.Existing)) is .Err(.Unsupported(_))
+                continue
+            }
+            assert (try e.file_argument(path,.CreateIfMissing,true)) is .Err(.Input(_))
+            for access in [FileAccess.Existing,.ReadOnly,.CreateIfMissing] {
+                let ro = access is .ReadOnly
+                let mode = if access is .CreateIfMissing { FileMode.CreateIfMissing } else { FileMode.OpenExisting }
+                let p = e.file_argument(path,mode,ro)?
+                assert p.kind()? == e && p.read_only == ro && p.name == "shop.sqlite"
+                assert p.file is .Some(file) && file.mode == mode && file.path == absolute_file(path.to_str()?)?
+                let ui = e.bind_file("chosen",path.to_str()?,access)?
+                assert ui.kind()? == e && ui.id == "chosen" && ui.read_only == ro
+                assert ui.file is .Some(file) && file.mode == mode && file.path == path.to_str()?
+                p.validate()?
+                ui.validate()?
+            }
+        }
+    }
+}
+
+test "saved profiles require a complete identity and explicit read policy; unsupported engines stay inert" {
+    provide { std.sys.Host } {
+        let p = parse_url("postgres://user@server/db")?.profile
+        let wire = std.json.encode(p)
+        for field in ["\"read_only\":false,","\"engine\":\"Postgres\",","\"port\":5432,","\"group\":\"\","] {
+            assert wire.contains(field)
+            assert (try std.json.decode<Profile>(wire.replace(field,""))).is_err()
+        }
+        let unsupported = std.json.decode<Profile>(wire.replace("Postgres","MySql"))?
+        assert (try unsupported.kind()).is_err()
+        assert std.json.encode(unsupported) == wire.replace("Postgres","MySql")
+        assert (try std.json.decode<Profile>(wire.replace("Postgres","Unknown"))).is_err()
+    }
+}
+
+test "portability refuses duplicate, unknown, secret and mismatched file fields" {
+    provide { std.sys.Host } {
+        let p = file_profile("/tmp/unused.sqlite",.ReadOnly)?
+        let doc = export_profiles([p.clone()])?
+        assert import_profiles(doc, false)?[0] == p
+        for bad in [doc.replace("\"version\": 2", "\"version\": 1"), doc.replace("\"path\":", "\"password\":\"no\", \"path\":"),
+            doc.replace("\"id\":", "\"id\":\"old\", \"id\":"), doc.replace("\"file\":", "\"username\":\"server\", \"file\":")] {
+            let failed = try import_profiles(bad)
+            assert failed.is_err()
+        }
+    }
+}
+
+test "store roundtrips state under a private lock and preserves the previous copy on invalid input" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("rowboat")?
+        defer temp.close_quiet()
+        let store = Store { path: temp.path() }
+        private_directory(store.path)?
+        let fd = store.lock()?
+        defer std.sys.close_quiet(move fd)
+        let state = store.load()?
+        state.merge([file_profile("/tmp/unused.sqlite",.ReadOnly)?])?
+        state.history.push(HistoryEntry { sql: "SELECT 1" })
+        state.preferences.page_size = 37
+        store.save(state)?
+        let copy = store.load()?
+        assert copy.history == state.history && copy.preferences.page_size == 37
+        assert copy.connections == state.connections
+        let path = temp.join("state.json")?
+        assert std.sys.Fs.stat(path)?.mode & 511 == 384
+        save_private(path, "{")?
+        let bad = try store.load()
+        assert bad.is_err() && read_text(path)? == "{"
+    }
+}

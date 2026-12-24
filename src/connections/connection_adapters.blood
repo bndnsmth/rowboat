@@ -1,0 +1,141 @@
+namespace rowboat
+
+/// Only newly entered values use defaults. Saved profiles carry their own
+/// port, login and TLS settings.
+fn EngineDescriptor.default_port(d: EngineDescriptor) -> Option<u16> {
+    if d.connection is .Network(defaults) { .Some(defaults.port) } else { .None }
+}
+
+fn EngineDescriptor.port_hint(d: EngineDescriptor) -> str {
+    if d.default_port() is .Some(port) { "$port" } else { "" }
+}
+
+fn EngineDescriptor.initial_login(d: EngineDescriptor) -> (str,str) {
+    let .Network(defaults) = d.connection else { return ("","") }
+    (defaults.database.clone(),defaults.username.clone())
+}
+
+fn EngineDescriptor.tls_provider(d: EngineDescriptor) -> Option<TlsProvider> {
+    if d.connection is .Network { d.transport.tls } else { .None }
+}
+
+fn EngineDescriptor.default_tls_mode(d: EngineDescriptor) -> str {
+    if d.connection is .Network(defaults) && d.transport.tls.is_some() { defaults.tls_mode.clone() } else { "disable" }
+}
+
+priv const POSTGRES_TLS_MODES: [str; 5] = ["disable","prefer","require","verify-ca","verify-full"]
+
+/// Only the desktop needs to own a vector of labels for the control.
+fn EngineDescriptor.permits_tls(d: EngineDescriptor,mode: str) -> bool {
+    match d.tls_provider() {
+        .Some(.PgModes) => for name in POSTGRES_TLS_MODES { if name == mode { break true } } else { false }
+        .None => mode == "disable"
+    }
+}
+
+fn EngineDescriptor.tls_modes(d: EngineDescriptor) -> Vec<str> {
+    match d.tls_provider() {
+        .Some(.PgModes) => [name.clone() for name in POSTGRES_TLS_MODES]
+        .None => ["disable"]
+    }
+}
+
+/// The initial example on the generic URL form is only a hint. The pasted
+/// scheme selects its registration; an explicit engine choice pins the parser.
+fn url_example_engine() -> Option<Engine> {
+    let first: Option<Engine> = .None
+    for engine in engines() {
+        if !engine.supports(.ConnectionUrl) { continue }
+        if engine.info().primary_url { return .Some(engine) }
+        if first.is_none() { first = .Some(engine) }
+    }
+    first
+}
+
+fn Engine.connection_example(e: Engine) -> str {
+    let d = e.descriptor()
+    match d.connection {
+        .File(.SqliteFile) => "/path/to/database.sqlite"
+        .Network(_) => if d.transport.url is .Some(route) { "${route.scheme}://user@host:${d.port_hint()}/database" } else { "" }
+    }
+}
+
+fn EngineDescriptor.validate_path(d: EngineDescriptor,value: str) fails { Error } {
+    let e = d.profile.executable()?
+    match d.connection {
+        .File(.SqliteFile) => {
+            check_text(value,"${e.label()} file path")?
+            let path = lower(value)
+            if path.len() > 4096 || path == ":memory:" || path.starts_with("file:") || path.starts_with("sqlite:") {
+                fail .Input("${e.label()} profiles require a filesystem path, not a memory database or URI")
+            }
+        }
+        .Network(_) => fail .Unsupported("${e.label()} does not support database files")
+    }
+}
+
+fn UrlRegistration.accepts(route: UrlRegistration,scheme: str) -> bool {
+    !scheme.is_empty() && (std.text.eq_ignore_ascii_case(scheme,route.scheme) ||
+        std.text.eq_ignore_ascii_case(scheme,route.alias))
+}
+
+priv fn EngineDescriptor.url_registration(d: EngineDescriptor) -> Option<UrlRegistration> {
+    let e = d.profile.executable() ?? return .None
+    if !d.supports(.ConnectionUrl) || !(e.descriptor().connection is .Network) { return .None }
+    d.transport.url.clone()
+}
+
+/// Describe only parsers available here. Never include an untrusted URL or
+/// credentials in the diagnostic, even when the scheme delimiter is absent.
+priv fn expected_url(registrations: [EngineDescriptor]) -> Error {
+    let labels: Vec<str> = []
+    for d in registrations {
+        if d.url_registration().is_none() { continue }
+        let engine = d.profile.executable() ?? continue
+        let label = engine.label()
+        if !labels.contains(label) { labels.push(move label) }
+    }
+    if labels.is_empty() { return .Unsupported("Connection URLs unavailable") }
+    .Input("Expected a ${std.text.join(labels," or ")} connection URL")
+}
+
+/// Resolve by scheme alone, before looking at userinfo or applying defaults.
+/// Never try another registration after a credential or TLS policy rejection.
+priv fn parse_registered_url(input: str,registrations: [EngineDescriptor]) -> Request needs { std.sys.Random } fails { Error } {
+    check_text(input,"URL")?
+    if has_space(input) || input.contains("#") { fail .Input("Encode whitespace and fragments in connection URLs") }
+    let parts = std.text.split_once(input,"://") ?? fail expected_url(registrations)
+    let found: Option<(u64,UrlProvider)> = .None
+    for i in 0..registrations.len {
+        let .Some(route) = registrations[i].url_registration() else { continue }
+        if !route.accepts(parts.before) { continue }
+        if found.is_some() { fail .Input("Ambiguous connection URL scheme; use a unique engine scheme or a saved connection") }
+        found = .Some((i,route.parser))
+    }
+    let (i,provider) = found ?? fail .Input("Unsupported connection URL scheme")
+    match provider { .PgUrl => parse_postgres_url(parts.after,registrations[i])? }
+}
+
+fn parse_url(input: str) -> Request needs { std.sys.Random } fails { Error } {
+    let registrations = [e.descriptor() for e in engines()]
+    parse_registered_url(input,registrations)?
+}
+
+fn Engine.parse_connection_url(e: Engine,input: str) -> Request needs { std.sys.Random } fails { Error } {
+    e.descriptor().parse_connection_url(input)?
+}
+
+fn EngineDescriptor.parse_connection_url(d: EngineDescriptor,input: str) -> Request needs { std.sys.Random } fails { Error } {
+    if d.url_registration().is_none() { fail .Unsupported("Connection URLs unavailable") }
+    parse_registered_url(input,[d.clone()])?
+}
+
+fn Profile.url(p: Profile) -> str fails { Error } {
+    p.kind()?.descriptor().connection_url(p)?
+}
+
+fn EngineDescriptor.connection_url(d: EngineDescriptor,p: Profile) -> str fails { Error } {
+    validate_profile(p,d)?
+    let route = d.url_registration() ?? fail .Unsupported("Connection URLs unavailable")
+    match route.parser { .PgUrl => postgres_url(p,d,route.scheme)? }
+}

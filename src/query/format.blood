@@ -1,0 +1,182 @@
+namespace rowboat
+
+fn hex_digit(b: u8) -> bool { digit(b) || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f') }
+
+fn parameter_end(text: str, start: u64) -> u64 fails { Error } {
+    let at = start + 1
+    if text.byte(start) == '?' {
+        while at < text.len() && digit(text.byte(at)) { at += 1 }
+        return at
+    }
+    let named = false
+    while at < text.len() {
+        let b = text.byte(at)
+        if ident_byte(b) { named = true; at += 1 }
+        else if b == ':' && at + 1 < text.len() && text.byte(at+1) == ':' { at += 2 }
+        else if named && b == '(' {
+            at += 1
+            while at < text.len() && !white(text.byte(at)) && text.byte(at) != ')' { at += 1 }
+            if at >= text.len() || text.byte(at) != ')' { fail .Input("Invalid SQLite parameter suffix") }
+            return at+1
+        } else { break }
+    }
+    if !named { fail .Input("Missing parameter name at byte $start") }
+    at
+}
+
+priv fn digits_end(text: str, at: u64, hex: bool) -> u64 fails { Error } {
+    let i = at
+    while i < text.len() {
+        let b = text.byte(i)
+        if digit(b) || (hex && hex_digit(b)) { i += 1; continue }
+        if b != '_' { break }
+        if i == at || i+1 >= text.len() || !(digit(text.byte(i+1)) || (hex && hex_digit(text.byte(i+1)))) {
+            fail .Input("Invalid numeric separator at byte $i")
+        }
+        i += 1
+    }
+    i
+}
+
+fn numeric_end(text: str, start: u64, engine: Engine) -> u64 fails { Error } {
+    let syntax = engine.syntax()?
+    syntax.layout.numeric_end(text,start)?
+}
+
+fn LayoutRules.numeric_end(r: LayoutRules,text: str,start: u64) -> u64 fails { Error } {
+    let i = start
+    let n = text.len()
+    if i+2 < n && text.byte(i) == '0' && (text.byte(i+1) == 'x' || text.byte(i+1) == 'X') && hex_digit(text.byte(i+2)) {
+        i = digits_end(text, i+2, true)?
+    } else {
+        i = digits_end(text, i, false)?
+        if i < n && text.byte(i) == '.' { i = digits_end(text, i+1, false)? }
+        if i < n && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+            i += 1
+            if i < n && (text.byte(i) == '+' || text.byte(i) == '-') { i += 1 }
+            if i == n || !digit(text.byte(i)) { fail .Input("Invalid SQL exponent") }
+            i = digits_end(text, i, false)?
+        }
+    }
+    if r.strict_numbers && i < n && ident_byte(text.byte(i)) { fail .Input("Invalid SQLite number at byte $start") }
+    i
+}
+
+fn operator_end(text: str, start: u64, engine: Engine) -> u64 fails { Error } {
+    let syntax = engine.syntax()?
+    syntax.layout.operator_end(text,start)?
+}
+
+fn LayoutRules.operator_end(r: LayoutRules,text: str,start: u64) -> u64 fails { Error } {
+    let tail = text[start..text.len()]
+    for op in ["->>", "->","||","<<",">>","<=",">=","!=","<>","=="] {
+        if tail.starts_with(op) { return start + op.len() }
+    }
+    if r.custom_operators {
+        for op in ["::","=>",":=","&&","@>","<@","#>>","#>","!~*","!~","~*","?|","?&","-|-","@@","@?"] {
+            if tail.starts_with(op) { return start + op.len() }
+        }
+    } else {
+        let b = text.byte(start)
+        if !"+-*/%=<>|&~.,;".contains(text[start..start+1]) || b >= 128 { fail .Input("Invalid SQLite token at byte $start") }
+    }
+    start+1
+}
+
+priv fn LayoutRules.clause_at(r: LayoutRules,tokens: Vec<Token>,i: u64) -> bool {
+    let token = tokens[i]
+    if token.depth > 0 || !(token.kind is .Word) { return false }
+    match token.key {
+        "SELECT" | "FROM" | "WHERE" | "HAVING" | "LIMIT" | "RETURNING" | "UNION" | "EXCEPT" | "INTERSECT" | "VALUES" | "SET" => true
+        "ORDER" | "GROUP" => i+1 < tokens.len() && tokens[i+1].word("BY")
+        "ON" => i+1 < tokens.len() && tokens[i+1].word("CONFLICT")
+        "LEFT" | "RIGHT" | "INNER" | "CROSS" | "FULL" | "JOIN" | "OFFSET" | "AND" | "OR" => r.split_joins
+        _ => false
+    }
+}
+
+/// PostgreSQL lets users define operators. An incomplete operator list must
+/// not let formatting split one into several (or combine several into one).
+/// Prefixes on string literals, U& identifiers, integer base prefixes and
+/// Rowboat's named parameters also depend on adjacency.
+priv fn pg_operator(t: Token) -> bool {
+    if !(t.kind is .Symbol) || t.key.is_empty() { return false }
+    match t.key.byte(0) {
+        '+' | '-' | '*' | '/' | '<' | '>' | '=' | '~' | '!' | '@' | '#' |
+        '%' | '^' | '&' | '|' | '`' | '?' => true
+        _ => false
+    }
+}
+
+priv fn pg_joint(left: Token,right: Token) -> bool {
+    left.sym(":") || right.sym(":") || left.sym("&") || right.sym("&") ||
+        left.identifier() && right.kind is .Literal ||
+        left.kind is .Number && right.kind is .Word ||
+        pg_operator(left) && pg_operator(right)
+}
+
+priv fn LayoutRules.tight(r: LayoutRules,left: Token,right: Token) -> bool {
+    if r.custom_operators && pg_joint(left,right) { return left.stop == right.start }
+    if right.kind is .Symbol && (right.key == "," || right.key == ";" || right.key == ")") { return true }
+    if left.kind is .Symbol && left.key == "(" { return true }
+    if left.key == "." && (right.identifier() || right.key == "*") { return true }
+    if right.key == "." && left.identifier() { return true }
+    if !r.casts_and_subscripts { return false }
+    if left.key == "::" || right.key == "::" || left.key == "[" || right.key == "]" { return true }
+    if left.stop == right.start && left.identifier() && (right.key == "(" || right.key == "[") { return true }
+    false
+}
+
+/// Validate the formatter's whitespace changes by lexing its result again.
+/// Never prepare editor text: even preparing a PRAGMA may have side effects.
+fn format_sql(text: str, engine: Engine) -> str fails { Error } {
+    let syntax = engine.syntax()?
+    if syntax.layout.pretty { return pretty_sql(text)? }
+    syntax.format_checked(text)?
+}
+
+/// PostgreSQL's generic pretty printer is also available for offline files
+/// and partial drafts. For an editor replacement, keep opaque server tokens
+/// (especially dollar-quoted function bodies) intact even on that path.
+fn format_edit(text: str, engine: Engine) -> str fails { Error } {
+    let syntax = engine.syntax()?
+    syntax.format_checked(text)?
+}
+
+priv fn SqlSyntax.format_checked(s: SqlSyntax,text: str) -> str fails { Error } {
+    if text.contains("\0") { fail .Input("SQL contains NUL") }
+    let pretty = if s.layout.pretty { pretty_sql(text)? } else { "" }
+    let tokens = s.tokens(text,.Format)?
+    if s.layout.pretty && (try s.check_layout(text,tokens,pretty)).is_ok() { return pretty }
+    let out = ""
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if i > 0 {
+            let prev = tokens[i-1]
+            let line_comment = prev.kind is .Comment && text.byte(prev.start) == '-'
+            let split = s.layout.clause_at(tokens,i) && !(t.word("JOIN") && (prev.word("LEFT") || prev.word("RIGHT") ||
+                prev.word("INNER") || prev.word("CROSS") || prev.word("FULL")))
+            let joined = s.quotes.continued_strings && prev.kind is .Literal && t.kind is .Literal &&
+                text[prev.stop..t.start].contains("\n")
+            if line_comment || prev.key == ";" || split || joined { out.push("\n") }
+            else if !s.layout.tight(prev,t) { out.push(" ") }
+        }
+        out.push(text[t.start..t.stop])
+    }
+    s.check_layout(text,tokens,out)?
+    out
+}
+
+priv fn SqlSyntax.check_layout(s: SqlSyntax,text: str,tokens: Vec<Token>,out: str) fails { Error } {
+    let check = s.tokens(out,.Format)?
+    if check.len() != tokens.len() { fail .Input("Formatting would change token boundaries") }
+    for i in 0..check.len() {
+        if check[i].kind != tokens[i].kind || out[check[i].start..check[i].stop] != text[tokens[i].start..tokens[i].stop] {
+            fail .Input("Formatting would change SQL tokens")
+        }
+        if i > 0 && s.layout.custom_operators && pg_joint(tokens[i-1],tokens[i]) &&
+            (tokens[i-1].stop == tokens[i].start) != (check[i-1].stop == check[i].start) {
+            fail .Input("Formatting would change a PostgreSQL operator, literal or parameter")
+        }
+    }
+}

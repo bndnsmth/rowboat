@@ -1,0 +1,256 @@
+namespace rowboat
+
+/// Kept as literals so that a copied executable works in an empty directory.
+const QUICKSTART: str = """
+    # Rowboat core — agent quickstart
+
+    Read the complete agent guide offline: `rowboatctl skills get core --full`.
+    Use `rowboatctl --help` and `rowboatctl query --help` for the installed flags.
+
+    Choose one source. List saved names and IDs with `rowboatctl connections`
+    and pass `--connection ID`. For PostgreSQL use `--url postgres://app@localhost/app`
+    or `ROWBOAT_URL`. Keep credentials out of shell history, SQL and logs.
+    For SQLite pass a local file path. Missing files require explicit `--create`.
+
+    ```sh
+    rowboatctl --database-file './project.sqlite' --read-only tables
+    rowboatctl --database-file './project.sqlite' --read-only structure users --schema main
+    rowboatctl --database-file './project.sqlite' --read-only relationships users --schema main
+    rowboatctl --database-file './project.sqlite' --read-only query --sql 'SELECT id, name FROM users ORDER BY id LIMIT 10' --format json-envelope --limit 10 --timeout 30s --connect-timeout 10s
+    ```
+
+    Substitute actual table and column names from the catalog. For multiline
+    SQL, replace `--sql TEXT` with `--file ./report.sql`. Use SQL LIMIT to cut
+    work and `--limit` to control retained rows. The CLI limit permits side effects.
+
+    Parse stdout separately from stderr. Require exit 0, envelope `version` 1,
+    `ok` true, `status` complete, and check `complete` and `truncated` for every
+    result. Preserve positional rows, duplicate aliases and exact numeric strings.
+    NULL is null; binary is a `{"$$binary":"hex"}` object. Unknown completion
+    counts are null. `--format json` returns row objects. `query-stream`
+    sends newline-delimited events: require a terminal `complete` and check each
+    `result_end` for truncation. Pass an explicit deadline; execution defaults
+    to unlimited time. Setup defaults to 10s.
+
+    One invocation owns one session. SQL runs immediately. Require explicit
+    write intent. Cancellation gives no rollback guarantee; check the database
+    before retrying a write. Exit 124 means timeout, 130 SIGINT and 143 SIGTERM.
+
+    MCP clients can start `rowboatctl mcp`, call `list_connections`, then pass
+    an exact `connection_id` to each database tool. Calls are read-only and
+    use a fresh session.
+    """
+
+const AGENT_GUIDE: str = """
+    # Rowboat core — complete agent guide
+
+    `rowboatctl` explores PostgreSQL and SQLite databases. This guide is built
+    into the executable. Run `rowboatctl skills list --json` to discover guides,
+    `rowboatctl skills get core` for the short version and
+    `rowboatctl skills get core --full` for this document. Help and guides work
+    offline even with no configuration or credentials.
+
+    ## Select the target
+
+    Use one source for a command. Verify its identity before querying.
+
+    ```sh
+    rowboatctl connections
+    rowboatctl --connection 'Development' --read-only tables
+    rowboatctl --url 'postgres://app@localhost:5432/app' --read-only tables
+    rowboatctl --database-file './project data.sqlite' --read-only tables
+    ```
+
+    `connections` lists saved metadata. An exact ID works even when names
+    collide. Limit disclosure of host names, usernames and paths. Direct URLs
+    and files work independently of saved profiles. `profiles export` shares
+    portable metadata without passwords. Use `profiles import FILE --preview`
+    to inspect a document before storing it.
+
+    `ROWBOAT_URL` supplies a default URL. Clear it when selecting a file or a
+    saved connection. `ROWBOAT_PASSWORD` supplies a PostgreSQL password at
+    execution time; a saved connection can use its system keyring entry.
+    Have the operator provide these inputs privately. Never put a credential
+    in an example, report, log, SQL comment or command line. Use a saved profile
+    for SSH and custom TLS settings. `--ssh-known-hosts PATH` selects existing
+    trust material. Host verification requires a previously trusted key.
+
+    SQLite takes a local path. A missing file is an error. Confirm the path
+    and the user's intent before creating a file:
+
+    ```sh
+    rowboatctl --database-file './new.sqlite' --create ping
+    ```
+
+    Creation leaves existing contents intact and conflicts with `--read-only`.
+    SQLite needs no password. For inspection use `--read-only` and a restricted
+    database role. Saved read-only policy also applies. Database functions can
+    have external effects even in a read-only transaction.
+
+    ## Discover the schema
+
+    Inspect the catalog, then the structure and foreign keys of relevant
+    tables. Check the direction, full ordered mapping and nullability of a
+    composite relationship. Adapt names to the discovered schema.
+
+    ```sh
+    rowboatctl --database-file './project.sqlite' --read-only tables
+    rowboatctl --database-file './project.sqlite' --read-only structure users --schema main
+    rowboatctl --database-file './project.sqlite' --read-only relationships users --schema main
+    rowboatctl --database-file './project.sqlite' --read-only query --sql 'SELECT id, name FROM users ORDER BY id LIMIT 10' --format json-envelope --limit 10 --timeout 30s --connect-timeout 10s
+    ```
+
+    `tables`, `structure TABLE` and `relationships TABLE` return JSON. Default
+    scopes are SQLite `main` and PostgreSQL `public`. Use `--schema` explicitly
+    for other scopes. Quote each identifier with double quotes; double any
+    embedded quote. Never splice untrusted values into SQL. For dynamic values
+    use a parameterized API. The CLI executes the supplied SQL verbatim.
+
+    Select the required columns, filter early and use deterministic ordering.
+    Prefer indexed keyset predicates for repeated pages. An expensive sort,
+    aggregation or lock can delay even a small LIMIT. Use a deadline. For a file:
+
+    ```sh
+    rowboatctl --connection 'Development' --read-only query --file ./report.sql --format json-envelope --limit 100 --timeout 30s
+    ```
+
+    Supply either `--sql` or `--file`. Files contain UTF-8. Multiple statements
+    share the same session and can each yield a result.
+
+    ## Read the result envelope
+
+    Prefer `query --format json-envelope`. Collect the exit code and stderr
+    separately from stdout. Parse stdout as a single JSON document.
+
+    ```text
+    version: 1
+    ok: boolean
+    status: complete | error | timeout | cancelled
+    results: [{index, columns, rows, rows_seen, rows_returned, rows_affected,
+               complete, truncated, elapsed_ms}]
+    elapsed_ms: integer
+    error: null | {code, message}
+    ```
+
+    Require exit 0, version 1, `ok` true and `status` complete. Inspect each
+    result. `index` starts at zero. `columns` is ordered; metadata includes
+    `name`, `data_type`, `nullable`, `primary_key` and `default_value`. Map
+    row cells to columns by position. Two columns can have the same name.
+    Text and numerical values are JSON strings, preserving exact decimal and
+    integer representations. SQL NULL is JSON null. Empty text and the string
+    "null" remain distinct. Binary uses `{"$$binary":"00ff"}` with lowercase hex.
+
+    `rows_returned` counts retained rows. `rows_seen` records observed rows,
+    and `rows_affected` is the driver's statement count. `complete` records a
+    result boundary. Commit status is a separate concern. Until the boundary,
+    `rows_seen`, `rows_affected`, `truncated` and result `elapsed_ms` remain
+    unknown (null). A complete result with `truncated` true omits data. If you
+    need all rows, refine the request or explicitly choose a bulk export.
+
+    Buffered retention defaults to 1,000 rows per result, capped at 100,000.
+    The aggregate row budget is 64 MiB across the batch, with 16 MiB per cell
+    and 32 MiB per batch. Retention limits allow execution to continue even
+    when output is omitted. `--limit 0` still executes SQL. A separate 64 MiB
+    collector budget includes schema storage. Exceeding it can produce
+    `response_limit`. Encoding, escaping and binary hex may require more memory.
+
+    A later error can leave earlier results or an incomplete result in the
+    envelope. Server buffering can also leave `results` empty. Preserve this
+    evidence. Missing output tells you nothing conclusive about committed writes.
+    Typical codes are `input_error`, `connection_error`, `query_error`, `timeout`,
+    `cancelled`, `response_limit` and `output_error`. A broken pipe, termination
+    or a usage error can leave no valid document. Treat a fragment as failure.
+
+    `query --format json` produces one array of row objects for a single
+    result, or an array of arrays for a batch. Use unique nonempty aliases. This
+    format lacks completion and truncation metadata. Table output is tabular
+    text. CSV supports interchange. Use `export TABLE --format sql` for INSERT
+    statements with a known destination.
+
+    ## Stream larger results
+
+    ```sh
+    rowboatctl --connection 'Development' --read-only query-stream --sql 'SELECT id, name FROM users ORDER BY id LIMIT 5000' --limit 5000 --batch-rows 256 --timeout 30s --connect-timeout 10s
+    ```
+
+    Process one JSON event per line. `schema` carries `columns` and
+    `metadata_complete`. `rows` carries arrays in column order. Track both by
+    `result_index`. Cells use `"Null"`, `{"Text":"value"}` and `{"Binary":[0,255]}`.
+    At `result_end` record `rows_seen`, `rows_emitted`, `rows_affected`,
+    `elapsed_ms` and `truncated`. Success requires a terminal `complete` event
+    and a zero exit code. An `error` event includes `code`, `message` and
+    `cancelled`. Handle a missing terminal event as failure.
+
+    Streaming defaults to 10,000 rows per result and 64 MiB aggregate row
+    emission. `--batch-rows` accepts 1 through 4096, default 256. Batch and
+    cell byte limits are 1 MiB each. `--unlimited` removes the aggregate and
+    row-count limits while retaining bounded batches.
+
+    ## Deadlines, interruption and writes
+
+    `query` and `query-stream` accept unsigned durations such as `500ms`, `30s`
+    or `2m`, up to seven days. Zero disables a deadline. `--connect-timeout`
+    defaults to 10s and covers reading the SQL file, profile resolution,
+    credentials, SSH and handshake. `--timeout` defaults to disabled and covers
+    execution, encoding and delivery after setup. Allow time for cancellation
+    and cleanup under an outer process deadline. Filesystem calls can block.
+
+    Exit 0 means success, 1 an execution error, 2 a usage error, 124 timeout,
+    130 SIGINT and 143 SIGTERM. Cancellation requests native interruption and
+    retires this invocation's session. An unreachable backend may continue.
+    There is no rollback guarantee. Check the actual database before deciding
+    whether a write should be retried. Never automatically replay a failed batch.
+
+    Ordinary SQL runs immediately. Require explicit permission for writes.
+    Use narrow predicates and transactions where appropriate. Put BEGIN, the
+    intended statements and COMMIT in the same invocation. Session settings,
+    temporary tables and SQLite attachments expire with the connection.
+    A separate metadata command has its own session.
+
+    ## Related tools
+
+    - `explain 'SELECT ...' --format tree` requests a plan. PostgreSQL
+      `--analyze` executes the statement. SQLite EXPLAIN QUERY PLAN provides
+      estimates without runtime statistics. `--format json` includes native
+      evidence. `constraints TABLE` inspects table constraints.
+    - `format ./report.sql` works offline. An explicit target selects the
+      dialect. Formatting does not check schema names or validate semantics.
+    - `export-stream TABLE --format csv --output ./rows.csv` publishes a new
+      private file. JSON Lines and INSERT SQL are also available.
+    - `import-stream users ./users.csv --format csv` scans and shows a sample.
+      Only explicit `--apply` imports in a transaction after verifying the input.
+      JSON Lines (`jsonl`) and arrays (`json`) are supported.
+    - SQLite `backup ./snapshot.sqlite` captures committed main-file contents
+      including WAL data. `restore ./snapshot.sqlite` replaces an existing
+      writable database. Use separate profiles for attachments. PostgreSQL
+      backup and restore use cached client images.
+    - `rowboatctl mcp` is a stdio server for MCP clients. Call `list_connections`
+      offline, then pass an exact `connection_id` to each database tool.
+      Database sessions and SSH tunnels open on demand and close after each
+      tool. Access is read-only. The default tool deadline is 30s, query
+      retention defaults to 100 rows (maximum 1,000), and encoded results
+      must fit below 1 MiB. See the tool schemas for arguments and limits.
+    """
+
+fn run_skills(command: Skills) needs { std.sys.Stdio } fails { Error } {
+    let description = "Explore databases and execute bounded SQL with reliable machine-readable results"
+    let guide = "rowboatctl skills get core --full"
+    match command {
+        .List { json } => {
+            if !json { out_line("core  $description\n\nRead: $guide")?; return }
+            let w = std.json.Writer.new()
+            w.array { mut a =>
+                a.object { mut o =>
+                    o.field_str("id", "core")
+                    o.field_str("description", description)
+                    o.field_str("command", guide)
+                }
+            }
+            out_line(pretty(w.finish()))?
+        }
+        .Get { id, full } => {
+            if id != "core" { fail .Input("Unknown skill. Available IDs: core. Run `rowboatctl skills list`.") }
+            out_line(if full { AGENT_GUIDE } else { QUICKSTART })?
+        }
+    }
+}

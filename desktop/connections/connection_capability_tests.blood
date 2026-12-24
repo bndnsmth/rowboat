@@ -1,0 +1,178 @@
+namespace rowboat
+
+test "saved form admission rejects hidden transports but allows repairs" {
+    provide { std.sys.Host } {
+        let d = URL_ENGINE.descriptor()
+        d.transport = ConnectionFeatures {}
+        let p = parse_url("postgres://reader@host/db?sslmode=disable")?.profile
+        p.port = 0
+        for field in ["ssh","mode","ca","cert","key"] {
+            let saved = p.clone()
+            match field {
+                "ssh" => saved.ssh = .Some(Tunnel { host: "relay",port: 22,username: "jump" })
+                "mode" => saved.ssl_mode = "require"
+                "ca" => saved.ssl_ca = .Some("/ca")
+                "cert" => saved.ssl_cert = .Some("/cert")
+                _ => saved.ssl_key = .Some("/key")
+            }
+            let before = saved.clone()
+            assert (try ConnectForm.from_adapter(saved,d)) is .Err(.Input(message)) && message.contains(if field == "ssh" { "SSH" } else { "TLS" })
+            assert saved == before
+        }
+        let edit = ConnectForm.from_adapter(p,d)?
+        assert (try edit.request(State {})).is_err() && edit.invalid == .Some(.Port)
+        edit.input(.Port,"5432",State {})?
+        assert edit.request(State {})?.password == .Some("")
+    }
+}
+
+test "saved form identifiers retain decoded whitespace until individually edited" {
+    provide { std.sys.Host } {
+        let state = State {}
+        let raw = "postgres://%20alice%20:secret@host/%E3%80%80books%20"
+        let original = parse_url(raw)?.profile
+        let f = ConnectForm { engine: URL_ENGINE }
+        f.net.url.fill(.Some(raw))
+        let r = f.request(state)?
+        assert r.profile.same_login(original) && r.password == .Some("secret")
+        assert !std.json.encode(r.profile).contains("secret") && !f.net.remember
+        let shared = parse_url(f.share_url()?)?
+        assert shared.profile.same_login(original) && shared.password.is_none()
+        let edit = ConnectForm.from(r.profile)?
+        edit.input(.Name,"Renamed",state)?
+        assert edit.request(state)?.password.is_none() && parse_url(edit.share_url()?)?.profile.same_login(original)
+        edit.input(.User," alice\u{3000}",state)?
+        let changed = edit.request(state)?
+        assert changed.password == .Some("") && changed.profile.username == "alice" && changed.profile.database == original.database
+        f.input(.Database," books ",state)?
+        let typed = f.request(state)?
+        assert typed.password == .Some("") && typed.profile.database == "books" && typed.profile.username == original.username
+        let plain = ConnectForm.from(parse_url("postgres://alice@host/books")?.profile)?
+        plain.fill_url(state,"postgres://alice%20@host/books")?
+        assert plain.request(state)?.profile.username == "alice " && plain.request(state)?.password == .Some("")
+    }
+}
+
+test "network form sections, editors and projection follow independent transport features" {
+    let d = URL_ENGINE.descriptor()
+    d.connection = .Network(NetworkDefaults { port: 6543,database: "ledger",username: "reader",tls_mode: "verify-full" })
+    let m = Manager { page: .Edit }
+    for bits in 0..16 {
+        let tls = bits & 1 != 0
+        let url = bits & 2 != 0
+        let features = ConnectionFeatures {
+            tls: if tls { .Some(.PgModes) } else { .None }, url: if url { URL_ENGINE.descriptor().transport.url } else { .None },
+            ssh: bits & 4 != 0, credentials: bits & 8 != 0
+        }
+        d.transport = features.clone()
+        let editor = ConnectionEditor.for_adapter(d)
+        assert editor.location() == "Network" && editor.first_field() is .Host
+        let (title,hint) = connection_invitation(d,"Warehouse")
+        assert title == "Warehouse…" && hint.contains("TLS") == tls && hint.contains("SSH") == features.ssh
+        let sections = connection_sections(d)
+        assert sections.contains(.General) && sections.contains(.Tls) == tls
+        assert sections.contains(.Ssh) == features.ssh && sections.contains(.Url) == url
+        assert m.accepts(d,false,.Type(.Host,"abc")) && !m.accepts(d,false,.Choice(.Path))
+        assert m.accepts(d,false,.Choice(.Ca)) == tls && m.accepts(d,false,.Tls("require")) == tls
+        assert !m.accepts(d,false,.Tls("verify")) && !m.accepts(d,false,.Tls(""))
+        assert m.accepts(d,false,.Choice(.Identity)) == features.ssh && m.accepts(d,false,.Ssh) == features.ssh
+        assert m.accepts(d,true,.Forget) == features.credentials && m.accepts(d,false,.Remember) == features.credentials
+        assert m.accepts(d,true,.CopyUrl) == url && m.accepts(d,false,.Fill(true)) == url
+        let defaults = NetworkForm.new(d)
+        assert defaults.database == "ledger" && defaults.username == "reader"
+        assert defaults.port == "6543" && defaults.mode == (if tls { "verify-full" } else { "disable" })
+        assert d.tls_modes().contains(defaults.mode) && d.tls_modes().contains("require") == tls
+        let n = NetworkForm { mode: "require",ca: "/ca",ssh: true,jump_host: "jump",jump_user: "user",identity: "/key",..defaults }
+        let p = n.profile(d,"test")?
+        assert p.ssl_ca.is_some() == tls && (p.ssl_mode == "require") == tls
+        assert p.ssh.is_some() == features.ssh
+        p.port = 6000
+        p.database = "books"
+        p.username = "alice"
+        p.group = if url { "Warehouse" } else { "" }
+        let (target,transport) = preview_endpoint(p,d)
+        assert target.starts_with("alice @ ") && target.ends_with("6000 / books")
+        assert transport.contains("TLS: ") == tls && transport.contains("SSH: ") == features.ssh
+        assert transport.ends_with(if url { "Warehouse" } else { "Ungrouped" }) && !transport.contains("/key")
+        n.load(d,p,.Some("secret"))
+        assert n.port == "6000" && n.database == "books" && n.username == "alice"
+        assert n.mode == p.ssl_mode
+        assert n.password.supplied == features.credentials && !n.remember
+        if !tls { assert n.mode == "disable" && n.ca.is_empty() }
+        if !features.ssh { assert !n.ssh && n.identity.is_empty() }
+    }
+}
+
+test "new connection and engine switch use the same network defaults and restore edited drafts exactly" {
+    let s = Workbench {}
+    s.new_form(URL_ENGINE,.General)
+    let d = URL_ENGINE.descriptor()
+    assert s.draft.net.port == d.port_hint() && s.draft.net.mode == d.default_tls_mode()
+    let f = ConnectForm {}
+    f.switch_engine(URL_ENGINE,s.state)?
+    assert f.net.profile(d,"test")? == s.draft.net.profile(d,"test")?
+    f.net.port = "6212"
+    f.net.mode = "verify-full"
+    f.switch_engine(FILE_ENGINE,s.state)?
+    assert f.net.port.is_empty() && f.net.mode == "disable"
+    f.switch_engine(URL_ENGINE,s.state)?
+    assert f.net.port == "6212" && f.net.mode == "verify-full"
+}
+
+test "unavailable file form callbacks preserve pending work, private inputs and replacement authority" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let review = ReplacementReview { owner: SessionOwner { id: 2,generation: 1,host_epoch: 0 },revision: 8 }
+        let s = Workbench { browser: true,manager: Manager { page: .Edit,issue: .Some(.Probe(.File)) },
+            pending: 23,testing: .Some(4),revision: 4,draft: ConnectForm { path: "kept.db",create: true,
+                acknowledged: .Some(review.clone()),recovery_revision: 8,verified: true } }
+        s.draft.net.password.fill(.Some("kept"))
+        s.draft.net.url.fill(.Some("private"))
+        let selection = ui.FieldChange { operation: .Select,selection: ui.FieldSelection { anchor: 0,caret: 3 } }
+        let before = s.draft.net.password.mask.selection.caret
+        for action in [ManageMsg.Type(.Host,"other"),.Type(.Identity,"wrong"),.Type(.Password,"visible"),
+            .Private(.Password,selection.clone()),.Private(.Url,selection.clone()),.Private(.Path,selection.clone()),
+            .Choice(.Ca),.Choice(.Identity),.Choice(.Host),.Choice(.Portable),.Type(.Portable,"wrong"),
+            .Section(.Ssh),.Start(FILE_ENGINE,.Tls),.Ssh,.Tls("require"),.Remember,.Forget,.Fill(true),.CopyUrl] {
+            s.manage(action.clone(),pool,0,store,writer)?
+            assert s.pending == 23 && s.testing == .Some(4) && s.revision == 4 && s.manager.job == 0
+            assert s.draft.acknowledged == .Some(review.clone()) && s.draft.recovery_revision == 8
+            assert s.draft.verified && s.manager.issue.is_some() && !s.manager.remember_touched && !s.manager.forget
+            assert s.draft.net.password.read() == .Some("kept") && s.draft.net.password.mask.selection.caret == before
+            assert s.draft.path == "kept.db" && s.draft.create && s.draft.section is .General
+        }
+        assert (try s.draft.input(.Host,"other",s.state)).is_err()
+        let p = s.draft.request(s.state,true)?
+        assert p.password.is_none() && p.profile.file is .Some(file) && file.mode is .OpenExisting
+        let edit = ConnectForm.from(p.profile)?
+        assert (try edit.fill_url(s.state,"postgres://user@host/db")) is .Err(.Unsupported(_))
+        assert edit.engine == FILE_ENGINE && edit.invalid.is_none() && edit.section is .General
+    }
+}
+
+test "unavailable network paths and session keyring controls cannot change login authority" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let p = parse_url("postgres://user@host/db")?.profile
+        let s = Workbench { draft: ConnectForm.from(p)?,manager: Manager { page: .Edit,session_only: true,session_fields: true },
+            pending: 5,testing: .Some(2),revision: 2 }
+        s.draft.net.password.fill(.Some("secret"))
+        for action in [ManageMsg.Choice(.Path),.Type(.Path,"other.db"),.Create,.Forget,.Remember,.Engine(FILE_ENGINE),
+            .Choice(.Database),.Type(.Url,"private"),.Save(false),.Choice(.Identity),.Type(.JumpHost,"hidden")] {
+            s.manage(action.clone(),pool,0,Store { path: "" },writer)?
+            assert s.pending == 5 && s.revision == 2 && s.manager.job == 0 && !s.manager.forget && !s.manager.remember_touched
+            assert s.draft.net.password.read() == .Some("secret") && s.draft.path.is_empty() && !s.draft.create
+        }
+        assert (try s.draft.input(.Path,"other.db",s.state)).is_err()
+        assert (try s.draft.file_profile("id",true)).is_err() && s.draft.invalid.is_none()
+        s.draft.input(.Host,"other",s.state)?
+        assert !s.draft.net.password.supplied && s.draft.request(s.state,true)?.password == .Some("")
+    }
+}

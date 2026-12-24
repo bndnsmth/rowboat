@@ -1,0 +1,78 @@
+namespace rowboat
+
+/// A prepared scalar sample uses PostgreSQL's binary protocol. NUMERIC
+/// carries whole groups of four digits and the power of the first group.
+/// Retain every transmitted digit, including low zeroes within a group;
+/// dscale controls the server's text rendering only. No floating point
+/// conversion is involved, even at the largest supported exponent.
+priv fn sample_numeric(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 8 { return .None }
+    let groups = std.bytes.load_u16_be(bytes,0).to_u64()
+    let weight = std.bytes.load_i16_be(bytes,2).to_i64()
+    let sign = match std.bytes.load_u16_be(bytes,4) {
+        0 => "", 0x4000 => "-", _ => return .None
+    }
+    if 8+groups*2 != bytes.len() { return .None }
+    if groups == 0 { return .Some("0") }
+    let digits = std.text.with_capacity(groups*4)
+    for i in 0..groups {
+        let group = std.bytes.load_u16_be(bytes,8+2*i).to_u64()
+        if group > 9999 || i == 0 && group == 0 { return .None }
+        if i == 0 { digits.push_u64(group) }
+        else { std.text.push_u64_pad_start(mut digits,group,4,std.text.Char(48)) }
+    }
+    let scale = (groups.to_i64()-1-weight)*4
+    let point = digits.len().to_i64()-scale
+    if point < -5 {
+        let suffix = if digits.len() == 1 { "" } else { ".${digits[1..]}" }
+        return .Some("$sign${digits[0..1]}${suffix}E${point-1}")
+    }
+    if scale < -15 { return .Some("$sign${digits}e+${-scale}") }
+    if scale <= 0 { return .Some("$sign$digits${"0".repeat((-scale).to_u64())}") }
+    if point <= 0 { return .Some("${sign}0.${"0".repeat((-point).to_u64())}$digits") }
+    let n = point.to_u64()
+    .Some("$sign${digits[0..n]}.${digits[n..]}")
+}
+
+priv fn sample_json(raw: str) -> Option<str> {
+    let value = std.json.decode<std.json.Value>(raw) ?? return .None
+    let .Number { value: number } = value else { return .Some(value.encode()) }
+    .Some(exact_json_number(number))
+}
+
+/// Unknown binary types, bytea and non-finite NUMERIC values stay binary.
+/// A text-looking OID, array or opaque extension must never produce a
+/// numeric measurement. Only supported codecs can authorize a text cell.
+fn sample_cell(oid: u32,move data: Vec<u8>) -> Cell fails { Error } {
+    let n = data.len()
+    match oid {
+        pg.TEXT | pg.VARCHAR | 19 | 1042 | 705 => .Text(std.text.from_utf8(data) ?? return .Binary(move data))
+        pg.BOOL if n == 1 => .Text(if data[0] == 0 { "false" } else { "true" })
+        pg.INT2 if n == 2 => .Text("${std.bytes.load_i16_be(data,0)}")
+        pg.INT4 if n == 4 => .Text("${std.bytes.load_i32_be(data,0)}")
+        pg.INT8 if n == 8 => .Text("${std.bytes.load_i64_be(data,0)}")
+        pg.FLOAT4 if n == 4 => .Text(plain_f32(std.f32.from_bits(std.bytes.load_u32_be(data,0))))
+        pg.FLOAT8 if n == 8 => .Text(plain_f64(std.f64.from_bits(std.bytes.load_u64_be(data,0))))
+        pg.NUMERIC => .Text(sample_numeric(data) ?? return .Binary(move data))
+        pg.JSON | pg.JSONB => {
+            let raw = if oid == pg.JSONB {
+                let doc = pg.Jsonb.from_binary(data) ?? return .Binary(move data)
+                doc.to_text()
+            } else { std.text.from_utf8(data) ?? return .Binary(move data) }
+            .Text(sample_json(raw) ?? return .Binary(move data))
+        }
+        pg.UUID if n == 16 => {
+            let id = std.Uuid { hi: std.bytes.load_u64_be(data,0),lo: std.bytes.load_u64_be(data,8) }
+            .Text(id.text())
+        }
+        pg.DATE if n == 4 => {
+            let days = std.bytes.load_i32_be(data,0).checked_add(10957) ?? fail .Query("Date outside the supported range")
+            .Text(pg.Date.from_days(days).to_text())
+        }
+        pg.TIMESTAMP | pg.TIMESTAMPTZ | pg.TIME if n == 8 => {
+            let us = std.bytes.load_i64_be(data,0).checked_add(946684800000000) ?? fail .Query("Timestamp outside the supported range")
+            .Text(pg.Timestamptz.from_micros(us).to_text())
+        }
+        _ => .Binary(move data)
+    }
+}

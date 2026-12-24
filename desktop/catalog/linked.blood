@@ -1,0 +1,109 @@
+namespace rowboat
+
+/// Each placeholder is a set of disjoint UTF-8 ranges. Replacing all copies
+/// with a single document splice makes one Undo restore the whole group.
+struct Linked {
+    stops: Vec<Tabstop>
+    index: u64 = 0
+    final_caret: u64
+}
+
+fn Linked.shifted(group: Linked, at: u64, size: u64) -> u64 {
+    let pos = at
+    for r in group.stops[group.index].ranges {
+        if r.end > at { break }
+        pos = pos-(r.end-r.start)+size
+    }
+    pos
+}
+
+fn Editor.linked_replace(mut ed: Editor, text: str, engine: Engine) -> bool {
+    let .Some(group) = ed.linked else { return false }
+    let ranges = group.stops[group.index].ranges
+    let first = ranges[0]
+    let span = ed.span()
+    if span.start < first.start || span.end > first.end { return false }
+    let value = "${ed.text[first.start..span.start]}$text${ed.text[span.end..first.end]}"
+    if value.len() > 262144 || value.len()*ranges.len() > DOCUMENT_LIMIT { return false }
+    let changed = ""
+    let from = first.start
+    for r in ranges {
+        if r.start < from || r.end > ed.text.len() || ed.text[r.start..r.end] != ed.text[first.start..first.end] { return false }
+        changed.push(ed.text[from..r.start])
+        changed.push(value)
+        from = r.end
+    }
+    let next = group.clone()
+    next.final_caret = group.shifted(group.final_caret,value.len())
+    for i in 0..group.stops.len() {
+        for j in 0..group.stops[i].ranges.len() {
+            let r = group.stops[i].ranges[j]
+            if group.index == i {
+                let start = r.start-j*(first.end-first.start)+j*value.len()
+                next.stops[i].ranges[j] = Span { start,end: start+value.len() }
+            } else {
+                let start = group.shifted(r.start,value.len())
+                next.stops[i].ranges[j] = Span { start,end: start+(r.end-r.start) }
+            }
+        }
+    }
+    let to = span.start+text.len()
+    ed.splice(.Replace { selection: ui.doc.Selection { anchor: first.start,caret: from },text: move changed },engine,
+        .Some(ui.doc.Selection { anchor: to,caret: to }))
+    ed.linked = .Some(move next)
+    ed.select(to,to)
+    true
+}
+
+fn Editor.navigate(mut ed: Editor, backwards: bool) {
+    let .Some(old) = ed.linked else { return }
+    let next = old.clone()
+    if backwards { next.index = std.u64.saturating_sub(next.index,1) } else { next.index += 1 }
+    if next.index >= next.stops.len() {
+        ed.linked = .None
+        ed.select(next.final_caret,next.final_caret)
+    } else {
+        let r = next.stops[next.index].ranges[0]
+        ed.linked = .Some(move next)
+        ed.select(r.start,r.end)
+    }
+}
+
+fn Editor.insert_template(mut ed: Editor, template: Snippet, engine: Engine) fails { Error } {
+    let out = expand_snippet(template,Map.new<str,str>())?
+    let start = ed.span().start
+    ed.linked = .None
+    ed.replace(out.text,engine)
+    if out.tabstops.is_empty() {
+        ed.select(start+out.final_caret,start+out.final_caret)
+        return
+    }
+    for i in 0..out.tabstops.len() {
+        for j in 0..out.tabstops[i].ranges.len() {
+            out.tabstops[i].ranges[j].start += start
+            out.tabstops[i].ranges[j].end += start
+        }
+    }
+    let r = out.tabstops[0].ranges[0]
+    ed.linked = .Some(Linked { stops: move out.tabstops,final_caret: start+out.final_caret })
+    ed.select(r.start,r.end)
+}
+
+fn Editor.trigger(mut ed: Editor, state: State, engine: Engine) fails { Error } {
+    let range = ed.span()
+    if range.start == range.end {
+        while range.start > 0 {
+            let c = ed.text.byte(range.start-1)
+            if c >= 128 || !(letter(c) || digit(c) || c == '-' || c == '.') { break }
+            range.start -= 1
+        }
+    }
+    for template in state.snippet_templates {
+        if template.trigger == ed.text[range.start..range.end] {
+            ed.select(range.start,range.end)
+            ed.insert_template(template,engine)?
+            return
+        }
+    }
+    fail .Input("Select a saved snippet trigger or place the caret immediately after it.")
+}

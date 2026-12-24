@@ -1,0 +1,35 @@
+namespace rowboat
+
+test "frame clip storage grows between frames and preserves first-slot lookup" {
+    let index = ui.engine.ClipIndex {}
+    let clips = Vec.with_capacity<ui.engine.ClipRect>(ui.engine.MAX_CLIPS)
+    let first = ui.engine.clip_rect(ui.Rect.new(1.0,2.0,3.0,4.0))
+    assert index.intern(mut clips,first) == 0
+    assert index.intern(mut clips,first) == 0 && clips.len() == 1
+    let before = std.perf.heap_bytes()
+    index.ensure(96)
+    assert std.perf.heap_bytes()-before <= 4096
+    for count in [96u64,160,1024,ui.engine.MAX_CLIPS] {
+        // Exercise the fallback if a frame exceeds the preflight estimate.
+        if count != 160 { index.ensure(count) }
+        index.reset()
+        clips.clear()
+        let allocs = std.perf.heap_allocs()
+        clips.push(first)
+        index.seed(clips,0)
+        clips.push(first)
+        index.seed(clips,1)
+        for i in 2..count {
+            let c = ui.engine.clip_rect(ui.Rect.new(i.to_f32(),2.0,3.0,4.0))
+            assert index.intern(mut clips,c) == i.to_u32()
+        }
+        assert index.intern(mut clips,first) == 0
+        let last = ui.engine.clip_rect(ui.Rect.new((count-1).to_f32(),2.0,3.0,4.0))
+        assert index.intern(mut clips,last) == (count-1).to_u32()
+        assert clips.len() == count && std.perf.heap_allocs() == allocs
+    }
+    assert index.intern(mut clips,ui.engine.clip_rect(ui.Rect.zero())) == ui.engine.MAX_CLIPS.to_u32()
+    index.reset()
+    clips.clear()
+    assert index.intern(mut clips,first) == 0 && clips.len() == 1
+}

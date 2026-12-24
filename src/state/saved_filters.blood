@@ -1,0 +1,87 @@
+namespace rowboat
+
+@derive(std.Json,Eq)
+@std.Json(deny_unknown_fields: true)
+struct SavedFilter { id: str, name: str, connection_id: str, table: Table, expression: Predicate }
+
+/// And/Or contain an array directly. Decode the same bounded tree used for
+/// CLI input and retain only the typed expression. This also gives equivalent
+/// cell encodings and ignored annotations one stable representation on disk.
+impl std.Json for Predicate {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) {
+        match x {
+            .Leaf(condition) => {
+                std.json.put(mut out,mut at,"{\"Leaf\":")
+                std.Json.to_json(condition,mut out,mut at)
+            }
+            .Group { all,children } => {
+                std.json.put(mut out,mut at,if all { "{\"And\":" } else { "{\"Or\":" })
+                std.Json.to_json(children,mut out,mut at)
+            }
+            .In { column,values,negated } => {
+                std.json.put(mut out,mut at,"{\"In\":{\"column\":")
+                std.json.put_str(mut out,mut at,column)
+                std.json.put(mut out,mut at,",\"values\":")
+                std.Json.to_json(values,mut out,mut at)
+                std.json.put(mut out,mut at,",\"negated\":")
+                std.Json.to_json(negated,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            }
+            .Between { column,low,high,negated } => {
+                std.json.put(mut out,mut at,"{\"Between\":{\"column\":")
+                std.json.put_str(mut out,mut at,column)
+                std.json.put(mut out,mut at,",\"low\":")
+                std.Json.to_json(low,mut out,mut at)
+                std.json.put(mut out,mut at,",\"high\":")
+                std.Json.to_json(high,mut out,mut at)
+                std.json.put(mut out,mut at,",\"negated\":")
+                std.Json.to_json(negated,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            }
+        }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes: [u8],mut at: u64) -> Predicate fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> Predicate fails { std.json.Bad } {
+        let pos = at
+        let value: std.json.Value = std.Json.from_json_at(bytes,mut at,depth)?
+        Predicate.decode(value) ?? fail bad_field(pos,"filter expression")
+    }
+    fn absent() -> Predicate fails { std.json.Bad } { fail bad_field(0,"filter expression") }
+}
+
+fn State.table_filters(s: State, id: str, table: Table) -> Vec<SavedFilter> {
+    let filters: Vec<SavedFilter> = []
+    for f in s.saved_filters {
+        if f.connection_id == id && f.table == table { filters.push(f.clone()) }
+    }
+    filters
+}
+
+fn State.table_filter(s: State, id: str, table: Table, key: str) -> Option<Predicate> {
+    let item = s.exact_filter(id,table,key) ?? return .None
+    .Some(move item.expression)
+}
+
+fn State.exact_filter(s: State,owner: str,t: Table,key: str) -> SavedFilter fails { Error } {
+    let found: Option<SavedFilter> = .None
+    for f in s.saved_filters {
+        if f.id != key { continue }
+        if f.connection_id != owner || f.table != t || found.is_some() { fail .Conflict("Saved filter ownership changed") }
+        found = .Some(f.clone())
+    }
+    found ?? fail .Conflict("Saved filter is missing")
+}
+
+fn State.add_filter(mut s: State, f: SavedFilter, columns: Vec<Column>) fails { Error } {
+    if s.saved_filters.len() >= 512 { fail .Limit("At most 512 saved filters") }
+    if f.name.len() > 256 || f.id.len() > 256 { fail .Limit("Filter name or ID exceeds 256 bytes") }
+    check_text(f.name,"Filter name")?
+    check_text(f.id,"Filter ID")?
+    for other in s.saved_filters { if other.id == f.id { fail .Conflict("Filter ID already exists") } }
+    let profile = select_profile(s.connections,f.connection_id,true)?
+    let _ = page_sql(profile.kind()?,f.table,columns,Page { filter: .Some(f.expression.clone()) })?
+    s.saved_filters.push(f.clone())
+}

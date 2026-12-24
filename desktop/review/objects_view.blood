@@ -1,0 +1,149 @@
+namespace rowboat
+
+fn object_panel(mut v: ui.View<Msg>,d: Desk,f: ObjectPanel,p: Palette,frame: DialogFrame) {
+    let title = if f.current is .Some(id) { "${f.kind.label()}  ·  ${short_text(id.label(),43)}" } else { "Database objects" }
+    let subtitle = "${d.profile.name}   ·   ${f.target.database}   ·   ${f.target.schema}   ·   ${f.target.engine.label()}"
+    panel(mut v,frame,title,subtitle,p,panel_problem(d)) { mut v,footer =>
+        if footer { object_footer(mut v,d,f,p) }
+        else if d.running != 0 { draw_progress(mut v,d,p,frame.content.w) }
+        else if f.page is .List { object_list_view(mut v,f,p,frame.content.w) }
+        else if f.original is .Some(obj) { object_source(mut v,d,f,obj,p,frame.content) }
+        else { p.label(mut v,"missing","Could not load this definition. Check the catalog and permissions.",p.amber) }
+    }
+    if d.running == 0 && f.page is .Edit { v.key(.Enter,ui.Mods { cmd: true },.Object(.Review)) }
+}
+
+fn object_footer(mut v: ui.View<Msg>,d: Desk,f: ObjectPanel,p: Palette) {
+    if d.running != 0 { chip(mut v,"stop","Cancel",.Desk(.Stop),p,true); return }
+    if f.page is .Edit {
+        chip(mut v,"back","Discard draft",.Object(.Definition(false)),p)
+        v.space()
+        p.label(mut v,"note","Changes stay in memory until Apply.",p.muted,12.0)
+        action(mut v,"review","Review SQL",.Object(.Review),p,true)
+    } else {
+        chip(mut v,"close","Close",.Dismiss,p)
+        if f.page is .List { v.space(); chip(mut v,"refresh","Reload",.Object(.List(f.kind)),p,true); return }
+        chip(mut v,"objects","All objects",.Object(.List(f.kind)),p)
+        v.space()
+        chip(mut v,"reload","Reload",.Object(.Recheck),p)
+        if f.original.is_some() {
+            chip(mut v,"copy",if f.page is .Evidence { "Copy JSON" } else { "Copy definition" },.Object(.Copy),p)
+            if !d.profile.read_only {
+                if !f.edits.fields.is_empty() { action(mut v,"edit","Edit…",.Object(.Edit(f.edits.fields[0])),p,true) }
+            }
+        }
+    }
+}
+
+fn object_list_view(mut v: ui.View<Msg>,f: ObjectPanel,p: Palette,width: f32) {
+    v.row("kinds",ui.Box.row(4.0)) { mut v =>
+        let choices = object_choices(f.target.engine.descriptor())
+        for kind in choices { chip(mut v,kind.label(),"${kind.label()}s",.Object(.List(kind)),p,kind == f.kind) }
+    }
+    let matches = f.matches()
+    v.row("search",ui.Box.row(8.0)) { mut v =>
+        let hint = if f.kind.routine() { "Filter by name or signature" }
+            else if f.kind is .Trigger { "Filter by name or trigger parent" } else { "Filter by name" }
+        light_field(mut v,"name",hint,f.query,p,.Fill) { move t => .Object(.Filter(move t)) }
+        if f.offset < matches.len() { v.on_key(.Enter,ui.Mods {},.Object(.Open(f.names[matches[f.offset]].clone()))) }
+        p.label(mut v,"count",if matches.len() == 1 { "1 match" } else { "${matches.len()} matches" },p.muted)
+        if f.offset > 0 { chip(mut v,"prev","Previous",.Object(.Page(false)),p) }
+        if f.offset+100 < matches.len() { chip(mut v,"next","Next",.Object(.Page(true)),p) }
+    }
+    v.scroll("list${f.offset}",ui.Box { h: .Fill,gap: 4.0 }) { mut v =>
+        if matches.is_empty() { p.label(mut v,"empty","No matching objects in this schema",p.muted) }
+        for j in f.offset..std.num.min(f.offset+100,matches.len()) {
+            let id = f.names[matches[j]]
+            let style = v.style(ui.Style { bg: .Some(rgb(p.panel)),hover_bg: .Some(rgb(p.hover)),radius: 6.0 })
+            v.row("name$j",ui.Box { style,h: .Fixed(40.0),pad: ui.Insets.xy(12.0,0.0),align: .Center }) { mut v =>
+                v.on_click(.Object(.Open(id.clone())))
+                v.describe(0,id.label())
+                let cap = positive((width-230.0)/8.7)
+                p.label(mut v,"name",short_text(id.label(),cap),p.body,13.0,ui.FACE_MONO)
+                v.space()
+                p.label(mut v,"inspect","Inspect  ›",p.accent,12.0,ui.FACE_MEDIUM)
+            }
+        }
+    }
+}
+
+fn object_source(mut v: ui.View<Msg>,d: Desk,f: ObjectPanel,obj: ObjectSnapshot,p: Palette,size: ui.Size) {
+    let h = size.h-260.0-if d.problem { 36.0 } else { 0.0 }
+    if f.page is .Edit {
+        v.row("tabs",ui.Box.row(8.0)) { mut v =>
+            for field in f.edits.fields {
+                chip(mut v,ObjectField.label(field),ObjectField.label(field),.Object(.Edit(field)),p,field == f.draft.field)
+            }
+        }
+        object_fields_view(mut v,f.draft,f.edits,h,p)
+        return
+    }
+    v.row("pages",ui.Box.row(8.0)) { mut v =>
+        chip(mut v,"def","Definition",.Object(.Definition(false)),p,f.page is .Definition)
+        chip(mut v,"data","Catalog evidence",.Object(.Definition(true)),p,f.page is .Evidence)
+        v.space()
+        p.label(mut v,"tip","Read only  ·  ${quantity(f.source.text.len(),"byte")}",p.muted,12.0)
+    }
+    let note = if obj.warnings.is_empty() { "Inspection reads the catalog without invoking this object." } else { obj.warnings[0].clone() }
+    let cap = positive((size.w-90.0)/7.0)
+    p.label(mut v,"note",short_text(note,cap),p.muted,12.0)
+    panel_editor(mut v,"source",f.source,p,h) { move e,w,line => .Object(.Text(move e,w,line)) }
+}
+
+fn object_fields_view(mut v: ui.View<Msg>,f: ObjectDraft,edits: ObjectEdits,h: f32,p: Palette) {
+    match f.field {
+        .Body | .Comment | .Query => {
+            let note = match f.field {
+                .Comment => "Comment text  ·  The routine body will be preserved."
+                .Body => "Replace the SQL or PL/pgSQL body only. Keep the existing signature and attributes."
+                _ => "Enter the query only, without the final semicolon."
+            }
+            p.label(mut v,"hint",note,p.muted,13.0)
+            panel_editor(mut v,"editor",f.text,p,h) { move e,w,line => .Object(.Text(move e,w,line)) }
+        }
+        .Security => {
+            check_box(mut v,"definer","Security definer",f.definer,.Object(.Definer),p)
+            p.label(mut v,"hint",if f.definer { "Runs as the owner. Review permissions and search_path before applying." }
+                else { "Security invoker · runs with the caller’s permissions." },if f.definer { p.amber } else { p.body })
+        }
+        .Mode => {
+            p.label(mut v,"title","Trigger firing mode",p.body,15.0,ui.FACE_MEDIUM)
+            v.row("modes",ui.Box.row(8.0)) { mut v =>
+                for mode in edits.modes {
+                    let label = match mode { .Enabled => "Enabled",.Disabled => "Disabled",.Replica => "Replica",.Always => "Always" }
+                    chip(mut v,label,label,.Object(.Mode(mode)),p,mode == f.mode)
+                }
+            }
+        }
+        .Refresh => {
+            check_box(mut v,"populate","With data",f.populated,.Object(.Populate),p)
+            if edits.concurrent { check_box(mut v,"concurrent","Concurrently",f.concurrent,.Object(.Concurrent),p) }
+            p.label(mut v,"hint",if f.populated { "Apply runs the view query. Concurrent refresh requires a suitable unique index." }
+                else { "Without data, this view cannot be scanned until you refresh it with data." },p.amber)
+        }
+        .Index => {
+            panel_field(mut v,"name",FieldLabel { title: "Index name",hint: "Name" },f.values[0],p) { move t => .Object(.Value(0,move t)) }
+            panel_field(mut v,"columns",FieldLabel { title: "Columns in key order",hint: "[\"id\", \"name\"]" },f.values[1],p) { move t => .Object(.Value(1,move t)) }
+            check_box(mut v,"unique","Unique",f.unique,.Object(.Unique),p)
+        }
+        .Options => sequence_fields(mut v,f,p)
+    }
+}
+
+fn sequence_fields(mut v: ui.View<Msg>,f: ObjectDraft,p: Palette) {
+    p.label(mut v,"hint","Leave unchanged fields blank. Restart changes the next value and can cause collisions.",p.amber)
+    let labels: Vec<str> = ["Increment by","Minimum","Maximum","Start with","Cache size","Restart with"]
+    for row in 0..2 {
+        v.row("row$row",ui.Box.row(12.0)) { mut v =>
+            for i in row*3..row*3+3 {
+                panel_field(mut v,"f$i",FieldLabel { title: labels[i].clone(),hint: "Unchanged" },f.values[i],p) { move t => .Object(.Value(i,move t)) }
+            }
+        }
+    }
+    v.row("cycle",ui.Box.row(9.0)) { mut v =>
+        p.label(mut v,"title","Cycle at limit",p.body)
+        chip(mut v,"same","Unchanged",.Object(.Cycle(.None)),p,f.cycle.is_none())
+        chip(mut v,"yes","Cycle",.Object(.Cycle(.Some(true))),p,f.cycle == .Some(true))
+        chip(mut v,"no","No cycle",.Object(.Cycle(.Some(false))),p,f.cycle == .Some(false))
+    }
+}

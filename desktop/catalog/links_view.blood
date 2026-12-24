@@ -1,0 +1,115 @@
+namespace rowboat
+
+fn Links.scroll_key(f: Links) -> str { "links${f.view.serial}:${f.selected/5}" }
+
+/// The cards have variable height. Ask the native scene for the actual
+/// bounds, including the outer dialog scroll in a short window. Scrolling
+/// the selection away by hand requires revealing it before Enter can act.
+fn Desk.measure_links(mut d: Desk,mut scene: ui.Scene<WindowMessage>) -> bool {
+    if !(d.panel is .Links(l) && l.selected < l.edges.len()) { return false }
+    let .Links(f) = std.mem.replace(mut d.panel,.None) else { return false }
+    defer d.panel = .Links(move f)
+    let list = field_target("links").child(f.scroll_key())
+    let card = list.child("link${f.selected}")
+    let box = scene.rect_of(list) ?? return false
+    let outer = scene.rect_of(ui.key("window").child("links").child("panel").child("viewport")) ?? return false
+    let row = scene.rect_of(card) ?? return false
+    let top = std.num.max(box.y,outer.y)
+    let bottom = std.num.min(box.y+box.h,outer.y+outer.h)
+    f.visible = row.y >= top-0.5 && row.y+row.h <= bottom+0.5
+    if row.h > bottom-top && row.y <= bottom && row.y+row.h >= top {
+        f.visible = row.y <= top+0.5 && row.y+row.h >= bottom-0.5
+    }
+    let reveal = f.reveal || f.height != outer.h
+    f.reveal = false
+    f.height = outer.h
+    reveal && scene.reveal_control(card)
+}
+
+fn key_mapping(link: Relationship,limit: u64) -> str {
+    let out = ""
+    for pair in link.columns {
+        if !out.is_empty() { out.push("  ·  ") }
+        out.push("${quote(pair.source)} → ${quote(pair.referenced)}")
+        if out.len() > limit*4 { break }
+    }
+    short_text(out,limit)
+}
+
+fn links_panel(mut v: ui.View<Msg>,d: Desk,f: Links,p: Palette,frame: DialogFrame) {
+    let name = f.table.quoted()
+    let title = if f.origin.physical is .Some(pos) { "Related rows  ·  row ${pos.row+1}" } else { "Related rows" }
+    let label = "$name  ·  Uses all key columns from the original row. A key containing NULL has no target."
+    panel(mut v,frame,title,label,p,panel_problem(d)) { mut v,footer =>
+        if footer {
+            if f.selected < f.edges.len() && frame.size.w > 568.0 {
+                let edge = f.edges[f.selected]
+                let hint = if edge.source == f.table && edge.referenced == f.table { "Enter  Parent     Shift + Enter  Children" }
+                    else { "↑ ↓  Select     PgUp / PgDn  Page     Enter  Follow" }
+                p.label(mut v,"help",hint,p.muted,12.0)
+            }
+            v.space()
+            chip(mut v,"done",if d.running != 0 { "Cancel" } else { "Return to table" },.Dismiss,p)
+        } else { links_body(mut v,d,f,p,frame.content.w) }
+    }
+    if f.selected < f.edges.len() {
+        v.key(.Up,ui.Mods {},.Links(.Step(.Previous)))
+        v.key(.Down,ui.Mods {},.Links(.Step(.Next)))
+        v.key(.Home,ui.Mods {},.Links(.Step(.First)))
+        v.key(.End,ui.Mods {},.Links(.Step(.Last)))
+        v.key(.PageUp,ui.Mods {},.Links(.Page(false)))
+        v.key(.PageDown,ui.Mods {},.Links(.Page(true)))
+        let edge = f.edges[f.selected]
+        let dir: Direction = if edge.source == f.table { .Parent } else { .Children }
+        v.key(.Enter,ui.Mods {},.Links(.Accept(f.selected,dir)))
+        if edge.source == f.table && edge.referenced == f.table {
+            v.key(.Enter,ui.Mods { shift: true },.Links(.Accept(f.selected,.Children)))
+        }
+    }
+}
+
+fn links_body(mut v: ui.View<Msg>,d: Desk,f: Links,p: Palette,width: f32) {
+    if !f.loaded {
+        if d.running != 0 { p.label(mut v,"loading","Reading declared foreign keys…",p.muted) }
+        else { chip(mut v,"retry","Reload relationships",.Links(.Show),p) }
+        return
+    }
+    if f.edges.is_empty() { p.label(mut v,"empty","No declared foreign keys were reported for this table.",p.muted); return }
+    let start = f.selected/5*5
+    let last = std.num.min(start+5,f.edges.len())
+    v.row("step",ui.Box.row(10.0)) { mut v =>
+        p.label(mut v,"count","${f.selected+1} of ${f.edges.len()} foreign keys",p.text,15.0,ui.FACE_SEMIBOLD)
+        v.space()
+        if start > 0 { chip(mut v,"previous","Previous",.Links(.Page(false)),p) }
+        if last < f.edges.len() { chip(mut v,"next","Next",.Links(.Page(true)),p) }
+    }
+    v.scroll(f.scroll_key(),ui.Box { gap: 10.0,h: .Fill }) { mut v =>
+        for i in start..last { link_item(mut v,f,i,p,width) }
+    }
+}
+
+fn link_item(mut v: ui.View<Msg>,f: Links,i: u64,p: Palette,width: f32) {
+    let edge = f.edges[i]
+    let current = i == f.selected
+    let style = box_style(mut v,p.bg,if current { p.accent } else { p.line },7.0)
+    let n = positive((width-105.0)/8.0)
+    v.col("link$i",ui.Box { style,gap: 7.0,pad: ui.Insets.all(14.0) }) { mut v =>
+        v.describe(if current { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"Foreign key ${i+1} · ${edge.name}")
+        v.row("identity",ui.Box.row(8.0)) { mut v =>
+            p.label(mut v,"title",short_text(edge.name,n/2),if current { p.accent } else { p.text },14.0,ui.FACE_SEMIBOLD)
+            v.space()
+            p.label(mut v,"actions","Delete: ${edge.on_delete}   ·   Update: ${edge.on_update}",p.muted,12.0)
+        }
+        p.label(mut v,"fields",key_mapping(edge,n),p.body,13.0,ui.FACE_MONO)
+        v.row("open",ui.Box.row(6.0)) { mut v =>
+            if edge.source == f.table {
+                let label = "Open parent  ·  ${short_text(edge.referenced.quoted(),n/3)}  →"
+                chip(mut v,"parent",label,.Links(.Follow(i,.Parent)),p,true)
+            }
+            if edge.referenced == f.table {
+                let label = "Open children  ·  ${short_text(edge.source.quoted(),n/3)}  →"
+                chip(mut v,"children",label,.Links(.Follow(i,.Children)),p,true)
+            }
+        }
+    }
+}

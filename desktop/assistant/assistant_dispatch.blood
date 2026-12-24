@@ -1,0 +1,303 @@
+namespace rowboat
+
+/// A workspace can switch databases on a capable server, and
+/// opening a saved file always drops CreateIfMissing. Neither change
+/// allows investigation to follow a different login or a relocated file.
+fn same_agent_target(saved: Profile,active: Profile,switched: bool = false) -> bool {
+    if saved.id.is_empty() || saved.id != active.id || saved.engine != active.engine { return false }
+    let engine = saved.kind() ?? return false
+    if engine.supports(.DatabaseFile) {
+        return saved.file is .Some(a) && active.file is .Some(b) && a.path == b.path
+    }
+    let login = active.clone()
+    if switched && engine.supports(.SwitchDatabase) { login.database = saved.database.clone() }
+    login.same_login(saved)
+}
+
+fn Workbench.check_agent_target(s: Workbench) fails { Error } {
+    let d = s.spaces[s.active]
+    let saved = select_profile(s.state.connections,d.profile.id,true)?
+    if !same_agent_target(saved,d.profile,true) {
+        fail .Conflict("This session differs from the saved connection. Reopen the saved target before granting or using AI access.")
+    }
+}
+
+fn ShareForm.accepts(f: ShareForm,a: AssistantMsg) -> bool {
+    match a {
+        .Copy | .Input(_,_,_) => true
+        .Rebuild(_) | .Evidence(_) => f.page is .Edit
+        .Discard | .Send(_) => f.page is .Edit || f.page is .Payload
+        .Select(_) => f.page is .Answer
+        .Suggestion(serial,i) | .CopySql(serial,i) => f.page is .Answer && serial == f.turn && i == f.suggestion
+        .Page(page) => match f.page {
+            .Edit => page is .Payload
+            .Payload => page is .Edit
+            .Sent => page is .Answer
+            .Answer => page is .Sent
+        }
+        _ => false
+    }
+}
+
+fn Workbench.assistant_permission(mut s: Workbench,approve: bool,store: Store,pool: Workers)
+    needs { StatePublication,Native } fails { Error } {
+    let i = s.active
+    let id = s.spaces[i].profile.id.clone()
+    let a = s.spaces[i].assistant
+    if !a.open || !(s.spaces[i].panel is .None) ||
+        !(a.scope is .Some(scope) && scope == s.spaces[i].assistant_scope()) { fail .Conflict("Reopen the assistant") }
+    if a.pending != 0 || !approve && (a.confirm || s.state.preferences.ai.allowed(id)) {
+        fail .Conflict("Review the current AI permissions first.")
+    }
+    let next = s.state.clone()
+    if approve {
+        if id.is_empty() || a.active.analysis.is_some() { fail .Conflict("Choose a saved connection first") }
+        let trusted = next.preferences.ai.investigation_connections.contains(id)
+        if trusted && !a.confirm { next.preferences.ai.investigation_connections.remove(id) }
+        else {
+            if !a.confirm { fail .Conflict("Review the investigation permission first") }
+            next.preferences.ai.investigation_connections.insert(id)
+            next.preferences.ai.enabled = true
+            next.preferences.ai.disabled_connections.remove(id)
+        }
+    } else {
+        next.preferences.ai.enabled = true
+        next.preferences.ai.disabled_connections.remove(id)
+    }
+    next.preferences.ai.validate()?
+    s.publish(store,move next)?
+    s.spaces[i].assistant.stop(pool,"AI permissions changed.")
+    s.spaces[i].assistant.confirm = false
+    s.spaces[i].assistant.policy = .None
+    s.spaces[i].assistant.focus = true
+    s.spaces[i].assistant.status = ""
+    s.spaces[i].assistant.surface += 1
+    s.spaces[i].focus_request += 1
+}
+
+/// The sidebar offers the same explicit, estimated EXPLAIN as the SQL
+/// editor, including its parameter review. It cannot send an agent request.
+fn Desk.assistant_estimate(mut d: Desk,source: SqlInputs,narrow: bool,p: Preferences,pool: Workers)
+    needs { std.sys.Clock } fails { Error } {
+    let a = d.assistant
+    if !a.open || a.pending != 0 || a.confirm || a.active.analysis.is_some() || a.active.pinned.is_some() ||
+        !a.active.turns.is_empty() || !p.ai.allowed(d.profile.id) || !d.can_navigate() ||
+        !(a.scope is .Some(s) && s == d.assistant_scope()) || !source.unchanged(d) {
+        fail .Conflict("The SQL or conversation changed. Choose Load query plan again.")
+    }
+    let reason = CommandAction.Explain.reason(d)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let intent = Intent { scope: d.tabs[d.active].editor.scope(),kind: .Estimate }
+    d.run(pool,p,intent)?
+    d.assistant.focus = false
+    d.assistant.status = ""
+    if narrow { d.assistant.open = false; d.assistant.surface += 1 }
+}
+
+fn Workbench.assistant_action(mut s: Workbench,move msg: AssistantMsg,pool: Workers,host: u64,store: Store)
+    needs { StatePublication,std.sys.Fs,std.sys.Clock,Native,ui.WindowHost } fails { Error } {
+    if s.browser || s.active >= s.spaces.len() || s.closing.is_some() { return }
+    let i = s.active
+    let changing = s.pending != 0 && s.target == s.spaces[i].id
+    s.spaces[i].sync_assistant(s.state.preferences.ai,pool,changing)
+    if msg is .Trust || msg is .Enable || msg is .Confirm(true) {
+        if !s.writable { fail .Storage("Preferences are read-only.") }
+        if changing || s.spaces[i].assistant.pending != 0 { fail .Conflict("Finish the current request first.") }
+    }
+    let trusted = s.spaces[i].assistant.trusted(s.state.preferences.ai)
+    if msg is .Trust && !trusted || msg is .Confirm(true) && s.spaces[i].assistant.confirm ||
+        msg is .Enable && !s.spaces[i].profile.id.is_empty() || msg is .Send(_) && trusted {
+        try { s.check_agent_target()? } catch { e => {
+            s.spaces[i].assistant.status = e.message()
+            fail e
+        } }
+    }
+    if msg is .Enable { s.assistant_permission(false,store,pool)?; return }
+    if msg is .Confirm(true) {
+        if s.spaces[i].assistant.confirm { s.assistant_permission(true,store,pool)? }
+        return
+    }
+    if msg is .Trust && trusted {
+        s.assistant_permission(true,store,pool)?
+        return
+    }
+    if (msg is .Send(_) || msg is .Estimate(_,_)) && changing { fail .Conflict("Wait for the connection to finish.") }
+    if msg is .Estimate(source,narrow) {
+        s.spaces[i].assistant_estimate(source.view(),narrow,s.state.preferences,pool)?
+        return
+    }
+    let a = std.mem.replace(mut s.spaces[i].assistant,Assistant {})
+    defer s.spaces[i].assistant = move a
+    try { a.act(mut s.spaces[i],move msg,s.state.preferences.ai,pool,host)? } catch { e => {
+        a.status = e.message()
+        fail e
+    } }
+}
+
+fn Assistant.share(mut a: Assistant,key: ShareKey) fails { Error } {
+    if a.active.pinned.is_some() { fail .Conflict("Discard the pinned context to change sharing options.") }
+    if a.active.analysis.is_some() && !a.active.turns.is_empty() { fail .Conflict("Follow-ups use the previous reviewed evidence.") }
+    match key {
+        .SQL => if a.active.analysis.is_none() { a.active.sharing.sql = !a.active.sharing.sql }
+        .Schema => a.active.sharing.schema = !a.active.sharing.schema
+        .Metrics => a.active.sharing.metrics = !a.active.sharing.metrics
+        .Cells => if a.active.analysis.is_none() { a.active.sharing.cells = !a.active.sharing.cells }
+        .Plan => a.active.plan = .None
+        .Snapshot => { a.active.pin = .None; a.active.sharing.cells = false }
+    }
+}
+
+fn Assistant.page(mut a: Assistant,mut d: Desk,page: SharePage,p: AiPreferences) fails { Error } {
+    let f = ShareForm { page,settings: p.clone(),stamp: a.stamp }
+    if page is .Edit || page is .Payload {
+        if !(d.panel is .Share(old) && (old.page is .Edit || old.page is .Payload) && old.settings == p && old.stamp == a.stamp) {
+            fail .Conflict("Return to the assistant and review again")
+        }
+        if page is .Payload { f.body = readonly_text(a.active.input()?) }
+    } else {
+        let k = a.active.selected
+        if k >= a.active.turns.len() { fail .Input("Select a message first") }
+        let t = a.active.turns[k]
+        f.turn = t.serial
+        f.body = readonly_text(if page is .Sent { t.input.clone() } else { t.reply.clone() })
+    }
+    d.panel = .Share(move f)
+    a.surface += 1
+    d.focus_request += 1
+}
+
+fn Assistant.edit_review(mut a: Assistant,mut d: Desk,e: ui.InputEvent,w: f32,h: f32,host: u64)
+    needs { ui.WindowHost } fails { Error } {
+    if !(d.panel is .Share(_)) { return }
+    let .Share(f) = std.mem.replace(mut d.panel,.None) else { return }
+    defer d.panel = .Share(move f)
+    if !(f.page is .Edit) { f.body.read_input(e,w,h,host)?; return }
+    let ed = std.mem.replace(mut a.active.pinned,.None) ?? return
+    defer a.active.pinned = .Some(move ed)
+    let rev = ed.document.rev()
+    ed.handle(false,e,w,h,d.engine,host)?
+    if ed.document.rev() != rev { a.stamp += 1; f.stamp = a.stamp; d.notice("") }
+}
+
+fn Assistant.act(mut a: Assistant,mut d: Desk,move msg: AssistantMsg,p: AiPreferences,pool: Workers,host: u64)
+    needs { std.sys.Fs,std.sys.Clock,Native,ui.WindowHost } fails { Error } {
+    if msg is .Open(entry) { a.begin(mut d,entry,p,pool)?; d.notice(""); return }
+    if !a.open || !(d.panel is .None || d.panel is .Share(_)) { return }
+    if a.confirm && !(msg is .Confirm(_) || msg is .Close) { return }
+    if a.pending != 0 && !(msg is .Close || msg is .Stop || msg is .Toggle || msg is .Resize(_,_) || msg is .New ||
+        msg is .Page(.Sent) || d.panel is .Share(f) && f.page is .Sent && (msg is .Input(_,_,_) || msg is .Copy)) { return }
+    if !(msg is .Prompt(_,_,_) || msg is .Input(_,_,_) || msg is .Resize(_,_)) { a.status = ""; d.notice("") }
+    match move msg {
+        .Open(_) | .Enable | .Estimate(_,_) => ()
+        .Close => {
+            a.stop(pool,"Assistant closed. Request stopped.")
+            a.open = false
+            a.surface += 1
+            a.confirm = false
+            a.focus = false
+            d.panel = .None
+            d.focus_request += 1
+        }
+        .Switch => if a.active.analysis.is_some() || a.other.analysis.is_some() {
+            a.switch_thread()
+            d.focus_request += 1
+        }
+        .New => {
+            a.stop(pool,"New conversation")
+            if a.active.analysis.is_some() { a.switch_thread(); a.other = Dialogue {} }
+            else { a.active = Dialogue { sharing: Sharing { cells: false,..a.active.sharing } } }
+            a.focus = true
+            a.stamp += 1
+            a.surface += 1
+            d.panel = .None
+            d.focus_request += 1
+        }
+        .Stop => a.stop(pool,"Request cancelled.")
+        .Toggle => a.active.expanded = !a.active.expanded
+        .Trust => if !d.profile.id.is_empty() && a.active.analysis.is_none() {
+            a.confirm = true
+            a.policy = .Some(p.clone())
+            a.focus = false
+            a.surface += 1
+            d.focus_request += 1
+        }
+        .Confirm(_) => { a.confirm = false; a.policy = .None; a.focus = true; a.surface += 1; d.focus_request += 1 }
+        .Share(key) => if d.panel is .None { a.share(key)? }
+        .Preset(choice) => if d.panel is .None && a.active.analysis.is_none() && a.active.pinned.is_none() &&
+            a.active.turns.is_empty() && p.allowed(d.profile.id) {
+            if a.active.prompt.composing() { fail .Conflict("Finish composing your question") }
+            let text = choice.question()
+            a.active.prompt.select(0,a.active.prompt.text.len())
+            a.active.prompt.replace(text,d.engine)
+            a.active.prompt.select(text.len(),text.len())
+            a.focus = true
+            a.stamp += 1
+            d.focus_request += 1
+        }
+        .Evidence(option) => a.plan_options(mut d,p,.Some(option),a.stamp)?
+        .Rebuild(stamp) => a.plan_options(mut d,p,.None,stamp)?
+        .Resize(e,max) => {
+            if e.kind is .Start { a.drag = clamp(a.width,390.0,max) }
+            if a.drag != 0.0 && !(e.kind is .Cancel) { a.width = clamp(a.drag-e.dx,390.0,max) }
+            if e.kind is .Cancel || e.kind is .End { a.drag = 0.0 }
+        }
+        .Prompt(e,w,h) => if d.panel is .None {
+            if e.kind is .Focus || e.kind is .Down { .. } { a.focus = true }
+            // A Tab or click on another sidebar control transfers native
+            // focus there. Keep the logical return target in this sidebar
+            // until the user chooses an editor, Explorer or grid.
+            let rev = a.active.prompt.document.rev()
+            a.active.prompt.handle(false,e,w,h,d.engine,host)?
+            if rev != a.active.prompt.document.rev() { a.status = ""; a.stamp += 1 }
+        }
+        .Preview => if d.panel is .None { a.review(mut d,p)?; d.notice("") }
+        .Discard => {
+            a.active.pinned = .None
+            a.active.preview = .None
+            a.active.expanded = true
+            a.stamp += 1
+            a.surface += 1
+            a.focus = true
+            d.panel = .None
+            d.focus_request += 1
+        }
+        .Input(e,w,h) => a.edit_review(mut d,e,w,h,host)?
+        .Page(page) => a.page(mut d,page,p)?
+        .Send(stamp) => a.send(mut d,p,pool,stamp)?
+        .Turn(i) => if i < a.active.turns.len() && i != a.active.selected { a.active.selected = i; a.surface += 1 }
+        .Copy => {
+            if d.panel is .Share(f) {
+                if f.page is .Edit {
+                    if a.active.pinned is .Some(ed) { clip_write(host,ed.text)? }
+                } else { clip_write(host,f.body.text)? }
+            } else if a.active.selected < a.active.turns.len() {
+                clip_write(host,a.active.turns[a.active.selected].reply)?
+            }
+        }
+        .CopySql(serial,index) => {
+            clip_write(host,a.suggestion(d,serial,index)?)?
+            d.notice("Copied SQL suggestion")
+        }
+        .Select(i) => if d.panel is .Share(old) && old.page is .Answer {
+            let k = a.active.selected
+            if k >= a.active.turns.len() || a.active.turns[k].serial != old.turn || i >= a.active.turns[k].suggestions.len() { return }
+            let .Share(f) = std.mem.replace(mut d.panel,.None) else { return }
+            f.suggestion = i
+            d.panel = .Share(move f)
+            a.surface += 1
+        }
+        .Suggestion(serial,index) => {
+            let sql = a.suggestion(d,serial,index)?
+            if d.running != 0 { fail .Conflict("Wait for the current database operation") }
+            if d.staged.is_some() { fail .Conflict("Review staged edits before opening a SQL suggestion.") }
+            d.panel = .None
+            d.new_tab("-- AI-generated suggestion: unverified. Review target, semantics and risks before running.\n$sql")
+            d.tabs[d.active].title = "AI suggestion · unverified"
+            d.notice("Suggestion opened for review. Nothing executed.")
+            d.focus_request += 1
+            a.focus = false
+            a.open = false
+            a.surface += 1
+        }
+    }
+}

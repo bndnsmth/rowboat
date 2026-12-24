@@ -1,0 +1,96 @@
+namespace rowboat
+
+const KEYCHAIN_FAILURE: str = "Keyring operation failed; check that macOS Keychain is unlocked and access is allowed"
+
+/// Only an owned helper may block inside Security.framework. It runs before
+/// opening local state, the desktop, a tunnel or a database connection.
+layer LocalKeychain: Credentials needs { Native } {
+    fn get(id: str) -> Option<str> fails { Error } {
+        let data: Vec<u8> = []
+        data.resize_u8(8191,0)
+        let n = provide { std.mem.Arena } {
+            let account = std.ffi.CStr.from_str(id) ?? fail Error.Connect(KEYCHAIN_FAILURE)
+            Native.keychain_read(account,mut data.slice_mut(0,8191))
+        }
+        if n == -2 { return .None }
+        if n < 0 || n > 8191 { fail .Connect(KEYCHAIN_FAILURE) }
+        data.truncate(n.to_u64())
+        let secret = std.text.from_utf8(data) ?? fail .Connect(KEYCHAIN_FAILURE)
+        check_credential(secret)?
+        .Some(move secret)
+    }
+    fn remember(id: str,password: str) fails { Error } {
+        check_credential(password)?
+        provide { std.mem.Arena } {
+            let account = std.ffi.CStr.from_str(id) ?? fail Error.Connect(KEYCHAIN_FAILURE)
+            if Native.keychain_set(account,password) != 0 { fail Error.Connect(KEYCHAIN_FAILURE) }
+        }
+    }
+    fn forget(id: str) fails { Error } {
+        provide { std.mem.Arena } {
+            let account = std.ffi.CStr.from_str(id) ?? fail Error.Connect(KEYCHAIN_FAILURE)
+            if Native.keychain_remove(account) != 0 { fail Error.Connect(KEYCHAIN_FAILURE) }
+        }
+    }
+}
+
+fn keychain_reply(op: KeyringAction,id: str) needs { Credentials,std.sys.Stdio } fails { Error } {
+    check_text(id,"Connection ID")?
+    match op {
+        .Lookup => {
+            let value = Credentials.get(id)?
+            std.sys.Stdio.write_out(std.json.encode(value)) ?? fail .Output("Keychain helper output closed")
+        }
+        .Store => {
+            let password = stdin_text(8191)?
+            check_credential(password)?
+            Credentials.remember(id,password)?
+        }
+        .Clear => Credentials.forget(id)?
+    }
+}
+
+fn KeyringAction.helper(flag: str) -> Option<KeyringAction> {
+    match flag {
+        "--rowboat-keychain-lookup" => .Some(.Lookup)
+        "--rowboat-keychain-store" => .Some(.Store)
+        "--rowboat-keychain-clear" => .Some(.Clear)
+        _ => .None
+    }
+}
+
+fn keychain_invocation(flag: str,id: Option<str>,extra: bool) -> Option<u8> needs { Credentials,std.sys.Stdio } {
+    let op = KeyringAction.helper(flag) ?? return .None
+    if !extra && id is .Some(account) && (try keychain_reply(op,account)).is_ok() { return .Some(0) }
+    std.sys.Stdio.eprintln("macOS Keychain ${op.name()} failed; check that the keychain is unlocked and access is allowed")
+    .Some(1)
+}
+
+fn keychain_helper() -> Option<u8> needs { Native,std.sys.Env,std.sys.Stdio } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let flag = std.sys.Env.arg(0) ?? return .None
+    provide { LocalKeychain } { keychain_invocation(flag,std.sys.Env.arg(1),std.sys.Env.arg(2).is_some()) }
+}
+
+fn keychain_response(operation: KeyringAction,output: std.sys.Output) -> Option<str> fails { Error } {
+    if !(output.status is .Code { code: 0 }) { fail .Connect(KEYCHAIN_FAILURE) }
+    if !(operation is .Lookup) {
+        if !output.stdout.is_empty() { fail .Connect(KEYCHAIN_FAILURE) }
+        return .None
+    }
+    let secret = decode_document<Option<str>>(output.stdout) ?? fail .Connect(KEYCHAIN_FAILURE)
+    if secret is .Some(value) && (try check_credential(value)).is_err() { fail .Connect(KEYCHAIN_FAILURE) }
+    secret
+}
+
+fn keychain_command(op: KeyringAction,id: str,secret: Option<str>,t: Ticket) -> Option<str>
+    needs { std.sys.Process,std.sys.Env,std.sys.Clock,Native } fails { Error } {
+    let exe = std.sys.Process.self_path() ?? fail .Connect(KEYCHAIN_FAILURE)
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--rowboat-keychain-${op.name()}",id.clone()]
+    // A control byte can expand to six bytes in a JSON string.
+    let output = try { helper(cmd,secret,t,6*8192)? } catch {
+        e => if e is .Cancelled(_) || e is .Deadline { fail e } else { fail Error.Connect(KEYCHAIN_FAILURE) }
+    }
+    keychain_response(op,output)?
+}

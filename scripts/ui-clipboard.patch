@@ -1,0 +1,411 @@
+--- a/linux/shell_linux.h
++++ b/linux/shell_linux.h
+@@ -9,6 +9,9 @@
+ 
+ // A window title can contain a connection name and changes during use.
+ #define UI_DESKTOP_ID "dev.bndnsmth.rowboat"
++#define UI_CLIP_MAX (16u * 1024u * 1024u)
++// Size queries distinguish a text offer of zero bytes from no text.
++#define UI_CLIP_EMPTY UINT64_MAX
+ #if UI_LINUX_HAS_SHELL
+ #include "third_party/xdg-shell-client-protocol.h"
+ #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
+--- a/linux/shell_linux.c
++++ b/linux/shell_linux.c
+@@ -1646,7 +1646,7 @@
+ 
+ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
+     BORROW_SHELL(s, host);
+-    if (!s || s->dead || (len > 0uLL && !text) || len > (4uLL * 1024uLL * 1024uLL)) return 0uLL;
++    if (!s || s->dead || (len > 0uLL && !text) || len > UI_CLIP_MAX) return 0uLL;
+     if (len > 0uLL && ui_utf8_clamp(text, (size_t)len, (size_t)len) != (size_t)len) return 0uLL;
+     if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_write(s, text, (size_t)len);
+     if (s->kind == UI_SURFACE_XCB) return x11_clipboard_write(s, text, (size_t)len);
+--- a/linux/wayland_linux.c
++++ b/linux/wayland_linux.c
+@@ -10,10 +10,10 @@
+ 
+ #include <signal.h>
+ 
+-#define WL_CLIP_MAX              (4u * 1024u * 1024u)
++#define WL_CLIP_MAX              UI_CLIP_MAX
+ #define WL_CLIP_TIMEOUT_NS       100000000uLL
+ #define WL_CLIP_HARD_TIMEOUT_NS  500000000uLL
+-#define WL_CLIP_WRITE_TIMEOUT_NS 200000000uLL
++#define WL_CLIP_WRITE_TIMEOUT_NS 5000000000uLL
+ #define WL_CLIP_PEND_TTL_NS      1000000000uLL
+ #define WL_CLIP_MIME_CAP         128u
+ #define WL_CLIP_PENDING_CAP      8u
+@@ -135,7 +135,8 @@
+ }
+ 
+ static uint64_t wl_clip_copy_out(const uint8_t *src, size_t slen, uint8_t *out, uint64_t cap) {
+-    if (!src || slen == 0u) return 0uLL;
++    if (!src) return 0uLL;
++    if (slen == 0u) return cap ? 0uLL : UI_CLIP_EMPTY;
+     if (!out || cap == 0uLL) return (uint64_t)slen;
+     if ((uint64_t)slen > cap) return 0uLL;
+     memcpy(out, src, slen);
+@@ -262,7 +263,7 @@
+ static void wl_clip_write_fd(int fd, const uint8_t *data, size_t nbytes) {
+     if (fd < 0 || !data || nbytes == 0u) return;
+     int fl = fcntl(fd, F_GETFL, 0);
+-    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
++    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) return;
+     sigset_t pset, old_set, pend_before;
+     sigemptyset(&pset);
+     sigaddset(&pset, SIGPIPE);
+@@ -288,6 +289,7 @@
+             struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+             int pr = poll(&pfd, 1, rem);
+             if (pr < 0 && errno == EINTR) continue;
++            if (!pr && nbytes > PIPE_BUF) continue;
+             if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+             continue;
+         }
+@@ -303,11 +305,15 @@
+     }
+ }
+ 
++#include "../../clipboard_linux.h"
++
+ static void wl_clip_ds_target(void *d, struct wl_data_source *src, const char *mime) { (void)d; (void)src; (void)mime; }
+ static void wl_clip_ds_send(void *d, struct wl_data_source *src, const char *mime, int32_t fd) {
+     WlClipState *cs = (WlClipState *)d;
+     if (cs && cs->src == src && cs->buf && cs->len > 0u && wl_clip_mime_rank(mime) > 0) {
+-        wl_clip_write_fd(fd, cs->buf, cs->len);
++        if (cs->len > PIPE_BUF) {
++            if (fd >= 0 && wl_clip_send_large(fd, cs)) return;
++        } else wl_clip_write_fd(fd, cs->buf, cs->len);
+     }
+     if (fd >= 0) close(fd);
+ }
+@@ -1083,35 +1089,11 @@
+     WlClipState *cs = wl_clip_find(s);
+     if (!cs) cs = wl_clip_acquire(s);
+     if (!cs) return 0uLL;
+-    if (nbytes == 0u) {
+-        ui_linux_scrub(cs->buf, cs->len);
+-        free(cs->buf);
+-        cs->buf = NULL;
+-        cs->len = 0u;
+-        cs->owns_sel = false;
+-        cs->has_local = false;
+-        wl_clip_clear_pend(cs);
+-        bool submitted = false;
+-        if (cs->dev && cs->has_serial) {
+-            wl_data_device_set_selection(cs->dev, NULL, cs->last_serial);
+-            submitted = true;
+-        }
+-        if (cs->src) {
+-            wl_data_source_destroy(cs->src);
+-            cs->src = NULL;
+-            submitted = true;
+-        }
+-        if (!submitted) return 0uLL;
+-        if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
+-            shell_die(s);
+-            return 0uLL;
+-        }
+-        cs->has_local = true;
+-        return 1uLL;
+-    }
+-    uint8_t *dup = malloc(nbytes);
++    // Empty text is a valid selection. Send an empty stream on request.
++    uint8_t *dup = malloc(nbytes ? nbytes : 1u);
+     if (!dup) return 0uLL;
+-    memcpy(dup, text, nbytes);
++    if (nbytes) memcpy(dup, text, nbytes);
++    ui_linux_scrub(cs->buf, cs->len);
+     free(cs->buf);
+     cs->buf = dup;
+     cs->len = nbytes;
+@@ -1157,7 +1139,11 @@
+     int fds[2];
+     if (pipe(fds) != 0) return 0uLL;
+     int rfl = fcntl(fds[0], F_GETFL, 0);
+-    if (rfl >= 0) (void)fcntl(fds[0], F_SETFL, rfl | O_NONBLOCK);
++    if (rfl < 0 || fcntl(fds[0], F_SETFL, rfl | O_NONBLOCK) < 0) {
++        close(fds[0]);
++        close(fds[1]);
++        return 0uLL;
++    }
+     for (int i = 0; i < 2; i++) {
+         int fdfl = fcntl(fds[i], F_GETFD, 0);
+         if (fdfl >= 0) (void)fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+@@ -1171,7 +1157,7 @@
+     }
+     uint8_t *tmp = NULL;
+     size_t got_len = 0u, got_cap = 0u;
+-    bool eof = false, failed = false;
++    bool eof = false, failed = false, oversized = false;
+     uint64_t start_ns = mono_ns();
+     uint64_t deadline = start_ns + WL_CLIP_TIMEOUT_NS;
+     uint64_t hard_end = start_ns + WL_CLIP_HARD_TIMEOUT_NS;
+@@ -1181,9 +1167,10 @@
+         int rem = (int)((deadline - now + 999999uLL) / 1000000uLL);
+         if (rem > 50) rem = 50;
+         struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
+-        int pr = poll(&pfd, 1, rem);
++        int pr = got_len ? poll(&pfd, 1, rem) : wl_clip_poll(s, &pfd, rem);
+         if (pr < 0 && errno == EINTR) continue;
+-        if (pr <= 0) break;
++        if (!pr) continue;
++        if (pr < 0) break;
+         if (pfd.revents & (POLLERR | POLLNVAL)) { failed = true; break; }
+         if (pfd.revents & (POLLIN | POLLHUP)) {
+             bool grew = false;
+@@ -1192,7 +1179,7 @@
+                     uint8_t extra = 0u;
+                     ssize_t er = read(fds[0], &extra, 1u);
+                     if (er == 0) { eof = true; break; }
+-                    if (er > 0) { failed = true; break; }
++                    if (er > 0) { failed = oversized = true; break; }
+                     if (errno == EINTR) continue;
+                     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                     failed = true;
+@@ -1226,8 +1213,10 @@
+     }
+     close(fds[0]);
+     if (failed || !eof || !tmp || got_len == 0u) {
++        ui_linux_scrub(tmp, got_len);
+         free(tmp);
+-        return 0uLL;
++        if (oversized && !cap) return UI_CLIP_MAX + 1uLL;
++        return !cap && eof && !failed && !got_len ? UI_CLIP_EMPTY : 0uLL;
+     }
+     if (!out || cap == 0uLL) {
+         cs->pend = tmp;
+--- a/linux/x11_linux.c
++++ b/linux/x11_linux.c
+@@ -117,7 +117,7 @@
+     x11_apply_min_size(s);
+ }
+ 
+-#define X11_CLIP_MAX             (4u * 1024u * 1024u)
++#define X11_CLIP_MAX             UI_CLIP_MAX
+ #define X11_CLIP_TIMEOUT_NS      100000000uLL
+ #define X11_CLIP_HARD_TIMEOUT_NS 500000000uLL
+ #define X11_CLIP_PEND_TTL_NS     1000000000uLL
+@@ -142,6 +142,8 @@
+     bool              read_done;
+     bool              read_ok;
+     bool              read_incr;
++    bool              read_oversized;
++    xcb_window_t      requestor;
+     xcb_atom_t        read_target;
+     uint8_t          *read_buf;
+     size_t            read_len;
+@@ -207,7 +209,8 @@
+ }
+ 
+ static uint64_t x11_clip_copy_out(const uint8_t *src, size_t slen, uint8_t *out, uint64_t cap) {
+-    if (!src || slen == 0u) return 0uLL;
++    if (!src) return 0uLL;
++    if (slen == 0u) return cap ? 0uLL : UI_CLIP_EMPTY;
+     if (!out || cap == 0uLL) return (uint64_t)slen;
+     if ((uint64_t)slen > cap) return 0uLL;
+     memcpy(out, src, slen);
+@@ -238,7 +241,7 @@
+ static void x11_clip_read_prop(LinuxShell *s, X11ClipState *cs, xcb_atom_t prop) {
+     xcb_get_property_reply_t *r = xcb_get_property_reply(
+         s->xcb,
+-        xcb_get_property(s->xcb, 1, s->xwin, prop, XCB_GET_PROPERTY_TYPE_ANY, 0u, (X11_CLIP_MAX + 3u) / 4u),
++        xcb_get_property(s->xcb, 1, cs->requestor, prop, XCB_GET_PROPERTY_TYPE_ANY, 0u, (X11_CLIP_MAX + 3u) / 4u),
+         NULL
+     );
+     if (!r) {
+@@ -265,7 +268,8 @@
+         cs->read_ok = true;
+         return;
+     }
+-    bool ok = (r->bytes_after == 0u) && x11_clip_append(cs, (const uint8_t *)xcb_get_property_value(r), (size_t)vlen);
++    cs->read_oversized = r->bytes_after != 0u || (size_t)vlen > X11_CLIP_MAX - cs->read_len;
++    bool ok = !cs->read_oversized && x11_clip_append(cs, (const uint8_t *)xcb_get_property_value(r), (size_t)vlen);
+     free(r);
+     if (!ok) {
+         cs->read_done = true;
+@@ -311,11 +315,22 @@
+             }
+             xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, sr->requestor, prop, XCB_ATOM_ATOM, 32u, na, atoms);
+             notify.property = prop;
+-        } else if (x11_clip_is_text_target(cs, sr->target) && cs->buf && cs->len > 0u) {
++        } else if (x11_clip_is_text_target(cs, sr->target) && cs->buf) {
+             uint64_t max_bytes = (uint64_t)xcb_get_maximum_request_length(s->xcb) * 4uLL;
+-            if (max_bytes > 1024uLL && (uint64_t)cs->len <= max_bytes - 1024uLL) {
+-                xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, sr->requestor, prop, sr->target, 8u, (uint32_t)cs->len, cs->buf);
+-                notify.property = prop;
++            if (max_bytes > 1024uLL) {
++                // A full 16 MiB selection can exceed BIG-REQUESTS by one
++                // header. Finish the property before notifying the reader.
++                size_t at = 0;
++                do {
++                    size_t n = cs->len - at;
++                    if (n > max_bytes - 1024uLL) n = max_bytes - 1024uLL;
++                    uint8_t mode = at ? XCB_PROP_MODE_APPEND : XCB_PROP_MODE_REPLACE;
++                    xcb_void_cookie_t req = xcb_change_property_checked(s->xcb, mode, sr->requestor, prop, sr->target, 8u, (uint32_t)n, cs->buf + at);
++                    xcb_generic_error_t *err = xcb_request_check(s->xcb, req);
++                    if (err) { free(err); break; }
++                    at += n;
++                    if (at == cs->len) notify.property = prop;
++                } while (at < cs->len);
+             }
+         }
+     }
+@@ -1159,8 +1174,9 @@
+             x11_clip_handle_request(s, cs, (const xcb_selection_request_event_t *)ev);
+         } else if (type == XCB_SELECTION_NOTIFY) {
+             const xcb_selection_notify_event_t *sn = (const xcb_selection_notify_event_t *)ev;
+-            if (cs && cs->reading && sn->selection == cs->atom_clipboard && sn->requestor == s->xwin && sn->target == cs->read_target) {
+-                if (sn->property == XCB_ATOM_NONE) {
++            if (cs && cs->reading && !cs->read_done && !cs->read_incr && sn->selection == cs->atom_clipboard
++                && sn->requestor == cs->requestor && sn->target == cs->read_target) {
++                if (sn->property != cs->atom_prop) {
+                     cs->read_done = true;
+                     cs->read_ok = false;
+                 } else {
+@@ -1169,7 +1185,8 @@
+             }
+         } else if (type == XCB_PROPERTY_NOTIFY) {
+             const xcb_property_notify_event_t *pn = (const xcb_property_notify_event_t *)ev;
+-            if (cs && cs->reading && cs->read_incr && pn->window == s->xwin && pn->atom == cs->atom_prop && pn->state == XCB_PROPERTY_NEW_VALUE) {
++            if (cs && cs->reading && !cs->read_done && cs->read_incr && pn->window == cs->requestor
++                && pn->atom == cs->atom_prop && pn->state == XCB_PROPERTY_NEW_VALUE) {
+                 x11_clip_read_prop(s, cs, cs->atom_prop);
+             } else if (!s->no_key && s->xkb_ctx && s->xkb_rules_names != XCB_ATOM_NONE
+                        && pn->window == s->xroot && pn->atom == s->xkb_rules_names
+@@ -1239,25 +1256,11 @@
+     if (xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
+     X11ClipState *cs = x11_clip_find(s);
+     if (!cs) return 0uLL;
+-    if (len == 0u) {
+-        ui_linux_scrub(cs->buf, cs->len);
+-        free(cs->buf);
+-        cs->buf = NULL;
+-        cs->len = 0u;
+-        cs->has_local = false;
+-        cs->owns_sel = false;
+-        x11_clip_clear_pend(cs);
+-        if (cs->atom_clipboard == XCB_ATOM_NONE) return 0uLL;
+-        xcb_set_selection_owner(s->xcb, XCB_WINDOW_NONE, cs->atom_clipboard, XCB_CURRENT_TIME);
+-        if (xcb_flush(s->xcb) <= 0 || xcb_connection_has_error(s->xcb)) {
+-            shell_die(s);
+-            return 0uLL;
+-        }
+-        return 1uLL;
+-    }
+-    uint8_t *dup = malloc(len);
++    // Empty text is a valid selection.
++    uint8_t *dup = malloc(len ? len : 1u);
+     if (!dup) return 0uLL;
+-    memcpy(dup, text, len);
++    if (len) memcpy(dup, text, len);
++    ui_linux_scrub(cs->buf, cs->len);
+     free(cs->buf);
+     cs->buf = dup;
+     cs->len = len;
+@@ -1276,6 +1279,11 @@
+     return 1uLL;
+ }
+ 
++static bool x11_clip_peer(void *ptr, void *id) {
++    const LinuxShell *s = ptr;
++    return s->kind == UI_SURFACE_XCB && !s->dead && s->xwin == *(xcb_window_t *)id;
++}
++
+ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap) {
+     if (!s || !s->xcb || !s->xwin) return 0uLL;
+     if (xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
+@@ -1304,6 +1312,15 @@
+     if (owner_win == XCB_WINDOW_NONE) {
+         return cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+     }
++    // A sibling window on this X server cannot pump SelectionRequest
++    // until this read returns. The X server already verified its XID.
++    UiHostBorrow held __attribute__((cleanup(ui_host_borrow_end))) = { .table = &g_shells };
++    held.ptr = ui_host_table_borrow_matching(&g_shells, x11_clip_peer, &owner_win, &held.handle);
++    LinuxShell *peer = held.ptr;
++    if (peer && peer->xroot == s->xroot) {
++        const X11ClipState *local = x11_clip_find(peer);
++        if (local && local->owns_sel) return x11_clip_copy_out(local->buf, local->len, out, cap);
++    }
+     // Another client owns CLIPBOARD; discard any local fallback so stale text is never pasted.
+     if (cs->has_local) {
+         cs->has_local = false;
+@@ -1316,7 +1333,6 @@
+     for (uint32_t ti = 0u; ti < 3u; ti++) {
+         xcb_atom_t tgt = targets[ti];
+         if (tgt == XCB_ATOM_NONE) continue;
+-        xcb_delete_property(s->xcb, s->xwin, cs->atom_prop);
+         free(cs->read_buf);
+         cs->read_buf = NULL;
+         cs->read_len = 0u;
+@@ -1325,8 +1341,19 @@
+         cs->read_done = false;
+         cs->read_ok = false;
+         cs->read_incr = false;
++        cs->read_oversized = false;
+         cs->read_target = tgt;
+-        xcb_convert_selection(s->xcb, s->xwin, cs->atom_clipboard, tgt, cs->atom_prop, XCB_CURRENT_TIME);
++        // Use an unmapped root child so wlroots sees INCR property deletes.
++        // Destroy it even on timeout to isolate late chunks from later pastes.
++        cs->requestor = xcb_generate_id(s->xcb);
++        if (cs->requestor == UINT32_MAX || cs->requestor == XCB_WINDOW_NONE) {
++            cs->reading = false;
++            break;
++        }
++        uint32_t events = XCB_EVENT_MASK_PROPERTY_CHANGE;
++        xcb_create_window(s->xcb, 0, cs->requestor, s->xroot, 0, 0, 1, 1, 0,
++                          XCB_WINDOW_CLASS_INPUT_ONLY, XCB_COPY_FROM_PARENT, XCB_CW_EVENT_MASK, &events);
++        xcb_convert_selection(s->xcb, cs->requestor, cs->atom_clipboard, tgt, cs->atom_prop, XCB_CURRENT_TIME);
+         xcb_flush(s->xcb);
+         uint64_t start_ns = mono_ns();
+         uint64_t deadline = start_ns + X11_CLIP_TIMEOUT_NS;
+@@ -1356,17 +1383,21 @@
+             }
+         }
+         cs->reading = false;
+-        if (cs->read_ok) break;
++        xcb_destroy_window(s->xcb, cs->requestor);
++        cs->requestor = XCB_WINDOW_NONE;
++        xcb_flush(s->xcb);
++        if (cs->read_ok || cs->read_oversized) break;
+         if (!cs->read_done) break; // Timed out; avoid compounding waits across targets.
+     }
+     uint8_t *got = cs->read_buf;
+-    size_t got_len = cs->read_ok ? cs->read_len : 0u;
++    size_t got_len = cs->read_ok && !cs->read_oversized ? cs->read_len : 0u;
+     cs->read_buf = NULL;
+     cs->read_len = 0u;
+     cs->read_cap = 0u;
+     if (!got || got_len == 0u) {
+         free(got);
+-        return 0uLL;
++        if (cs->read_oversized && !cap) return UI_CLIP_MAX + 1uLL;
++        return !cap && cs->read_ok && !got_len ? UI_CLIP_EMPTY : 0uLL;
+     }
+     if (!out || cap == 0uLL) {
+         cs->pend = got;
+--- a/mac/shell_mac.m
++++ b/mac/shell_mac.m
+@@ -3642,6 +3642,7 @@
+     @autoreleasepool {
+         NSString *str = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+         NSUInteger n = [str lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
++        if (!cap && str && !n) return UINT64_MAX;
+         if (!cap || !out) return n;
+         if (!n || n > cap) return 0;
+         return [str getBytes:out maxLength:cap usedLength:NULL encoding:NSUTF8StringEncoding
+@@ -3654,11 +3655,7 @@
+     if (!s || !s->window || (len > 0uLL && !text)) return 0;
+     @autoreleasepool {
+         NSPasteboard *pb = NSPasteboard.generalPasteboard;
+-        if (len == 0uLL) {
+-            [pb clearContents];
+-            return 1;
+-        }
+-        NSString *str = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
++        NSString *str = len ? [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] : @"";
+         if (!str) return 0;
+         [pb clearContents];
+         return [pb setString:str forType:NSPasteboardTypeString] ? 1 : 0;

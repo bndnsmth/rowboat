@@ -1,0 +1,328 @@
+namespace rowboat
+
+/// A draft is analyzed without a Database capability. The caller decides
+/// whether the resulting set of catalog ids may be read in this session.
+struct ScopeAnalysis {
+    select: SelectRules
+    needed: Set<u64> = Set.new<u64>()
+    derived: Vec<Vec<str>> = [[]]
+    budget: InferenceBudget = InferenceBudget {}
+    work: u64 = 0
+}
+
+struct ScopeName {
+    alias: str
+    schema: str = ""
+    cols: ColumnSet = ColumnSet {}
+    relation: Option<Table> = .None
+    mention: Span = Span {}
+}
+
+struct Scope {
+    ctes: Vec<ScopeName> = []
+    sources: Vec<ScopeName> = []
+    output: ColumnSet = ColumnSet {}
+    partial: bool = false
+    relation: bool = false
+}
+
+fn ScopeName.matches(s: ScopeName,path: Vec<str>,engine: Engine) -> bool {
+    s.matches_path(path,engine.descriptor().identifiers)
+}
+
+fn ScopeName.matches_path(s: ScopeName,path: Vec<str>,rules: IdentifierRules) -> bool {
+    if path.is_empty() { return true }
+    if path.len() > 2 || !rules.same(s.alias,path[path.len()-1]) { return false }
+    path.len() == 1 || !s.schema.is_empty() && rules.same(s.schema,path[0])
+}
+
+fn Scope.unique_source(s: Scope,path: Vec<str>,engine: Engine) -> Option<u64> {
+    let hit: Option<u64> = .None
+    let rules = engine.descriptor().identifiers
+    for i in 0..s.sources.len() {
+        if !s.sources[i].matches_path(path,rules) { continue }
+        if hit.is_some() { return .None }
+        hit = .Some(i)
+    }
+    hit
+}
+
+fn closing(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    for i in start+1..end {
+        if tokens[i].depth == tokens[start].depth && tokens[i].sym(")") { return i }
+    }
+    end
+}
+
+priv fn output_list(sql: str,tokens: Vec<Token>,start: u64,end: u64,rules: IdentifierRules) -> Vec<str> {
+    if end <= start || (end-start)%2 == 0 { return [] }
+    let names: Vec<str> = []
+    let seen = Set.new<str>()
+    for i in start..end {
+        if (i-start)%2 == 1 { if !tokens[i].sym(",") { return [] }; continue }
+        if !tokens[i].identifier() { return [] }
+        let name = tokens[i].identifier_name(sql,rules)
+        if !seen.insert(rules.catalog_key(name)) { return [] }
+        names.push(move name)
+    }
+    names
+}
+
+priv struct CteDecl {
+    name: str
+    aliases: Option<Vec<str>> = .None
+    start: u64
+    end: u64
+    depends: Vec<u64> = []
+    blocked: bool = false
+    done: bool = false
+    slot: u64 = 0
+}
+
+priv fn declarations(sql: str,tokens: Vec<Token>,start: u64,end: u64,rules: IdentifierRules) -> (Vec<CteDecl>,u64,bool) fails { Error } {
+    let list: Vec<CteDecl> = []
+    let i = start
+    loop {
+        if i >= end || !tokens[i].identifier() { return (move list,i,true) }
+        if list.len() == 128 { fail .Limit("SQL scope exceeds 128 visible CTEs") }
+        let entry = CteDecl { name: tokens[i].identifier_name(sql,rules),start: end,end }
+        i += 1
+        if i < end && tokens[i].sym("(") {
+            let close = closing(tokens,i,end)
+            entry.aliases = .Some(output_list(sql,tokens,i+1,close,rules))
+            i = close+1
+        }
+        if i >= end || !tokens[i].word("AS") { return (move list,i,true) }
+        i += 1
+        if i < end && tokens[i].word("NOT") { i += 1 }
+        if i < end && tokens[i].word("MATERIALIZED") { i += 1 }
+        if i >= end || !tokens[i].sym("(") { return (move list,i,true) }
+        entry.start = i+1
+        entry.end = closing(tokens,i,end)
+        entry.blocked = entry.end == end
+        i = entry.end+1
+        list.push(move entry)
+        if i >= end || !tokens[i].sym(",") { return (move list,std.num.min(i,end),i > end) }
+        i += 1
+    }
+}
+
+priv fn Scope.bind(mut s: Scope,name: str,cols: ColumnSet,rules: IdentifierRules) -> u64 fails { Error } {
+    s.ctes.retain { c => !rules.same(c.alias,name) }
+    if s.ctes.len() == 128 { fail .Limit("SQL scope exceeds 128 visible CTEs") }
+    let slot = s.ctes.len()
+    s.ctes.push(ScopeName { alias: name.clone(),cols })
+    slot
+}
+
+priv fn relation_prefix(t: Token) -> bool {
+    t.word("FROM") || t.word("JOIN") || t.word("UPDATE") || t.word("INTO")
+}
+
+/// Reserve the whole recursive namespace before inferring any outputs. Only
+/// references beyond the seed UNION may point to the declaration itself.
+/// A cycle and every unresolved dependant keep their reserved, unknown names.
+priv fn reserve_recursive(sql: str,tokens: Vec<Token>,mut list: Vec<CteDecl>,mut scope: Scope,rules: IdentifierRules) fails { Error } {
+    let ids = Map.new<str,u64>()
+    for i in 0..list.len() {
+        let key = rules.catalog_key(list[i].name)
+        if ids.contains(key) { fail .Input("Duplicate recursive CTE name") }
+        let _ = ids.put(move key,i)
+    }
+    scope.ctes.retain { c => !ids.contains(rules.catalog_key(c.alias)) }
+    if scope.ctes.len()+list.len() > 128 { fail .Limit("SQL scope exceeds 128 visible CTEs") }
+    for i in 0..list.len() {
+        list[i].slot = scope.ctes.len()
+        scope.ctes.push(ScopeName { alias: list[i].name.clone() })
+        let begin = list[i].start
+        let end = list[i].end
+        if begin >= end { list[i].blocked = true; continue }
+        let seed = true
+        let seen = Set.new<u64>()
+        for j in begin+1..end {
+            if tokens[j].depth == tokens[begin].depth && tokens[j].word("UNION") { seed = false }
+            let prev = tokens[j-1]
+            if !tokens[j].identifier() || j+1 < end && tokens[j+1].sym(".") ||
+                !(prev.sym(",") || relation_prefix(prev) || prev.word("ONLY") || prev.word("LATERAL")) { continue }
+            let id = ids.get(rules.catalog_key(tokens[j].identifier_name(sql,rules))) ?? continue
+            if id == i { if seed { list[i].blocked = true } }
+            else if seen.insert(id) { list[i].depends.push(id) }
+        }
+    }
+}
+
+priv fn CteDecl.ready(entry: CteDecl,list: Vec<CteDecl>) -> bool {
+    if entry.done || entry.blocked { return false }
+    for id in entry.depends { if !list[id].done { return false } }
+    true
+}
+
+priv fn ScopeAnalysis.cte(mut a: ScopeAnalysis,sql: str,tokens: Vec<Token>,entry: CteDecl,
+    inherited: Vec<ScopeName>,index: NameIndex) -> ColumnSet fails { Error } {
+    let body = a.query(sql,tokens,entry.start,entry.end,.None,inherited,index)?
+    if entry.aliases is .Some(names) { a.rename(body.output,names,index) } else { body.output }
+}
+
+priv fn ScopeAnalysis.with_clause(mut a: ScopeAnalysis,sql: str,tokens: Vec<Token>,start: u64,end: u64,
+    cursor: Option<u64>,mut scope: Scope,index: NameIndex) -> (u64,Option<Scope>) fails { Error } {
+    let recursive = start+1 < end && tokens[start+1].word("RECURSIVE")
+    let first = if recursive { start+2 } else { start+1 }
+    let rules = index.engine.descriptor().identifiers
+    let (list,next,incomplete) = declarations(sql,tokens,first,end,rules)?
+    scope.partial = incomplete
+    if recursive {
+        reserve_recursive(sql,tokens,mut list,mut scope,rules)?
+        loop {
+            let progress = false
+            for i in 0..list.len() {
+                if !list[i].ready(list) { continue }
+                let cols = a.cte(sql,tokens,list[i],scope.ctes,index)?
+                scope.ctes[list[i].slot].cols = cols
+                list[i].done = true
+                progress = true
+            }
+            if !progress { break }
+        }
+    }
+    for entry in list {
+        if cursor is .Some(k) && entry.start <= k && k <= entry.end {
+            let focus = a.query(sql,tokens,entry.start,entry.end,cursor,scope.ctes,index)?
+            return (next,.Some(move focus))
+        }
+        if recursive { if !entry.done { scope.partial = true } }
+        else {
+            let cols = a.cte(sql,tokens,entry,scope.ctes,index)?
+            let _ = scope.bind(entry.name,cols,rules)?
+        }
+    }
+    (next,.None)
+}
+
+priv fn ScopeAnalysis.source(mut a: ScopeAnalysis,scope: Scope,schema: str,name: str,index: NameIndex) -> ScopeName {
+    if schema.is_empty() {
+        let rules = index.engine.descriptor().identifiers
+        for c in scope.ctes {
+            if rules.same(c.alias,name) { return ScopeName { alias: name.clone(),cols: c.cols } }
+        }
+    }
+    let s = ScopeName { alias: name.clone(),schema: schema.clone(),relation: .Some(Table { schema: schema.clone(),name: name.clone() }) }
+    if index.table_id(schema,name) is .Some(id) {
+        let _ = a.needed.insert(id)
+        s.cols = ColumnSet { origin: .Catalog(id),known: index.loaded.get_view(id) is .Some(cols) && !cols.is_empty() }
+    }
+    s
+}
+
+priv fn branch_limits(tokens: Vec<Token>,at: u64,end: u64,cursor: Option<u64>,depth: u64) -> (u64,u64) {
+    let start = at
+    for i in at..end {
+        let t = tokens[i]
+        if t.depth != depth || !(t.word("UNION") || t.word("EXCEPT") || t.word("INTERSECT")) { continue }
+        if cursor is .Some(k) && i < k && k <= end {
+            start = i+1
+            if start < end && (tokens[start].word("ALL") || tokens[start].word("DISTINCT")) { start += 1 }
+        } else { return (start,i) }
+    }
+    (start,end)
+}
+
+priv fn relation_context(tokens: Vec<Token>,start: u64,end: u64,depth: u64) -> bool {
+    let i = end
+    while i > start {
+        i -= 1
+        let t = tokens[i]
+        if t.depth != depth { continue }
+        if relation_prefix(t) { return true }
+        if t.word("SELECT") || t.word("ON") || t.word("USING") || t.word("WHERE") || t.word("GROUP") ||
+            t.word("ORDER") || t.word("HAVING") || t.word("SET") || t.word("RETURNING") || t.word("VALUES") { return false }
+    }
+    false
+}
+
+/// Only a query containing the caret may select a later set-operation branch.
+/// Derived output uses the first branch. Nested queries inherit visible CTEs
+/// but never outer relation aliases.
+fn ScopeAnalysis.query(mut a: ScopeAnalysis,sql: str,tokens: Vec<Token>,start: u64,end: u64,
+    cursor: Option<u64>,inherited: Vec<ScopeName>,index: NameIndex) -> Scope fails { Error } {
+    a.work += std.u64.saturating_sub(end,start)
+    if a.work > 2000000 { fail .Limit("SQL completion analysis budget exceeded") }
+    let scope = Scope { ctes: inherited.clone() }
+    if start >= end { return scope }
+    let rules = index.engine.descriptor().identifiers
+    let depth = tokens[start].depth
+    let body = start
+    if tokens[start].word("WITH") {
+        let (next,inner) = a.with_clause(sql,tokens,start,end,cursor,mut scope,index)?
+        if move inner is .Some(focus) { return focus }
+        body = next
+    }
+    let (begin,stop) = branch_limits(tokens,body,end,cursor,depth)
+    if begin != body { scope.partial = true }
+    if cursor is .Some(k) { scope.relation = relation_context(tokens,begin,std.num.min(stop,k),depth) }
+    let i = begin
+    let in_from = false
+    while i < stop {
+        let t = tokens[i]
+        i += 1
+        if t.depth != depth { continue }
+        if t.word("WHERE") || t.word("GROUP") || t.word("ORDER") || t.word("HAVING") || t.word("LIMIT") ||
+            t.word("RETURNING") || t.word("WINDOW") || t.word("SET") { in_from = false }
+        if !(relation_prefix(t) || in_from && t.sym(",")) { continue }
+        in_from = true
+        if i < stop && (tokens[i].word("LATERAL") || tokens[i].word("ONLY")) { scope.partial = true; i += 1 }
+        if i >= stop { break }
+        let source = ScopeName { alias: "" }
+        let declaration = i
+        if tokens[i].sym("(") {
+            let close = closing(tokens,i,stop)
+            if cursor is .Some(k) && i < k && k <= close {
+                return a.query(sql,tokens,i+1,close,cursor,scope.ctes,index)?
+            }
+            let child = a.query(sql,tokens,i+1,close,.None,scope.ctes,index)?
+            source.cols = child.output
+            i = close+1
+        } else if tokens[i].identifier() {
+            let schema = ""
+            let name = tokens[i].identifier_name(sql,rules)
+            i += 1
+            while i+1 < stop && tokens[i].sym(".") && tokens[i+1].identifier() {
+                schema = move name
+                name = tokens[i+1].identifier_name(sql,rules)
+                i += 2
+            }
+            if i-declaration <= 3 { source = a.source(scope,schema,name,index) }
+            else { source.alias = name.clone(); source.schema = schema.clone() }
+            source.mention = Span { start: tokens[declaration].start,end: tokens[i-1].stop }
+            if i < stop && tokens[i].sym("(") {
+                source.relation = .None
+                source.cols = ColumnSet {}
+                i = closing(tokens,i,stop)+1
+            }
+        } else { scope.partial = true; i += 1; continue }
+        if i < stop && tokens[i].word("AS") { i += 1 }
+        if i < stop && tokens[i].identifier() && !reserved(tokens[i]) {
+            source.alias = tokens[i].identifier_name(sql,rules)
+            source.schema = ""
+            i += 1
+        }
+        if i < stop && tokens[i].sym("(") {
+            let close = closing(tokens,i,stop)
+            source.cols = if a.select.source_column_list { a.rename(source.cols,output_list(sql,tokens,i+1,close,rules),index) }
+                else { ColumnSet {} }
+            i = close+1
+        }
+        if !source.cols.known { scope.partial = true }
+        if !source.alias.is_empty() { scope.sources.push(move source) }
+        if scope.sources.len() > 128 { fail .Limit("SQL scope exceeds 128 relations") }
+    }
+    if cursor is .Some(k) {
+        for j in begin..std.num.min(stop,k) {
+            if tokens[j].sym("(") && j+1 < stop && (tokens[j+1].word("SELECT") || tokens[j+1].word("WITH")) {
+                let close = closing(tokens,j,stop)
+                if k <= close { return a.query(sql,tokens,j+1,close,cursor,scope.ctes,index)? }
+            }
+        }
+    }
+    scope.output = a.project(sql,tokens,begin,stop,scope,index)
+    scope
+}

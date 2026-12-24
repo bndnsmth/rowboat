@@ -1,0 +1,97 @@
+namespace rowboat
+
+/// SQL embedded in a plan, a read-only tool or a view definition must
+/// have one mode-independent statement boundary. Database sessions also
+/// enforce their own read-only settings, including inside called functions.
+@derive(Copy)
+enum QueryGuard { Plan(PlanIntent), Tool, View }
+
+priv fn QueryGuard.keyword(guard: QueryGuard,text: str,start: u64) fails { Error } {
+    let at = sql_head_end(text,start)
+    if at-start > 6 { fail .Input("Expected a query") }
+    match upper(text[start..at].clone()) {
+        "SELECT" | "WITH" => return
+        "TABLE" | "VALUES" => if !(guard is .Plan(.Analyze)) { return }
+        "INSERT" | "UPDATE" | "DELETE" => if guard is .Plan(.Estimate) { return }
+        _ => ()
+    }
+    match guard {
+        .Plan(.Analyze) => fail .Input("Analyze requires a SELECT or WITH query")
+        .Plan(.Estimate) => fail .Input("Expected an explainable statement")
+        .Tool | .View => fail .Input("Expected a SELECT, WITH, TABLE or VALUES query")
+    }
+}
+
+fn QueryGuard.restricted(guard: QueryGuard,word: str) -> bool {
+    if word.len() < 3 || word.len() > 6 { return false }
+    for name in ["INSERT","UPDATE","DELETE","MERGE","INTO","LOCK","FOR"] {
+        if std.text.eq_ignore_ascii_case(word,name) { return true }
+    }
+    guard is .Tool && (std.text.eq_ignore_ascii_case(word,"CALL") || std.text.eq_ignore_ascii_case(word,"COPY"))
+}
+
+/// Scan the actual source without constructing a token per operator. The
+/// optional terminator must be last, even inside unmatched parentheses.
+/// Only a query embedded in a view has enclosing delimiters to protect.
+/// For standalone queries the server owns syntax diagnostics.
+fn QueryGuard.check(guard: QueryGuard,text: str,engine: Engine) -> Span fails { Error } {
+    if guard is .Plan(.Analyze) && !engine.supports(.Analyze) { fail .Unsupported("${engine.label()} has no executing EXPLAIN ANALYZE") }
+    let syntax = engine.syntax()?
+    if guard is .Tool && text.len() > 65536 { fail .Limit("SQL exceeds 64 KiB") }
+    if text.contains("\0") { fail .Input("SQL contains NUL") }
+    let inspect_words = guard is .Plan(.Analyze) || guard is .Tool
+    let keyword = false
+    let end = text.len()
+    let depth = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let b = text.byte(at)
+        if white(b) { at += 1; continue }
+        if syntax.quotes.region(text,at) is .Some(part) {
+            part.check(b)?
+            if !(part.kind is .Comment) {
+                if !keyword || at >= end { fail .Input("Expected only one SQL statement") }
+                if syntax.quotes.ambiguous(text,at,part) { fail .Input("Ambiguous SQL quoting; use explicit E-strings") }
+            }
+            at = part.stop
+            continue
+        }
+        if at >= end { fail .Input("Expected only one SQL statement") }
+        if b == ';' {
+            if guard is .View { fail .Input("A view query cannot have an outer terminator") }
+            end = at
+            at += 1
+            continue
+        }
+        if !keyword {
+            let ch = std.text.decode_char(text,at)
+            if std.text.is_whitespace(ch.c) { at += ch.len; continue }
+            guard.keyword(text,at)?
+            keyword = true
+        }
+        if guard is .View {
+            if b == '(' { depth += 1 }
+            if b == ')' {
+                if depth == 0 { fail .Input("View query closes its enclosing definition") }
+                depth -= 1
+            }
+        }
+        if inspect_words && ident_byte(b) {
+            let stop = query_word_end(text,at)
+            if stop > at {
+                if guard.restricted(text[at..stop]) { fail .Input("Query does not allow data changes, output or locks") }
+                at = stop
+                continue
+            }
+        }
+        at += if b < 128 { 1 } else { std.text.decode_char(text,at).len }
+    }
+    if !keyword { fail .Input("Expected one SQL statement") }
+    if depth != 0 { fail .Input("Unbalanced view query parentheses") }
+    // A trailing comment can be part of a SQLite expression's column
+    // name. Keep everything up to the terminator except ASCII whitespace.
+    let start = 0u64
+    while start < end && white(text.byte(start)) { start += 1 }
+    while end > start && white(text.byte(end-1)) { end -= 1 }
+    Span { start,end }
+}

@@ -1,0 +1,9 @@
+/// Blood's pg client plus Rowboat's incremental result reader.
+Package {
+    name: "pg"
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

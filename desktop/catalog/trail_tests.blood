@@ -1,0 +1,287 @@
+namespace rowboat
+
+fn complete_fixture(mut d: Desk,pool: Workers,mut state: State)
+    needs { Database,std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Error } {
+    let .Ok(job) = pool.inputs[d.id%pool.inputs.len()].try_recv() else { fail .Conflict("Expected a queued job") }
+    let answer = try { session_work(job.work,d.profile,d.explorer.target)? } catch { e => Answer.Failed(move e) }
+    let _ = d.finish(Finished { key: job.key,answer: move answer,transaction: Database.transaction() },mut state)
+}
+
+test "relationship navigation binds composite and self keys, checks originals, and preserves source on failure" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-trail")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE People(org TEXT, id BLOB, name TEXT, parent BLOB, PRIMARY KEY(org,id), FOREIGN KEY(org,parent) REFERENCES people(ORG,ID))")?
+            let _ = select_sql("INSERT INTO People VALUES('a''b',x'ff','North',NULL),('a''b',x'00','Branch',x'ff'),('different',x'00','Other',NULL)")?
+            let _ = select_sql("CREATE TABLE orders(id INTEGER PRIMARY KEY, tenant TEXT, owner BLOB, FOREIGN KEY(tenant,owner) REFERENCES people)")?
+            let _ = select_sql("INSERT INTO orders VALUES(11,'a''b',x'00'),(12,'other',NULL)")?
+            let table = Table { schema: "main",name: "orders" }
+            let d = Desk.new(1,p.clone(),inspect_session(p,"")?,true)
+            d.open_table(pool,table,false,state)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].results[0].source.references.is_empty()
+            d.preview_tab = .Some(d.tabs[1].id)
+            d.tabs[1].results[0].select(Point { row: 1,col: 1 },false)
+            d.show_links(pool)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.panel is .Links(f) && f.edges.len() == 1 && f.edges[0].referenced.name == "People"
+            assert (try d.link_action(.Follow(0,.Parent),pool,state)) is .Err(Error.Input(_))
+            d.tabs[1].results[0].select(Point { col: 1 },false)
+            assert (try d.link_action(.Follow(0,.Parent),pool,state)) is .Err(Error.Conflict(_))
+            d.tabs[1].results[0].widths[1] = 210.0
+            d.show_links(pool)?
+            complete_fixture(mut d,pool,mut state)?
+            d.link_action(.Follow(0,.Parent),pool,state)?
+            assert d.tabs[1].table == .Some(table.clone()) && d.tabs[1].trail.back.is_empty()
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].title == "People" && d.tabs[1].trail.back.len() == 1 && d.preview_tab.is_none()
+            assert d.tabs[1].results[0].source.rows.len() == 1 && d.tabs[1].results[0].source.value(0,2) == "Branch"
+            assert !std.json.encode(d.capture(state).layout).contains("a'b")
+            d.show_links(pool)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.panel is .Links(f) && f.edges.len() == 2 && f.edges[0].source == f.edges[0].referenced
+            d.link_action(.Follow(0,.Parent),pool,state)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].results[0].source.value(0,2) == "North"
+            for _ in 0..2 { d.travel(pool,state,false)?; complete_fixture(mut d,pool,mut state)? }
+            assert d.tabs[1].title == "orders" && d.tabs[1].trail.forward.len() == 2
+            assert d.tabs[1].results[0].selected && d.tabs[1].results[0].focus.col == 1 && d.tabs[1].results[0].widths[1] == 210.0
+            d.travel(pool,state,true)?
+            complete_fixture(mut d,pool,mut state)?
+            let _ = select_sql("UPDATE orders SET owner=NULL WHERE id=11")?
+            d.travel(pool,state,false)?
+            complete_fixture(mut d,pool,mut state)?
+            assert !d.tabs[1].results[0].selected && d.status.contains("changed")
+            d.travel(pool,state,true)?
+            let job = pool.inputs[1].recv() ?? fail Error.Conflict("Forward job missing")
+            let _ = d.finish(Finished { key: job.key,answer: .Failed(.Cancelled(2)) },mut state)
+            assert d.tabs[1].title == "orders" && d.tabs[1].trail.forward.len() == 2 && d.tabs[1].trail.pending.is_none()
+            d.generation += 1
+            assert (try d.travel(pool,state,true)).is_err() && d.tabs[1].trail.forward.is_empty()
+        }
+    }
+}
+
+test "history rechecks the original row after a page size change and waits for Data on a Structure destination" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-trail-page")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(20)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        state.preferences.page_size = 2
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE buyer(id INTEGER PRIMARY KEY, name TEXT)")?
+            let _ = select_sql("INSERT INTO buyer VALUES(7,'Cedar')")?
+            let _ = select_sql("CREATE TABLE orders(id INTEGER PRIMARY KEY, buyer INTEGER REFERENCES buyer)")?
+            let _ = select_sql("INSERT INTO orders VALUES(1,7),(2,7),(3,7),(4,7)")?
+            let table = Table { schema: "main",name: "orders" }
+            let d = Desk.new(1,p.clone(),inspect_session(p,"")?,true)
+            d.open_table(pool,table,false,state)?
+            complete_fixture(mut d,pool,mut state)?
+            d.act(.Page(d.result_target(),.Next),pool,state,0)?
+            complete_fixture(mut d,pool,mut state)?
+            d.tabs[1].results[0].select(Point { col: 1 },false)
+            d.show_links(pool)?
+            complete_fixture(mut d,pool,mut state)?
+            d.link_action(.Follow(0,.Parent),pool,state)?
+            complete_fixture(mut d,pool,mut state)?
+            d.tabs[1].results[0].select(Point { col: 1 },false)
+            d.tabs[1].results[0].widths[1] = 203.0
+            d.act(.Structure,pool,state,0)?
+            state.preferences.page_size = 3
+            d.travel(pool,state,false)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].page.offset == 0 && d.tabs[1].page.limit == 3 && d.tabs[1].results[0].selected
+            assert d.tabs[1].results[0].focus == Point { row: 2,col: 1 }
+            for n in 0..2 {
+                let origin = d.result_target()
+                d.travel(pool,state,true)?
+                if n == 0 {
+                    let job = pool.inputs[1].try_recv()?
+                    let .Describe(requested) = job.work else { fail Error.Input("Unexpected page read") }
+                    let bad = TableData { grid: d.tabs[1].results[0].source.clone() }
+                    let _ = d.finish(Finished { key: job.key,answer: .Browsed(requested.clone(),Page {},move bad) },mut state)
+                    assert d.problem && d.result_target() == origin && d.tabs[1].trail.forward.len() == 1
+                    continue
+                }
+                complete_fixture(mut d,pool,mut state)?
+            }
+            assert d.tabs[1].mode is .Structure && d.tabs[1].results.is_empty() && d.tabs[1].parked.is_some()
+            d.act(.Data,pool,state,0)?
+            complete_fixture(mut d,pool,mut state)?
+            let sh = d.tabs[1].results[0]
+            assert sh.selected && sh.focus.col == 1 && sh.widths[1] == 203.0 && sh.source.value(0,1) == "Cedar"
+            assert d.tabs[1].page.filter.is_some() && d.tabs[1].page.limit == 3
+            state.preferences.page_size = 1
+            d.travel(pool,state,false)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].page.offset == 0 && d.tabs[1].page.limit == 1 && d.tabs[1].results[0].source.value(0,0) == "1"
+            assert !d.tabs[1].results[0].selected && d.status.contains("selection cleared")
+            assert d.running == 0 && pool.inputs[1].len() == 0 && state.history.is_empty()
+        }
+    }
+}
+
+test "a foreign-key glyph tracks physical columns and opens only its current original row" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-link-cell")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        db.identify(10)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        provide { Connected(db,ticket) } {
+            let _ = select_sql("CREATE TABLE parent(id INTEGER PRIMARY KEY)")?
+            let _ = select_sql("INSERT INTO parent VALUES(11),(17)")?
+            let _ = select_sql("CREATE TABLE child(\"tId\" INTEGER, id INTEGER PRIMARY KEY, alt INTEGER REFERENCES parent, FOREIGN KEY(tid) REFERENCES parent)")?
+            let _ = select_sql("INSERT INTO child VALUES(11,1,17),(17,2,11)")?
+            let d = Desk.new(1,p.clone(),inspect_session(p,"")?,true)
+            d.open_table(pool,Table { schema: "main",name: "child" },false,state)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].results[0].source.references == [true,false,true]
+            d.tabs[1].results[0].column_action(.Freeze)?
+            let target = d.result_target()
+            let click = d.tabs[1].results[0].press_at(170.0,85.0)
+            assert d.tabs[1].results[0].link_at(58.0,85.0).is_none()
+            assert d.tabs[1].results[0].link_at(170.0,85.0) == .Some(Point { row: 1,col: 1 })
+            assert d.tabs[1].results[0].link_at(185.0,85.0).is_none()
+            // A taller row now puts the *other* parent's link under the press.
+            // The old glyph must not start a read against that replacement.
+            let old_height = d.tabs[1].results[0].row_h
+            d.tabs[1].results[0].row_h = 48.0
+            assert d.tabs[1].results[0].link_at(170.0,85.0) == .Some(Point { col: 1 })
+            d.act(.Grid(target,click.clone()),pool,state,0)?
+            assert d.running == 0 && d.panel is .None && pool.inputs[1].try_recv().is_err()
+            assert !d.tabs[1].results[0].selected
+            d.tabs[1].results[0].row_h = old_height
+            d.act(.Grid(target,click.clone()),pool,state,0)?
+            assert d.running != 0
+            complete_fixture(mut d,pool,mut state)?
+            let .Links(f) = d.panel else { assert false; return }
+            assert f.origin.physical == .Some(Point { row: 1,col: 0 }) && f.edges[f.selected].columns[0].source == "tId"
+            d.link_action(.Follow(f.selected,.Parent),pool,state)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].results[0].source.rows == [[Cell.Text("17")]]
+            d.travel(pool,state,false)?
+            complete_fixture(mut d,pool,mut state)?
+            d.act(.Grid(target,click.clone()),pool,state,0)?
+            assert d.panel is .None && d.running == 0
+            let current = d.result_target()
+            let fresh = d.tabs[1].results[0].press_at(170.0,85.0)
+            d.act(.Grid(current,move fresh),pool,state,0)?
+            let _ = select_sql("DROP TABLE child")?
+            let _ = select_sql("CREATE TABLE child(\"tId\" INTEGER, id INTEGER PRIMARY KEY, alt INTEGER REFERENCES parent)")?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.panel is .None && d.problem && d.status.contains("foreign key changed")
+        }
+    }
+}
+
+test "table history has a single byte and count allowance across both directions" {
+    let d = snapshot_fixture()
+    d.profile.id = "profile"
+    let state = State {}
+    let here = d.location(state)?
+    let trail = Trail {}
+    for i in 0..55 {
+        here.session = i
+        trail.push(here.clone(),.Follow)
+    }
+    assert trail.back.len() == 24 && trail.back[0].session == 31
+    here.bytes = 2*MIB
+    trail.push(here.clone(),.Back)
+    assert trail.back.is_empty() && trail.forward.len() == 1
+    trail.push(move here,.Follow)
+    assert trail.forward.is_empty() && trail.back.len() == 1
+}
+
+test "related rows reveals keyboard selection, respects wheel scrolling and binds follow to the displayed relationship" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench { browser: false,spaces: [snapshot_fixture()] }
+        s.spaces[0].profile.id = "shop"
+        s.spaces[0].tabs[1].results[0].select(Point {},false)
+        let table = Table { schema: "main",name: "items" }
+        let info = Neighborhood { table: table.clone() }
+        for i in 0..12 {
+            let other = Table { schema: "main",name: "detail$i" }
+            let edge = diagram_edge(other,table,"ref$i")
+            edge.columns = [KeyPair { source: "item_id",referenced: "id",nullable: false }]
+            info.edges.push(move edge)
+        }
+        s.spaces[0].show_links(pool)?
+        let job = pool.inputs[1].try_recv()?
+        s.finish(Finished { key: job.key,answer: .Neighbors(info.clone(),false) },pool)?
+        retire(job.key.serial,pool.gate)
+        let stale = s.message(0,4,.Links(.Follow(0,.Children)))
+        let scene = ui.Scene.open<WindowMessage>(512,960.0,540.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let _ = s.spaces[0].measure_links(mut scene)
+        for _ in 0..4 { s.spaces[0].link_action(.Step(.Next),pool,s.state)? }
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        assert s.spaces[0].measure_links(mut scene)
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        assert !s.spaces[0].measure_links(mut scene)
+        let .Links(f) = s.spaces[0].panel else { fail Error.Input("Missing Related rows") }
+        assert f.visible && f.selected == 4 && !f.reveal
+        let list = field_target("links").child(f.scroll_key())
+        let item = scene.rect_of(list.child("link4")) ?? fail Error.Input("Selected card missing")
+        let viewport = scene.rect_of(list) ?? fail Error.Input("Missing Related rows viewport")
+        assert item.y >= viewport.y && item.y+item.h <= viewport.y+viewport.h+0.5
+        let time = scene.now_ns
+        assert scene.eph.scroll_by(list,-2000.0,2000.0,time)
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        assert !s.spaces[0].measure_links(mut scene) && scene.scroll_of(list) == 0.0
+        s.spaces[0].link_action(.Accept(4,.Children),pool,s.state)?
+        assert s.spaces[0].running == 0 && s.spaces[0].measure_links(mut scene)
+        s.spaces[0].link_action(.Page(true),pool,s.state)?
+        assert s.spaces[0].panel is .Links(f) && f.selected == 9
+        s.spaces[0].link_action(.Accept(4,.Children),pool,s.state)?
+        s.spaces[0].link_action(.Step(.Last),pool,s.state)?
+        assert s.spaces[0].panel is .Links(f) && f.selected == 11
+        s.spaces[0].panel = .None
+        s.spaces[0].show_links(pool)?
+        let newer = pool.inputs[1].try_recv()?
+        s.finish(Finished { key: newer.key,answer: .Neighbors(info.clone(),false) },pool)?
+        retire(newer.key.serial,pool.gate)
+        assert !s.current_message(stale)
+        s.spaces[0].host_epoch += 1
+        assert (try s.spaces[0].link_action(.Follow(0,.Children),pool,s.state)) is .Err(.Conflict(_))
+        s.spaces[0].panel = .None
+        s.spaces[0].show_links(pool)?
+        let latest = pool.inputs[1].try_recv()?
+        s.spaces[0].host_epoch += 1
+        s.finish(Finished { key: latest.key,answer: .Neighbors(move info,false) },pool)?
+        retire(latest.key.serial,pool.gate)
+        assert s.spaces[0].panel is .None && s.spaces[0].running == 0 && pool.inputs[1].len() == 0
+    }
+}

@@ -1,0 +1,326 @@
+namespace rowboat
+
+test "dashboard rates retain u64 precision and series restart on reset, clock or origin changes" {
+    assert metric_rate(9007199254740993,1000) == "9007199254740993.000/s"
+    assert metric_rate(3,2000) == "1.500/s"
+    assert metric_rate(0,2) == "0.000/s"
+    assert metric_rate(18446744073709551615,1) == "18446744073709551615000.000/s"
+    assert metric_rate(18446744073709551614,18446744073709551615) == "999.999/s"
+    assert metric_rate(42,0) == "Unavailable interval"
+    let m = Monitor {}
+    let data = DashboardSample { origin: json_string("a"),sample: MetricsSample { engine: Engine.PostgreSQL.wire(),sampled_at_unix_ms: 1,
+        metrics: [Metric { name: "xact_commit",value: 0 },Metric { name: "numbackends",kind: .Gauge,value: 3 }] } }
+    for i in 0..180 {
+        data.sample.sampled_at_unix_ms = i*1000
+        data.sample.metrics[0].value = i*5
+        m.accept(data.clone())
+    }
+    assert m.lines[0].points.len() == 120 && m.lines[0].points[0].time == 60000
+    assert m.lines[1].points.len() == 120 && m.lines[0].points[100].value == 5.0
+    m.accept(data.clone())
+    assert m.lines[0].points.is_empty() && m.lines[1].points.len() == 1
+    data.sample.sampled_at_unix_ms += 1
+    data.sample.counters_reset_at = .Some("now")
+    m.accept(data.clone())
+    assert m.lines[0].points.is_empty() && m.lines[1].points.len() == 2
+    data.origin = json_string("b")
+    data.sample.sampled_at_unix_ms += 1
+    m.accept(data.clone())
+    assert m.lines[0].points.is_empty() && m.lines[1].points.len() == 1
+    data.sample.metrics.truncate(1)
+    data.sample.sampled_at_unix_ms += 1
+    m.accept(move data)
+    assert m.lines.len() == 1 && m.lines[0].points.len() == 1
+}
+
+test "dashboard definitions preserve layout, check ownership and remove cards only with the reviewed metric" {
+    provide { std.sys.Host } {
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let other = parse_url("postgres://user@localhost/other")?.profile
+        let state = State { connections: [p.clone(),other.clone()] }
+        let metric = CustomMetric { id: "a",connection_id: p.id.clone(),name: "Customers",sql: "SELECT COUNT(*) FROM people;" }
+        for text in ["","-- SELECT\nSELECT 1","WITH a AS (SELECT 1) SELECT * FROM a","SELECT 1; SELECT 2","DELETE FROM people"] {
+            let invalid = metric.clone()
+            invalid.sql = text.clone()
+            assert (try state.change_metric(invalid,.None,false)).is_err()
+        }
+        assert state.custom_metrics.is_empty()
+        state.change_metric(metric,.None,false)?
+        let f = MetricPanel { provider: p.kind()?.metrics_provider()?,owner: p.id.clone(),generation: 2 }
+        f.edit(true)?
+        let keys: Vec<str> = []
+        for card in f.cards { keys.push(card.metric.clone()) }
+        assert keys == ["numbackends","database_bytes","xact_commit","tup_returned","blks_hit","blks_read"]
+        for key in keys { assert f.provider.builtins().contains(key) }
+        f.add_card(metric.key(),metric.name)?
+        f.arrange(3)?
+        let b = f.layout()?
+        state.change_dashboard(b,.None,false)?
+        assert state.dashboard(p.id,b.id) == .Some(b.clone())
+        assert std.json.decode<Dashboard>(std.json.encode(b))? == b
+        assert b.cards[0].title == "Connections" && b.cards[6].title == "Customers"
+        assert b.cards[6].row == 2 && b.cards[6].column == 0
+        let invalid = b.clone()
+        invalid.cards[0].column_span = 2
+        assert (try state.change_dashboard(invalid,.Some(b.clone()),false)).is_err()
+        invalid.cards[0].column_span = 1
+        invalid.cards[2].row = 64
+        assert (try invalid.validate(state,p.kind()?)).is_err()
+        invalid = b.clone()
+        invalid.connection_id = other.id.clone()
+        assert (try invalid.validate(state,p.kind()?)).is_err()
+        assert state.dashboard(other.id,b.id).is_none()
+        assert state.metric_definition(other.id,metric.id).is_none()
+        let next = metric.clone()
+        next.enabled = true
+        state.change_metric(next,.Some(metric.clone()),false)?
+        assert (try state.change_metric(metric,.Some(metric.clone()),true)).is_err()
+        assert state.dashboard(p.id,b.id) == .Some(b.clone())
+        state.change_metric(next,.Some(next.clone()),true)?
+        assert state.custom_metrics.is_empty() && state.dashboards[0].cards.len() == 6
+        assert (try state.change_dashboard(b,.Some(b.clone()),true)).is_err()
+    }
+}
+
+test "dashboard edits preserve sparse duplicate cards, reflow only overflow and compare the original on save" {
+    provide { std.sys.Host,IsolatedState,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("metric-layout")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let s = Workbench { spaces: [Desk.new(1,p.clone(),Explorer {},true)],browser: false,state: State { connections: [p.clone()] } }
+        let b = Dashboard { id: "board",name: "Saved",connection_id: p.id.clone(),columns: 4,refresh_interval_secs: 5,cards: [
+            DashboardCard { id: "wide",metric: "numbackends",title: "Sessions",row: 63,column: 2,column_span: 2 },
+            DashboardCard { id: "pinned",metric: "numbackends",title: "Clients",row: 0,column: 0,column_span: 1 },
+            DashboardCard { id: "other",metric: "blks_read",title: "Disk",row: 5,column: 0,column_span: 2 }] }
+        s.state.change_dashboard(b,.None,false)?
+        s.metric_action(.Show(false),pool,0,store)?
+        s.metric_action(.Edit(false),pool,0,store)?
+        s.metric_action(.Name("Renamed"),pool,0,store)?
+        s.metric_action(.Interval("15"),pool,0,store)?
+        s.metric_action(.Save,pool,0,store)?
+        let saved = b.clone()
+        saved.name = "Renamed"
+        saved.refresh_interval_secs = 15
+        assert store.load()?.dashboards == [saved.clone()]
+        s.metric_action(.Edit(false),pool,0,store)?
+        s.metric_action(.Columns(1),pool,0,store)?
+        assert s.spaces[0].panel is .Metrics(f) && f.cards[0].column_span == 1 && f.cards[1] == saved.cards[1]
+        s.metric_action(.Columns(4),pool,0,store)?
+        assert s.spaces[0].panel is .Metrics(f) && f.cards == saved.cards
+        s.metric_action(.ChooseCard("numbackends"),pool,0,store)?
+        s.metric_action(.DropCard("pinned"),pool,0,store)?
+        s.metric_action(.Save,pool,0,store)?
+        let edited = store.load()?.dashboards[0].clone()
+        assert edited.cards.len() == 3 && edited.cards[0] == b.cards[0] && edited.cards[1] == b.cards[2]
+        assert edited.cards[2].metric == "numbackends" && edited.cards[2].id != "pinned"
+        s.metric_action(.Edit(false),pool,0,store)?
+        s.metric_action(.Columns(2),pool,0,store)?
+        s.metric_action(.Save,pool,0,store)?
+        let narrow = store.load()?.dashboards[0].clone()
+        assert narrow.cards[0].id == "wide" && narrow.cards[0].title == "Sessions" && narrow.cards[0].column_span == 2
+        assert narrow.cards[1] == edited.cards[1] && narrow.cards[2] == edited.cards[2]
+        s.metric_action(.Edit(false),pool,0,store)?
+        s.metric_action(.DropCard("wide"),pool,0,store)?
+        s.state.dashboards[0].cards[0].title = "Changed elsewhere"
+        assert (try s.metric_action(.Save,pool,0,store)) is .Err(.Conflict(_))
+        assert store.load()?.dashboards == [narrow.clone()]
+    }
+}
+
+test "dashboard removal confirms a saved identity, preserves the draft on Cancel and rejects an old Save" {
+    provide { std.sys.Host,IsolatedState,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("metric-removal")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let s = Workbench { spaces: [Desk.new(1,p.clone(),Explorer {},true)],browser: false,state: State { connections: [p.clone()] } }
+        let m = CustomMetric { id: "one",name: "Sales",sql: "SELECT 24",connection_id: p.id.clone(),enabled: true }
+        s.state.change_metric(m,.None,false)?
+        s.metric_action(.Show(false),pool,0,store)?
+        assert !s.spaces[0].document_input(.Metrics(.Once(m.clone())))
+        s.metric_action(.Edit(true),pool,0,store)?
+        s.metric_action(.ChooseCard(m.key()),pool,0,store)?
+        s.metric_action(.Save,pool,0,store)?
+        assert s.spaces[0].document_input(.Metrics(.Once(m.clone())))
+        assert s.spaces[0].document_input(.Metrics(.Define(m.id.clone())))
+        s.metric_action(.Define(m.id.clone()),pool,0,store)?
+        s.metric_action(.Name("Draft"),pool,0,store)?
+        let save = s.message(0,1,.Metrics(.Save))
+        s.metric_action(.Delete(true),pool,0,store)?
+        assert !s.current_message(save) && !s.spaces[0].document_input(save.action)
+        let remove = s.message(0,1,.Metrics(.Remove))
+        s.metric_action(.Save,pool,0,store)?
+        s.metric_action(.Name("stale input"),pool,0,store)?
+        assert s.current_message(remove) && store.load()?.custom_metrics == [m.clone()]
+        s.metric_action(.Delete(false),pool,0,store)?
+        assert !s.current_message(remove) && !s.spaces[0].document_input(remove.action)
+        assert s.spaces[0].panel is .Metrics(f) && f.name == "Draft" && f.original == .Some(m.clone())
+        s.metric_action(.Delete(true),pool,0,store)?
+        assert !s.current_message(remove)
+        let updated = m.clone()
+        updated.sql = "SELECT 42"
+        s.state.change_metric(updated,.Some(m.clone()),false)?
+        assert (try s.metric_action(.Remove,pool,0,store)) is .Err(.Conflict(_))
+        assert s.state.custom_metrics == [updated.clone()] && s.state.dashboards[0].cards.len() == 7
+        s.metric_action(.Delete(false),pool,0,store)?
+        assert !s.spaces[0].document_input(.Metrics(.Page(.Cards)))
+        s.metric_action(.Page(.Metrics),pool,0,store)?
+        s.metric_action(.Page(.Cards),pool,0,store)?
+        s.metric_action(.Edit(false),pool,0,store)?
+        s.metric_action(.Delete(true),pool,0,store)?
+        s.metric_action(.Remove,pool,0,store)?
+        assert store.load()?.dashboards.is_empty() && store.load()?.custom_metrics == [updated.clone()]
+        assert pool.inputs[1].try_recv().is_err()
+    }
+}
+
+test "dismissing a dashboard withdraws only its own sample, including replies already queued for delivery" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("metric-receipt")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let state = State { connections: [p.clone()] }
+        let metric = CustomMetric { id: "total",name: "Sales",sql: "SELECT 123",connection_id: p.id.clone(),enabled: true }
+        state.change_metric(metric,.None,false)?
+        let f = MetricPanel { provider: p.kind()?.metrics_provider()?,owner: p.id.clone(),generation: 0 }
+        f.edit(true)?
+        f.add_card(metric.key(),metric.name)?
+        state.change_dashboard(f.layout()?,.None,false)?
+        for n in 0..6 {
+            let s = Workbench { browser: false,spaces: [Desk.new(1,p.clone(),Explorer {},true)],state: state.clone() }
+            let manual = n%2 == 1
+            s.metric_action(.Show(false),pool,0,store)?
+            if manual { s.metric_action(.Once(metric.clone()),pool,0,store)? }
+            else {
+                s.metric_action(.Automatic,pool,0,store)?
+                assert s.poll_dashboard(pool,10)
+            }
+            let job = pool.inputs[1].try_recv()?
+            assert job.work is .Sample(task) && (task is .Once(_)) == manual
+            assert s.spaces[0].jobs.tool is .Some(request) && request.current(s.spaces[0])
+            let wrong = job.key
+            wrong.document += 1
+            s.finish(Finished { key: wrong,answer: .Failed(.Deadline),transaction: .Unknown },pool)?
+            assert s.spaces[0].running == job.key.serial && s.spaces[0].transaction is .Idle
+            retire(job.key.serial,pool.gate)
+            if n < 2 {
+                s.route(s.message(0,1,.Dismiss),pool,store,writer,0)?
+                assert s.spaces[0].panel is .None && s.spaces[0].jobs.cancelling
+                assert s.spaces[0].status == "Cancelling operation…"
+                assert CommandAction.Cancel.reason(s.spaces[0]) == "Waiting for cleanup"
+                let focus = s.spaces[0].focus_request
+                s.route(s.message(0,1,.Desk(.Stop)),pool,store,writer,0)?
+                assert s.spaces[0].focus_request == focus
+            } else if n == 2 { s.spaces[0].host_epoch += 1 }
+            else if n == 3 { s.spaces[0].generation += 1 }
+            else {
+                s.spaces[0].open_tool(.Metrics(MetricPanel { provider: p.kind()?.metrics_provider()?,owner: p.id.clone(),generation: 0,page: .Boards }))
+                s.spaces[0].notice("new dashboard")
+            }
+            let sample = if manual {
+                SampleResult.Once(metric.clone(),CustomSample { sampled_at_unix_ms: 4,state: .Value("123") })
+            } else {
+                SampleResult.Builtin(DashboardSample { origin: .Null,
+                    sample: MetricsSample { engine: p.engine.wire(),sampled_at_unix_ms: 4,metrics: [Metric { name: "xact_commit",value: 4 }] } })
+            }
+            s.finish(Finished { key: job.key,answer: .Sampled(move sample),transaction: if n == 2 || n == 3 { .Unknown } else { .Idle } },pool)?
+            let d = s.spaces[0]
+            assert d.running == 0 && d.jobs.tool.is_none() && d.monitor.latest.is_none() && d.monitor.manual.is_empty()
+            assert (d.transaction is .Unknown) == (n == 2) && !d.unverified.is_empty() == (n == 2)
+            if n < 2 { assert d.jobs.recent[0].outcome is .Cancelled && d.jobs.recent[0].cancel_requested }
+            if n >= 4 { assert d.panel is .Metrics(view) && view.page is .Boards && d.status == "new dashboard" }
+            else { assert d.panel is .None }
+            assert !s.poll_dashboard(pool,9000000000) && pool.inputs[1].try_recv().is_err()
+        }
+    }
+}
+
+test "visible dashboards serialize builtin work and never poll user SQL or persist sample data" {
+    provide { std.sys.Host,IsolatedState,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("metric-board")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let s = Workbench { spaces: [Desk.new(1,p.clone(),Explorer {},true)],browser: false,state: State { connections: [p.clone()] } }
+        let m = CustomMetric { id: "one",name: "Sales",sql: "SELECT SUM(a) FROM sales",connection_id: p.id.clone(),enabled: true }
+        s.state.change_metric(m,.None,false)?
+        s.metric_action(.Show(false),pool,0,store)?
+        s.metric_action(.Edit(true),pool,0,store)?
+        s.metric_action(.ChooseCard(m.key()),pool,0,store)?
+        s.writable = false
+        assert (try s.metric_action(.Save,pool,0,store)).is_err() && s.state.dashboards.is_empty()
+        s.writable = true
+        s.metric_action(.Save,pool,0,store)?
+        assert store.load()?.dashboards[0].cards.len() == 7
+        s.metric_action(.Automatic,pool,0,store)?
+        s.browser = true
+        assert !s.poll_dashboard(pool,10)
+        s.browser = false
+        s.spaces[0].transaction = .Active
+        assert !s.poll_dashboard(pool,10)
+        s.spaces[0].transaction = .Idle
+        assert s.poll_dashboard(pool,10)
+        let job = pool.inputs[1].try_recv()?
+        assert job.work is .Sample(.Builtin) && !s.poll_dashboard(pool,6000000000)
+        let data = DashboardSample { origin: json_string("studio"),sample: MetricsSample { engine: p.engine.wire(),sampled_at_unix_ms: 500,metrics: [
+            Metric { name: "database_bytes",kind: .Gauge,value: 18446744073709551 }
+        ] } }
+        s.finish(Finished { key: job.key,answer: .Sampled(.Builtin(move data)) },pool)?
+        assert !s.poll_dashboard(pool,5000000009)
+        s.spaces[0].separate = true
+        s.browser = true
+        assert s.poll_dashboard(pool,5000000010)
+        s.spaces[0].separate = false
+        s.browser = false
+        let again = pool.inputs[1].try_recv()?
+        assert again.work is .Sample(.Builtin)
+        s.finish(Finished { key: again.key,answer: .Failed(.Deadline) },pool)?
+        assert !s.poll_dashboard(pool,15000000000)
+        s.metric_action(.Once(m.clone()),pool,0,store)?
+        let manual = pool.inputs[1].try_recv()?
+        assert manual.work is .Sample(.Once(def)) && def == m
+        let value = CustomSample { state: .Value("99887766554433.121"),sampled_at_unix_ms: 700 }
+        let changed = m.clone()
+        changed.sql = "SELECT 2"
+        s.state.change_metric(changed,.Some(m.clone()),false)?
+        s.finish(Finished { key: manual.key,answer: .Sampled(.Once(m.clone(),value.clone())) },pool)?
+        assert s.spaces[0].monitor.manual.is_empty()
+        assert (try s.metric_action(.Once(m.clone()),pool,0,store)) is .Err(.Conflict(_))
+        assert s.spaces[0].running == 0 && pool.inputs[1].try_recv() is .Err(_)
+        s.metric_action(.Once(changed.clone()),pool,0,store)?
+        let verified = pool.inputs[1].try_recv()?
+        s.finish(Finished { key: verified.key,answer: .Sampled(.Once(changed.clone(),move value)) },pool)?
+        let .Some(i) = s.spaces[0].monitor.reading(changed) else { assert false; return }
+        assert s.spaces[0].monitor.manual[i].result is .Ok(v) && v.state == .Value("99887766554433.121")
+        assert s.spaces[0].monitor.reading(m).is_none()
+        assert sample_time(1793999100123) == "2026-11-06 21:05:00 UTC"
+        assert s.spaces[0].monitor.refresh_error.contains("timed out")
+        s.metric_action(.Once(changed.clone()),pool,0,store)?
+        let failed = pool.inputs[1].try_recv()?
+        assert s.spaces[0].monitor.reading(changed).is_none()
+        s.finish(Finished { key: failed.key,answer: .Failed(.Query("test metric unavailable")) },pool)?
+        s.spaces[0].notice("")
+        assert s.spaces[0].monitor.manual.len() == 1
+        assert s.spaces[0].monitor.manual[0].result is .Err(why) && why == "test metric unavailable"
+        let saved = std.json.encode(s.state)
+        assert !saved.contains("99887766554433") && !saved.contains("18446744073709551") && !saved.contains("studio") && !saved.contains("test metric unavailable")
+        s.metric_action(.Once(changed.clone()),pool,0,store)?
+        let lost = pool.inputs[1].try_recv()?
+        s.finish(Finished { key: lost.key,transaction: .Unknown,answer: .Failed(.Conflict("Rollback not confirmed")) },pool)?
+        assert s.spaces[0].monitor.manual.is_empty() && !s.spaces[0].unverified.is_empty()
+        s.spaces[0].switched(p.clone(),Explorer {},.None)
+        assert s.spaces[0].monitor.latest.is_none() && s.spaces[0].monitor.manual.is_empty()
+    }
+}

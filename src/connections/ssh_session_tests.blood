@@ -1,0 +1,150 @@
+namespace rowboat
+
+priv fn local_peer(port: u16) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.tcp_connect(0x7f000001,port,.Some(std.os.Timespec { sec: 2,nsec: 0 }))?
+}
+
+priv fn exchange(route: PgRoute,fd: std.os.Fd,source: std.os.Fd,dest: std.os.Fd,channel: PgChannel,message: str)
+    needs { Drivers } fails { std.os.Errno,Error } {
+    std.os.send_all(source,message)?
+    let received: [u8; 32] = [0; 32]
+    let total = 0u64
+    for _ in 0..50 {
+        let _ = route.ready(fd.borrow().raw_fd(),false,channel)?
+        if Native.ready(dest.borrow().raw_fd(),0,0) != 1 { continue }
+        let n = std.os.recv(dest,mut received[total..32])?
+        assert n > 0
+        total += n
+        if total >= message.len() { break }
+    }
+    assert std.text.from_utf8_lossy(received[0..total]) == message
+}
+
+test "private SSH relay admits only the driver's query and cancellation sockets and preserves both directions" {
+    provide { std.sys.Host,Drivers } {
+        let dir = std.r#test.TempDir.with_prefix("rb")?
+        defer dir.close_quiet()
+        let path = dir.join("pg")?
+        let listener = std.os.unix_listen(path,8)?
+        defer std.os.close_quiet(move listener)
+        std.os.set_nonblocking(listener)?
+        let route = PgRoute.open(path)?
+        defer route.close()
+        let port = if route is .Tunnel { port,.. } { port } else { 0u16 }
+        assert port != 0
+        let other = local_peer(port)?
+        defer std.os.close_quiet(move other)
+        let db = local_peer(port)?
+        defer std.os.close_quiet(move db)
+        assert route.ready(db.borrow().raw_fd(),true,.Connect)?
+        assert Native.ready(other.borrow().raw_fd(),0,500) == 1
+        let server = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        assert Native.ready(listener.borrow().raw_fd(),0,0) == 0
+        exchange(route,db,db,server,.Connect,"hello")?
+        exchange(route,db,server,db,.Connect,"ready")?
+        // EAGAIN on an empty side must never replay the previous buffer.
+        assert Native.ready(server.borrow().raw_fd(),0,0) == 0
+        for _ in 0..2 {
+            let stranger = local_peer(port)?
+            defer std.os.close_quiet(move stranger)
+            let cancel = local_peer(port)?
+            defer std.os.close_quiet(move cancel)
+            defer route.end_cancel()
+            assert route.ready(cancel.borrow().raw_fd(),true,.Cancel)?
+            assert Native.ready(stranger.borrow().raw_fd(),0,500) == 1
+            let control = std.os.unix_accept(listener)?
+            defer std.os.close_quiet(move control)
+            assert Native.ready(listener.borrow().raw_fd(),0,0) == 0
+            exchange(route,cancel,cancel,control,.Cancel,"cancel")?
+            std.os.shutdown_write(control)?
+            for _ in 0..50 { if route.ready(cancel.borrow().raw_fd(),false,.Cancel)? { break } }
+            assert Native.ready(cancel.borrow().raw_fd(),0,0) == 1
+            let b: [u8; 1] = [0]
+            assert std.os.recv(cancel,mut b)? == 0
+            exchange(route,db,server,db,.Query,"cancelled")?
+            exchange(route,db,db,server,.Query,"next")?
+        }
+        let retry = local_peer(port)?
+        defer std.os.close_quiet(move retry)
+        assert route.ready(retry.borrow().raw_fd(),true,.Connect)?
+        let fresh = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move fresh)
+        exchange(route,retry,retry,fresh,.Query,"reconnected")?
+        assert Native.ready(server.borrow().raw_fd(),0,500) == 1
+    }
+}
+
+test "SSH backpressure preserves unsent suffixes until delivery and propagates EOF after the final byte" {
+    provide { std.os.Libc } {
+        let (sender,source) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move sender)
+        defer std.os.close_quiet(move source)
+        let (dest,receiver) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move dest)
+        defer std.os.close_quiet(move receiver)
+        std.os.set_option(dest,std.os.SOL_SOCKET,std.os.SO_SNDBUF,4096)?
+        let bytes: Vec<u8> = []
+        for i in 0..(MIB+307) { bytes.push(((i*13+i/251)%256).to_u8()) }
+        let b = RelayBuffer {}
+        let sent = 0u64
+        let got = 0u64
+        let partial = false
+        let stalled = false
+        let buf: [u8; 7013] = [0; 7013]
+        for step in 0..4096 {
+            if sent < bytes.len() {
+                let n = try { std.os.send(sender,bytes[sent..bytes.len()])? }
+                    catch { e => if e.code == std.os.EAGAIN { 0u64 } else { fail e } }
+                sent += n
+                if sent == bytes.len() { std.os.shutdown_write(sender)? }
+            }
+            let before = b.at
+            let pending = b.at < b.end
+            b.transfer(source,dest)?
+            if b.at > 0 && b.at < b.end { partial = true }
+            if pending && b.at == before { stalled = true }
+            // Deliberately stop reading long enough to fill the reduced send buffer.
+            if step < 16 { continue }
+            let n = try { std.os.recv(receiver,mut buf)? }
+                catch { e => if e.code == std.os.EAGAIN { continue } else { fail e } }
+            if n == 0 { assert b.eof; break }
+            assert got+n <= bytes.len() && buf[0..n] == bytes[got..got+n]
+            got += n
+        }
+        assert partial && stalled && b.eof
+        assert got == bytes.len() && b.at == b.end && b.bytes.len() == 65536
+    }
+}
+
+test "disconnected workspace retains unknown state and releases its SSH listener and channels immediately" {
+    provide { std.sys.Host,Drivers } {
+        let dir = std.r#test.TempDir.with_prefix("rb")?
+        defer dir.close_quiet()
+        let path = dir.join("pg")?
+        let listener = std.os.unix_listen(path,8)?
+        defer std.os.close_quiet(move listener)
+        std.os.set_nonblocking(listener)?
+        // Simulate a lost libpq handle whose owner still holds a relay.
+        let session = Session { engine: URL_ENGINE,link: std.sync.Shared.new_atomic(0u64),
+            driver: .Libpq(PgRoute.open(path)?),readonly: true }
+        let conn = Connection { session: move session,forward: .None }
+        defer conn.close()
+        let .Libpq(route) = conn.session.driver else { fail Error.Conflict("Expected the network adapter") }
+        let port = if route is .Tunnel { port,.. } { port } else { 0u16 }
+        let client = local_peer(port)?
+        defer std.os.close_quiet(move client)
+        assert route.ready(client.borrow().raw_fd(),true,.Connect)?
+        let server = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        conn.disconnect()
+        conn.disconnect()
+        assert conn.session.transaction() is .Unknown
+        assert Native.ready(server.borrow().raw_fd(),0,500) == 1
+        assert Native.ready(client.borrow().raw_fd(),0,500) == 1
+        if (try local_peer(port)) is .Ok(unexpected) {
+            std.os.close_quiet(move unexpected)
+            assert false
+        }
+    }
+}

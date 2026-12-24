@@ -1,0 +1,5 @@
+namespace rowboat
+
+test "shared AppKit poll keeps deadlines and independent window wakeups" {
+    provide { ui.WindowHost } { ui.app.verify_shared_wait() }
+}

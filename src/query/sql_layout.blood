@@ -1,0 +1,367 @@
+/// Offline and PostgreSQL formatting use the default sqlformat 0.3.5
+/// layout conventions. These are display tokens only: neither authorization
+/// nor execution depends on this deliberately permissive grammar.
+namespace rowboat
+
+@derive(Copy,Eq)
+priv enum LayoutKind {
+    Space, Atom, Operator, Word, Keyword, Clause, Divider, Line, Open, Close,
+    LineNote, BlockNote, Cast, Dot, Colon, Comma, Semicolon
+}
+
+@derive(Copy)
+priv struct LayoutToken { kind: LayoutKind, start: u64, end: u64 }
+
+priv fn layout_space_end(s: str,start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let ch = std.text.decode_char_bounded(s,i,s.len())
+        if !std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    i
+}
+
+priv fn layout_word_end(s: str,start: u64,placeholder: bool = false) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 128 {
+            if !(letter(b) || digit(b) || placeholder && (b == '.' || b == '$')) { break }
+            i += 1
+        } else {
+            let ch = std.text.decode_char_bounded(s,i,s.len())
+            // The Unicode data already used for host names carries the
+            // General_Category Mark flag. Also include connector punctuation.
+            let c = ch.c
+            if !word_alphanumeric(c) && (placeholder || !(idna_properties(c) & 256u32 != 0 ||
+                c == 0x203f || c == 0x2040 || c == 0x2054 || c == 0xfe33 || c == 0xfe34 ||
+                (c >= 0xfe4d && c <= 0xfe4f) || c == 0xff3f)) { break }
+            i += ch.len
+        }
+    }
+    i
+}
+
+priv fn layout_quote(s: str,start: u64,parameter: bool = false) -> Option<u64> {
+    if start >= s.len() { return .None }
+    let i = start
+    if (s.byte(i) == 'N' || !parameter && s.byte(i) == 'E') && i+1 < s.len() && s.byte(i+1) == '\'' { i += 1 }
+    let q = s.byte(i)
+    let end = if q == '[' { ']' } else { q }
+    let backslash = q == '\'' || q == '"'
+    if !backslash && q != '`' && q != '[' { return .None }
+    i += 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b == end && (!backslash || !parameter) || backslash && b == '\\') && i+1 < s.len() && s.byte(i+1) == end {
+            i += 2
+        } else if b == end { return .Some(i+1) }
+        else { i += 1 }
+    }
+    .None
+}
+
+priv fn layout_digits(s: str,start: u64) -> u64 {
+    let i = start
+    while i < s.len() && digit(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn layout_number(s: str,start: u64) -> u64 {
+    let i = layout_digits(s,if s.byte(start) == '-' { start+1 } else { start })
+    if i < s.len() && s.byte(i) == '.' { i = layout_digits(s,i+1) }
+    if i < s.len() && s.byte(i) == 'e' {
+        let first = i+1
+        if first < s.len() && (s.byte(first) == '+' || s.byte(first) == '-') { first += 1 }
+        let last = layout_digits(s,first)
+        if last > first { i = last }
+    }
+    i
+}
+
+priv fn layout_operator(b: u8) -> bool {
+    match b {
+        '!' | '<' | '>' | '=' | '|' | ':' | '-' | '~' | '*' | '&' | '@' | '^' | '?' | '#' | '/' | '%' => true
+        _ => false
+    }
+}
+
+priv fn layout_part(s: str,start: u64) -> (LayoutKind,u64) {
+    let b = s.byte(start)
+    let next = if start+1 < s.len() { s.byte(start+1) } else { 0u8 }
+    let at = layout_space_end(s,start)
+    if at != start { return (.Space,at) }
+    if b == '#' || b == '-' && next == '-' {
+        let i = start+1
+        while i < s.len() && s.byte(i) != '\n' && s.byte(i) != '\r' { i += 1 }
+        if i == s.len() || s.byte(i) == '\n' || (i+1 < s.len() && s.byte(i+1) == '\n') { return (.LineNote,i) }
+    }
+    if b == '/' && next == '*' {
+        let close = s.find_from("*/",start+2) ?? s.len()
+        return (.BlockNote,std.num.min(close+2,s.len()))
+    }
+    if layout_quote(s,start) is .Some(end) { return (.Atom,end) }
+    if b == '(' { return (.Open,start+1) }
+    if b == ')' { return (.Close,start+1) }
+    if digit(b) || b == '-' && digit(next) { return (.Atom,layout_number(s,start)) }
+    if b == ':' && next == ':' { return (.Cast,start+2) }
+    if layout_operator(b) && layout_operator(next) {
+        let i = start+2
+        while i < s.len() && i-start < 5 && layout_operator(s.byte(i)) { i += 1 }
+        return (.Operator,i)
+    }
+    if b == '?' || b == '$' && digit(next) { return (.Atom,layout_digits(s,start+1)) }
+    if b == '$' && next == '$' && layout_word_end(s,start+2) == start+2 { return (.Divider,start+2) }
+    if b == ':' || b == '@' || b == '$' {
+        let end = layout_word_end(s,start+1,true)
+        if end > start+1 { return (.Atom,end) }
+        if b != '$' && layout_quote(s,start+1,true) is .Some(last) { return (.Atom,last) }
+    }
+    let stop = layout_word_end(s,start)
+    if stop != start { return (.Word,stop) }
+    let kind: LayoutKind = match b {
+        '.' => .Dot
+        ',' => .Comma
+        ':' => .Colon
+        ';' => .Semicolon
+        _ => .Operator
+    }
+    (kind,start+std.text.scalar_len(b))
+}
+
+/// Clauses start a new indentation level. Dividers return to the outer
+/// margin. A join or boolean connective breaks the current line in place.
+priv fn layout_keyword(key: str) -> LayoutKind {
+    match key {
+        "ADD" | "AFTER" | "ALTER COLUMN" | "ALTER TABLE" | "DELETE FROM" | "EXCEPT" |
+        "FETCH FIRST" | "FROM" | "GROUP BY" | "GO" | "HAVING" | "INSERT INTO" | "INSERT" |
+        "LIMIT" | "MODIFY" | "ORDER BY" | "RETURNING" | "SELECT" | "SET CURRENT SCHEMA" |
+        "SET SCHEMA" | "SET" | "UPDATE" | "VALUES" | "WHERE" => .Clause
+        "BEGIN" | "DECLARE" | "INTERSECT" | "MINUS" | "UNION" => .Divider
+        "JOIN" | "INNER JOIN" | "LEFT JOIN" | "RIGHT JOIN" | "FULL JOIN" | "CROSS JOIN" |
+        "LEFT OUTER JOIN" | "RIGHT OUTER JOIN" | "FULL OUTER JOIN" | "INNER ANY JOIN" |
+        "LEFT ANY JOIN" | "RIGHT ANY JOIN" | "ANY JOIN" | "SEMI JOIN" | "LEFT SEMI JOIN" |
+        "RIGHT SEMI JOIN" | "LEFT ANTI JOIN" | "RIGHT ANTI JOIN" | "ASOF JOIN" | "LEFT ASOF JOIN" |
+        "PASTE JOIN" | "GLOBAL INNER JOIN" | "GLOBAL LEFT JOIN" | "GLOBAL RIGHT JOIN" |
+        "GLOBAL FULL JOIN" | "CROSS APPLY" | "OUTER APPLY" | "AND" | "OR" | "XOR" | "WHEN" | "ELSE" => .Line
+        "CASE" => .Open
+        "END" => .Close
+        "CHARACTER SET" | "ON DELETE" | "ON UPDATE" | "BETWEEN" | "ASC" | "DESC" | "AS" |
+        "ALL" | "ALTER" | "COMMIT" | "COLUMN" | "CREATE" | "CROSS" | "DEFAULT" | "DELETE" |
+        "DISTINCT" | "DO" | "EXISTS" | "EXPLAIN" | "FALSE" | "FETCH" | "FIRST" | "FOR" |
+        "FULL" | "GLOBAL" | "IF" | "IN" | "INDEX" | "INTERVAL" | "INTO" | "IS" | "KEY" |
+        "LIKE" | "NOT" | "NULL" | "OFFSET" | "ON" | "ONLY" | "PARTITION" | "PRIMARY" |
+        "RANGE" | "REPLACE" | "ROLLBACK" | "ROW" | "ROWS" | "TABLE" | "THEN" | "TO" |
+        "TRUE" | "UNIQUE" | "USING" | "VIEW" | "WITH" => .Keyword
+        _ => .Word
+    }
+}
+
+@derive(Copy)
+priv struct LayoutContext { select: bool = false, between: bool = false }
+
+priv fn LayoutContext.word(mut context: LayoutContext,s: str,start: u64,first: u64,dotted: bool) -> (LayoutKind,u64) {
+    if first-start > 32 { return (.Word,first) }
+    let key = upper(s[start..first].clone())
+    let kind = layout_keyword(key)
+    if kind is .Open || kind is .Close { return (kind,first) }
+    if dotted { return (.Word,first) }
+    let stop = first
+    let i = first
+    for _ in 0..2 {
+        let a = layout_space_end(s,i)
+        if a == i { break }
+        let b = layout_word_end(s,a)
+        if a == b || b-a > 14 { break }
+        key.push(" ")
+        key.push(upper(s[a..b].clone()))
+        let combined = layout_keyword(key)
+        if !(combined is .Word) { stop = b; kind = combined }
+        i = b
+    }
+    let raw = s[start..stop]
+    if context.select && raw == "EXCEPT" { kind = .Word }
+    if context.between && raw == "AND" { kind = .Keyword }
+    if kind is .Clause { context.select = raw == "SELECT" }
+    if kind is .Keyword { context.between = raw == "BETWEEN" }
+    (kind,stop)
+}
+
+priv fn layout_tokens(s: str) -> Vec<LayoutToken> fails { Error } {
+    let out: Vec<LayoutToken> = []
+    let context = LayoutContext {}
+    let i = 0u64
+    let dotted = false
+    while i < s.len() {
+        let (kind,end) = layout_part(s,i)
+        if kind is .Word {
+            let (role,last) = context.word(s,i,end,dotted)
+            kind = role
+            end = last
+        }
+        out.push(LayoutToken { kind,start: i,end })
+        if out.len() > 524288 { fail .Limit("SQL exceeds the formatter token limit") }
+        dotted = kind is .Dot
+        i = end
+    }
+    out
+}
+
+/// Inline small argument lists, counting the original UTF-8 bytes and
+/// whitespace. A subquery, comment or logical line always gets its own block.
+priv fn fits_inline(parts: Vec<LayoutToken>,start: u64) -> bool {
+    let nests = 0u64
+    for i in start..parts.len() {
+        let p = parts[i]
+        if p.end-parts[start].start > 50 { return false }
+        match p.kind {
+            .Open => nests += 1
+            .Close => { nests -= 1; if nests == 0 { return true } }
+            .Line | .Clause | .LineNote | .BlockNote | .Semicolon => return false
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn format_switch(note: str) -> Option<bool> {
+    if !note.starts_with("--") { return .None }
+    let at = 2u64
+    for part in ["fmt",":","o"] {
+        while at < note.len() && note.byte(at) == ' ' { at += 1 }
+        if at+part.len() > note.len() || !note.is_char_boundary(at+part.len()) ||
+            !std.text.eq_ignore_ascii_case(note[at..at+part.len()],part) { return .None }
+        at += part.len()
+    }
+    if at < note.len() && (note.byte(at) == 'N' || note.byte(at) == 'n') { return .Some(true) }
+    if at+1 < note.len() && (note.byte(at) == 'F' || note.byte(at) == 'f') &&
+        (note.byte(at+1) == 'F' || note.byte(at+1) == 'f') { return .Some(false) }
+    .None
+}
+
+@derive(Copy)
+priv enum Indent { Clause, Block }
+
+priv struct SqlLayout {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    indents: Vec<Indent> = []
+    inline_depth: u64 = 0
+    limit: bool = false
+}
+
+priv fn SqlLayout.trim_tail(mut w: SqlLayout,lines: bool = false) {
+    let i = w.out.len()
+    while i > 0 {
+        let b = w.out.byte(i-1)
+        if b != ' ' && b != '\t' && !(lines && white(b)) { break }
+        i -= 1
+    }
+    w.out.truncate(i)
+}
+
+priv fn SqlLayout.indent(mut w: SqlLayout) {
+    for _ in 0..w.indents.len() { w.out.push_str("  ") }
+}
+
+priv fn SqlLayout.line(mut w: SqlLayout) {
+    w.trim_tail()
+    if w.out.len() > 0 && w.out.byte(w.out.len()-1) != '\n' { w.out.push_byte('\n') }
+    w.indent()
+}
+
+priv fn SqlLayout.end_clause(mut w: SqlLayout) {
+    let n = w.indents.len()
+    if n > 0 && w.indents[n-1] is .Clause { w.indents.truncate(n-1) }
+}
+
+priv fn SqlLayout.note(mut w: SqlLayout,raw: str) {
+    w.line()
+    let lines = std.text.split(raw,"\n")
+    for i in 0..lines.len() {
+        let text = lines[i]
+        if i > 0 { w.out.push_byte('\n') }
+        if i > 0 && (text.starts_with(" ") || text.starts_with("\t")) {
+            w.indent()
+            w.out.push_byte(' ')
+            let j = 0u64
+            while j < text.len() && (text.byte(j) == ' ' || text.byte(j) == '\t') { j += 1 }
+            w.out.push_str(text[j..text.len()])
+        } else { w.out.push_str(text) }
+    }
+    w.line()
+}
+
+priv fn SqlLayout.write_part(mut w: SqlLayout,s: str,parts: Vec<LayoutToken>,i: u64) {
+    let p = parts[i]
+    let raw = s[p.start..p.end]
+    match p.kind {
+        .Space => ()
+        .Clause | .Divider | .Line | .Keyword => {
+            let header = p.kind is .Clause || p.kind is .Divider
+            if header { w.end_clause() }
+            if !(p.kind is .Keyword) { w.line() }
+            if p.kind is .Clause { w.indents.push(.Clause) }
+            w.limit = std.text.eq_ignore_ascii_case(raw,"LIMIT")
+            if has_space(raw) { w.out.push_str(std.text.join(std.text.split_whitespace(raw)," ")) }
+            else { w.out.push_str(raw) }
+            if header { w.line() } else { w.out.push_byte(' ') }
+        }
+        .Open => {
+            if i == 0 || !(parts[i-1].kind is .Space || parts[i-1].kind is .Open || parts[i-1].kind is .LineNote) {
+                w.trim_tail()
+            }
+            w.out.push_str(raw)
+            if w.inline_depth > 0 || fits_inline(parts,i) { w.inline_depth += 1 }
+            else { w.indents.push(.Block); w.line() }
+        }
+        .Close => {
+            if w.inline_depth > 0 { w.inline_depth -= 1; w.trim_tail() }
+            else {
+                w.end_clause()
+                if !w.indents.is_empty() { w.indents.truncate(w.indents.len()-1) }
+                w.line()
+            }
+            w.out.push_str(raw)
+            w.out.push_byte(' ')
+        }
+        .BlockNote => w.note(raw)
+        .LineNote => {
+            let own_line = i > 0 && s[parts[i-1].start..p.start].contains("\n") &&
+                i+2 < parts.len() && parts[i+1].kind is .Space &&
+                !(parts[i+2].kind is .Operator || parts[i+2].kind is .Comma || parts[i+2].kind is .Dot ||
+                    parts[i+2].kind is .Colon || parts[i+2].kind is .Semicolon)
+            if own_line { w.line() }
+            else if i > 1 && parts[i-2].kind is .Comma { w.trim_tail(true); w.out.push_str("  ") }
+            w.out.push_str(raw)
+            w.line()
+        }
+        .Cast | .Dot | .Colon | .Comma | .Semicolon => {
+            w.trim_tail(p.kind is .Cast)
+            w.out.push_str(raw)
+            if p.kind is .Semicolon { w.indents.clear(); w.out.push_byte('\n') }
+            else if p.kind is .Comma && w.inline_depth == 0 && !w.limit { w.line() }
+            else if p.kind is .Comma || p.kind is .Colon { w.out.push_byte(' ') }
+        }
+        .Operator | .Atom | .Word => { w.out.push_str(raw); w.out.push_byte(' ') }
+    }
+}
+
+priv fn pretty_sql(s: str) -> str fails { Error } {
+    let parts = layout_tokens(s)?
+    let w = SqlLayout {}
+    let enabled = true
+    let skip = false
+    for i in 0..parts.len() {
+        if skip { skip = false; continue }
+        let p = parts[i]
+        if p.kind is .LineNote && format_switch(s[p.start..p.end]) is .Some(next) {
+            enabled = next
+            skip = true
+            continue
+        }
+        if enabled { w.write_part(s,parts,i) } else { w.out.push_str(s[p.start..p.end]) }
+        if w.indents.len() > 512 || w.out.len() > 64*MIB { fail .Limit("SQL exceeds the formatter layout budget") }
+    }
+    trim_space(w.out.into_str() ?? fail .Output("Formatted SQL is not UTF-8"))
+}

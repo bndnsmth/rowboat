@@ -1,0 +1,93 @@
+--- a/linux/wayland_linux.c
++++ b/linux/wayland_linux.c
+@@ -450,8 +450,12 @@
+     double us = (double)ui_scale_of(s);
+     s->ptr_x = wl_fixed_to_double(x) / us;
+     s->ptr_y = wl_fixed_to_double(y) / us;
++    push_point(s, EV_MOVE, s->ptr_x, s->ptr_y);
++}
++static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
++    (void)p; (void)ser; (void)sf;
++    push_point(d, EV_MOVE, -1.0, -1.0);
+ }
+-static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) { (void)d; (void)p; (void)ser; (void)sf; }
+ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
+@@ -465,15 +469,22 @@
+     (void)p; (void)t;
+     LinuxShell *s = d;
+     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
+-    if (button == 0x110u) push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y);
++    if (button < 0x110u || button > 0x112u) return;
++    uint32_t mods = s->xkb_st ? xkb_mods(s->xkb_st) : 0u;
++    ui_linux_push(s, (HostEvent){ .kind = state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP,
++        .mods = mods | ((button - 0x110u) << 16), .a = clamp_fp16(s->ptr_x),
++        .b = clamp_fp16(s->ptr_y), .t_ns = mono_ns() });
+ }
+ // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
+-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+-    double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
+-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = clamp_fp16(dy), .t_ns = mono_ns() });
++    int32_t delta = clamp_fp16(-wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4));
++    uint32_t mods = s->xkb_st ? xkb_mods(s->xkb_st) : 0u;
++    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods,
++        .a = axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL ? delta : 0,
++        .b = axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? delta : 0,
++        .t_ns = mono_ns() });
+ }
+ static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+ static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
+--- a/linux/x11_linux.c
++++ b/linux/x11_linux.c
+@@ -1137,10 +1137,20 @@
+         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
+             if (!s->ignores_mouse) {
+                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
+-                if (bp->detail == 1) {
+-                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+-                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
+-                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
++                uint32_t mods = ((bp->state & XCB_MOD_MASK_SHIFT) ? MOD_SHIFT : 0u)
++                    | ((bp->state & XCB_MOD_MASK_CONTROL) ? MOD_PRIMARY : 0u)
++                    | ((bp->state & XCB_MOD_MASK_1) ? MOD_ALT : 0u)
++                    | ((bp->state & XCB_MOD_MASK_4) ? MOD_SUPER : 0u);
++                if (bp->detail >= 1 && bp->detail <= 3) {
++                    uint32_t button = bp->detail == 3 ? 1u : bp->detail == 2 ? 2u : 0u;
++                    ui_linux_push(s, (HostEvent){ .kind = type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP,
++                        .a = clamp_fp16(bp->event_x / effective_scale(s)), .b = clamp_fp16(bp->event_y / effective_scale(s)),
++                        .mods = mods | (button << 16), .t_ns = mono_ns() });
++                } else if (type == XCB_BUTTON_PRESS && bp->detail >= 4 && bp->detail <= 7) {
++                    push_point(s, EV_MOVE, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
++                    int32_t delta = (bp->detail % 2 == 0 ? 24 : -24) * 16;
++                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods, .a = bp->detail >= 6 ? delta : 0,
++                        .b = bp->detail <= 5 ? delta : 0, .t_ns = mono_ns() });
+                 }
+             }
+         } else if (type == XCB_SELECTION_CLEAR) {
+--- a/mac/shell_mac.m
++++ b/mac/shell_mac.m
+@@ -1405,6 +1405,20 @@
+     [super mouseDown:e];
+ }
+ 
++- (void)rowboatRightButton:(NSEvent *)e kind:(uint32_t)kind {
++    BORROW_SHELL(s, self.shellHandle);
++    if (!s || s->is_panel) return;
++    NSPoint pt = [self convertPoint:e.locationInWindow fromView:nil];
++    double scale = s->ui_scale > 0.0f ? 16.0 / s->ui_scale : 16.0;
++    inbox_push(s, (HostEvent){ .kind = kind,
++        .mods = translate_mods(e.modifierFlags) | (1u << 16),
++        .a = (int32_t)lround(pt.x * scale), .b = (int32_t)lround(pt.y * scale),
++        .t_ns = shell_now_ns(s) });
++}
++
++- (void)rightMouseDown:(NSEvent *)e { [self rowboatRightButton:e kind:4u]; }
++- (void)rightMouseUp:(NSEvent *)e { [self rowboatRightButton:e kind:5u]; }
++
+ - (void)updateTrackingAreas {
+     [super updateTrackingAreas];
+     if (_trackingArea) {

@@ -1,0 +1,105 @@
+namespace rowboat
+
+/// Exact, ordered table identities. Individual named members may arrive in
+/// any order; the column lists within a key or index remain ordered.
+fn same_members<T: Eq>(a: Vec<T>,b: Vec<T>) -> bool {
+    if a.len() != b.len() { return false }
+    for v in a { if !b.contains(v) { return false } }
+    true
+}
+
+priv fn TableDesign.same(a: TableDesign,b: TableDesign) -> bool {
+    a.primary_key == b.primary_key && same_members(a.columns,b.columns) &&
+        same_members(a.foreign_keys,b.foreign_keys) && same_members(a.indexes,b.indexes)
+}
+
+priv fn index_designs(mut tables: Vec<TableDesign>,engine: Engine) -> Map<str,u64> fails { Error } {
+    tables.sort_by(|a: TableDesign,b: TableDesign| -> std.Ordering {
+        if a.table.schema == b.table.schema { a.table.name.cmp(b.table.name) } else { a.table.schema.cmp(b.table.schema) }
+    })
+    let map = Map.new<str,u64>()
+    for i in 0..tables.len() {
+        tables[i].validate(engine)?
+        if i > 0 && tables[i].table == tables[i-1].table { fail .Input("Duplicate table in schema snapshot") }
+        let _ = map.put(tables[i].table.quoted(),i)
+    }
+    map
+}
+
+priv fn diff_members(old: TableDesign,new: TableDesign,mut ops: Vec<DdlOperation>,mut warnings: Vec<str>) {
+    let t = old.table
+    let change = !same_members(old.columns,new.columns)
+    for index in old.indexes {
+        if change || !new.indexes.contains(index) { ops.push(.DropIndex { table: t.clone(),name: index.name.clone() }) }
+    }
+    if (change || old.primary_key != new.primary_key) && old.primary_key is .Some(k) {
+        ops.push(.DropPrimaryKey { table: t.clone(),name: k.name.clone() })
+    }
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    for c in old.columns {
+        if new.position(c.name).is_none() { ops.push(.DropColumn { table: t.clone(),name: c.name.clone() }) }
+        else { before.push(c.name.clone()) }
+    }
+    for c in new.columns {
+        if old.position(c.name) is .Some(i) {
+            after.push(c.name.clone())
+            if old.columns[i] != c { ops.push(.AlterColumn { table: t.clone(),column: c.clone() }) }
+        } else { ops.push(.AddColumn { table: t.clone(),column: c.clone() }) }
+    }
+    if before != after { warnings.push("Column order changes for ${t.schema}.${t.name} are not applied.") }
+    if (change || old.primary_key != new.primary_key) && new.primary_key is .Some(k) {
+        ops.push(.AddPrimaryKey { table: t.clone(),primary_key: k.clone() })
+    }
+    for index in new.indexes {
+        if change || !old.indexes.contains(index) { ops.push(.CreateIndex { table: t.clone(),index: index.clone() }) }
+    }
+}
+
+fn diff_designs(move old: Vec<TableDesign>,move new: Vec<TableDesign>,engine: Engine) -> DdlPlan fails { Error } {
+    engine.require(.Compare)?
+    let old_by_name = index_designs(mut old,engine)?
+    let new_by_name = index_designs(mut new,engine)?
+    let affected = Set.new<str>()
+    for t in new {
+        let key = t.table.quoted()
+        if old_by_name.lookup(key) is .Some(i) {
+            if !t.same(old[i]) { let _ = affected.insert(key.clone()) }
+        } else { let _ = affected.insert(key.clone()) }
+        for fk in t.foreign_keys {
+            let parent = fk.referenced_table.quoted()
+            if new_by_name.lookup(parent) is .Some(index) { new[index].check_columns(fk.referenced_columns)? }
+            else if old_by_name.lookup(parent).is_some() { fail .Input("Foreign key ${fk.name} still references a removed table") }
+        }
+    }
+    for t in old {
+        if new_by_name.lookup(t.table.quoted()).is_none() { let _ = affected.insert(t.table.quoted()) }
+    }
+    let ops: Vec<DdlOperation> = []
+    let warnings: Vec<str> = []
+    for t in old {
+        for f in t.foreign_keys {
+            if affected.contains(t.table.quoted()) || affected.contains(f.referenced_table.quoted()) {
+                ops.push(.DropForeignKey { table: t.table.clone(),name: f.name.clone() })
+            }
+        }
+    }
+    for t in old {
+        if new_by_name.lookup(t.table.quoted()) is .Some(i) { diff_members(t,new[i],mut ops,mut warnings) }
+        else { ops.push(.DropTable { table: t.table.clone(),cascade: false }) }
+    }
+    for t in new { if old_by_name.lookup(t.table.quoted()).is_none() { ops.push(t.create(false)) } }
+    for t in new {
+        for f in t.foreign_keys {
+            if affected.contains(t.table.quoted()) || affected.contains(f.referenced_table.quoted()) {
+                ops.push(.AddForeignKey { table: t.table.clone(),foreign_key: f.clone() })
+            }
+        }
+    }
+    let plan = preview_ddl(engine,ops)?
+    if !plan.statements.is_empty() {
+        plan.warnings.push("Review before applying. Names are matched exactly; dropped/added names are not inferred renames. Snapshots must include affected inbound foreign keys. Unmodeled objects, dependencies, triggers, identity/generated attributes, permissions, partitioning and expression indexes are not compared.")
+    }
+    for warning in move warnings { plan.warnings.push(move warning) }
+    plan
+}

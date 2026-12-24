@@ -1,0 +1,470 @@
+namespace rowboat
+
+test "import admission uses ordinary relation evidence without restricting read exports" {
+    let d = snapshot_fixture()
+    d.engine = URL_ENGINE
+    d.tabs[1].fresh = true
+    let table = d.tabs[1].table.clone() ?? fail Error.Input("Missing table")
+    assert !d.transfer_reason(.Import).is_empty()
+    let provider = d.engine.descriptor().edits
+    for (label,code) in [("TABLE","r"),("PARTITIONED TABLE","p"),("VIEW","v"),("MATERIALIZED VIEW","m"),
+        ("FOREIGN TABLE","f"),("BASE TABLE","?"),("r","TABLE"),("","")] {
+        d.explorer.tables = [Relation { table: table.clone(),kind: label.clone() }]
+        assert provider.ordinary_table(table.name,.Native(code.clone())) == (code == "r")
+        assert d.transfer_reason(.Import).is_empty() == (code == "r")
+        assert d.transfer_reason(.Matching).is_empty() && d.transfer_reason(.Entire).is_empty()
+    }
+    d.explorer.tables[0].kind = "TABLE"
+    d.profile.read_only = true
+    assert d.transfer_reason(.Import).contains("Read-only")
+    d.profile.read_only = false
+    d.transaction = .Active
+    assert d.transfer_reason(.Import).contains("transaction")
+    assert !TransferMode.Select.permits(.Sql,true) && TransferMode.Entire.permits(.Sql,true)
+    d.transaction = .Idle
+    d.engine = FILE_ENGINE
+    assert !d.transfer_reason(.Restore).is_empty() && !d.transfer_reason(.Backup).is_empty()
+}
+
+test "file explorer distinguishes virtual and shadow tables before atomic import" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-import-kind")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE VIRTUAL TABLE docs USING fts5(content)")?
+            let d = row_fixture(p)?
+            let adapter = d.engine.descriptor()
+            assert d.transfer_reason(.Import).is_empty()
+            for (name,kind) in [("docs","VIRTUAL"),("docs_data","SHADOW")] {
+                let table = Table { schema: "main",name: name.clone() }
+                assert d.explorer.tables.contains(Relation { table: table.clone(),kind: kind.clone() })
+                assert restore_kind(table)? == kind
+                assert !d.base_table(table) && (try adapter.edits.inspect_import(table)).is_err()
+            }
+        }
+    }
+}
+
+test "local file exports preserve source order, proof ownership, transaction and projected edits on every outcome" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-local-export")?
+        defer dir.close_quiet()
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.transaction = .Active
+            let _ = d.tabs[1].results[0].hidden.insert(3)
+            d.tabs[1].results[0].arrange()
+            d.tabs[1].results[0].find = "e"
+            d.tabs[1].results[0].order(2,false)
+            assert d.tabs[1].results[0].visible == .Indexed([1u64,0u64])
+            d.tabs[1].results[0].select(Point { col: 1 },false)
+            d.paste_text("blue\npurple")?
+            d.range_input(.Confirm,0)?
+            assert d.staged.is_some() && !d.transfer_reason(.Entire).is_empty()
+            let s = Workbench { spaces: [move d],browser: false }
+            let path = dir.join("original.csv")?
+            for iteration in 0..3 {
+                s.transfer_action(.Show(.Loaded),pool,0)?
+                s.transfer_action(.Path(path.clone()),pool,0)?
+                s.transfer_action(.Start,pool,0)?
+                assert s.spaces[0].running != 0 && s.spaces[0].tabs[1].results[0].source.rows.is_empty()
+                let job = pool.inputs[1].recv() ?? fail Error.Input("Expected an export")
+                if iteration == 0 { interrupt(pool.gate,job.key.serial) }
+                let .ExportLoaded(export) = move job.work else { fail Error.Input("Expected original rows") }
+                let done = loaded_job(job.key,move export,pool.gate)
+                if iteration == 0 { assert done.answer is .Published(_,.Err(.Cancelled(_))) && !present(path)? }
+                if iteration == 1 { assert done.answer is .Published(_,.Ok(stats)) && stats.rows == 2 }
+                if iteration == 2 { assert done.answer is .Published(_,.Err(.Output(_))) }
+                s.finish(move done,pool)?
+                interrupt(pool.gate,job.key.serial)
+                assert pool.gate.with { mut gate => gate.waiting.is_empty() && gate.current.is_empty() && gate.stopped.is_empty() && gate.progress.is_empty() }
+                let sh = s.spaces[0].tabs[1].results[0]
+                assert sh.source.rows.len() == 3 && sh.source.edits.is_some()
+                assert sh.source.value(1,1) == "green" && sh.display_cell(1,1) == Cell.Text("blue")
+                assert s.spaces[0].running == 0 && s.spaces[0].transaction is .Active
+            }
+            assert read_text(path,256)? == "id,name,price,cost\n2,green,3,6\n1,red,4,8\n"
+            s.spaces[0].tabs[1].results[0].select(Point { col: 1 },false)
+            s.spaces[0].tabs[1].results[0].select(Point { col: 1,row: 1 },true)
+            let selected = dir.join("display.json")?
+            s.transfer_action(.Show(.Selection),pool,0)?
+            s.transfer_action(.Format(.Json),pool,0)?
+            s.transfer_action(.Path(selected.clone()),pool,0)?
+            s.transfer_action(.Start,pool,0)?
+            let job = pool.inputs[1].recv() ?? fail Error.Input("Expected selection")
+            let .ExportLoaded(export) = move job.work else { fail Error.Input("Expected a selection") }
+            assert export.selection && s.spaces[0].tabs[1].results[0].source.rows.len() == 3
+            s.finish(loaded_job(job.key,move export,pool.gate),pool)?
+            assert read_text(selected,256)? == "[\n  {\"name\":\"blue\"},\n  {\"name\":\"purple\"}\n]\n"
+            pool.inputs[1].close()
+            s.transfer_action(.Show(.Loaded),pool,0)?
+            s.transfer_action(.Path(path.clone()),pool,0)?
+            assert (try s.transfer_action(.Start,pool,0)) is .Err(.Limit(_))
+            assert s.spaces[0].tabs[1].results[0].source.rows.len() == 3 && s.spaces[0].staged.is_some()
+            s.spaces[0].tabs[1].results[0].rebuild()
+            assert (try s.transfer_action(.Start,pool,0)) is .Err(.Conflict(_))
+            assert s.state.history.is_empty()
+        }
+    }
+}
+
+test "published rows return to their exact result even when the transfer or its window has closed" {
+    provide { std.sys.Host,Drivers,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-published")?
+        defer dir.close_quiet()
+        let pool = Workers.new()
+        defer pool.close()
+        for n in 0..6 {
+            let s = Workbench { browser: false,spaces: [snapshot_fixture()] }
+            s.spaces[0].transaction = .Active
+            let path = dir.join("rows-$n.csv")?
+            s.transfer_action(.Show(.Loaded),pool,0)?
+            s.transfer_action(.Path(path.clone()),pool,0)?
+            s.transfer_action(.Start,pool,0)?
+            let job = pool.inputs[1].try_recv()?
+            let .ExportLoaded(data) = move job.work else { fail Error.Input("Expected a loaded export") }
+            let result = loaded_job(job.key,move data,pool.gate)
+            assert result.answer is .Published(_,.Ok(counts)) && counts.rows == 2
+            assert s.spaces[0].tabs[1].results[0].source.rows.is_empty()
+            let wrong = job.key
+            wrong.document += 1
+            s.finish(Finished { key: wrong,transaction: .Unknown,answer: .Failed(.Deadline) },pool)?
+            assert s.spaces[0].running == job.key.serial && s.spaces[0].jobs.recent.is_empty()
+            if n == 0 { s.spaces[0].act(.Stop,pool,s.state,0)? }
+            if n == 1 { s.spaces[0].host_epoch += 1 }
+            if n == 2 { s.spaces[0].focus_sql(0) }
+            if n == 3 { s.spaces[0].open_tool(.Tools) }
+            if n == 4 { s.spaces[0].generation += 1 }
+            if n == 5 {
+                let grid = Grid { columns: [Column { name: "new" }],rows: [[.Text("replacement")]] }
+                s.spaces[0].tabs[1].store(Report { results: [move grid] })
+            }
+            s.finish(move result,pool)?
+            let d = s.spaces[0]
+            assert d.transaction is .Active && d.running == 0 && d.jobs.tool.is_none() && d.unverified.is_empty()
+            assert d.jobs.recent.len() == 1 && d.jobs.recent[0].generation == 0 && d.jobs.recent[0].outcome is .Completed
+            assert (d.panel is .Tools) == (n == 3) && !(d.panel is .Transfer(_))
+            assert d.problem == (n != 0) && d.status.contains(if n == 0 { "Exported" } else { "Completed" })
+            let rows = d.tabs[1].results[0].source.rows
+            if n == 4 { assert rows.is_empty() }
+            else if n == 5 { assert rows == [[Cell.Text("replacement")]] }
+            else { assert rows == [[Cell.Text("1"),.Text("Before")],[.Text("2"),.Null]] }
+            assert read_text(path,256)?.contains("Before") && pool.inputs[1].try_recv().is_err()
+        }
+    }
+}
+
+test "an import receipt cannot refresh a different document or suppress a committed or uncertain write" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-import-receipt")?
+        defer dir.close_quiet()
+        let pool = Workers.new()
+        defer pool.close()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(52)?
+        let source = provide { Connected(db,t) } { row_fixture(p)? }
+        for n in 0..7 {
+            let s = Workbench { browser: false,spaces: [source.clone()] }
+            let path = dir.join("items-$n.csv")?
+            save_private(path,"id,name\n${n+10},item-$n\n")?
+            s.transfer_action(.Show(.Import),pool,0)?
+            s.transfer_action(.Path(path.clone()),pool,0)?
+            s.transfer_action(.Start,pool,0)?
+            let read = pool.inputs[1].try_recv()?
+            let preview = preview_import(path,.Csv,t)?
+            retire(read.key.serial,pool.gate)
+            if n == 0 { s.spaces[0].act(.Stop,pool,s.state,0)? }
+            s.finish(Finished { key: read.key,answer: .Transferred(.Preview(move preview)) },pool)?
+            if n == 0 {
+                assert s.spaces[0].jobs.recent[0].outcome is .Cancelled && s.spaces[0].tabs[1].fresh
+                assert s.spaces[0].panel is .Transfer(f) && f.sample.is_none()
+                assert !s.spaces[0].document_input(.Transfer(.Apply)) && pool.inputs[1].try_recv().is_err()
+                continue
+            }
+            s.transfer_action(.Apply,pool,0)?
+            let write = pool.inputs[1].try_recv()?
+            let .Transfer(task) = write.work else { fail Error.Input("Expected import") }
+            assert task is .Import(_,_,_)
+            let answer = if n >= 5 { Answer.Failed(.Unconfirmed("Verify the database before retrying.")) }
+                else { Answer.Transferred(run_transfer(task,db,p,source.explorer.target,t)?) }
+            retire(write.key.serial,pool.gate)
+            let wrong = write.key
+            wrong.document += 1
+            s.finish(Finished { key: wrong,answer: .Transferred(.Imported(TransferStats {})) },pool)?
+            assert pool.inputs[1].try_recv().is_err() && s.spaces[0].running == write.key.serial
+            if n == 1 { s.spaces[0].focus_sql(0) }
+            if n == 2 { s.spaces[0].open_tool(.Tools) }
+            if n == 3 || n == 6 { s.spaces[0].host_epoch += 1 }
+            if n == 4 { s.spaces[0].generation += 1 }
+            s.spaces[0].act(.Stop,pool,s.state,0)?
+            s.finish(Finished { key: write.key,answer: move answer,transaction: if n >= 4 { .Unknown } else { .Idle } },pool)?
+            let d = s.spaces[0]
+            assert d.running == 0 && d.jobs.tool.is_none() && pool.inputs[1].try_recv().is_err()
+            assert d.jobs.recent[0].generation == 0 && d.jobs.recent[0].kind is .Import
+            assert (d.transaction is .Unknown) == (n >= 5) && d.tabs[1].fresh == (n == 4)
+            assert (d.panel is .Tools) == (n == 2) && d.problem
+            if n >= 5 {
+                assert d.jobs.recent[0].outcome is .Unknown && !d.unverified.is_empty()
+                assert !d.document_input(.Transfer(.Apply))
+                if n == 5 { assert d.panel is .Transfer(f) && f.sample.is_none() }
+            } else { assert d.jobs.recent[0].outcome is .Committed && d.status.contains("Committed") }
+        }
+        provide { Connected(db,t) } {
+            assert scalar("SELECT count(*) FROM items WHERE id BETWEEN 11 AND 14")? == "4"
+        }
+    }
+}
+
+test "SQLite restore preflight rejects same-file mutations and retains evidence until a provider was entered" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-alias")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(91)?
+        let pool = Workers.new()
+        defer pool.close()
+        let d = provide { Connected(db,t) } { row_fixture(p)? }
+        let alias = Desk.new(4,d.profile.clone(),d.explorer.clone(),true)
+        alias.profile.id = "second"
+        alias.tabs[0].store(Report { results: [Grid { columns: [Column { name: "x" }],rows: [[.Text("1")]] }] })
+        let s = Workbench { spaces: [move d,move alias],browser: false }
+        let path = dir.join("backup.sqlite")?
+        snapshot(p,path,false,t)?
+        let input = review_restore(path,.SQLite,t)?
+        let target = s.spaces[0].explorer.database.clone()
+        let task = TransferTask.Restore(input.clone(),.Native,"",target.clone())
+        s.spaces[0].pin(s.state.preferences)?
+        for tx in [Transaction.Active,.Failed,.Unknown] {
+            s.spaces[1].transaction = tx
+            assert (try s.restore_checks(task.clone())) is .Err(.Conflict(_))
+        }
+        s.spaces[1].transaction = .Idle
+        s.spaces[1].running = 91
+        assert (try s.restore_checks(task.clone())).is_err()
+        s.spaces[1].running = 0
+        s.spaces[1].panel = .Jobs
+        assert (try s.restore_checks(task.clone())).is_err()
+        s.spaces[1].panel = .None
+        for n in 0..8 {
+            s.transfer_action(.Show(.Restore),pool,0)?
+            s.transfer_action(.Path(path.clone()),pool,0)?
+            s.spaces[0].file_result(.Reviewed(input.clone()))
+            s.transfer_action(.Confirm(target.clone()),pool,0)?
+            s.transfer_action(.Apply,pool,0)?
+            assert s.spaces[0].jobs.tool is .Some(request) && request.current(s.spaces[0])
+            let first = pool.inputs[1].recv() ?? fail Error.Input("Expected an alias check")
+            assert first.key.workspace == 4 && first.work is .CheckRestore(_)
+            retire(first.key.serial,pool.gate)
+            let wrong = first.key
+            wrong.workspace = 1
+            s.finish(Finished { key: wrong,answer: .RestoreReady,transaction: .Unknown },pool)?
+            wrong = first.key
+            wrong.document = 99
+            s.finish(Finished { key: wrong,answer: .RestoreReady,transaction: .Unknown },pool)?
+            assert s.restoring is .Some(g) && g.serial == first.key.serial && s.spaces[0].running == first.key.serial
+            assert s.spaces[0].transaction is .Idle && s.spaces[1].transaction is .Idle && pool.inputs[1].try_recv().is_err()
+            if n == 0 {
+                s.finish(Finished { key: first.key,answer: .Failed(.Conflict("physical transaction")),transaction: .Active },pool)?
+                assert s.spaces[1].transaction is .Active && (try s.restore_checks(task.clone())).is_err()
+                s.spaces[1].transaction = .Idle
+            } else if n == 1 {
+                s.spaces[1].generation += 1
+                s.finish(Finished { key: first.key,answer: .Failed(.Deadline),transaction: .Unknown },pool)?
+                assert s.spaces[1].transaction is .Idle && s.spaces[1].unverified.is_empty()
+            } else {
+                s.finish(Finished { key: first.key,answer: .RestoreReady },pool)?
+                let second = pool.inputs[1].recv() ?? fail Error.Input("Expected an owner check")
+                assert second.key.workspace == 1 && second.work is .CheckRestore(_)
+                retire(second.key.serial,pool.gate)
+                if n == 2 { s.spaces[0].act(.Stop,pool,s.state,0)? }
+                if n == 3 { s.spaces[1].generation += 1 }
+                if n == 4 { s.spaces[0].host_epoch += 1 }
+                if n == 5 { s.spaces[0].tool_serial += 1 }
+                if n == 6 { s.spaces[0].explorer.selected = "other" }
+                s.finish(Finished { key: second.key,answer: .RestoreReady },pool)?
+                if n == 6 { s.spaces[0].explorer.selected = "main" }
+            }
+            if n < 7 {
+                assert s.restoring.is_none() && s.spaces[0].running == 0 && s.spaces[0].jobs.tool.is_none() && s.spaces[0].problem
+                assert s.spaces[0].tabs[1].has_grid() && s.spaces[1].tabs[0].has_grid()
+                assert pool.inputs[1].try_recv() is .Err(_)
+            }
+        }
+        let job = pool.inputs[1].recv() ?? fail Error.Input("Expected the final restore")
+        assert job.key.workspace == 1 && job.work is .Transfer(.Restore(_,_,_,_))
+        assert job.context is .Catalog(ns) && ns == "main"
+        retire(job.key.serial,pool.gate)
+        let wrong = job.key
+        wrong.workspace = 4
+        s.finish(Finished { key: wrong,answer: .Transferred(.Restored(.Ok(()))) },pool)?
+        wrong = job.key
+        wrong.document += 1
+        s.finish(Finished { key: wrong,answer: .Transferred(.Restored(.Ok(()))) },pool)?
+        assert s.restoring.is_some() && s.spaces[0].tabs[1].has_grid() && s.spaces[1].tabs[0].has_grid()
+        assert pool.inputs[1].try_recv().is_err()
+        s.spaces[0].act(.Stop,pool,s.state,0)?
+        s.finish(Finished { key: job.key,answer: .Transferred(.Restored(.Err(.Cancelled(2)))) },pool)?
+        assert s.restoring.is_none() && s.spaces[0].tabs.len() == 1 && s.spaces[0].pins.items.len() == 1
+        assert s.spaces[0].problem && s.spaces[0].jobs.recent[0].outcome is .Unknown
+        assert s.spaces[0].diagnostics(.None).contains("Restore · Stopped after cancel request · Outcome unknown")
+        assert !s.spaces[0].status.contains("SIGINT")
+        assert s.spaces[0].panel is .Transfer(view) && view.confirmation.is_empty() && view.reviewed.is_some()
+        assert !s.spaces[0].document_input(.Transfer(.Apply))
+        s.transfer_action(.Apply,pool,0)?
+        assert s.spaces[0].running == 0 && s.restoring.is_none()
+        assert !s.spaces[1].tabs[0].has_grid() && s.spaces[1].explorer.tables.is_empty()
+        let refresh = pool.inputs[1].recv() ?? fail Error.Input("Expected the alias catalog refresh")
+        assert refresh.key.workspace == 4 && refresh.work is .Refresh(_)
+    }
+}
+
+test "late restore delivery invalidates only the original physical sessions and never carries authorization" {
+    provide { std.sys.Host,Drivers,Buffered,SilentProgress,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-restore-receipt")?
+        defer dir.close_quiet()
+        let pool = Workers.new()
+        defer pool.close()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(46)?
+        let source = provide { Connected(db,t) } { row_fixture(p)? }
+        let path = dir.join("saved.sqlite")?
+        snapshot(p,path,false,t)?
+        let input = review_restore(path,.SQLite,t)?
+        for n in 0..4 {
+            let alias = source.clone()
+            alias.id = 4
+            let s = Workbench { browser: false,spaces: [source.clone(),move alias] }
+            s.transfer_action(.Show(.Restore),pool,0)?
+            s.transfer_action(.Path(path.clone()),pool,0)?
+            s.spaces[0].file_result(.Reviewed(input.clone()))
+            s.transfer_action(.Confirm(source.explorer.database.clone()),pool,0)?
+            s.transfer_action(.Apply,pool,0)?
+            for _ in 0..2 {
+                let check = pool.inputs[1].try_recv()?
+                assert check.work is .CheckRestore(_)
+                retire(check.key.serial,pool.gate)
+                s.finish(Finished { key: check.key,answer: .RestoreReady },pool)?
+            }
+            let job = pool.inputs[1].try_recv()?
+            assert job.work is .Transfer(.Restore(_,_,_,_))
+            retire(job.key.serial,pool.gate)
+            s.spaces[0].act(.Stop,pool,s.state,0)?
+            if n == 0 { s.spaces[0].generation += 1 }
+            if n == 1 { s.spaces[1].generation += 1 }
+            if n == 2 { s.spaces[0].open_tool(.Tools) }
+            if n == 3 { s.spaces[0].host_epoch += 1; s.spaces[1].host_epoch += 1 }
+            s.finish(Finished { key: job.key,answer: .Transferred(.Restored(.Ok(()))),
+                transaction: if n == 0 { .Unknown } else { .Idle } },pool)?
+            let d = s.spaces[0]
+            assert s.restoring.is_none() && d.running == 0 && d.jobs.tool.is_none() && d.transaction is .Idle
+            assert d.jobs.recent[0].outcome is .Completed && d.jobs.recent[0].description() == "Completed"
+            assert d.jobs.recent[0].generation == 0 && d.panel is .None
+            assert (d.tabs.len() == 2) == (n == 0) && (s.spaces[1].tabs.len() == 2) == (n == 1)
+            if n != 1 {
+                let refresh = pool.inputs[1].try_recv()?
+                assert refresh.key.workspace == 4 && refresh.work is .Refresh(_)
+                retire(refresh.key.serial,pool.gate)
+            }
+            assert pool.inputs[1].try_recv().is_err()
+        }
+    }
+}
+
+test "job diagnostics only carry typed metadata, keep twelve operations and coalesce progress" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        d.profile.name = "secret-title"
+        d.profile.id = "secret-id"
+        d.session_secret = .Some("secret-key")
+        d.generation = 3
+        let t = Ticket.new(5000)?
+        defer t.close()
+        d.begin_job(20,.Export,"secret-operation")
+        t.register(20,pool.gate)
+        pool.gate.with { mut gate =>
+            for i in 0..55 { let _ = gate.progress.put(20,ProgressInfo { phase: .Writing,done: i }) }
+        }
+        assert d.job_progress(pool.gate,d.started+2000000000)
+        assert d.jobs.seconds == 2 && d.jobs.progress is .Some(info) && info.done == 54
+        assert !d.job_progress(pool.gate,d.started+2000000001)
+        retire(20,pool.gate)
+        d.notice("SELECT secret-sql FROM secret-table WHERE path = '/secret'",true)
+        for i in 0..24 { d.record_job(.Completed,i) }
+        d.record_job(job_result(.Failed(.Input("secret-data"))),25)
+        let report = d.diagnostics(.Some(.X86_64))
+        assert !report.contains("secret") && report.contains("Export · Rejected · 25 ms")
+        assert d.jobs.recent.len() == 12 && d.jobs.recent[11].ms == 13
+    }
+}
+
+test "Jobs distinguishes a retired physical session from an open session with unverified context" {
+    let d = Desk.new(1,Profile.offline("private"),Explorer {},false)
+    assert d.session_status() is .Offline && d.diagnostics(.None).contains("connected: false")
+    d.online = true
+    assert d.session_status() is .Connected && d.diagnostics(.None).contains("connected: true")
+    d.transaction = .Active
+    d.accept_context(.Unverified("secret database name"))
+    let report = d.diagnostics(.None)
+    assert d.session_status() is .Unverified && report.contains("connected: true · In transaction · Context unverified")
+    assert !report.contains("secret")
+    d.transaction = .Failed
+    assert d.diagnostics(.None).contains("connected: true · Failed transaction")
+    d.transaction = .Unknown
+    assert d.online && d.session_status() is .Lost && d.diagnostics(.None).contains("connected: false · Unknown outcome")
+    assert !d.session_reason().is_empty()
+    d.accept_context(.Verified(Explorer {}))
+    assert !d.session_status().connected()
+    d.running = 123
+    d.jobs.kind = .SQL
+    d.tabs[0].progress.phase = .Verifying
+    assert d.diagnostics(.None).contains("Verifying session") && !d.stop_reason().is_empty()
+}
+
+test "Jobs preserves row submission evidence independently of a caller transaction outcome" {
+    for (error,detail) in [(Error.Unconfirmed("private"),"Not submitted"),(.Query("private"),"Not submitted"),
+            (.Conflict("private"),"Rejected · Not submitted"),(.Cancelled(2),"Cancelled · Not submitted"),
+            (.Deadline,"Timed out · Not submitted")] {
+        let outcome = job_result(.Applied(ApplyReport { error: .Some(error.clone()) }))
+        let record = JobRecord { kind: .ApplyRows,generation: 1,outcome,ms: 17 }
+        assert record.description() == detail
+    }
+    for (state,outcome) in [(ApplyState.Unknown,JobOutcome.Unknown),(.InTransaction,.Pending),
+            (.RolledBack,.RolledBack),(.Committed,.Committed)] {
+        assert job_result(.Applied(ApplyReport { state,error: .Some(.Cancelled(2)) })) == outcome
+    }
+    let done = Finished { key: TaskKey { workspace: 1,document: 3,serial: 17 },transaction: .Unknown,
+        answer: .Failed(.Conflict("Missing acknowledgment")) }
+    assert JobKind.ApplyRows.outcome(done) is .NotSubmitted && JobKind.Transaction.outcome(done) is .Unknown
+    done.answer = .Applied(ApplyReport { error: .Some(.Conflict("Missing acknowledgment")) })
+    assert JobKind.ApplyRows.outcome(done) is .NotSubmitted
+    done.answer = .Changed(.Committed)
+    assert JobKind.Transaction.outcome(done) is .Committed
+}

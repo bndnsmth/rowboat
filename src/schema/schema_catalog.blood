@@ -1,0 +1,348 @@
+namespace rowboat
+
+/// Keep native catalog evidence alongside the supported design. Losing a
+/// typed column invalidates the whole definition, never the evidence.
+@derive(std.Json,Eq)
+struct TableEvidence {
+    relation: Vec<std.json.Value> = []
+    columns: Vec<std.json.Value> = []
+    constraints: Vec<std.json.Value> = []
+    indexes: Vec<std.json.Value> = []
+    dependencies: Vec<std.json.Value> = []
+    advanced_attributes: Vec<std.json.Value> = []
+}
+
+@derive(std.Json,Eq)
+struct TableSnapshot {
+    name: str
+    definition: Option<TableDesign> = .None
+    // PostgreSQL snapshots serialize these reserved fields as [] and null.
+    @std.Json(rename: "mysql_columns") reserved_columns: Vec<std.json.Value> = []
+    @std.Json(rename: "mysql_options") reserved_options: Option<std.json.Value> = .None
+    uniques: Vec<KeyDesign> = []
+    checks: Vec<CheckDesign> = []
+    unsupported: Vec<str> = []
+    catalog: TableEvidence = TableEvidence {}
+}
+
+@derive(std.Json,Eq)
+struct SchemaEvidence {
+    r#namespace: Vec<std.json.Value>
+    default_acl: Vec<std.json.Value>
+    non_tables: Vec<std.json.Value>
+    custom_types: Vec<std.json.Value>
+    routines: Vec<std.json.Value>
+    tables: Vec<std.json.Value>
+}
+
+@derive(std.Json,Eq)
+struct SchemaSnapshot {
+    engine: str
+    schema: str
+    origin: std.json.Value
+    tables: Vec<TableSnapshot> = []
+    unsupported: Vec<str> = []
+    warnings: Vec<str> = []
+    catalog: SchemaEvidence
+}
+
+fn catalog_json(q: sql.Query) -> Vec<std.json.Value> needs { Database } fails { Error } {
+    let rows = metadata(q,100000)?
+    let data: Vec<std.json.Value> = []
+    for i in 0..rows.rows.len() { data.push(load_json(rows.value(i,0))?) }
+    data
+}
+
+fn catalog_one(q: sql.Query) -> std.json.Value needs { Database } fails { Error } {
+    let g = metadata(q,1)?
+    if g.rows.len() != 1 { fail .Query("Expected exactly one visible catalog record") }
+    load_json(g.value(0,0))?
+}
+
+priv fn schema_evidence(ns: str) -> SchemaEvidence needs { Database } fails { Error } {
+    let ns_data = catalog_json(sql"""
+        SELECT json_build_object('oid',oid::text,'name',nspname,'owner',pg_get_userbyid(nspowner),
+            'usage',has_schema_privilege(oid,'USAGE'))::text FROM pg_namespace WHERE nspname=$ns
+    """)?
+    if ns_data.len() != 1 || !field_bool(ns_data[0],"usage") { fail .Query("Expected a visible schema with USAGE privilege") }
+    let default_acl = catalog_json(sql"""
+        SELECT json_build_object('namespace',defaclnamespace::text,'role',defaclrole::text,'acl',defaclacl::text)::text
+        FROM pg_default_acl WHERE defaclobjtype='r' AND defaclrole=(SELECT oid FROM pg_roles WHERE rolname=current_user)
+            AND defaclnamespace IN (0,(SELECT oid FROM pg_namespace WHERE nspname=$ns)) ORDER BY defaclnamespace
+    """)?
+    let non_tables = catalog_json(sql"""
+        SELECT json_build_object('name',c.relname,'oid',c.oid::text,'kind',c.relkind::text)::text
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname=$ns AND c.relkind NOT IN ('r','i','I','t') ORDER BY c.relname
+    """)?
+    let custom_types = catalog_json(sql"""
+        SELECT json_build_object('oid',t.oid::text,'name',t.typname,'kind',t.typtype::text)::text
+        FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace LEFT JOIN pg_type e ON e.oid=t.typelem
+        WHERE n.nspname=$ns AND t.typrelid=0 AND COALESCE(e.typrelid,0)=0 ORDER BY t.typname
+    """)?
+    let routines = catalog_json(sql"""
+        SELECT json_build_object('oid',p.oid::text,'name',p.proname,'kind',p.prokind::text)::text
+        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$ns ORDER BY p.proname,p.oid
+    """)?
+    let tables = catalog_json(sql"""
+        SELECT json_build_object('oid',c.oid::text,'name',c.relname,'owner',pg_get_userbyid(c.relowner),
+            'persistence',c.relpersistence::text,'rls',c.relrowsecurity,'force_rls',c.relforcerowsecurity,
+            'options',c.reloptions,'tablespace',c.reltablespace::text,'replica_identity',c.relreplident::text,
+            'acl',c.relacl::text,'comment',obj_description(c.oid,'pg_class'),'access',has_table_privilege(c.oid,'SELECT'),
+            'inherited',EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid))::text
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$ns AND c.relkind='r'
+        ORDER BY c.relname COLLATE "C"
+    """)?
+    SchemaEvidence { r#namespace: ns_data,default_acl,non_tables,custom_types,routines,tables }
+}
+
+/// A fixed number of bound queries regardless of table count. Each query
+/// returns the relation OID and one native record, in deterministic order.
+@derive(Copy)
+priv enum EvidenceKind { Columns,Constraints,Indexes,Dependencies,Attributes }
+
+priv fn collect_records(mut s: SchemaSnapshot,by_oid: Map<str,u64>,kind: EvidenceKind,q: sql.Query)
+    needs { Database } fails { Error } {
+    let rows = metadata(q,100000)?
+    for i in 0..rows.rows.len() {
+        let j = by_oid.lookup(rows.value(i,0)) ?? fail .Query("Catalog row has no corresponding table")
+        let v = load_json(rows.value(i,1))?
+        match kind {
+            .Columns => s.tables[j].catalog.columns.push(move v)
+            .Constraints => s.tables[j].catalog.constraints.push(move v)
+            .Indexes => s.tables[j].catalog.indexes.push(move v)
+            .Dependencies => s.tables[j].catalog.dependencies.push(move v)
+            .Attributes => s.tables[j].catalog.advanced_attributes.push(move v)
+        }
+    }
+}
+
+priv fn schema_children(mut s: SchemaSnapshot,by_oid: Map<str,u64>) needs { Database } fails { Error } {
+    if s.tables.is_empty() { return }
+    let ns = s.schema.clone()
+    let relations = sql"""
+        SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname=$ns AND c.relkind='r'
+    """
+    collect_records(mut s,by_oid,.Columns,sql"""
+        WITH rel AS ($relations)
+        SELECT a.attrelid::text,json_build_object('name',a.attname,'position',a.attnum,
+            'type',format_type(a.atttypid,a.atttypmod),'type_schema',n.nspname,'type_name',ty.typname,
+            'nullable',NOT a.attnotnull,'default',pg_get_expr(d.adbin,d.adrelid),'identity',a.attidentity::text,
+            'generated',a.attgenerated::text,'collation',a.attcollation::text,'nondefault_collation',a.attcollation<>ty.typcollation,
+            'comment',col_description(a.attrelid,a.attnum),'acl',a.attacl::text,'stats',a.attstattarget,
+            'storage_changed',a.attstorage<>ty.typstorage,'compression',a.attcompression::text,'options',a.attoptions)::text
+        FROM rel JOIN pg_attribute a ON a.attrelid=rel.oid JOIN pg_type ty ON ty.oid=a.atttypid
+        JOIN pg_namespace n ON n.oid=ty.typnamespace LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+        WHERE a.attnum>0 AND NOT a.attisdropped ORDER BY a.attrelid,a.attnum
+    """)?
+    collect_records(mut s,by_oid,.Constraints,sql"""
+        WITH rel AS ($relations)
+        SELECT c.conrelid::text,json_build_object('name',c.conname,'kind',c.contype::text,
+            'columns',COALESCE((SELECT json_agg(a.attname ORDER BY k.ord) FROM unnest(c.conkey) WITH ORDINALITY k(num,ord)
+                JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.num),'[]'::json),
+            'ref_schema',rn.nspname,'ref_table',r.relname,
+            'ref_columns',COALESCE((SELECT json_agg(a.attname ORDER BY k.ord) FROM unnest(c.confkey) WITH ORDINALITY k(num,ord)
+                JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.num),'[]'::json),
+            'update',c.confupdtype::text,'delete',c.confdeltype::text,
+            'expression',CASE WHEN c.contype='c' THEN pg_get_expr(c.conbin,c.conrelid) END,
+            'definition',pg_get_constraintdef(c.oid,true),'validated',c.convalidated,'deferrable',c.condeferrable,
+            'deferred',c.condeferred,'noinherit',c.connoinherit,'match',c.confmatchtype::text,
+            'comment',obj_description(c.oid,'pg_constraint'))::text
+        FROM rel JOIN pg_constraint c ON c.conrelid=rel.oid LEFT JOIN pg_class r ON r.oid=c.confrelid
+        LEFT JOIN pg_namespace rn ON rn.oid=r.relnamespace ORDER BY c.conrelid,c.conname COLLATE "C"
+    """)?
+    collect_records(mut s,by_oid,.Indexes,sql"""
+        WITH rel AS ($relations)
+        SELECT i.indrelid::text,json_build_object('name',ic.relname,'unique',i.indisunique,'primary',i.indisprimary,
+            'valid',i.indisvalid,'ready',i.indisready,'nulls_not_distinct',coalesce((to_jsonb(i)->>'indnullsnotdistinct')::bool,false),
+            'method',am.amname,'predicate',pg_get_expr(i.indpred,i.indrelid),'expressions',pg_get_expr(i.indexprs,i.indrelid),
+            'included',i.indnatts<>i.indnkeyatts,'options',ic.reloptions,'tablespace',ic.reltablespace::text,
+            'comment',obj_description(ic.oid,'pg_class'),'definition',pg_get_indexdef(i.indexrelid),
+            'constraint',EXISTS(SELECT FROM pg_constraint c WHERE c.conindid=i.indexrelid AND c.conrelid=i.indrelid AND c.contype IN ('p','u','x')),
+            'nondefault_ops',EXISTS(SELECT FROM unnest(i.indclass::oid[]) x(oid) JOIN pg_opclass o ON o.oid=x.oid WHERE NOT o.opcdefault),
+            'nondefault_sort',EXISTS(SELECT FROM unnest(i.indoption::smallint[]) x(v) WHERE x.v<>0),
+            'nondefault_collation',EXISTS(SELECT FROM unnest(i.indkey::smallint[],i.indcollation::oid[]) x(num,coll)
+                JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=x.num WHERE x.coll<>a.attcollation),
+            'columns',COALESCE((SELECT json_agg(a.attname ORDER BY k.ord) FROM unnest(i.indkey::smallint[]) WITH ORDINALITY k(num,ord)
+                JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num),'[]'::json))::text
+        FROM rel JOIN pg_index i ON i.indrelid=rel.oid JOIN pg_class ic ON ic.oid=i.indexrelid
+        JOIN pg_am am ON am.oid=ic.relam ORDER BY i.indrelid,ic.relname COLLATE "C"
+    """)?
+    let dependencies = sql"""
+        SELECT defs.relid,d.objid,d.refclassid,d.refobjid,d.refobjsubid
+        FROM (SELECT adrelid AS relid,oid,'pg_attrdef'::regclass AS classid FROM pg_attrdef
+              UNION ALL SELECT conrelid,oid,'pg_constraint'::regclass FROM pg_constraint WHERE contype='c') defs
+        JOIN rel ON rel.oid=defs.relid JOIN pg_depend d ON d.classid=defs.classid AND d.objid=defs.oid
+    """
+    collect_records(mut s,by_oid,.Dependencies,sql"""
+        WITH rel AS ($relations), deps AS ($dependencies)
+        SELECT rel.oid::text,json_build_object('kind','trigger','name',t.tgname,'oid',t.oid::text)::text
+          FROM rel JOIN pg_trigger t ON t.tgrelid=rel.oid WHERE NOT t.tgisinternal
+        UNION ALL SELECT rel.oid::text,json_build_object('kind','external_fk','name',c.conname,'oid',c.oid::text)::text
+          FROM rel JOIN pg_constraint c ON c.confrelid=rel.oid JOIN pg_class r ON r.oid=c.conrelid
+          JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname<>$ns
+        UNION ALL SELECT rel.oid::text,json_build_object('kind','view_or_rule','name',r.rulename,'oid',r.oid::text)::text
+          FROM rel JOIN pg_depend d ON d.refclassid='pg_class'::regclass AND d.refobjid=rel.oid
+          JOIN pg_rewrite r ON r.oid=d.objid AND d.classid='pg_rewrite'::regclass
+        UNION ALL SELECT relid::text,json_build_object('kind','expression_dependency',
+            'name',pg_describe_object(refclassid,refobjid,refobjsubid),'oid',objid::text)::text
+          FROM deps WHERE (refclassid='pg_class'::regclass AND refobjid<>relid)
+           OR (refclassid='pg_proc'::regclass AND refobjid IN (SELECT oid FROM pg_proc WHERE pronamespace<>'pg_catalog'::regnamespace))
+           OR (refclassid='pg_type'::regclass AND refobjid IN (SELECT oid FROM pg_type WHERE typnamespace<>'pg_catalog'::regnamespace))
+        ORDER BY 1,2
+    """)?
+    collect_records(mut s,by_oid,.Attributes,sql"""
+        WITH rel AS ($relations), deps AS ($dependencies)
+        SELECT rel.oid::text,json_build_object('kind','constraint flags/delete-column subset','name',c.conname)::text
+          FROM rel JOIN pg_constraint c ON c.conrelid=rel.oid WHERE to_jsonb(c)->>'confdelsetcols' IS NOT NULL
+             OR (to_jsonb(c)->>'conenforced')::boolean=false OR (to_jsonb(c)->>'conperiod')::boolean=true
+        UNION ALL SELECT rel.oid::text,json_build_object('kind','policy','name',polname)::text
+          FROM rel JOIN pg_policy p ON p.polrelid=rel.oid
+        UNION ALL SELECT rel.oid::text,json_build_object('kind','clustered index','name',c.relname)::text
+          FROM rel JOIN pg_index i ON i.indrelid=rel.oid JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indisclustered
+        UNION ALL SELECT rel.oid::text,json_build_object('kind','table access method','name',am.amname)::text
+          FROM rel JOIN pg_class c ON c.oid=rel.oid JOIN pg_am am ON am.oid=c.relam WHERE am.amname<>'heap'
+        UNION ALL SELECT rel.oid::text,json_build_object('kind','extension membership','name',e.extname)::text
+          FROM rel JOIN pg_depend d ON d.classid='pg_class'::regclass AND d.objid=rel.oid
+          JOIN pg_extension e ON d.refclassid='pg_extension'::regclass AND d.refobjid=e.oid
+        UNION ALL SELECT relid::text,json_build_object('kind','expression operator/collation dependency',
+            'name',pg_describe_object(refclassid,refobjid,refobjsubid))::text
+          FROM deps WHERE (refclassid='pg_collation'::regclass AND refobjid IN (SELECT oid FROM pg_collation WHERE collnamespace<>'pg_catalog'::regnamespace))
+            OR (refclassid='pg_operator'::regclass AND refobjid IN (SELECT oid FROM pg_operator WHERE oprnamespace<>'pg_catalog'::regnamespace))
+        ORDER BY 1,2
+    """)?
+}
+
+priv fn fk_action(code: str) -> ReferentialAction fails { Error } {
+    match code {
+        "a" => .NoAction
+        "r" => .Restrict
+        "c" => .Cascade
+        "n" => .SetNull
+        "d" => .SetDefault
+        _ => fail .Query("Unknown referential action")
+    }
+}
+
+priv fn any_attribute(v: std.json.Value,names: [str]) -> bool {
+    for name in names { if !item(v,name).is_null() { return true } }
+    false
+}
+
+priv fn any_flag(v: std.json.Value,names: [str]) -> bool {
+    for name in names { if field_bool(v,name) { return true } }
+    false
+}
+
+priv fn collect_constraint(mut d: TableDesign,mut uniques: Vec<KeyDesign>,mut checks: Vec<CheckDesign>,
+    mut warnings: Vec<str>,v: std.json.Value,engine: Engine) fails { Error } {
+    let name = field_text(v,"name")
+    let kind = field_text(v,"kind")
+    let columns = decode_value<Vec<str>>(item(v,"columns"))?
+    if !field_bool(v,"validated") || any_flag(v,["deferrable","deferred"]) ||
+        ((kind == "c" || kind == "n") && field_bool(v,"noinherit")) || !item(v,"comment").is_null() {
+        warnings.push("Constraint $name has unmodeled validation/deferral/inheritance/comment attributes")
+    }
+    match kind {
+        "p" => d.primary_key = .Some(KeyDesign { name,columns })
+        "u" => uniques.push(KeyDesign { name,columns })
+        "c" => {
+            let expression = field_text(v,"expression")
+            if (try expression_sql(expression,engine)) is .Err(e) { warnings.push("Check $name cannot be safely rendered: ${e.message()}") }
+            checks.push(CheckDesign { name,expression })
+        }
+        "n" => {
+            if columns.len() != 1 || name != "${d.table.name}_${columns[0]}_not_null" {
+                warnings.push("Named NOT NULL constraint $name is not represented by column nullability")
+            }
+        }
+        "f" => {
+            let referenced_table = Table { schema: field_text(v,"ref_schema"),name: field_text(v,"ref_table") }
+            if field_text(v,"match") != "s" { warnings.push("Foreign key $name uses non-simple MATCH semantics") }
+            if referenced_table.schema != d.table.schema { warnings.push("Foreign key $name references an external namespace") }
+            d.foreign_keys.push(ForeignKeyDesign { name,columns,referenced_table,
+                referenced_columns: decode_value<Vec<str>>(item(v,"ref_columns"))?,
+                on_update: fk_action(field_text(v,"update"))?,on_delete: fk_action(field_text(v,"delete"))? })
+        }
+        _ => warnings.push("Unsupported constraint $name kind $kind")
+    }
+}
+
+priv fn table_definition(mut t: TableSnapshot,ns: str,engine: Engine) fails { Error } {
+    let rel = t.catalog.relation[0]
+    if !field_bool(rel,"access") { fail .Query("SELECT privilege required on ${t.name}") }
+    if field_text(rel,"persistence") != "p" || field_text(rel,"replica_identity") != "d" || field_text(rel,"tablespace") != "0" ||
+        any_flag(rel,["rls","force_rls","inherited"]) || any_attribute(rel,["options","acl","comment"]) {
+        t.unsupported.push("Table persistence/inheritance/RLS/options/tablespace/replica identity/ACL/comment is unmodeled")
+    }
+    let d = TableDesign.empty(Table { schema: ns.clone(),name: t.name.clone() })
+    for c in t.catalog.columns {
+        let name = field_text(c,"name")
+        let native = field_text(c,"type")
+        let data_type = try { parse_type(native,engine)? } catch {
+            Error.Unsupported(_) | Error.Input(_) => { t.unsupported.push("Column $name native type $native needs an explicit supported type/mapping"); continue }
+            e => fail e
+        }
+        let stats = item(c,"stats")
+        if field_text(c,"type_schema") != "pg_catalog" || field_text(c,"identity") != "" || field_text(c,"generated") != "" ||
+            field_text(c,"compression") != "" || any_flag(c,["nondefault_collation","storage_changed"]) ||
+            any_attribute(c,["comment","acl","options"]) || (!stats.is_null() && stats.encode() != "-1") {
+            t.unsupported.push("Column $name has custom type/identity/generated/collation/comment/ACL/storage attributes")
+        }
+        let default: Option<DefaultExpr> = .None
+        if item(c,"default").as_str() is .Some(text) {
+            if (try expression_sql(text,engine)) is .Err(e) { t.unsupported.push("Column $name default is not safely renderable: ${e.message()}") }
+            default = .Some(.RawExpression(text.clone()))
+        }
+        d.columns.push(ColumnDesign { name,data_type,nullable: field_bool(c,"nullable"),default })
+    }
+    for c in t.catalog.constraints {
+        collect_constraint(mut d,mut t.uniques,mut t.checks,mut t.unsupported,c,engine)?
+    }
+    for i in t.catalog.indexes {
+        let name = field_text(i,"name")
+        if field_text(i,"method") != "btree" || !field_bool(i,"valid") || !field_bool(i,"ready") ||
+            any_flag(i,["nulls_not_distinct","included","nondefault_ops","nondefault_sort","nondefault_collation"]) ||
+            any_attribute(i,["predicate","expressions","options","comment"]) || field_text(i,"tablespace") != "0" {
+            t.unsupported.push("Index $name has unmodeled access method/expression/predicate/include/order/collation/opclass/storage attributes")
+        }
+        if !field_bool(i,"constraint") {
+            d.indexes.push(IndexDesign { name,columns: decode_value<Vec<str>>(item(i,"columns"))?,unique: field_bool(i,"unique") })
+        }
+    }
+    for dep in t.catalog.dependencies { t.unsupported.push("Unmodeled ${field_text(dep,"kind")} dependency ${field_text(dep,"name")}") }
+    for attr in t.catalog.advanced_attributes { t.unsupported.push("Unmodeled ${field_text(attr,"kind")}: ${field_text(attr,"name")}") }
+    if d.columns.len() == t.catalog.columns.len() { t.definition = .Some(move d) }
+}
+
+priv fn pg_read_schema(ns: str) -> SchemaSnapshot needs { Database } fails { Error } {
+    let origin = catalog_one(sql"""
+        SELECT json_build_object('database',current_database(),'database_oid',(SELECT oid::text FROM pg_database WHERE datname=current_database()),
+            'address',inet_server_addr()::text,'port',inet_server_port(),'user',current_user,'version',current_setting('server_version'),
+            'date_style',current_setting('DateStyle'),'interval_style',current_setting('IntervalStyle'),
+            'standard_conforming_strings',current_setting('standard_conforming_strings'),'encoding',current_setting('client_encoding'))::text
+    """)?
+    let s = SchemaSnapshot { engine: Database.engine().wire(),schema: ns.clone(),origin,catalog: schema_evidence(ns)? }
+    s.warnings.push("Comparison scope is supported table DDL, not data, grants, ownership migration, routines, views, or sequence values. Catalog collection and stale checks do not lock concurrent DDL.")
+    if field_text(s.origin,"standard_conforming_strings") != "on" { s.unsupported.push("Inspection requires standard_conforming_strings=on so deparsed defaults have unambiguous literal semantics") }
+    if !s.catalog.default_acl.is_empty() { s.unsupported.push("Creator default table privileges require explicit ACL migration policy") }
+    if !s.catalog.routines.is_empty() { s.unsupported.push("Schema contains routines/aggregates whose table dependencies are not migrated") }
+    for v in s.catalog.non_tables { s.unsupported.push("Object ${field_text(v,"name")} is outside the supported ordinary-table scope (kind ${field_text(v,"kind")})") }
+    for v in s.catalog.custom_types { s.unsupported.push("Custom type ${field_text(v,"name")} requires explicit type migration/mapping") }
+    let by_oid = Map.new<str,u64>()
+    for v in s.catalog.tables {
+        let _ = by_oid.put(field_text(v,"oid"),s.tables.len())
+        s.tables.push(TableSnapshot { name: field_text(v,"name"),catalog: TableEvidence { relation: [v.clone()] } })
+    }
+    schema_children(mut s,by_oid)?
+    let engine = Database.engine()
+    for i in 0..s.tables.len() { table_definition(mut s.tables[i],ns,engine)? }
+    s.unsupported.sort()
+    s.unsupported.dedup()
+    s
+}
+
+fn schema_current(previous: SchemaSnapshot) -> bool needs { Database } fails { Error } {
+    Database.engine().wire() == previous.engine && Database.engine().supports(.Compare) && snapshot_schema(previous.schema)? == previous
+}

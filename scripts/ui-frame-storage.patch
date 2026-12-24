@@ -1,0 +1,70 @@
+--- a/window/core.blood
++++ b/window/core.blood
+@@ -197,7 +197,8 @@
+         handle: 0u64
+         gpu: RenderQueue.new(1)
+         theme
+-        fb: ui.engine.FrameBuffers.new()
++        // ShellCore.encode calls ensure_for before every encode, including the first.
++        fb: ui.engine.FrameBuffers.empty()
+         sidebar_w: 0.0
+         presented: 0u64
+         a11y_updates: 0u64
+--- a/gpu/encode.blood
++++ b/gpu/encode.blood
+@@ -317,7 +317,9 @@
+     }
+     let pt_clip_bound = std.num.min<u64>(decl.paint_texts.len(), shown.id.len())
+     ui.engine.grow_vec(mut fb.clips, std.num.min<u64>(shown.clips.len() + rounded_clips + ax_run_clips + shown.field_slides.len() + ml_fields + ghost_field_clips + decl.paints.len() + shown.field_paints.len() + pt_clip_bound, ui.engine.MAX_CLIPS))
+-    fb.clip_index.ensure()
++    // ClipIndex.intern already scans small tables when the index is empty.
++    // Retain the high-water capacity across frames without sizing every window for MAX_CLIPS.
++    if fb.clips.cap() > 64u64 { fb.clip_index.ensure(fb.clips.cap()) }
+ }
+ 
+ /// Non-finite clip bounds become the explicit empty clip (never all-zero "no clip"):
+--- a/gpu/clip_index.blood
++++ b/gpu/clip_index.blood
+@@ -18,10 +18,11 @@
+     ui.engine.ClipIndex { slots: Vec.filled(ui.engine.CLIP_INDEX_SLOTS, 0u64), gen: 1u32 }
+ }
+ 
+-/// Size an unsized index before the zero-allocation encoder runs.
+-pub fn ClipIndex.ensure(mut ix: ui.engine.ClipIndex) {
+-    if ix.slots.len() >= ui.engine.CLIP_INDEX_SLOTS { return }
+-    ix.slots = Vec.filled(ui.engine.CLIP_INDEX_SLOTS, 0u64)
++/// Grow between frames, keeping at most half the probe table occupied.
++pub fn ClipIndex.ensure(mut ix: ui.engine.ClipIndex, capacity: u64 = MAX_CLIPS) {
++    let need = 2u64 * std.num.min(capacity, MAX_CLIPS)
++    if ix.slots.len() >= need { return }
++    ix.slots = Vec.filled(next_pow2_from(16u64, need), 0u64)
+     ix.gen = 1u32
+ }
+ 
+@@ -65,7 +66,7 @@
+ }
+ 
+ /// Where `c`'s probe ends: `(slot, Some(clip index))` when this frame already holds it, else the
+-/// empty slot to claim. The index never fills (at most `MAX_CLIPS` live entries).
++/// empty slot to claim. Callers fall back to scanning if the frame outgrows the index.
+ @budget(max_heap_allocs: 0)
+ priv fn ClipIndex.probe(ix: ui.engine.ClipIndex, clips: Vec<ui.engine.ClipRect>, c: ui.engine.ClipRect) -> (u64, Option<u32>) {
+     if ix.slots.len() == 0u64 { return (0u64, .None) }
+@@ -83,7 +84,7 @@
+ /// Records `clips[at]` as the first slot holding its bits, unless an earlier slot already does.
+ @budget(max_heap_allocs: 0)
+ pub fn ClipIndex.seed(mut ix: ui.engine.ClipIndex, clips: Vec<ui.engine.ClipRect>, at: u64) {
+-    if ix.slots.len() == 0u64 || at >= clips.len() { return }
++    if clips.len() > ix.slots.len() / 2u64 || at >= clips.len() { return }
+     let (p, found) = ix.probe(clips, clips[at])
+     if found is .None { ix.slots[p] = (ix.gen.to_u64() << 32u64) | at }
+ }
+@@ -92,7 +93,7 @@
+ /// (fail closed). An unsized index falls back to the linear scan with the same answers.
+ @budget(max_heap_allocs: 0)
+ pub fn ClipIndex.intern(mut ix: ui.engine.ClipIndex, mut clips: Vec<ui.engine.ClipRect>, c: ui.engine.ClipRect) -> u32 {
+-    if ix.slots.len() == 0u64 {
++    if ix.slots.len() == 0u64 || clips.len() > ix.slots.len() / 2u64 {
+         for i in 0..clips.len() {
+             if same_clip_bits(clips[i], c) { return i.to_u32() }
+         }

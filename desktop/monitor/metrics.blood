@@ -1,0 +1,438 @@
+namespace rowboat
+
+/// A chart can approximate a raw counter. Its text label must still be exact.
+/// Divide first, then generate six more decimal digits for ms -> s and three
+/// fractional places. Even (u64.MAX * 1000000) / 1 does not need a wider int.
+fn metric_rate(delta: u64,ms: u64) -> str {
+    if ms == 0 { return "Unavailable interval" }
+    let whole = if delta < ms { "" } else { "${delta/ms}" }
+    let rem = delta%ms
+    for i in 0..6 {
+        let digit: u64 = 0
+        let sum: u64 = 0
+        for _ in 0..10 {
+            if sum >= ms-rem { sum -= ms-rem; digit += 1 } else { sum += rem }
+        }
+        rem = sum
+        if i == 3 { whole.push(".") }
+        if digit > 0 || i >= 2 || !whole.is_empty() { whole.push("$digit") }
+    }
+    "$whole/s"
+}
+
+@derive(Copy)
+struct SamplePoint { time: u64, value: f64 }
+struct Series { name: str, points: Vec<SamplePoint> = [] }
+
+fn Series.append(mut line: Series,time: u64,value: f64) {
+    if !line.points.is_empty() && line.points[line.points.len()-1].time >= time { line.points.clear() }
+    line.points.push(SamplePoint { time,value })
+    if line.points.len() > 120 { let _ = line.points.remove(0) ?? return }
+}
+
+/// A failed attempt replaces the old number too. Keep the error on its own
+/// card, even after another task changes the workspace status.
+struct Measured { definition: CustomMetric, result: Result<CustomSample,str> }
+
+/// Lives only in the connected workspace. A database switch, reconnect or
+/// restore discards measurements even when the profile ID is reused.
+struct Monitor {
+    selected: str = ""
+    latest: Option<DashboardSample> = .None
+    refresh_error: str = ""
+    delta: Option<DashboardDelta> = .None
+    lines: Vec<Series> = []
+    manual: Vec<Measured> = []
+}
+
+fn Monitor.accept(mut m: Monitor,move data: DashboardSample) {
+    m.refresh_error = ""
+    let at = data.sample.sampled_at_unix_ms
+    let delta: Option<DashboardDelta> = .None
+    if m.latest is .Some(old) { delta = .Some(dashboard_delta(old,data)) }
+    let lines: Vec<Series> = []
+    for i in 0..data.sample.metrics.len() {
+        let metric = data.sample.metrics[i]
+        let series = Series { name: metric.name.clone() }
+        for j in 0..m.lines.len() {
+            if m.lines[j].name == metric.name { series = m.lines.swap_remove(j) ?? break; break }
+        }
+        if delta is .Some(d) && d.states[i] is .Incompatible { series.points.clear() }
+        if metric.kind is .Gauge { series.append(at,metric.value.to_f64()) }
+        else if delta is .Some(d) && d.states[i] is .Counter(n) && d.elapsed_ms > 0 {
+            series.append(at,n.to_f64()*1000.0/d.elapsed_ms.to_f64())
+        } else { series.points.clear() }
+        lines.push(move series)
+    }
+    m.lines = move lines
+    m.latest = .Some(move data)
+    m.delta = move delta
+}
+
+fn Monitor.forget(mut m: Monitor,id: str) {
+    m.manual.retain { reading => reading.definition.id != id }
+}
+
+fn Monitor.reading(m: Monitor,definition: CustomMetric) -> Option<u64> {
+    for i in 0..m.manual.len() { if m.manual[i].definition == definition { return .Some(i) } }
+    .None
+}
+
+@derive(Copy,Eq)
+enum MetricPage { Cards, Raw, Boards, Metrics, Edit, Define }
+struct MetricPanel {
+    provider: MetricsProvider
+    owner: str
+    generation: u64
+    page: MetricPage = .Cards
+    board: Option<Dashboard> = .None
+    original: Option<CustomMetric> = .None
+    definition: str = ""
+    name: str = ""
+    interval: str = "5"
+    columns: u8 = 2
+    cards: Vec<DashboardCard> = []
+    sql: Editor = Editor {}
+    enabled: bool = false
+    deleting: bool = false
+    creating: bool = false
+    automatic: bool = false
+    next: u64 = 0
+    pending: Option<CustomMetric> = .None
+}
+
+enum MetricMsg {
+    Show(bool)
+    Page(MetricPage)
+    Choose(str)
+    Edit(bool)
+    Define(str)
+    Name(str)
+    Interval(str)
+    Columns(u8)
+    ChooseCard(str)
+    DropCard(str)
+    SQL(ui.InputEvent,f32,f32)
+    Enable
+    Delete(bool)
+    Save
+    Remove
+    Automatic
+    Sample
+    Once(CustomMetric)
+    Copy
+}
+
+fn MetricPanel.current(f: MetricPanel,d: Desk) -> bool {
+    d.online && d.profile.id == f.owner && d.generation == f.generation &&
+        d.profile.engine == d.engine.descriptor().profile && d.engine.supports(.Metrics) &&
+        d.engine.descriptor().tools.metrics == .Some(f.provider)
+}
+
+fn MetricPanel.choose(mut f: MetricPanel,state: State,selected: str = "") fails { Error } {
+    f.board = .None
+    for b in state.dashboards {
+        if b.connection_id != f.owner || !selected.is_empty() && b.id != selected { continue }
+        b.validate(state,state.dashboard_owner(f.owner)?)?
+        if state.dashboard(f.owner,b.id).is_none() { fail .Conflict("Duplicate dashboard ID") }
+        f.board = .Some(b.clone())
+        break
+    }
+    if !selected.is_empty() && f.board.is_none() { fail .Conflict("The dashboard was removed") }
+    f.page = .Cards
+    f.automatic = false
+    f.deleting = false
+}
+
+fn MetricPanel.edit(mut f: MetricPanel,create: bool) needs { std.sys.Random } fails { Error } {
+    f.creating = create
+    f.page = .Edit
+    f.deleting = false
+    f.cards.clear()
+    if create {
+        f.name = "Server overview"
+        f.columns = 2
+        f.interval = "5"
+        for key in f.provider.overview() {
+            let title = f.provider.title(key)
+            f.add_card(key,title)?
+        }
+    } else {
+        let .Some(b) = f.board else { fail .Conflict("Open a saved dashboard") }
+        f.name = b.name.clone()
+        f.columns = b.columns
+        f.interval = "${b.refresh_interval_secs}"
+        f.cards = b.cards.clone()
+    }
+}
+
+priv fn mark_card_slots(mut slots: Set<u64>,card: DashboardCard) {
+    let start = card.row.to_u64()*4+card.column.to_u64()
+    for k in start..start+card.column_span.to_u64() { let _ = slots.insert(k) }
+}
+
+priv fn place_dashboard_card(mut card: DashboardCard,columns: u8,mut slots: Set<u64>) fails { Error } {
+    let span = card.column_span.to_u64()
+    for start in 0..256 {
+        if start%4+span > columns.to_u64() { continue }
+        let free = for k in start..start+span { if slots.contains(k) { break false } } else { true }
+        if !free { continue }
+        card.row = (start/4).to_u16()
+        card.column = (start%4).to_u8()
+        mark_card_slots(mut slots,card)
+        return
+    }
+    fail .Limit("No room for this card")
+}
+
+/// Reserve saved cards that still fit before looking for gaps. Start from
+/// saved geometry so reversing a column change restores it.
+fn MetricPanel.arrange(mut f: MetricPanel,n: u8) fails { Error } {
+    if n < 1 || n > 4 { fail .Input("Choose 1–4 columns") }
+    if n == f.columns { return }
+    let slots = Set.new<u64>()
+    let pending: Vec<u64> = []
+    for i in 0..f.cards.len() {
+        let placed = false
+        if !f.creating && f.board is .Some(b) {
+            for old in b.cards {
+                if old.id != f.cards[i].id { continue }
+                f.cards[i].column_span = std.num.min(old.column_span,n)
+                if old.column+old.column_span <= n {
+                    f.cards[i].row = old.row
+                    f.cards[i].column = old.column
+                    mark_card_slots(mut slots,old)
+                    placed = true
+                }
+                break
+            }
+        }
+        if !placed { pending.push(i) }
+    }
+    for i in pending { place_dashboard_card(mut f.cards[i],n,mut slots)? }
+    f.columns = n
+}
+
+fn MetricPanel.add_card(mut f: MetricPanel,key: str,title: str) needs { std.sys.Random } fails { Error } {
+    if f.cards.len() >= 32 { fail .Limit("At most 32 cards per dashboard") }
+    let slots = Set.new<u64>()
+    for existing in f.cards { mark_card_slots(mut slots,existing) }
+    let card = DashboardCard { id: fresh_id()?,title: title.clone(),metric: key.clone(),row: 0,column: 0,column_span: 1 }
+    place_dashboard_card(mut card,f.columns,mut slots)?
+    f.cards.push(move card)
+}
+
+fn MetricPanel.define(mut f: MetricPanel,id: str,state: State,engine: Engine) needs { std.sys.Random } fails { Error } {
+    f.deleting = false
+    f.page = .Define
+    f.creating = id.is_empty()
+    if f.creating {
+        f.original = .None
+        f.name = "Custom scalar"
+        f.definition = fresh_id()?
+        f.sql = Editor.new("SELECT 1",engine)
+        f.enabled = false
+    } else {
+        let m = state.metric_definition(f.owner,id) ?? fail .Conflict("This metric was removed")
+        f.definition = m.id.clone()
+        f.name = m.name.clone()
+        f.sql = Editor.new(m.sql,engine)
+        f.enabled = m.enabled
+        f.original = .Some(move m)
+    }
+}
+
+fn MetricPanel.layout(f: MetricPanel) -> Dashboard needs { std.sys.Random } fails { Error } {
+    let seconds = std.num.parse_u64(trim_space(f.interval)) ?? fail .Input("Enter a whole number of seconds")
+    if seconds < 2 || seconds > 3600 { fail .Input("Choose an interval of 2–3600 seconds") }
+    if f.columns < 1 || f.columns > 4 { fail .Input("Choose 1–4 columns") }
+    let id = if f.creating { fresh_id()? } else if f.board is .Some(b) { b.id.clone() }
+        else { fail .Conflict("Open a saved dashboard") }
+    Dashboard { id,name: trim_space(f.name),connection_id: f.owner.clone(),
+        refresh_interval_secs: seconds.to_u32(),columns: f.columns,cards: f.cards.clone() }
+}
+
+fn Workbench.save_metric(mut s: Workbench,mut f: MetricPanel,store: Store) needs { std.sys.Random,StatePublication } fails { Error } {
+    if !f.current(s.spaces[s.active]) || s.spaces[s.active].running != 0 { fail .Conflict("The metric owner changed or is busy") }
+    if s.state.dashboard_owner(f.owner)? != s.spaces[s.active].engine { fail .Conflict("The metric owner changed") }
+    let next = s.state.clone()
+    if f.page is .Edit {
+        let old: Option<Dashboard> = if f.creating { .None } else { f.board.clone() }
+        let b = if f.deleting { old.clone() ?? fail .Conflict("No dashboard to delete") } else { f.layout()? }
+        next.change_dashboard(b,old,f.deleting)?
+        let selected = if f.deleting { "" } else { b.id.clone() }
+        s.publish(store,move next)?
+        f.choose(s.state,selected)?
+    } else if f.page is .Define {
+        let m = CustomMetric { id: f.definition.clone(),connection_id: f.owner.clone(),name: f.name.clone(),sql: f.sql.text.clone(),enabled: f.enabled }
+        next.change_metric(m,f.original,f.deleting)?
+        s.publish(store,move next)?
+        for space in mut s.spaces { space.monitor.forget(f.definition) }
+        if f.board is .Some(b) { f.board = s.state.dashboard(f.owner,b.id) }
+        f.original = .None
+        f.sql = Editor {}
+        f.deleting = false
+        f.page = .Metrics
+    }
+}
+
+fn Desk.sample_dashboard(mut d: Desk,mut f: MetricPanel,state: State,pool: Workers,now: u64) needs { std.sys.Clock } fails { Error } {
+    if !f.current(d) || !(f.page is .Cards || f.page is .Raw) { fail .Conflict("Open the current dashboard") }
+    let reason = d.database_reason(.Metrics)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    if f.board is .Some(b) && f.page is .Cards {
+        if state.dashboard_owner(f.owner)? != d.engine || state.dashboard(f.owner,b.id) != f.board { fail .Conflict("Reopen the changed dashboard") }
+        f.next = now+b.refresh_interval_secs.to_u64()*1000000000
+    } else if f.automatic { fail .Conflict("Save a dashboard to set an interval") }
+    d.queue(pool,.Sample(.Builtin),"Reading server metrics")?
+}
+
+/// Timer-driven work has a single typed route. Only .Once in metric_action
+/// can enqueue user SQL, with an explicitly enabled definition.
+fn Workbench.poll_dashboard(mut s: Workbench,pool: Workers,now: u64) -> bool needs { std.sys.Clock } {
+    if s.closing.is_some() || s.restoring.is_some() || s.pending != 0 { return false }
+    let changed = false
+    for i in 0..s.spaces.len() {
+        let d = s.spaces[i]
+        if !s.workspace_visible(i) { continue }
+        if !(d.panel is .Metrics(view) && view.page is .Cards && view.automatic && now >= view.next) ||
+            !d.database_reason(.Metrics).is_empty() { continue }
+        let .Metrics(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { continue }
+        try { s.spaces[i].sample_dashboard(mut f,s.state,pool,now)? } catch { e => {
+            f.automatic = false
+            s.spaces[i].notice(e.message(),true)
+        } }
+        s.spaces[i].panel = .Metrics(move f)
+        if s.spaces[i].running != 0 { s.spaces[i].expect_tool() }
+        changed = true
+    }
+    changed
+}
+
+fn Workbench.metric_action(mut s: Workbench,move msg: MetricMsg,pool: Workers,host: u64,store: Store)
+    needs { std.sys.Clock,std.sys.Random,StatePublication,ui.WindowHost } fails { Error } {
+    let i = s.active
+    let reason = s.spaces[i].database_reason(.Metrics)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    if msg is .Show(raw) {
+        let f = MetricPanel { owner: s.spaces[i].profile.id.clone(),generation: s.spaces[i].generation,
+            provider: s.spaces[i].engine.metrics_provider()? }
+        let selected = s.spaces[i].monitor.selected.clone()
+        if raw { f.page = .Raw; s.spaces[i].sample_dashboard(mut f,s.state,pool,std.sys.Clock.now())? }
+        else {
+            f.choose(s.state,if s.state.dashboard(f.owner,selected).is_some() { selected } else { "" })?
+            s.spaces[i].notice("")
+        }
+        s.spaces[i].open_tool(.Metrics(move f))
+        if raw { s.spaces[i].expect_tool() }
+        return
+    }
+    if !(s.spaces[i].panel is .Metrics(current) && current.accepts(msg)) { return }
+    if msg is .Page(_) || msg is .Choose(_) || msg is .Edit(_) || msg is .Define(_) || msg is .Delete(_) ||
+        msg is .Save || msg is .Remove || msg is .Once(_) || msg is .Sample { s.spaces[i].tool_serial += 1 }
+    let .Metrics(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { return }
+    if !f.current(s.spaces[i]) { fail .Conflict("The metric owner changed") }
+    errdefer s.spaces[i].panel = .Metrics(move f)
+    s.spaces[i].notice("")
+    match move msg {
+        .Show(_) => ()
+        .Page(page) => {
+            if page is .Cards && f.board.is_none() { f.choose(s.state)? }
+            f.page = page
+            f.deleting = false
+            if !(page is .Cards) { f.automatic = false }
+        }
+        .Choose(id) => f.choose(s.state,id)?
+        .Edit(new) => { f.automatic = false; f.edit(new)? }
+        .Define(id) => { f.automatic = false; f.define(id,s.state,s.spaces[i].engine)? }
+        .Name(name) => f.name = move name
+        .Interval(text) => f.interval = move text
+        .Columns(n) => f.arrange(n)?
+        .DropCard(id) => f.cards.retain { card => card.id != id }
+        .ChooseCard(key) => {
+            let title = if key.starts_with("custom:") {
+                let m = s.state.metric_definition(f.owner,key[7..key.len()]) ?? fail .Conflict("A selected metric was removed")
+                m.name
+            } else {
+                if !f.provider.builtins().contains(key) { fail .Input("Unknown metric for dashboard engine") }
+                f.provider.title(key)
+            }
+            f.add_card(key,title)?
+        }
+        .SQL(e,w,h) => if f.page is .Define {
+            f.sql.handle(false,e,w,h,s.spaces[i].engine,host)?
+        }
+        .Enable => f.enabled = !f.enabled
+        .Delete(value) => if !f.creating { f.deleting = value; s.spaces[i].focus_request += 1 }
+        .Save | .Remove => {
+            if f.sql.composing() { fail .Conflict("Finish composing the metric SQL first") }
+            s.save_metric(mut f,store)?
+        }
+        .Automatic => if f.page is .Cards && f.board.is_some() { f.automatic = !f.automatic; f.next = 0 }
+        .Sample => s.spaces[i].sample_dashboard(mut f,s.state,pool,std.sys.Clock.now())?
+        .Once(shown) => {
+            if !(f.page is .Cards || f.page is .Metrics) { fail .Conflict("Open a metric card first") }
+            let m = s.state.metric_definition(f.owner,shown.id) ?? fail .Conflict("Metric no longer available")
+            if m != shown { fail .Conflict("The metric changed. Review its SQL before sampling again.") }
+            if !m.enabled { fail .Conflict("This metric is disabled") }
+            let engine = s.state.dashboard_owner(f.owner)?
+            if engine != s.spaces[i].engine { fail .Conflict("The metric owner changed") }
+            m.validate(engine)?
+            s.spaces[i].queue(pool,.Sample(.Once(m.clone())),"Sampling one read-only scalar")?
+            // Escape may close the panel before its terminal reply arrives.
+            // Never leave a previous reading visible as the new attempt.
+            s.spaces[i].monitor.forget(m.id)
+            f.pending = .Some(move m)
+        }
+        .Copy => if s.spaces[i].monitor.latest is .Some(sample) {
+            clip_write(host,std.json.encode_pretty(sample.sample))?
+        }
+    }
+    if f.board is .Some(b) { s.spaces[i].monitor.selected = b.id.clone() }
+    s.spaces[i].panel = .Metrics(move f)
+    if s.spaces[i].running != 0 { s.spaces[i].expect_tool() }
+}
+
+fn Desk.receive_sample(mut d: Desk,move answer: Answer,state: State) {
+    if !(d.panel is .Metrics(_)) { d.notice("Sampling stopped"); return }
+    let .Metrics(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if !f.current(d) { d.notice("The sampling session changed",true); return }
+    let pending = std.mem.replace(mut f.pending,.None)
+    if !(d.transaction is .Idle) || !d.unverified.is_empty() {
+        f.automatic = false
+        d.notice("Sampling stopped. Verify the session and end the transaction.",true)
+    } else {
+        match move answer {
+            .Sampled(.Builtin(sample)) => {
+                if pending.is_some() {
+                    f.automatic = false
+                    d.notice("Unexpected sample response",true)
+                    d.panel = .Metrics(move f)
+                    return
+                }
+                d.monitor.accept(move sample)
+                d.notice("Server metrics updated")
+            }
+            .Sampled(.Once(m,value)) => {
+                if pending is .Some(old) && old == m && state.metric_definition(f.owner,m.id) == pending {
+                    d.monitor.manual.push(Measured { definition: move m,result: .Ok(move value) })
+                    d.notice("Sampled once · value kept in memory")
+                } else { d.notice("Discarded a sample for a changed metric",true) }
+            }
+            .Failed(err) => {
+                let reason = short_text(operation_error(err),512)
+                if pending is .Some(old) {
+                    if state.metric_definition(f.owner,old.id) == pending {
+                        d.monitor.manual.push(Measured { definition: old.clone(),result: .Err(reason.clone()) })
+                    } else {
+                        reason = "Discarded a sample for a changed metric"
+                    }
+                } else { d.monitor.refresh_error = "Server refresh failed · $reason" }
+                f.automatic = false
+                d.notice(move reason,true)
+            }
+            _ => { f.automatic = false; d.notice("Unexpected sample response",true) }
+        }
+    }
+    d.panel = .Metrics(move f)
+}

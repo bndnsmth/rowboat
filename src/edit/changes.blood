@@ -1,0 +1,303 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum RowOp { Insert, Update, Delete }
+
+fn RowOp.label(op: RowOp) -> str {
+    match op { .Insert => "Insert", .Update => "Update", .Delete => "Delete" }
+}
+
+@derive(Eq,Show)
+struct NamedCell { name: str, value: Cell }
+
+fn field_value(fields: Vec<NamedCell>, name: str) -> Option<Cell> {
+    for f in fields { if f.name == name { return .Some(f.value.clone()) } }
+    .None
+}
+
+/// Keep the serializable intent separate from the evidence required to
+/// submit it. Decoding a checkpoint can never construct a StagedRow.
+@derive(Eq,Show)
+struct RowChange {
+    op: RowOp
+    original: Vec<NamedCell> = []
+    values: Vec<NamedCell> = []
+}
+
+struct StagedRow {
+    intent: RowChange
+    index: Option<u64>
+    priv native: Vec<StorageClass>
+}
+
+struct EditBatch {
+    spec: EditSpec
+    rows: Vec<StagedRow> = []
+}
+
+fn EditCapture.batch(c: EditCapture) -> EditBatch { EditBatch { spec: c.spec.clone() } }
+
+fn EditBatch.locate(b: EditBatch, index: u64) -> Option<u64> {
+    for i in 0..b.rows.len() { if b.rows[i].index == .Some(index) { return .Some(i) } }
+    .None
+}
+
+fn RowChange.key_values(change: RowChange, keys: Vec<str>) -> Vec<NamedCell> fails { Error } {
+    let fields = if change.op is .Insert { change.values } else { change.original }
+    let out = Vec.new<NamedCell>()
+    for key in keys {
+        let found = false
+        for f in fields {
+            if f.name != key { continue }
+            if found || f.value is .Null { fail .Input("Recovery requires each primary key exactly once and non-NULL") }
+            found = true
+            out.push(f.clone())
+        }
+        if !found { fail .Input("Recovery requires an explicit value for every primary key, including inserts") }
+    }
+    if out.is_empty() { fail .Input("No primary key") }
+    out
+}
+
+fn EditSpec.key_names(spec: EditSpec) -> Vec<str> {
+    let keys = Vec.new<str>()
+    for c in spec.columns { if c.primary_key { keys.push(c.name.clone()) } }
+    keys
+}
+
+fn EditSpec.validate_value(spec: EditSpec,i: u64,f: NamedCell) fails { Error } {
+    if i >= spec.columns.len() || i >= spec.writable.len() || spec.columns[i].name != f.name {
+        fail .Conflict("The edited column changed")
+    }
+    if !spec.writable[i] { fail .Input("Generated columns and always-generated identities are read-only") }
+    spec.target.engine.descriptor().values.validate_edit(f.value,spec.columns[i].data_type)?
+    if !spec.columns[i].nullable && f.value is .Null { fail .Input("${f.name} cannot be NULL") }
+}
+
+fn EditSpec.validate_values(spec: EditSpec, fields: Vec<NamedCell>) fails { Error } {
+    let seen = Set.new<str>()
+    for f in fields {
+        let i = column_position(spec.columns,f.name)?
+        if !seen.insert(f.name.clone()) { fail .Input("Duplicate edited column") }
+        spec.validate_value(i,f)?
+    }
+}
+
+/// Repeated edits merge by immutable source position. Setting a cell back to
+/// its original value removes that assignment, including the final assignment.
+fn EditBatch.stage(mut b: EditBatch,c: EditCapture,op: RowOp,index: Option<u64>,values: Vec<NamedCell>,replace: bool = false)
+    fails { Error } {
+    if b.spec != c.spec { fail .Conflict("These rows belong to another edit source") }
+    if b.spec.query && !(op is .Update) { fail .Input("Query results support updates only") }
+    if !(op is .Insert) && b.spec.insert_only() { fail .Input("Updates and deletes require a non-nullable primary key") }
+    b.spec.validate_values(values)?
+    let change = RowChange { op }
+    let native = Vec.new<StorageClass>()
+    let previous: Option<u64> = .None
+    if op is .Insert {
+        if index.is_some() { fail .Input("An insert cannot replace a fetched row") }
+        change.values = values.clone()
+    } else {
+        let n = index ?? fail .Input("Select an original row")
+        if n >= c.rows.len() { fail .Conflict("Row no longer belongs to this result") }
+        previous = b.locate(n)
+        if op is .Delete && !values.is_empty() { fail .Input("A deletion has no assignments") }
+        if !replace && previous is .Some(k) && b.rows[k].intent.op is .Delete && op is .Update {
+            fail .Conflict("Undo the staged deletion before editing this row")
+        }
+        if b.spec.target.engine.descriptor().values.needs_storage() { native = c.storage[n].clone() }
+        let size = row_cost(c.rows[n])
+        if size > MIB { fail .Limit("The original row exceeds the 1 MiB recovery limit") }
+        for j in 0..b.spec.columns.len() {
+            let name = b.spec.columns[j].name
+            change.original.push(NamedCell { name: name.clone(),value: c.rows[n][j].clone() })
+            if op is .Delete { continue }
+            let assignment = field_value(values,name)
+            if assignment.is_none() && !replace && previous is .Some(k) {
+                assignment = field_value(b.rows[k].intent.values,name)
+            }
+            if assignment is .Some(value) && value != c.rows[n][j] {
+                change.values.push(NamedCell { name: name.clone(),value: value.clone() })
+            }
+        }
+    }
+    if op is .Update && change.values.is_empty() {
+        if previous is .Some(k) { let _ = b.rows.remove(k) ?? return }
+        return
+    }
+    let row = StagedRow { intent: move change,index,native }
+    if previous is .Some(k) { b.rows[k] = move row }
+    else {
+        if b.rows.len() >= 200 { fail .Limit("Review or revert the current 200 changes before staging more") }
+        b.rows.push(move row)
+    }
+}
+
+fn RowChange.write(change: RowChange, mut w: std.json.Writer) {
+    w.object { mut o =>
+        o.field_object(change.op.label()) { mut body =>
+            if !(change.op is .Insert) { body.field("original",change.original) }
+            if !(change.op is .Delete) { body.field("values",change.values) }
+        }
+    }
+}
+
+fn RowChange.json(change: RowChange) -> str {
+    let w = std.json.Writer.new()
+    change.write(mut w)
+    w.finish()
+}
+
+fn EditBatch.json(b: EditBatch) -> str {
+    let w = std.json.Writer.new()
+    w.array { mut list => for row in b.rows { row.intent.write(mut list) } }
+    w.finish()
+}
+
+/// A checkpoint may have been captured before keys or assignments were
+/// complete. Keep that evidence available for inspection and explicit discard.
+/// Only a new capture can produce a runnable edit.
+@derive(std.Json)
+priv enum RecordedChange {
+    Insert { values: Vec<NamedCell> }
+    Update { original: Vec<NamedCell>,values: Vec<NamedCell> }
+    Delete { original: Vec<NamedCell> }
+}
+
+fn read_changes(text: str) -> Vec<RowChange> fails { Error } {
+    if text.len() > MIB { fail .Limit("Saved row changes exceed 1 MiB") }
+    let records = decode_document<Vec<RecordedChange>>(text) ?? fail .Storage("Invalid saved row changes")
+    if records.is_empty() || records.len() > 200 { fail .Limit("Recovery requires 1–200 changes") }
+    let changes = Vec.with_capacity<RowChange>(records.len())
+    for record in move records {
+        changes.push(match move record {
+            .Insert { values } => RowChange { op: .Insert,values }
+            .Update { original,values } => RowChange { op: .Update,original,values }
+            .Delete { original } => RowChange { op: .Delete,original }
+        })
+    }
+    changes
+}
+
+/// Profile fields use insertion order. Removing a key fills its slot with
+/// the last entry. Removal order affects the identity. Nested file and
+/// SSH objects keep their field order.
+fn edit_binding(p: Profile) -> str fails { Error } {
+    let fields = std.json.decode<Map<str,std.json.Value>>(std.json.encode(p)) ?? fail .Storage("Invalid edit profile")
+    for name in ["name","group","color"] { let _ = fields.remove(name) ?? fail .Storage("Incomplete edit profile") }
+    std.json.encode(fields)
+}
+
+/// Sorted identities must also match the complete profile byte for byte.
+priv fn sorted_binding(v: std.json.Value, root: bool) -> str {
+    let .Object { keys,.. } = v else { return v.encode() }
+    let names = Vec.new<str>()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if root && (k == "name" || k == "group" || k == "color") { continue }
+        names.push(k.clone())
+    }
+    names.sort_by(|a: str,b: str| -> std.Ordering { a.cmp(b) })
+    let fields = Vec.new<str>()
+    for name in names { fields.push("${std.json.encode(name)}:${sorted_binding(item(v,name),false)}") }
+    let joined = std.text.join(fields,",")
+    "{$joined}"
+}
+
+fn Checkpoint.matches_profile(c: Checkpoint,p: Profile) -> bool fails { Error } {
+    if p.id.is_empty() || c.owner != p.id { return false }
+    if c.profile == edit_binding(p)? || c.profile == sorted_binding(json_of(p)?,true) { return true }
+    // A file-only binding is safe when the stored path is the exact live destination.
+    if p.file is .Some(f) && f.path == p.database && !p.database.is_empty() {
+        let saved = p.file_only_profile() ?? return false
+        return c.profile == sorted_binding(json_of(saved)?,true)
+    }
+    false
+}
+
+/// When a column array cannot identify the original values unambiguously,
+/// include their exact SQLite storage classes in the fingerprint.
+@derive(std.Json)
+struct RecoveryColumns {
+    columns: Vec<Column>
+    storage: Vec<Vec<StorageClass>>
+}
+
+fn Checkpoint.fingerprint(c: Checkpoint) -> RecoveryColumns fails { Error } {
+    if c.columns.starts_with("[") {
+        let columns = decode_document<Vec<Column>>(c.columns) ?? fail .Storage("Invalid saved columns")
+        if std.json.encode(columns) != c.columns { fail .Conflict("The saved column fingerprint changed") }
+        return RecoveryColumns { columns,storage: [] }
+    }
+    let proof = decode_document<RecoveryColumns>(c.columns) ?? fail .Storage("Invalid saved storage evidence")
+    if proof.storage.is_empty() || std.json.encode(proof) != c.columns { fail .Conflict("Invalid saved storage evidence") }
+    proof
+}
+
+/// Infer only classes forced by the saved cell representation and SQLite
+/// affinity. In particular a numeric-looking string in an untyped column
+/// and invalid UTF-8 bytes have multiple possible native representations.
+fn inferred_storage(col: Column,value: Cell) -> Option<StorageClass> {
+    match value {
+        .Null => .Some(.Null)
+        .Binary(bytes) => if std.bytes.is_valid_utf8(bytes.view_of()) { .Some(.Blob) } else { .None }
+        .Text(s) => {
+            let ty = upper(col.data_type)
+            if ty == "TEXT" || s.is_empty() { return .Some(.Text) }
+            if ty == "INTEGER" || ty == "INT" {
+                let parsed: Option<i64> = try std.num.parse_i64(s)
+                if parsed is .Some(n) && "$n" == s && n >= -9007199254740991 && n <= 9007199254740991 {
+                    return .Some(.Integer(n))
+                }
+            }
+            // A REAL-affinity column reads a finite number as REAL. Require
+            // an exact round trip before using its saved display bytes.
+            if ty == "REAL" || ty == "DOUBLE" || ty == "FLOAT" {
+                let number: Option<f64> = try std.num.parse_f64(s)
+                if number is .Some(x) && std.f64.is_finite(x) && plain_f64(x) == s { return .Some(.Real(x.to_bits())) }
+            }
+            if finite_decimal(s) { return .None }
+            match lower(s) {
+                "inf" | "-inf" | "+inf" | "infinity" | "-infinity" | "+infinity" => return .None
+                _ => ()
+            }
+            .Some(.Text)
+        }
+    }
+}
+
+priv fn EditBatch.fingerprint(b: EditBatch) -> str fails { Error } {
+    let columns = b.spec.columns
+    if b.spec.target.engine.descriptor().values.needs_storage() {
+        let extended = false
+        for row in b.rows {
+            if row.native.len() != row.intent.original.len() { fail .Conflict("Missing original storage evidence") }
+            for i in 0..row.native.len() {
+                if inferred_storage(columns[i],row.intent.original[i].value) != .Some(row.native[i]) { extended = true }
+            }
+        }
+        if extended {
+            return std.json.encode(RecoveryColumns { columns: columns.clone(),storage: b.rows.map { row => row.native.clone() } })
+        }
+    }
+    std.json.encode(columns)
+}
+
+fn EditBatch.checkpoint(b: EditBatch,p: Profile,id: str,phase: RecoveryPhase = .Staged) -> Checkpoint fails { Error } {
+    b.spec.target.table.check()?
+    if p.id.is_empty() || id.is_empty() { fail .Storage("Missing edit identity") }
+    let keys = b.spec.key_names()
+    let actual = phase
+    if phase is .Staged {
+        if b.spec.query || !b.spec.target.engine.durable_namespace(b.spec.target.table) { actual = .Stale }
+        for row in b.rows {
+            // An omitted auto-generated key can be submitted, but can never
+            // be verified as a detached insert after a restart.
+            if (try row.intent.key_values(keys)).is_err() { actual = .Stale }
+        }
+    }
+    let checkpoint = Checkpoint { id: id.clone(),owner: p.id.clone(),table: b.spec.target.table.clone(),
+        profile: edit_binding(p)?,columns: b.fingerprint()?,keys,changes: b.json(),phase: actual }
+    checkpoint.validate()?
+    checkpoint
+}

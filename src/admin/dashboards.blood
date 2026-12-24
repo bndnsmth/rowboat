@@ -1,0 +1,238 @@
+namespace rowboat
+
+/// The saved definitions carry no measured data, session evidence or timer.
+@derive(std.Json,Eq)
+@std.Json(deny_unknown_fields: true)
+struct Dashboard {
+    id: str
+    name: str
+    connection_id: str
+    refresh_interval_secs: u32
+    columns: u8
+    cards: Vec<DashboardCard>
+}
+
+@derive(std.Json,Eq)
+@std.Json(deny_unknown_fields: true)
+struct DashboardCard {
+    id: str
+    title: str
+    metric: str
+    column: u8
+    row: u16
+    column_span: u8
+}
+
+@derive(std.Json,Eq)
+@std.Json(deny_unknown_fields: true)
+struct CustomMetric {
+    id: str
+    name: str
+    connection_id: str
+    sql: str
+    enabled: bool = false
+}
+
+fn MetricsProvider.builtins(provider: MetricsProvider) -> Vec<str> {
+    match provider {
+        .PgCatalog => ["numbackends","xact_commit","xact_rollback","blks_read","blks_hit",
+            "tup_returned","tup_fetched","tup_inserted","tup_updated","tup_deleted",
+            "conflicts","temp_files","temp_bytes","deadlocks","database_bytes"]
+    }
+}
+
+fn MetricsProvider.overview(provider: MetricsProvider) -> Vec<str> {
+    match provider {
+        .PgCatalog => ["numbackends","database_bytes","xact_commit","tup_returned","blks_hit","blks_read"]
+    }
+}
+
+fn MetricsProvider.title(provider: MetricsProvider,key: str) -> str {
+    match provider { .PgCatalog => pg_metric_title(key) }
+}
+
+priv fn pg_metric_title(key: str) -> str {
+    match key {
+        "numbackends" => "Connections"
+        "database_bytes" => "Database size"
+        "xact_commit" => "Transactions committed"
+        "xact_rollback" => "Transactions rolled back"
+        "blks_read" => "Blocks read"
+        "blks_hit" => "Buffer hits"
+        "tup_returned" => "Rows returned"
+        "tup_fetched" => "Rows fetched"
+        "tup_inserted" => "Rows inserted"
+        "tup_updated" => "Rows updated"
+        "tup_deleted" => "Rows deleted"
+        "conflicts" => "Recovery conflicts"
+        "temp_files" => "Temporary files"
+        "temp_bytes" => "Temporary bytes"
+        "deadlocks" => "Deadlocks"
+        _ => key.replace("_"," ")
+    }
+}
+
+priv fn dashboard_label(text: str) fails { Error } {
+    check_text(text,"Name or ID")?
+    if text.len() > 256 { fail .Limit("Names and IDs must fit in 256 bytes") }
+}
+
+fn CustomMetric.key(m: CustomMetric) -> str { "custom:${m.id}" }
+
+/// Metadata validation is deliberately separate from the execution policy
+/// in Database.sample. Saving, opening and refreshing a board execute no SQL
+/// from these definitions.
+fn CustomMetric.validate(m: CustomMetric,engine: Engine) fails { Error } {
+    dashboard_label(m.id)?
+    dashboard_label(m.connection_id)?
+    dashboard_label(m.name)?
+    if m.sql.len() > 16384 { fail .Limit("Custom metric SQL must fit in 16 KiB") }
+    if m.sql.contains("\0") { fail .Input("SQL contains NUL") }
+    let start = trim_space_span(m.sql,0,m.sql.len()).start
+    let at = sql_head_end(m.sql,start)
+    if !std.text.eq_ignore_ascii_case(m.sql[start..at],"SELECT") {
+        fail .Input("Start with SELECT, without leading comments or a WITH clause")
+    }
+    // The state file checks statement count only. Empty statements after
+    // the first are harmless. SQL syntax and read-only checks belong to the
+    // explicit sampling operation, including for older saved definitions.
+    let rules = engine.syntax()?.quotes
+    let mode = if rules.restricted_read { QuoteMode.ReadPolicy } else { QuoteMode.Standard }
+    let ended = false
+    while at < m.sql.len() {
+        let b = m.sql.byte(at)
+        if b == ';' { ended = true; at += 1; continue }
+        if white(b) || b == 11 { at += 1; continue }
+        if rules.region(m.sql,at,mode) is .Some(part) {
+            part.check(b)?
+            at = part.stop
+            if part.kind is .Comment { continue }
+        } else { at += 1 }
+        if ended { fail .Input("Use a single SELECT for each metric") }
+    }
+}
+
+fn State.metric_definition(s: State,owner: str,id: str) -> Option<CustomMetric> {
+    let result: Option<CustomMetric> = .None
+    for m in s.custom_metrics {
+        if m.id != id { continue }
+        if result.is_some() || m.connection_id != owner { return .None }
+        result = .Some(m.clone())
+    }
+    result
+}
+
+fn State.dashboard(s: State,owner: str,id: str) -> Option<Dashboard> {
+    let result: Option<Dashboard> = .None
+    for board in s.dashboards {
+        if board.id != id { continue }
+        if result.is_some() || board.connection_id != owner { return .None }
+        result = .Some(board.clone())
+    }
+    result
+}
+
+fn Dashboard.validate(board: Dashboard,s: State,engine: Engine) fails { Error } {
+    dashboard_label(board.id)?
+    dashboard_label(board.connection_id)?
+    dashboard_label(board.name)?
+    if board.refresh_interval_secs < 2 || board.refresh_interval_secs > 3600 { fail .Input("Choose an interval of 2–3600 seconds") }
+    if board.columns < 1 || board.columns > 4 || board.cards.len() > 32 { fail .Limit("Choose 1–4 columns and up to 32 cards") }
+    let ids = Set.new<str>()
+    let slots = Set.new<u64>()
+    let builtin = match engine.descriptor().tools.metrics {
+        .Some(provider) => provider.builtins()
+        .None => []
+    }
+    for card in board.cards {
+        dashboard_label(card.id)?
+        dashboard_label(card.title)?
+        if ids.contains(card.id) { fail .Conflict("Duplicate card ID") }
+        let _ = ids.insert(card.id.clone())
+        if card.metric.starts_with("custom:") {
+            if s.metric_definition(board.connection_id,card.metric[7..card.metric.len()]).is_none() {
+                fail .Conflict("A custom metric is missing or belongs to another connection")
+            }
+        } else if !builtin.contains(card.metric) { fail .Input("Unknown metric for dashboard engine") }
+        let end = card.column.to_u64()+card.column_span.to_u64()
+        if card.row >= 64 || card.column_span == 0 || end > board.columns.to_u64() { fail .Input("Card outside the dashboard") }
+        for col in card.column.to_u64()..end {
+            let k = card.row.to_u64()*4+col
+            if slots.contains(k) { fail .Conflict("Dashboard cards overlap") }
+            let _ = slots.insert(k)
+        }
+    }
+}
+
+fn State.dashboard_owner(s: State,owner: str) -> Engine fails { Error } {
+    let p = select_profile(s.connections,owner,true)?
+    if p.id != owner || !p.engine.supports(.Metrics) { fail .Conflict("Choose a saved connection with metrics support") }
+    p.kind()?
+}
+
+fn State.change_dashboard(mut s: State,b: Dashboard,was: Option<Dashboard>,remove: bool) fails { Error } {
+    let engine = s.dashboard_owner(b.connection_id)?
+    let exists = false
+    for old in s.dashboards {
+        if old.id != b.id { continue }
+        if exists || b.connection_id != old.connection_id || !(was is .Some(w) && w == old) {
+            fail .Conflict("Dashboard changed. Reopen it before saving.")
+        }
+        exists = true
+    }
+    if exists != was.is_some() || remove && !exists { fail .Conflict("Dashboard no longer exists") }
+    if !remove {
+        b.validate(s,engine)?
+        if !exists && s.dashboards.len() >= 128 { fail .Limit("At most 128 saved dashboards") }
+    }
+    s.dashboards.retain { board => board.id != b.id }
+    if !remove { s.dashboards.push(b.clone()) }
+}
+
+priv fn Dashboard.remove_metric(mut board: Dashboard,key: str) {
+    board.cards.retain { c => c.metric != key }
+}
+
+fn State.change_metric(mut s: State,m: CustomMetric,was: Option<CustomMetric>,remove: bool) fails { Error } {
+    let engine = s.dashboard_owner(m.connection_id)?
+    let exists = false
+    let count: u64 = 0
+    for old in s.custom_metrics {
+        if old.connection_id == m.connection_id { count += 1 }
+        if old.id != m.id { continue }
+        if exists || old.connection_id != m.connection_id || !(was is .Some(w) && w == old) {
+            fail .Conflict("Metric changed. Reopen it before saving.")
+        }
+        exists = true
+    }
+    if exists != was.is_some() || remove && !exists { fail .Conflict("Metric no longer exists") }
+    if !remove {
+        m.validate(engine)?
+        if !exists && (count >= 32 || s.custom_metrics.len() >= 512) { fail .Limit("At most 32 custom metrics per connection and 512 in all") }
+    }
+    s.custom_metrics.retain { metric => metric.id != m.id }
+    if remove {
+        let key = m.key()
+        for i in 0..s.dashboards.len() {
+            if s.dashboards[i].connection_id == m.connection_id { s.dashboards[i].remove_metric(key) }
+        }
+    } else { s.custom_metrics.push(m.clone()) }
+}
+
+enum SampleTask { Builtin, Once(CustomMetric) }
+enum SampleResult { Builtin(DashboardSample), Once(CustomMetric,CustomSample) }
+
+fn SampleTask.run(task: SampleTask,p: Profile) -> SampleResult needs { Database,std.sys.Clock } fails { Error } {
+    let engine = Database.engine()
+    engine.require(.Metrics)?
+    if p.kind()? != engine { fail .Conflict("The metric owner changed") }
+    if !(Database.transaction() is .Idle) { fail .Conflict("End the server transaction before sampling") }
+    match task {
+        .Builtin => .Builtin(DashboardSample { origin: connection_origin()?,sample: metrics()? })
+        .Once(m) => {
+            if !m.enabled || m.connection_id != p.id { fail .Conflict("This metric is disabled or belongs to a different connection") }
+            m.validate(engine)?
+            .Once(m.clone(),sample_custom(m.sql)?)
+        }
+    }
+}

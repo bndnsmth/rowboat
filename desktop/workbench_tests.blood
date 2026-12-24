@@ -1,0 +1,149 @@
+namespace rowboat
+
+test "native named space and text events compose one SQL statement" {
+    let ed = Editor.new("",.SQLite)
+    ed.replace("select",.SQLite)
+    ed.edit_key(.Space,ui.Mods {},.SQLite)
+    ed.edit_key(.Space,ui.Mods { cmd: true },.SQLite)
+    ed.replace("42;",.SQLite)
+    assert ed.text == "select 42;"
+    assert ed.run_span(.Current)?.end == ed.text.len()
+}
+
+test "edits remap both pane selections at UTF-8 and grapheme boundaries" {
+    let ed = Editor.new("α👩‍💻b\r\nz",.SQLite)
+    ed.split = true
+    ed.second = true
+    ed.select(ed.text.len(),ed.text.len())
+    ed.second = false
+    ed.select(2,2)
+    ed.edit_key(.Delete,ui.Mods {},.SQLite)
+    assert ed.text == "αb\r\nz"
+    assert ed.right.session.selection.caret == ed.text.len()
+    assert ed.left.session.rev == ed.right.session.rev
+    assert ed.line(5) == 1 && ed.line_end(0) == 3
+    ed.splice(.Undo,.SQLite)
+    assert ed.text == "α👩‍💻b\r\nz"
+    ed.splice(.Redo,.SQLite)
+    assert ed.text == "αb\r\nz"
+    ed.select(0,ed.text.len())
+    ed.toggle_comments(.SQLite)
+    assert ed.text == "-- αb\r\n-- z"
+    ed.toggle_comments(.SQLite)
+    assert ed.text == "αb\r\nz"
+}
+
+test "current execution respects explicit ranges, quotes, comments and PostgreSQL dollar bodies" {
+    let ed = Editor.new(r"SELECT $$a;b$$; /* ; */ SELECT 'λ;'; DELETE FROM t;",.PostgreSQL)
+    let first = ed.run_span(.Current)?
+    assert ed.text[first.start..first.end] == r"SELECT $$a;b$$;"
+    let at = ed.text.find("λ") ?? 0
+    ed.select(at,at)
+    let second = ed.run_span(.Current)?
+    assert ed.text[second.start..second.end] == "/* ; */ SELECT 'λ;';"
+    ed.select(at+2,at)
+    assert ed.selected_text() == "λ"
+    assert ed.run_span(ed.scope())? == ed.span()
+    let all_sql = ed.run_span(.All)?
+    assert all_sql.start == 0 && all_sql.end == ed.text.len()
+    let bad = Editor.new("SELECT 'oops; DELETE FROM t",.SQLite)
+    assert (try bad.run_span(.Current)).is_err()
+}
+
+test "SQL formatting keeps quoted content and repeated snippet fields preserve all offsets" {
+    let ed = Editor.new("select 'x;y' as msg from t where id = 1;",.SQLite)
+    ed.format(.SQLite)?
+    assert ed.text == "select 'x;y' as msg\nfrom t\nwhere id = 1;"
+    ed.splice(.Undo,.SQLite)
+    assert ed.text == "select 'x;y' as msg from t where id = 1;"
+    let snip = Snippet { id: "s", name: "Look up",trigger: "sel",body: r"SELECT ${2:id} FROM ${1:t} WHERE ${2} = ${0}" }
+    let out = snippet_by_name([snip],"sel",[SnippetValue { name: "1",value: "λ" }])?
+    assert out.text == "SELECT id FROM λ WHERE id = "
+    assert out.tabstops.len() == 2 && out.tabstops[0].name == "1" && out.tabstops[1].ranges.len() == 2
+    assert out.final_caret == out.text.len()
+    for r in out.tabstops[1].ranges { assert out.text[r.start..r.end] == "id" }
+}
+
+test "grid projection copies in display order and preserves duplicate columns and typed values" {
+    let sheet = Sheet.new(Grid { columns: [Column { name: "id" },Column { name: "tag" }],
+        rows: [[.Text("B"),.Null],[.Text("A"),.Binary([0,255])],[.Text("C"),.Text("line\nbreak")]],complete: true })
+    sheet.order(0,false)
+    assert sheet.visible == .Indexed([1,0,2])
+    sheet.select(Point { row: 1,col: 1 },false)
+    sheet.select(Point {},true)
+    let selected = sheet.project(.Selection)?
+    assert selected.rows[0][1] == Cell.Binary([0,255])
+    assert selected.rows[1][1] is .Null
+    assert clipboard_grid(selected,.JSON)?.contains("00ff")
+    assert clipboard_grid(selected,.Headers)?.starts_with("id\ttag\n")
+    assert clipboard_grid(selected,.Markdown)?.contains("| --- |")
+    selected.columns[0].name = "tag"
+    assert (try clipboard_grid(selected,.JSON)).is_err()
+    sheet.find = "BREAK"
+    sheet.rebuild()
+    assert sheet.visible == .Indexed([2]) && !sheet.selected && sheet.source.rows[0][0] == Cell.Text("B")
+}
+
+test "live SQLite editor services resolve aliases, inspect plans, and respect cancellation retirement" {
+    provide { std.sys.Host, Drivers, Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-editor")?
+        defer dir.close_quiet()
+        let profile = file_profile(dir.join("example.db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(profile,"",t)?
+        defer db.close()
+        let gate = std.sync.Mutex.new(Interrupts {})
+        defer { let _ = gate.into_inner() }
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE teams(id INTEGER PRIMARY KEY, display_name TEXT)")?
+            let info = inspect_session(profile,"")?
+            assert info.tables.len() == 1 && info.schema == "main"
+            let text = "SELECT t.dis FROM teams AS t"
+            let result = complete_sql(text,12,"main",20)?
+            assert !result.items.is_empty() && result.items[0].label == "display_name"
+            let plan = explain_plan("SELECT id FROM teams WHERE id=1",.Estimate)?
+            assert !plan.roots.is_empty() && plan.tree().contains("SEARCH")
+            t.register(31,gate)
+            interrupt(gate,31)
+            assert execute("SELECT 1").error is .Some(.Cancelled(_))
+            retire(31,gate)
+        }
+        let next = Ticket.new(5000)?
+        defer next.close()
+        next.register(32,gate)
+        interrupt(gate,31)
+        provide { Connected(db,next) } { assert scalar("SELECT 1")? == "1" }
+        retire(32,gate)
+    }
+}
+
+test "streamed import fingerprint and rollback protect the target from late changes" {
+    provide { std.sys.Host, Drivers, Buffered, SilentProgress } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-apply")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("target.db")?,.CreateIfMissing)?
+        let path = dir.join("rows.csv")?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        let table = Table { schema: "main",name: "t" }
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)")?
+            save_private(path,"id,name\n1,one\n2,two\n")?
+            let preview = preview_import(path,.Csv,t)?
+            assert preview.rows == 2
+            save_private(path,"id,name\n1,one\n2,TWO\n")?
+            assert (try apply_import(table,preview,t)).is_err()
+            assert Database.transaction() is .Idle && scalar("SELECT count(*) FROM t")? == "0"
+            let fresh = preview_import(path,.Csv,t)?
+            apply_import(table,fresh,t)?
+            assert scalar("SELECT name FROM t WHERE id=2")? == "TWO"
+            save_private(path,"id,name\n3,three\n1,one\n")?
+            let conflict = preview_import(path,.Csv,t)?
+            assert (try apply_import(table,conflict,t)).is_err()
+            assert Database.transaction() is .Idle && scalar("SELECT count(*) FROM t")? == "2"
+        }
+    }
+}

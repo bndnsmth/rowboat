@@ -1,0 +1,150 @@
+namespace rowboat
+
+/// Decode ExecStatusType at the driver boundary. Only these libpq results
+/// belong to the protocol exchanges Rowboat issues. Unknowns fail closed.
+@derive(Copy,Eq,Show)
+enum PgStatus { Empty, Command, Tuples, Copy, Failed, Single, Sync, Skipped, Chunk, Invalid }
+
+fn pg_status(code: i32) -> PgStatus {
+    match code {
+        0 => .Empty
+        1 => .Command
+        2 => .Tuples
+        3 | 4 | 8 => .Copy
+        7 => .Failed
+        9 => .Single
+        10 => .Sync
+        11 => .Skipped
+        12 => .Chunk
+        _ => .Invalid
+    }
+}
+
+/// A control exchange has a fixed reply grammar. Ordinary queries cannot
+/// supply a control receipt. Only approved setup batches use simple Query.
+@derive(Copy,Eq,Show)
+enum PgReceipt {
+    Begin(u8), Settings(u8), Commit, Rollback, Savepoint, RollbackTo, Release,
+    ConfigRow(PgSettings), ConfigEnd, Complete, Invalid
+}
+
+/// Restore the lexer and decoder settings inside a caller's transaction,
+/// or restore the session defaults after the caller ends it.
+@derive(Copy,Eq,Show)
+enum PgSettings { Transaction, Session }
+
+fn PgSettings.sql(scope: PgSettings) -> str {
+    match scope {
+        .Transaction => "SELECT pg_catalog.set_config('standard_conforming_strings','on',true), pg_catalog.set_config('bytea_output','hex',true)"
+        .Session => "SELECT pg_catalog.set_config('default_transaction_read_only','on',false), pg_catalog.set_config('standard_conforming_strings','on',false)"
+    }
+}
+
+fn PgSettings.confirmed(scope: PgSettings,result: u64) -> bool needs { Native } {
+    if Native.pg_count(result) != 2 || Native.pg_null(result,0,0) != 0 || Native.pg_null(result,0,1) != 0 { return false }
+    let second = match scope { .Transaction => "hex", .Session => "on" }
+    Native.pg_size(result,0,0) == 2 && Native.pg_size(result,0,1) == second.len().to_i32() &&
+        c_text(Native.pg_value(result,0,0)) == "on" && c_text(Native.pg_value(result,0,1)) == second
+}
+
+fn PgSettings.apply(scope: PgSettings,s: Session,t: Ticket) needs { Drivers,Events,std.sys.Clock } fails { Error } {
+    pg_control(s,t,scope.sql(),.ConfigRow(scope))?
+}
+
+fn TransactionControl.receipt(op: TransactionControl) -> PgReceipt {
+    op.action().pg_receipt()
+}
+
+/// A read-only script has already been parsed into individual commands.
+/// Use the same grammar for user controls as for internal transaction scopes.
+fn Action.pg_receipt(action: Action) -> PgReceipt {
+    match action {
+        .Begin => .Begin(0)
+        .End { commit,.. } => if commit { .Commit } else { .Rollback }
+        .Savepoint(.Create) => .Savepoint
+        .Savepoint(.RollbackTo) => .RollbackTo
+        .Savepoint(.Release) => .Release
+        .Read(_) => .Invalid
+    }
+}
+
+/// A SELECT tag counts every DataRow, even when retention is truncated.
+/// SHOW and EXPLAIN have no affected count in their native command tags.
+fn ReadKind.pg_affected(kind: ReadKind,tag: str,seen: u64) -> Option<u64> {
+    match kind {
+        .Select => {
+            if !tag.starts_with("SELECT ") || tag.len() <= 7 { return .None }
+            let digits = tag[7..tag.len()]
+            if digits.len() > 1 && digits.byte(0) == '0' || !digit(digits.byte(0)) { return .None }
+            let count = std.num.parse_u64(digits) ?? return .None
+            if count == seen { .Some(count) } else { .None }
+        }
+        .Show => if tag == "SHOW" { .Some(0) } else { .None }
+        .Explain => if tag == "EXPLAIN" { .Some(0) } else { .None }
+        .Describe => .None
+    }
+}
+
+fn PgReceipt.accept(expected: PgReceipt,status: PgStatus,tag: str) -> PgReceipt {
+    // A fixed SELECT set_config(...) returns exactly one single-row result
+    // and its SELECT 1 completion. All other controls are command-only.
+    if expected is .ConfigRow(_) && status is .Single { return .ConfigEnd }
+    if expected is .ConfigEnd && status is .Tuples && tag == "SELECT 1" { return .Complete }
+    if !(status is .Command) { return .Invalid }
+    match expected {
+        .Begin(n) => if tag != "BEGIN" { .Invalid } else if n == 0 { .Complete } else { .Settings(n) }
+        .Settings(n) => if tag != "SET" || n == 0 { .Invalid } else if n == 1 { .Complete } else { .Settings(n-1) }
+        .Commit => if tag == "COMMIT" { .Complete } else { .Invalid }
+        .Rollback | .RollbackTo => if tag == "ROLLBACK" { .Complete } else { .Invalid }
+        .Savepoint => if tag == "SAVEPOINT" { .Complete } else { .Invalid }
+        .Release => if tag == "RELEASE" { .Complete } else { .Invalid }
+        .ConfigRow(_) | .ConfigEnd | .Complete | .Invalid => .Invalid
+    }
+}
+
+/// ROLLBACK and ROLLBACK TO share a tag. Their ReadyForQuery states differ.
+fn PgReceipt.ready(expected: PgReceipt,state: Transaction) -> bool {
+    match expected {
+        .Commit | .Rollback | .ConfigRow(.Session) => state is .Idle
+        .Begin(_) | .Savepoint | .RollbackTo | .Release | .ConfigRow(.Transaction) => state is .Active
+        .Settings(_) | .ConfigEnd | .Complete | .Invalid => false
+    }
+}
+
+priv fn require_pg_transaction(s: Session,expected: Transaction) needs { Native } fails { Error } {
+    if s.transaction() != expected {
+        s.retire()
+        fail .Conflict("PostgreSQL transaction state changed unexpectedly. Reconnect before continuing.")
+    }
+}
+
+priv fn pg_begin(s: Session,t: Ticket,mode: TransactionMode) needs { Drivers,Events,std.sys.Clock } fails { Error } {
+    let command = match mode {
+        .Snapshot | .Catalog => pg.format_begin_sql(pg.TxOptions { isolation: .RepeatableRead,read_only: true })
+        .Read => "BEGIN READ ONLY"
+        .Write | .Manual => if s.readonly { "BEGIN READ ONLY" } else { "BEGIN" }
+    }
+    if mode is .Catalog {
+        pg_control(s,t,"$command; SET LOCAL search_path = pg_catalog",.Begin(1))?
+    } else { pg_control(s,t,command,.Begin(0))? }
+}
+
+priv fn pg_control(s: Session,t: Ticket,text: str,expected: PgReceipt)
+    needs { Drivers,Events,std.sys.Clock } fails { Error } {
+    let discard = Collector { start: std.sys.Clock.now(),options: Options { limit: 0 } }
+    t.check()?
+    let batch = expected is .Begin(n) && n != 0
+    pg_start(s,text,[],!batch,.One)?
+    let reply = try { pg_reply(s,t,mut discard,.Control(expected))? } catch { e => {
+        // A genuine server rejection is a completed exchange. A drain after
+        // a transport or deadline failure cannot recover a missing COMMIT
+        // or prove which same-named savepoint would now be released.
+        if (expected is .Commit || expected is .Savepoint || expected is .Release) &&
+            !discard.report.server_rejected { s.retire() }
+        fail e
+    } }
+    if !(reply.receipt is .Complete) || !expected.ready(s.transaction()) {
+        s.retire()
+        fail .Conflict("PostgreSQL did not confirm the transaction command. Verify the outcome before reconnecting.")
+    }
+}

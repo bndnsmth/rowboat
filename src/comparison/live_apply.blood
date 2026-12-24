@@ -1,0 +1,227 @@
+namespace rowboat
+
+/// Only catalog data crosses worker queues. A linear connection always stays
+/// with its owning worker, including when both sessions share a queue.
+struct LiveSource {
+    priv session: u64
+    priv spec: ComparisonRequest
+    priv catalog: Survey
+    priv digest: str
+}
+
+/// After preview the two large surveys can be dropped. Keep exact fingerprints
+/// of their native evidence, the generation of each session and the typed plan.
+priv struct LiveDestination {
+    engine: Engine
+    spec: ComparisonRequest
+    digest: str
+    plan_digest: str
+    locks: Vec<Table>
+}
+
+struct LivePermit {
+    priv source_session: u64
+    priv destination_session: u64
+    priv source_digest: str
+    priv target: LiveDestination
+    priv plan: DdlPlan
+}
+
+struct LiveReview {
+    priv permit: Option<LivePermit> = .None
+    sql: str
+    details: str
+    source: str
+    destination: str
+    report: str
+    evidence: str
+    steps: u64
+    changed: u64
+    blocked: u64
+    destructive: u64
+}
+
+fn LiveReview.can_apply(r: LiveReview) -> bool { r.permit.is_some() }
+
+fn LiveReview.confirm(r: LiveReview,spec: ComparisonRequest,confirmation: str) -> LivePermit fails { Error } {
+    let .Some(proof) = r.permit else { fail .Conflict("There is no executable review for this selection") }
+    if proof.target.spec != spec || proof.plan.sql() != r.sql {
+        fail .Conflict("The comparison inputs or SQL changed. Compare again.")
+    }
+    if confirmation != spec.mapping.destination {
+        fail .Input("Type the exact destination schema to confirm this plan")
+    }
+    proof.clone()
+}
+
+priv fn survey_digest(s: Survey) -> str fails { Error } {
+    let text = match s {
+        .Schema(data) => std.json.encode(data)
+        .Attributes(data) => std.json.encode(data)
+        .Definition(data) => std.json.encode(data)
+    }
+    if text.len() > 64*MIB { fail .Limit("Live catalog exceeds 64 MiB. Choose a smaller scope.") }
+    digest_text(text)
+}
+
+priv fn live_session() -> u64 needs { Database } fails { Error } {
+    if !Database.engine().supports(.Compare) || !(Database.transaction() is .Idle) || Database.session_id() == 0 {
+        fail .Conflict("Live comparison needs verified, idle sessions with comparison support")
+    }
+    Database.session_id()
+}
+
+priv fn read_live_source(spec: ComparisonRequest) -> LiveSource needs { Database } fails { Error } {
+    let session = live_session()?
+    let catalog = survey(spec,true)?
+    let digest = survey_digest(catalog)?
+    LiveSource { session,spec: spec.clone(),catalog,digest }
+}
+
+priv fn survey_original(s: Survey) -> str {
+    match s {
+        .Schema(_) => ""
+        .Attributes(data) => data.definition.clone()
+        .Definition(data) => data.object.definition.clone()
+    }
+}
+
+/// Keep both endpoints visible even when the first contains several MiB of
+/// operator and cast proofs. Those records stay in the encoded report.
+priv fn live_evidence(title: str,d: DefinitionSnapshot) -> str {
+    let e = d.evidence
+    let key = if d.scope is .ViewQuery { "relacl" } else { "proacl" }
+    let record = item(d.object.catalog,"record")
+    let acl = if (try record.get(key)) is .Ok(value) { std.json.encode_pretty(value) } else { "Unavailable" }
+    let text = "$title  ·  ${d.object.identity.quoted()}\nEnvironment: ${std.json.encode_pretty(e.environment)}\nLocale: ${std.json.encode_pretty(e.locale)}\nACL ($key): $acl\nDependencies (${e.dependencies.len()}):\n"
+    for dep in e.dependencies {
+        if text.len() >= 16384 { break }
+        text.push(std.json.encode_pretty(dep))
+        text.push("\n")
+    }
+    if e.view_dependencies is .Some(deps) && text.len() < 16384 {
+        text.push("View dependencies (${deps.len()}):\n")
+        for dep in deps {
+            if text.len() >= 16384 { break }
+            text.push(std.json.encode_pretty(dep))
+            text.push("\n")
+        }
+    }
+    if text.len() > 16384 { return "${text_prefix(text,16384)}\n… preview truncated\n" }
+    text
+}
+
+priv fn pg_survey_locks(s: Survey) -> Vec<Table> {
+    match s {
+        .Schema(data) => {
+            let names: Vec<str> = [item.name.clone() for item in data.tables]
+            names.sort()
+            [Table { schema: data.schema.clone(),name: n.clone() } for n in names]
+        }
+        .Attributes(data) => if data.identity.parent is .Some(n) {
+            [Table { schema: data.identity.schema.clone(),name: n.clone() }]
+        } else { [] }
+        .Definition(data) => if data.scope is .ViewQuery {
+            [Table { schema: data.object.identity.schema.clone(),name: data.object.identity.name.clone() }]
+        } else { [] }
+    }
+}
+
+priv fn live_review_text(result: ComparisonReview,locks: u64) -> (str,u64) {
+    let lines: Vec<str> = []
+    if !result.blockers.is_empty() {
+        lines.push("BLOCKED  ·  No SQL will be executed.")
+        for reason in result.blockers { lines.push("  $reason") }
+        lines.push("")
+    }
+    let changed = result.differences.len()
+    for difference in result.differences { lines.push(difference.clone()) }
+    for item in result.objects {
+        let action = std.json.encode(item.change).trim_matches("\"")
+        let kind = std.json.encode(item.kind).trim_matches("\"")
+        if !(item.change is .Preserve || item.change is .Unchanged || item.change is .Blocked) { changed += 1 }
+        let member = if item.kind is .Table { "" } else { "  ·  $kind  ${quote(item.name)}" }
+        lines.push("$action  ·  ${quote(item.table)}$member   —   ${item.detail}")
+    }
+    if lines.is_empty() { lines.push("The supported definitions match.") }
+    lines.push("")
+    for text in result.plan.warnings { lines.push(text.clone()) }
+    if !result.plan.statements.is_empty() {
+        lines.push("Apply checks the source again, then verifies the destination in its own transaction.")
+        if locks != 0 { lines.push("Destination relations to lock: $locks (ACCESS EXCLUSIVE). Other sessions may wait.") }
+        lines.push("")
+        for i in 0..result.plan.statements.len() {
+            let step = result.plan.statements[i]
+            let marker = if step.destructive { "  ·  Destructive" } else { "" }
+            lines.push("Step ${i+1}$marker  ·  ${step.reason}")
+        }
+    }
+    (std.text.join(lines,"\n"),changed)
+}
+
+fn Survey.engine(data: Survey) -> Engine fails { Error } {
+    match data {
+        .Schema(snapshot) => Engine.from_wire(snapshot.engine)?
+        .Attributes(snapshot) => Engine.from_wire(snapshot.identity.engine)?
+        .Definition(snapshot) => Engine.from_wire(snapshot.object.identity.engine)?
+    }
+}
+
+priv fn review_live_pair(a: LiveSource,b: Survey,session: u64) -> LiveReview fails { Error } {
+    if a.session == session || session == 0 || a.session == 0 { fail .Conflict("Select two distinct physical sessions") }
+    let engine = b.engine()?
+    if !a.catalog.engine()?.comparable(engine) { fail .Conflict("The reviewed engines are incompatible") }
+    let compared = compare_surveys(a.spec,a.catalog,b)?
+    if !compared.plan.statements.is_empty() { compared.plan.check_executable()? }
+    if compared.plan.outside() { fail .Input("A live comparison requires a transactional plan") }
+    let sql = compared.plan.sql()
+    let locks = comparison_locks(engine.comparison_provider()?,b)
+    let (details,changed) = live_review_text(compared,locks.len())
+    let source = survey_original(a.catalog)
+    let destination = survey_original(b)
+    if details.len()+source.len()+destination.len()+sql.len() > 16*MIB {
+        fail .Limit("Comparison preview exceeds 16 MiB. Choose a smaller scope.")
+    }
+    let evidence = if a.catalog is .Definition(src) && b is .Definition(dst) {
+        "${live_evidence("Source",src)}\n${live_evidence("Destination",dst)}"
+    } else if compared.json.len() > CLIPBOARD_BYTES { text_prefix(compared.json,32768) } else { "" }
+    // Never offer a partial JSON document or retain an uncopyable report.
+    if compared.json.len() > CLIPBOARD_BYTES { compared.json = "" }
+    let review = LiveReview { sql,details,source,destination,evidence,report: move compared.json,steps: compared.plan.statements.len(),
+        blocked: compared.blockers.len(),destructive: compared.plan.risk(),changed }
+    if review.steps > 0 && review.blocked == 0 && engine.descriptor().comparison_support(a.spec.kind,a.spec.scope) is .Plan {
+        let target = LiveDestination { engine,spec: a.spec.clone(),digest: survey_digest(b)?,
+            plan_digest: digest_text(std.json.encode(compared.plan)),locks }
+        review.permit = .Some(LivePermit { source_session: a.session,destination_session: session,
+            source_digest: a.digest.clone(),target,plan: move compared.plan })
+    }
+    review
+}
+
+priv fn read_live_destination(a: LiveSource) -> LiveReview needs { Database } fails { Error } {
+    let session = live_session()?
+    if !a.catalog.engine()?.comparable(Database.engine()) { fail .Conflict("The selected engines are incompatible") }
+    let b = survey(a.spec,false)?
+    review_live_pair(a,b,session)?
+}
+
+/// This path is entered only on explicit Apply. The desktop cannot construct
+/// a ChangeReview from a preview or manufacture either native session id.
+priv fn recheck_live_source(permit: LivePermit) -> ChangeReview needs { Database } fails { Error } {
+    if live_session()? != permit.source_session || !Database.engine().comparable(permit.target.engine) {
+        fail .Conflict("Source session changed. Compare again.")
+    }
+    let fresh = survey(permit.target.spec,true)?
+    if survey_digest(fresh)? != permit.source_digest { fail .Conflict("Source catalog changed. Compare again.") }
+    ChangeReview { session: permit.destination_session,engine: permit.target.engine,
+        source: .Mapped(permit.target.clone()),plan: permit.plan.clone() }
+}
+
+priv fn live_current(target: LiveDestination,plan: DdlPlan) -> bool needs { Database } fails { Error } {
+    if !target.engine.comparable(Database.engine()) { return false }
+    if digest_text(std.json.encode(plan)) != target.plan_digest || plan.statements.is_empty() || plan.outside() { return false }
+    if !(target.engine.descriptor().comparison_support(target.spec.kind,target.spec.scope) is .Plan) { return false }
+    let fresh = recheck_destination(target.spec.provider(target.engine)?,target)?
+    if survey_digest(fresh)? != target.digest { fail .Conflict("Destination catalog changed. Compare again.") }
+    true
+}

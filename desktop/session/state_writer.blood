@@ -1,0 +1,103 @@
+namespace rowboat
+
+/// Query completion and profile selection are frequent, implicit changes.
+/// Keep just one immutable snapshot on the worker. Changes made during a
+/// write stay in the workbench until its receipt releases the slot.
+struct StateWrite { serial: u64,store: Store,state: State }
+struct StateReceipt { serial: u64,result: Result<(),Error> }
+struct StateWriter {
+    incoming: std.sync.Channel<StateWrite>
+    replies: std.sync.Channel<StateReceipt>
+}
+
+fn StateWriter.new() -> StateWriter {
+    StateWriter { incoming: std.sync.Channel.new<StateWrite>(1),replies: std.sync.Channel.new<StateReceipt>(1) }
+}
+
+fn StateWriter.ready(w: StateWriter) -> bool {
+    !w.incoming.is_closed() && !w.replies.is_closed()
+}
+
+fn StateWrite.save(move next: StateWrite) -> StateReceipt needs { std.sys.Fs } {
+    StateReceipt { serial: next.serial,result: try next.store.save(next.state) }
+}
+
+fn StateWriter.start(w: StateWriter) needs { std.sys.Fs } {
+    defer w.replies.close()
+    loop {
+        let next = w.incoming.recv() ?? break
+        if w.replies.send(next.save()) is .Err(_) { break }
+    }
+}
+
+fn StateWriter.stop(w: StateWriter) {
+    w.incoming.close()
+    w.replies.close()
+}
+
+fn StateWriter.close(move w: StateWriter) {
+    let StateWriter { incoming,replies } = move w
+    incoming.release()
+    replies.release()
+}
+
+fn StateWriter.receipt(w: StateWriter,serial: u64,wait: bool) -> Option<StateReceipt> {
+    if serial == 0 { return .None }
+    loop {
+        if wait {
+            let reply = w.replies.recv() ?? break
+            if reply.serial == serial { return .Some(move reply) }
+            continue
+        }
+        let message = w.replies.try_recv()
+        if message is .Err(.Empty) { return .None }
+        let .Ok(reply) = move message else { break }
+        if reply.serial == serial { return .Some(move reply) }
+    }
+    .Some(StateReceipt { serial,result: .Err(.Storage("Application state writer stopped.")) })
+}
+
+/// Explicit changes (including keyring policy) become visible only after
+/// publication. An earlier autosave cannot finish after this replacement.
+service StatePublication {
+    fn replace(store: Store,after: u64,next: State) fails { Error }
+}
+
+layer OrderedState(w: StateWriter): StatePublication needs { std.sys.Fs } {
+    fn replace(store: Store,after: u64,next: State) fails { Error } {
+        if after != 0 {
+            // A failed earlier write is superseded by this complete snapshot.
+            let _ = w.receipt(after,true)
+        }
+        if !w.ready() { fail .Storage("Application state writer is unavailable.") }
+        store.save(next)?
+    }
+}
+
+fn Workbench.queue_state(mut s: Workbench,w: StateWriter,store: Store) fails { Error } {
+    if !s.dirty || s.saving != 0 { return }
+    if s.headless || !s.writable || !w.ready() { fail .Storage("Application state writer is unavailable.") }
+    s.write_serial += 1
+    let next = StateWrite { serial: s.write_serial,store: store.clone(),state: s.state.persistence_snapshot() }
+    if w.incoming.try_send(move next) is .Err(_) { fail .Storage("Could not queue the application state.") }
+    s.saving = s.write_serial
+    s.dirty = false
+}
+
+fn Workbench.state_receipt(mut s: Workbench,w: StateWriter,wait: bool) -> bool {
+    if s.saving == 0 { return false }
+    let reply = w.receipt(s.saving,wait) ?? return false
+    s.saving = 0
+    match move reply.result {
+        .Ok(_) => s.state_error = ""
+        .Err(e) => {
+            s.dirty = true
+            s.state_error = e.message()
+        }
+    }
+    true
+}
+
+fn Workbench.has_storage_error(s: Workbench) -> bool {
+    !s.storage_error.is_empty() || !s.state_error.is_empty()
+}

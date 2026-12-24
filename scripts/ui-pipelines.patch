@@ -1,0 +1,69 @@
+--- a/linux/wgpu_linux.c
++++ b/linux/wgpu_linux.c
+@@ -231,6 +231,15 @@
+     map_wait_release(w);
+ }
+ 
++static void on_pso_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type,
++                         WGPUStringView msg, void *u1, void *u2) {
++    (void)u2;
++    if (status == WGPUPopErrorScopeStatus_Success && type == WGPUErrorType_NoError)
++        ++*(unsigned *)u1;
++    else
++        on_error(NULL, type, msg, NULL, NULL);
++}
++
+ static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs, WGPUBlendState blend) {
+     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
+     target.format = g->view_fmt;
+@@ -250,7 +259,23 @@
+     desc.multisample.count = 1;
+     desc.multisample.mask = 0xFFFFFFFFu;
+     desc.fragment = &frag;
+-    return wgpuDeviceCreateRenderPipeline(g->device, &desc);
++    // wgpu-native v29.0.1.1 returns a handle even on validation/OOM errors.
++    // These are its only supported filters; both pop callbacks run inline.
++    unsigned clean = 0;
++    WGPUPopErrorScopeCallbackInfo info = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
++    info.mode = WGPUCallbackMode_AllowSpontaneous;
++    info.callback = on_pso_scope;
++    info.userdata1 = &clean;
++    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
++    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_OutOfMemory);
++    WGPURenderPipeline pso = wgpuDeviceCreateRenderPipeline(g->device, &desc);
++    wgpuDevicePopErrorScope(g->device, info);
++    wgpuDevicePopErrorScope(g->device, info);
++    if (clean != 2) {
++        if (pso) wgpuRenderPipelineRelease(pso);
++        return NULL;
++    }
++    return pso;
+ }
+ 
+ // Standard pipelines blend premultiplied source-over, as metal_mac.m's do.
+@@ -393,10 +418,7 @@
+     g->quad_pso = make_pso(g, g->frame_pl, "quad_vs", "quad_fs");
+     g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", vib_blend);
+     g->glyph_pso = make_pso(g, g->frame_pl, "glyph_vs", "glyph_fs");
+-    g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
+-    g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
+-    g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
+-    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
++    return g->quad_pso && g->vibrancy_pso && g->glyph_pso;
+ }
+ 
+ static bool make_resources(UiGpu *g) {
+@@ -882,6 +904,13 @@
+     float sidebar_w_pt
+ ) {
+     if (!g || !g->device || !configure_targets(g)) return 0;
++    // Compile optional pipelines on their first frame, before modifying the
++    // atlas or acquiring a surface. Fail the entire frame if creation fails.
++    if (tri_count && !g->tri_pso) g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
++    if (stroke_count && !g->stroke_pso) g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
++    if (image_count && !g->image_pso) g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
++    if ((tri_count && !g->tri_pso) || (stroke_count && !g->stroke_pso) ||
++        (image_count && !g->image_pso)) return 0;
+     ui_text_begin_frame(g->text);
+ 
+     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };

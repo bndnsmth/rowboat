@@ -1,0 +1,173 @@
+namespace rowboat
+
+@derive(std.Json,Eq,Show)
+struct NamespaceMapping { source: str,destination: str }
+
+@derive(std.Json)
+struct AttributeComparison { differences: Vec<str>,edit: ObjectEdit }
+
+fn verify_pair(a: ObjectIdentity,b: ObjectIdentity,mapping: NamespaceMapping) fails { Error } {
+    let engine = Engine.from_wire(a.engine)?
+    if !engine.supports(.Compare) || !engine.descriptor().has_object(a.kind) || b.engine != a.engine || a.kind != b.kind || a.name != b.name ||
+        a.signature != b.signature || a.parent != b.parent || a.schema != mapping.source || b.schema != mapping.destination {
+        fail .Conflict("Comparison requires matching object identities in the explicitly mapped namespaces")
+    }
+    let _ = a.provider(engine)?
+    let _ = b.provider(engine)?
+}
+
+priv struct AttributeChange { difference: str,patch: ObjectPatch }
+
+fn compare_attributes(source: ObjectSnapshot,destination: ObjectSnapshot,mapping: NamespaceMapping) -> AttributeComparison fails { Error } {
+    verify_pair(source.identity,destination.identity,mapping)?
+    let provider = Engine.from_wire(source.identity.engine)?.comparison_provider()?
+    let differences: Vec<str> = []
+    let plan = DdlPlan {}
+    let changes = attribute_changes(provider,source,destination)?
+    for change in changes {
+        plan.append(object_plan(destination,change.patch)?)
+        differences.push(change.difference.clone())
+    }
+    plan.warnings = ["Attribute review retains the destination body, query, ownership, permissions, dependencies and runtime counters. Recheck both original objects before Apply."]
+    AttributeComparison { differences,edit: ObjectEdit { original: destination.clone(),plan } }
+}
+
+@derive(Eq)
+enum Survey {
+    Schema(SchemaSnapshot)
+    Attributes(ObjectSnapshot)
+    Definition(DefinitionSnapshot)
+}
+
+@derive(Eq)
+struct ComparisonRequest {
+    mapping: NamespaceMapping
+    drop_extras: bool = false
+    kind: Option<ObjectKind> = .None
+    name: Option<str> = .None
+    signature: Option<str> = .None
+    parent: Option<str> = .None
+    scope: Option<DefinitionScope> = .None
+}
+
+fn ComparisonRequest.validate(spec: ComparisonRequest,p: ComparisonProvider) fails { Error } {
+    p.validate_name(spec.mapping.source)?
+    p.validate_name(spec.mapping.destination)?
+    if spec.kind is .Some(kind) {
+        if spec.drop_extras { fail .Input("Drop extras applies only to table comparisons") }
+        p.validate_name(spec.name ?? fail .Input("Enter the exact object name"))?
+        if spec.parent is .Some(table) {
+            if !(kind is .Trigger) { fail .Input("Parent table applies only to triggers") }
+            p.validate_name(table)?
+        }
+        if spec.signature is .Some(sig) && (!kind.routine() || sig.contains("\0") || sig.len() > 65536) {
+            fail .Input("Invalid routine signature")
+        }
+        match spec.scope {
+            .Some(.ViewQuery) => if !(kind is .View) { fail .Input("View query requires an ordinary view") }
+            .Some(.RoutineBody) => if !kind.routine() { fail .Input("Routine body requires a routine") }
+            .None => if !kind.routine() && !(kind is .Sequence || kind is .Trigger) {
+                fail .Input("Compare attributes of a function, procedure, sequence or trigger")
+            }
+        }
+    } else if spec.name.is_some() || spec.parent.is_some() || spec.signature.is_some() || spec.scope.is_some() {
+        fail .Input("Choose an object kind before specifying its identity")
+    }
+}
+
+/// Resolve overloads and read the native definition under the same snapshot.
+/// The caller owns the transaction and the namespace search policy.
+priv fn pg_survey(spec: ComparisonRequest,source: bool) -> Survey needs { Database } fails { Error } {
+    let schema = if source { spec.mapping.source.clone() } else { spec.mapping.destination.clone() }
+    validate_name(schema)?
+    if spec.kind is .Some(kind) {
+        let args = ObjectArgs { kind,name: spec.name.clone() ?? fail .Input("Missing object name"),schema: .Some(schema),
+            signature: spec.signature.clone(),table: spec.parent.clone() }
+        let id = resolve_object(args)?
+        if spec.scope is .Some(scope) { return .Definition(pg_read_definition(id,scope)?) }
+        return .Attributes(inspect_object(id)?)
+    }
+    .Schema(pg_read_schema(schema)?)
+}
+
+struct ComparisonReview {
+    plan: DdlPlan
+    blockers: Vec<str> = []
+    objects: Vec<ObjectDifference> = []
+    differences: Vec<str> = []
+    json: str
+}
+
+priv fn Survey.matches(data: Survey,spec: ComparisonRequest,ns: str) -> bool {
+    let id = match data {
+        .Schema(s) => return spec.kind.is_none() && s.schema == ns
+        .Attributes(s) => {
+            if spec.scope.is_some() { return false }
+            s.identity
+        }
+        .Definition(s) => {
+            if spec.scope != .Some(s.scope) { return false }
+            s.object.identity
+        }
+    }
+    id.schema == ns && spec.kind == .Some(id.kind) && spec.name is .Some(name) && name == id.name &&
+        (spec.signature.is_none() || spec.signature == id.signature) && (spec.parent.is_none() || spec.parent == id.parent)
+}
+
+fn compare_surveys(spec: ComparisonRequest,a: Survey,b: Survey,encode: bool = true) -> ComparisonReview fails { Error } {
+    spec.admit_pair(a.engine()?,b.engine()?)?
+    if !a.matches(spec,spec.mapping.source) || !b.matches(spec,spec.mapping.destination) {
+        fail .Conflict("The catalog evidence does not match the requested comparison")
+    }
+    match (a,b) {
+        (.Schema(src),.Schema(dst)) => {
+            let r = compare_schemas(src,dst,spec.drop_extras)?
+            let json = if encode { std.json.encode_pretty(r) } else { "" }
+            ComparisonReview { plan: move r.plan,blockers: move r.blockers,objects: move r.objects,json }
+        }
+        (.Attributes(src),.Attributes(dst)) => {
+            let r = compare_attributes(src,dst,spec.mapping)?
+            let json = if encode { std.json.encode_pretty(r) } else { "" }
+            ComparisonReview { plan: move r.edit.plan,differences: move r.differences,json }
+        }
+        (.Definition(src),.Definition(dst)) => compare_definitions(src,dst,spec.mapping,encode)?
+        _ => fail .Conflict("The two catalog inspections have different scopes")
+    }
+}
+
+fn Comparison.request(args: Comparison) -> ComparisonRequest {
+    ComparisonRequest { mapping: NamespaceMapping { source: args.source_schema.clone(),destination: args.destination_schema.clone() },
+        drop_extras: args.drop_destination_only,kind: args.object_kind,name: args.object_name.clone(),signature: args.signature.clone(),
+        parent: args.parent_table.clone(),scope: args.definition_scope }
+}
+
+/// Bind both profiles before touching either keyring, tunnel or database.
+/// The exact resolved requests are also used for opening the two sessions.
+fn live_review(args: Comparison,destination: Request,t: Ticket)
+    needs { std.sys.Stdio,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Net,std.sys.Process,Drivers } fails { Error } {
+    let source = Target { connection: args.source_connection.clone(),url: args.source_url.clone(),database_file: .None,
+        create: false,read_only: true,ssh_known_hosts: args.source_ssh_known_hosts.clone() }.resolve()?
+    let request = args.request()
+    request.admit_pair(source.profile.kind()?,destination.profile.kind()?)?
+    let password = provide { Keyring(t) } { destination.secret()? }
+    let target = Connection.open(destination,password,t)?
+    defer target.close()
+    t.restart(15000)
+    let secret = provide { Keyring(t) } { source.secret(.ComparisonSource)? }
+    let conn = Connection.open(source,secret,t)?
+    defer conn.close()
+    t.restart(0)
+    let a = provide { Buffered,Connected(conn.session,t) } { survey(request,true)? }
+    let b = provide { Buffered,Connected(target.session,t) } { survey(request,false)? }
+    let r = compare_surveys(request,a,b,args.format is .Json)?
+    r.plan.warn()
+    for blocker in r.blockers { std.sys.Stdio.eprintln("Blocked: $blocker") }
+    if args.format is .Sql {
+        if !r.blockers.is_empty() { fail .Unsupported("Comparison is blocked. Use JSON to inspect the evidence.") }
+        output("${r.plan.sql()}\n",args.output)?
+    } else {
+        output("${r.json}\n",args.output)?
+        if !r.blockers.is_empty() { fail .Unsupported("Comparison contains blockers. No migration SQL was generated.") }
+    }
+    std.sys.Stdio.eprintln("Review only: no schema changes were executed.")
+}

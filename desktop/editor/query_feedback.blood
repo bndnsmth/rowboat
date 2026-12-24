@@ -1,0 +1,269 @@
+namespace rowboat
+
+/// Display multiline driver diagnostics in a one-line status area. Details
+/// and the accessible alert keep the original diagnostic and line breaks.
+fn diagnostic_line(message: str,width: u64) -> str {
+    let text = ""
+    for part in text_prefix(message,4096).lines() {
+        let line = trim_space(part)
+        if line.is_empty() { continue }
+        if !text.is_empty() { text.push(" · ") }
+        text.push(line.replace("\t"," "))
+    }
+    short_text(text,width)
+}
+
+/// ResultEnd proves completion of an individual statement. It says nothing
+/// about a later statement or whether changes have been committed.
+fn result_count(g: Grid) -> str {
+    if !g.complete { return "${row_label(g.rows.len())} retained so far" }
+    if g.columns.is_empty() { return "${row_label(g.affected)} affected" }
+    if g.truncated || g.seen != 0 && g.rows.len() != g.seen {
+        if g.seen > g.rows.len() { return "${g.rows.len()} retained of ${row_label(g.seen)} read" }
+        return "${g.rows.len()} retained"
+    }
+    row_label(g.rows.len())
+}
+
+fn Sheet.count_label(sh: Sheet,phase: QueryPhase) -> str {
+    let g = sh.source
+    let text = if !sh.find.is_empty() { "${sh.visible.len()} of ${g.rows.len()}" }
+        else if !g.complete && phase is .Finished(_) { "Incomplete · ${g.rows.len()} retained" }
+        else if !g.complete { "Receiving · ${g.rows.len()} retained" }
+        else if g.truncated && phase is .Empty { "${row_label(g.rows.len())} · more" }
+        else { result_count(g) }
+    if !sh.hidden.is_empty() { text.push(" · ${sh.hidden.len()} hidden") }
+    text
+}
+
+fn Tab.completed_count(tab: Tab) -> str {
+    if tab.results.is_empty() { return "No result sets" }
+    if tab.results.len() == 1 { return result_count(tab.results[0].source) }
+    let retained = 0u64
+    let affected = 0u64
+    let statements = 0u64
+    let partial = false
+    for sh in tab.results {
+        let g = sh.source
+        partial = partial || g.truncated
+        if g.columns.is_empty() {
+            statements += 1
+            affected = std.u64.saturating_add(affected,g.affected)
+        } else { retained += g.rows.len() }
+    }
+    let text = "${tab.results.len()} results"
+    if statements < tab.results.len() { text.push(" · $retained retained") }
+    if statements > 0 { text.push(" · $affected affected") }
+    if partial { text.push(" · partial display") }
+    text
+}
+
+fn Tab.failure_summary(tab: Tab) -> str {
+    let label = match tab.progress.phase {
+        .Finished(.Previous) => return "Previous result kept · read-only"
+        .Finished(.NotSubmitted) => return "SQL not submitted"
+        .Finished(.Cancelled) => "Query cancelled"
+        .Finished(.TimedOut) => "Query timed out"
+        _ => "Query failed"
+    }
+    let completed = 0u64
+    for sh in tab.results { if sh.source.complete { completed += 1 } }
+    if completed == 1 { label.push(" · 1 complete result") }
+    if completed > 1 { label.push(" · $completed complete results") }
+    label
+}
+
+fn Tab.error_position(tab: Tab,generation: u64) -> Option<u64> {
+    let at = tab.position ?? return .None
+    let .Some(source) = tab.source else { return .None }
+    let .Linked(link) = source.capture else { return .None }
+    if tab.problem.is_empty() || tab.streaming() || tab.editor.composing() ||
+        source.session != generation || source.rewritten || !source.matches_editor(tab) ||
+        at < link.span.start || at > link.span.end || at > tab.editor.text.len() ||
+        !tab.editor.text.is_char_boundary(at) { return .None }
+    .Some(at)
+}
+
+fn Desk.show_document_status(mut d: Desk) {
+    if d.running != 0 || !d.unverified.is_empty() || d.active >= d.tabs.len() { return }
+    let tab = d.tabs[d.active]
+    if tab.progress.phase is .Finished(_) && tab.mode is .SQL && !tab.display_plan {
+        d.problem = !tab.problem.is_empty()
+        d.status = if d.problem { tab.failure_summary() }
+            else if d.current_edit_source() {
+                "Captured ${tab.completed_count()} for editing · Review before applying"
+            } else {
+                "Finished · ${tab.completed_count()} · ${tab.progress.total_ms} ms total · ${tab.progress.fetch_ms} ms SQL/fetch"
+            }
+        d.document_status = true
+    } else if d.document_status {
+        d.status = "Ready"
+        d.problem = false
+    }
+}
+
+fn Tab.result_notice(tab: Tab) -> str {
+    if !(tab.mode is .SQL) || tab.display_plan || tab.index >= tab.results.len() { return "" }
+    let g = tab.results[tab.index].source
+    let progress = tab.progress
+    let notes: Vec<str> = []
+    if progress.phase is .Finished(.Previous) { notes.push("Previous result · read-only") }
+    else if !g.edit_reason.is_empty() { notes.push("Read-only · ${g.edit_reason}") }
+    if !g.complete {
+        notes.push(match progress.phase {
+            .Finished(.Cancelled) => "Incomplete · query cancelled"
+            .Finished(.TimedOut) => "Incomplete · query timed out"
+            .Finished(_) => "Incomplete · query failed"
+            .Verifying => "Incomplete · verifying session"
+            _ => "Streaming · incomplete result"
+        })
+    } else if tab.streaming() {
+        notes.push(if progress.phase is .Verifying { "Result complete · verifying session" } else { "Result complete · query still running" })
+    } else if progress.phase is .Finished(outcome) {
+        match outcome {
+            .Failed => notes.push("Result complete · query failed")
+            .Cancelled => notes.push("Result complete · query cancelled")
+            .TimedOut => notes.push("Result complete · query timed out")
+            _ => ()
+        }
+    }
+    if g.truncated && g.complete {
+        let bytes = progress.byte_limit
+        let bound = if bytes%MIB == 0 { "${bytes/MIB} MiB" } else { quantity(bytes,"byte") }
+        if bytes == 0 { notes.push("Partial display · retention limit reached") }
+        else if g.rows.len() < progress.row_limit && bytes == EDIT_BYTES &&
+            tab.source is .Some(src) && src.intent.kind is .Editing {
+            notes.push("Partial display · 64 MiB editing limit reached · Narrow the SELECT or use ordinary Run")
+        } else if g.rows.len() < progress.row_limit {
+            notes.push("Partial display · $bound query limit reached · Adjust in Preferences")
+        } else {
+            notes.push("Partial display · limits: ${row_label(progress.row_limit)} per result / $bound per query · Adjust in Preferences")
+        }
+    }
+    std.text.join(notes," · ")
+}
+
+fn Tab.time_label(tab: Tab) -> str {
+    if tab.progress.phase is .Proving { return "Checking source…" }
+    if tab.progress.phase is .Verifying { return "Verifying session…" }
+    if tab.index < tab.results.len() && tab.results[tab.index].source.complete {
+        return "${tab.results[tab.index].source.elapsed_ms} ms SQL / fetch"
+    }
+    if tab.streaming() { return "Running…" }
+    "${tab.progress.total_ms} ms total"
+}
+
+fn Tab.timing_lines(tab: Tab) -> Vec<str> {
+    let p = tab.progress
+    let lines: Vec<str> = []
+    if p.phase is .Finished(.Previous) { lines.push("Previous result · read-only") }
+    if tab.streaming() { lines.push(tab.time_label()) }
+    else { lines.push("${p.total_ms} ms total through session check and UI handoff") }
+    if p.first_schema is .Some(ms) { lines.push("$ms ms to first result schema") }
+    else { lines.push(if tab.streaming() { "Waiting for first result schema" } else { "No result schema received" }) }
+    if p.first_batch is .Some(ms) { lines.push("$ms ms to first row batch") }
+    if p.timing is .Some(t) {
+        lines.push("${t.queue_ms} ms queue   ·   ${t.proof_ms} ms source proof")
+        lines.push("${t.execution_ms} ms execution / streaming   ·   ${t.cleanup_ms} ms cleanup")
+        lines.push("${t.core_ms} ms core total   ·   ${t.worker_ms} ms worker total")
+        lines.push("${t.transaction_ms} ms transaction check   ·   ${t.context_ms} ms namespace verification")
+    }
+    lines.push("${p.fetch_ms} ms SQL / fetch across completed results")
+    if tab.source is .Some(src) {
+        let schema = if src.schema.is_empty() { "" } else { " / ${short_text(src.schema,36)}" }
+        let database = if src.database.is_empty() { src.engine.label() } else { short_text(src.database,40) }
+        lines.push("$database$schema   ·   Session ${src.session}")
+        let at = if tab.result_started.len() >= 19 { "   ·   ${tab.result_started[11..19]} UTC" } else { "" }
+        match src.capture {
+            .Linked(link) => {
+                lines.push("${src.intent.scope.label()}   ·   ${p.location}$at")
+                if !src.matches_editor(tab) { lines.push("SQL changed since this run") }
+                if link.parameters != tab.parameters { lines.push("Parameters changed since this run") }
+            }
+            .Result(_,why) => {
+                lines.push("${src.intent.scope.label()}$at")
+                lines.push("${why.reason()} · Exact SQL retained without an editor link")
+            }
+            .Omitted(why) => {
+                lines.push("${src.intent.scope.label()}$at")
+                lines.push("${why.reason()} · Execution source unavailable")
+            }
+        }
+    }
+    lines.push("Milestones overlap. Execution includes network and delivery time.")
+    lines
+}
+
+fn Tab.execution_details(tab: Tab) -> str {
+    let lines = tab.timing_lines()
+    if !tab.problem.is_empty() {
+        lines.insert(0,tab.problem.clone()) ?? return tab.problem.clone()
+        lines.insert(0,tab.failure_summary()) ?? return tab.problem.clone()
+    }
+    if tab.index < tab.results.len() {
+        lines.push("Result ${tab.index+1} of ${tab.results.len()} · ${result_count(tab.results[tab.index].source)} · ${tab.time_label()}")
+        if tab.fresh && tab.results[tab.index].source.edits is .Some(proof) && proof.spec.query {
+            let bytes = tab.progress.byte_limit
+            let bound = if bytes%MIB == 0 { "${bytes/MIB} MiB" } else { quantity(bytes,"byte") }
+            lines.push("Update target: ${proof.spec.target.table.quoted()} · $bound editing snapshot limit")
+        }
+        let notice = tab.result_notice()
+        if !notice.is_empty() { lines.push(move notice) }
+    }
+    if tab.progress.unverified { lines.push("The session check failed after this run.") }
+    std.text.join(lines,"\n")
+}
+
+fn execution_panel(mut v: ui.View<Msg>,d: Desk,p: Palette,frame: DialogFrame) {
+    let tab = d.tabs[d.active]
+    let info = if d.status == "Copied query details" { d.status.clone() } else { "" }
+    panel(mut v,frame,"Query details",tab.title,p,info) { mut v,footer =>
+        if footer {
+            chip(mut v,"close","Close",.Dismiss,p)
+            v.space()
+            if tab.streaming() && !d.verifying() && !d.jobs.cancelling { chip(mut v,"stop","Stop",.Desk(.Stop),p) }
+            action(mut v,"copy","Copy details",.Desk(.CopyDetails),p,true)
+        } else { detail_text(mut v,tab,p,frame.content.w) }
+    }
+}
+
+priv fn detail_text(mut v: ui.View<Msg>,tab: Tab,p: Palette,width: f32) {
+    v.scroll("detail",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+        source_block(mut v,"evidence",tab.execution_details(),p,width-40.0)
+    }
+}
+
+/// Overlays share the root stack with the completion list. Opening a tip
+/// cannot change grid geometry or capture a click aimed at the control.
+fn query_hover(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette) {
+    if !(tab.mode is .SQL) || tab.restore.is_some() { return }
+    let key = workspace_id(d.id)
+    let over = v.hovered()
+    let run = over == key.child("sqlbar").child("run")
+    let all = over == key.child("sqlbar").child("all")
+    let docked = tab.has_grid()
+    let timing = over == (if docked { key.child("documents") } else { key }).child("summary").child("time")
+    if !(run || all || timing) { return }
+    let left = d.explorer_width(v.width())+14.0
+    let top: f32 = 136.0+if d.staged.is_some() { 41.0 } else if !d.detached.is_empty() { 37.0 } else { 0.0 }
+    v.col("queryHint",ui.Box { w: .Fill,h: .Fill,style: v.style(ui.Style { overlay: true,blocks_input: false }),
+        justify: if timing && !docked { .End } else { .Start },
+        pad: ui.Insets { top: if timing { if docked { 92.0 } else { 0.0 } } else { top },left,right: 8.0,bottom: 75.0 } }) { mut v =>
+        if run || all {
+            let hint = tab.editor.run_hint(if all { .All } else { tab.editor.scope() })
+            let width = v.width()-left-12.0
+            ui.kit.tooltip_with(mut v,"scope",true,hint,p.theme(),ui.kit.TooltipConfig { max_width: width,side: .Bottom })
+            return
+        }
+        let lines = tab.timing_lines()
+        let style = v.style(ui.Style { overlay: true,blocks_input: false,bg: .Some(rgb(p.panel)),border: .Some(rgb(p.line)),
+            border_w: 1.0,radius: 8.0,shadow_blur: 12.0,shadow_alpha: 0.26,shadow_dy: 4.0 })
+        let cap = positive((v.width()-left-44.0)/(p.base_size*0.58))
+        v.col("timing",ui.Box { w: .Hug,style,gap: 5.0,pad: ui.Insets.xy(15.0,12.0) }) { mut v =>
+            for i in 0..lines.len() {
+                let color = if i == 0 { p.accent } else if i+1 == lines.len() { p.muted } else { p.body }
+                p.label(mut v,"line$i",short_text(lines[i],cap),color,12.5,if i == 0 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+            }
+        }
+    }
+}

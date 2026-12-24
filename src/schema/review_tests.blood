@@ -1,0 +1,199 @@
+namespace rowboat
+
+test "exact custom decimals and reset-aware counters retain all significant digits" {
+    for s in ["12345678901234567890.1234","+01.2e-003","-.1","1.","1e100000","1e-100000"] { assert finite_decimal(s) }
+    for s in ["NaN","Infinity","-","1.0e",".","1.1.1"," 123","4e+100001","1e-9x"] { assert !finite_decimal(s) }
+    let old = DashboardSample { origin: json_string("a"),sample: MetricsSample { engine: Engine.PostgreSQL.wire(),sampled_at_unix_ms: 1000,metrics: [
+        Metric { name: "commits",value: 9007199254740992 },Metric { name: "missing",value: 101 }
+    ] } }
+    let next = old.clone()
+    next.sample.sampled_at_unix_ms += 625
+    next.sample.metrics[0].value += 1
+    next.sample.metrics[1].name = "extra"
+    let delta = dashboard_delta(old,next)
+    assert delta.elapsed_ms == 625 && delta.states == [Delta.Counter(1),Delta.MissingPrevious]
+    assert delta.missing_current == ["missing"]
+    next.sample.counters_reset_at = .Some("reset")
+    assert dashboard_delta(old,next).states[0] is .Reset
+    next.origin = json_string("b")
+    assert dashboard_delta(old,next).states[0] is .Incompatible
+}
+
+test "schema JSON uses canonical scalar and recursive variants and rejects unsafe expressions" {
+    for s in ["integer","numeric(31,8)","timestamp(2) with time zone","int8[]","varchar(80)[][]","time","uuid","real"] {
+        let t = parse_type(s,.PostgreSQL)?
+        assert std.json.decode<DataType>(std.json.encode(t))? == t
+        assert parse_type(t.sql(.PostgreSQL)?,.PostgreSQL)? == t
+    }
+    let custom = parse_type("character varying(80)[]",.PostgreSQL)?
+    assert std.json.encode(custom) == "{\"Array\":{\"VarChar\":80}}"
+    for s in ["int; drop table x","numeric(1,2)","time(7)","varchar(0)","varchar(42) default 1","int[4]","int4(comment)"] {
+        assert (try parse_type(s,.PostgreSQL)).is_err()
+    }
+    for s in [";","x) OR (true","null--","(1);DELETE FROM t","[1)","(1","/*...*/true",""," 　", "1\0"] {
+        assert (try expression_sql(s,.PostgreSQL)).is_err()
+    }
+    assert expression_sql("';--'::text",.PostgreSQL)? == "(';--'::text)"
+    let binary = DefaultExpr.Literal(.Binary([0,255]))
+    assert std.json.decode<DefaultExpr>(std.json.encode(binary))? == binary
+}
+
+test "trusted DDL uses standard strings and tracks delimiters independently of token count" {
+    let valid = [r"'C:\data\'","${"1+".repeat(135000)}2","  '雪)('  ","'--' || '/* ; */'"]
+    for engine in [Engine.PostgreSQL,Engine.SQLite] {
+        for s in valid {
+            assert expression_sql(s,engine)? == "($s)"
+        }
+        for s in ["'x\0y'","1 /*","1;","'x' -- tail","'a\\'; SELECT 1","(("] {
+            assert (try expression_sql(s,engine)).is_err()
+        }
+    }
+    for s in [r"array['a\\', 'β'][1]",r"$q$); --$q$","E'foo'\n'bar\\''"] {
+        assert expression_sql(s,.PostgreSQL)? == "($s)"
+    }
+    assert expression_sql("[a;b]",.SQLite)? == "([a;b])"
+    assert (try expression_sql("[a;b]",.PostgreSQL)).is_err()
+    assert (try expression_sql("([)]",.PostgreSQL)).is_err()
+}
+
+test "SQLite native DDL folds constraints into create and qualifies only the index name" {
+    let t = Table { schema: "main",name: "items" }
+    let ops: Vec<DdlOperation> = [
+        .CreateTable { table: t.clone(),columns: [ColumnDesign { name: "id",nullable: false,data_type: DataType { base: .Integer } }],
+            primary_key: .None,indexes: [IndexDesign { name: "prices",columns: ["id"],unique: false }],foreign_keys: [] },
+        .AddCheck { table: t.clone(),check: CheckDesign { name: "positive",expression: "id>0" } },
+        .AddUnique { table: t.clone(),unique: KeyDesign { name: "one",columns: ["id"] } }
+    ]
+    let decoded = std.json.decode<Vec<DdlOperation>>(std.json.encode(ops))?
+    assert decoded == ops
+    let plan = preview_ddl(.SQLite,decoded)?
+    assert plan.statements.len() == 2 && plan.risk() == 0
+    assert plan.sql().contains("CHECK (id>0)") && plan.sql().contains("INDEX \"main\".\"prices\" ON \"items\"")
+    assert (try preview_ddl(.SQLite,[ops[1].clone()])).is_err()
+    assert (try preview_ddl(.SQLite,[DdlOperation.DropTable { table: t,cascade: true }])).is_err()
+    assert preview_ddl(.PostgreSQL,decoded)?.statements.len() == 4
+}
+
+test "schema snapshots require explicit indexes and foreign keys even when empty" {
+    let prefix = "{\"table\":{\"schema\":\"main\",\"name\":\"t\"},\"columns\":[],"
+    for tail in ["\"indexes\":[]}","\"foreign_keys\":[]}"] {
+        assert (try std.json.decode<TableDesign>("$prefix$tail")).is_err()
+    }
+    let empty = TableDesign.empty(Table { schema: "main",name: "t" })
+    assert std.json.decode<TableDesign>(std.json.encode(empty))? == empty
+    let number = std.json.decode<DataType>("{\"Decimal\":{\"precision\":8,\"scale\":2,\"extra\":0}}")?
+    assert number.sql(.PostgreSQL)? == "DECIMAL(8, 2)"
+}
+
+test "offline comparison creates foreign keys after all tables and refuses dangling references" {
+    let a = Table { schema: "public",name: "a" }
+    let b = Table { schema: "public",name: "b" }
+    let column = ColumnDesign { name: "id",nullable: false,data_type: DataType { base: .BigInt } }
+    let fk = ForeignKeyDesign { name: "ref",columns: ["id"],referenced_table: b.clone(),referenced_columns: ["id"],
+        on_update: .Cascade,on_delete: .NoAction }
+    let first = TableDesign { table: a,columns: [column.clone()],indexes: [],foreign_keys: [fk] }
+    let second = TableDesign { table: b.clone(),columns: [column.clone()],indexes: [],foreign_keys: [],
+        primary_key: .Some(KeyDesign { name: "pk",columns: ["id"] }) }
+    let next: Vec<TableDesign> = [second.clone(),first.clone()]
+    let plan = diff_designs([],next.clone(),.PostgreSQL)?
+    assert plan.statements.len() == 3 && plan.statements[2].sql.contains("FOREIGN KEY")
+    assert diff_designs(next.clone(),next.clone(),.PostgreSQL)?.statements.is_empty()
+    assert (try diff_designs(next.clone(),[first.clone()],.PostgreSQL)).is_err()
+    assert (try diff_designs([],[second.clone(),second.clone()],.PostgreSQL)).is_err()
+}
+
+test "object edits retain native options and safely choose a noncolliding body delimiter" {
+    let original = ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "s",name: "f",kind: .Function,signature: .Some("n integer") },
+        definition: r"CREATE OR REPLACE FUNCTION s.f(n integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $function$SELECT n$function$",
+        origin: .Null,catalog: load_json("{\"language\":\"sql\"}")? }
+    let plan = object_plan(original,.RoutineBody { body: r"SELECT n + 1 /* $rowboat_body$ */" })?
+    let sql = plan.sql()
+    assert sql.contains("IMMUTABLE") && sql.contains("SELECT n + 1") && lex(sql,.PostgreSQL)?.len() > 8
+    original.definition.push("\n")
+    let replaced = object_plan(original,.RoutineBody { body: "SELECT n;" })?
+    assert replaced.sql().ends_with("\n;")
+    replaced.check_executable()?
+    let nul = object_plan(original,.RoutineComment { comment: "a\0b" })?
+    assert nul.sql().contains("\0") && (try nul.check_executable()).is_err()
+    assert (try object_plan(original,.ViewQuery { query: "SELECT 1" })).is_err()
+    let view = ObjectSnapshot { identity: ObjectIdentity { engine: "Postgres",schema: "s",name: "v",kind: .View },definition: "",origin: .Null,
+        catalog: load_json("{\"columns\":[{\"name\":\"a\"}],\"record\":{\"reloptions\":[\"security_barrier=true\"]}}")? }
+    assert object_plan(view,.ViewQuery { query: "SELECT ';'" })?.sql().contains("security_barrier")
+    for bad in ["SELECT 1;","SELECT 1 ); DROP TABLE t; --","SELECT 1)","(SELECT 1)","DELETE FROM t"] {
+        assert (try object_plan(view,.ViewQuery { query: bad.clone() })).is_err()
+    }
+}
+
+test "mapped SQL keeps literals and distinguishes named and positional arguments" {
+    let t = Table { schema: "s",name: "t" }
+    let engine = Engine.PostgreSQL
+    let sql = engine.mapped_view("SELECT x+2 AS res, 's.t' AS label FROM s.t AS a WHERE a.x > 0 AND x IS NOT NULL;",
+        "s","d",.Some(t.clone()),["x"],["res","label"])?
+    assert sql.contains("'s.t'") && sql.contains("FROM \"d\".\"t\" AS \"rb6\"") && sql.contains("IS NOT NULL")
+    for text in ["SELECT bad(x) FROM s.t","SELECT (SELECT x FROM s.t) FROM s.t","SELECT x FROM s.t JOIN s.u ON true",
+        "SELECT x FROM s.t; DROP TABLE d.t","SELECT x::custom_type FROM s.t","SELECT z.x FROM t",
+        "SELECT x FROM other.t","SELECT x FROM t /*+ hint */","SELECT x FROM t WHERE","SELECT x FROM t AS"] {
+        assert (try engine.mapped_view(text,"s","d",.Some(t.clone()),["x"],["x"])).is_err()
+    }
+    let body = engine.mapped_routine("SELECT \"$$2\" * 100 + $$2 * 10 + \"$$1\" + $$1;","sql",[r"$2",r"$1"],2)?
+    assert body == "SELECT ((((\"$$2\" * 100) + ($$2 * 10)) + \"$$1\") + $$1)"
+    assert engine.mapped_routine(r"BEGIN RETURN $2 + n; END;","plpgsql",["n"],2)? == "BEGIN RETURN ($$2 + \"n\"); END"
+    for text in ["SELECT $$3","SELECT \"$$1\"","SELECT $$0","SELECT abs(n)","SELECT n FROM t","SELECT n; SELECT 1","SELECT n /*+ hint */"] {
+        assert (try engine.mapped_routine(text,"sql",["n"],2)).is_err()
+    }
+}
+
+priv fn test_schema(ns: str,columns: Vec<str>) -> SchemaSnapshot fails { Error } {
+    let s = SchemaSnapshot { engine: "Postgres",schema: ns.clone(),origin: load_json("{\"user\":\"r\"}")?,
+        catalog: SchemaEvidence { r#namespace: [],default_acl: [],non_tables: [],custom_types: [],routines: [],tables: [] } }
+    let t = TableDesign.empty(Table { schema: ns.clone(),name: "entries" })
+    for name in columns { t.columns.push(ColumnDesign { name: name.clone(),nullable: true,data_type: DataType { base: .Integer } }) }
+    s.tables.push(TableSnapshot { name: "entries",definition: .Some(t),catalog: TableEvidence { relation: [load_json("{\"owner\":\"r\"}")?] } })
+    s
+}
+
+test "live comparison preserves destination-only members, blocks reorder and suppresses the entire unsafe plan" {
+    let a = test_schema("src",["id","new"])?
+    let b = test_schema("dst",["id","extra"])?
+    let additive = compare_schemas(a,b,false)?
+    assert additive.blockers.is_empty() && additive.plan.statements.len() == 1 && additive.plan.risk() == 0
+    assert additive.plan.sql() == "ALTER TABLE \"dst\".\"entries\" ADD COLUMN \"new\" INTEGER NULL;"
+    assert additive.objects[1].change is .Preserve
+    let exact = compare_schemas(a,b,true)?
+    assert exact.plan.risk() == 1 && exact.plan.statements.len() == 2
+    let reorder = compare_schemas(test_schema("src",["new","id"])?,b,false)?
+    assert !reorder.blockers.is_empty() && reorder.plan.statements.is_empty()
+    a.tables[0].unsupported.push("Generated attribute")
+    let blocked = compare_schemas(a,b,true)?
+    assert !blocked.blockers.is_empty() && blocked.plan.sql().is_empty()
+    assert (try compare_schemas(test_schema("",["id"])?,b,true)).is_err()
+}
+
+test "foreign keys and schema-wide index names are released before reuse" {
+    let a = test_schema("src",["id"])?
+    let b = test_schema("dst",["id"])?
+    let col = ColumnDesign { name: "id",nullable: false,data_type: DataType { base: .BigInt } }
+    let key = KeyDesign { name: "pk",columns: ["id"] }
+    let index = IndexDesign { name: "moving",columns: ["id"],unique: false }
+    let owner = Table { schema: "dst",name: "entries" }
+    let parent = TableDesign { table: owner.clone(),columns: [col.clone()],primary_key: .Some(key),indexes: [],foreign_keys: [] }
+    let fk = ForeignKeyDesign { name: "fk",columns: ["id"],referenced_table: owner,referenced_columns: ["id"],
+        on_update: .NoAction,on_delete: .Cascade }
+    let child = TableDesign { table: Table { schema: "dst",name: "z" },columns: [col],indexes: [index.clone()],foreign_keys: [fk] }
+    b.tables[0].definition = .Some(parent.clone())
+    b.tables.push(TableSnapshot { name: "z",definition: .Some(child.clone()) })
+    parent.table.schema = "src"
+    child.table.schema = "src"
+    child.foreign_keys[0].referenced_table.schema = "src"
+    child.indexes = []
+    parent.indexes.push(index)
+    a.tables[0].definition = .Some(parent)
+    a.tables.push(TableSnapshot { name: "z",definition: .Some(child) })
+    let conflict = compare_schemas(a,b,false)?
+    assert !conflict.blockers.is_empty() && conflict.plan.statements.is_empty()
+    let exact = compare_schemas(a,b,true)?
+    assert exact.blockers.is_empty() && exact.plan.statements.len() == 4
+    assert exact.plan.statements[0].sql.contains("DROP CONSTRAINT \"fk\"")
+    assert exact.plan.statements[1].sql.starts_with("DROP INDEX") && exact.plan.statements[2].sql.starts_with("CREATE INDEX")
+    assert exact.plan.statements[3].sql.contains("REFERENCES \"dst\".\"entries\"")
+}

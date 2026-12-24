@@ -1,0 +1,536 @@
+namespace rowboat
+
+/// Hold the native writer's two channels apart to control receipt order.
+/// Save through the production Store so assertions cover the actual disk image.
+priv fn saved_draft(owner: str,id: str,phase: RecoveryPhase) -> Checkpoint {
+    Checkpoint { id: id.clone(),owner: owner.clone(),table: Table { schema: "main",name: "items" },
+        profile: "{}",columns: "[]",keys: ["id"],phase,
+        changes: r#"[{"Update":{"original":[["id",{"Text":"1"}]],"values":[["name",{"Text":"new"}]]}}]"# }
+}
+
+priv fn closing_fixture() -> Workbench {
+    let a = Desk.new(1,Profile.offline("One","one"),Explorer {},false)
+    a.tabs[0].editor.replace("SELECT 'keep';",.SQLite)
+    a.detached = [saved_draft("one","original",.ApplyStarted)]
+    let b = Desk.new(2,Profile.offline("Two","two"),Explorer {},false)
+    b.detached = [saved_draft("two","other",.Staged)]
+    Workbench { last: 2,browser: false,spaces: [move a,move b] }
+}
+
+test "ordinary recovery receipts repaint only when clearing a warning or reporting failure" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-recovery-receipts")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let pool = Workers.new()
+        defer pool.close()
+        let s = closing_fixture()
+        let initial = s.snapshot()
+        let serial = s.queue_archive(w,move initial)?
+        let _ = w.incoming.try_recv()?
+        assert w.replies.try_send(ArchiveReceipt { serial,result: .Err(.Storage("disk busy")) }) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && !s.storage_error.is_empty()
+        for retry in [true,false] {
+            let next = s.snapshot()
+            let _ = s.queue_archive(w,move next)?
+            let write = w.incoming.try_recv()?
+            let reply = write.save(store)
+            assert reply.result is .Ok(.None)
+            assert w.replies.try_send(move reply) is .Ok(_)
+            assert s.autosave(w,store,pool,false) == retry
+            assert s.storage_error.is_empty() && s.writing == 0 && store.recover()? == s.snapshot()
+        }
+    }
+}
+
+test "clean close stays silent and frozen until the latest receipt and revokes on a late risk" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-close-clean")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(42,Profile.offline(),Explorer {},false)
+        let s = Workbench { last: 42,browser: false,spaces: [move d] }
+        let initial = s.snapshot()
+        let old = s.queue_archive(w,move initial)?
+        let prior = w.incoming.try_recv()?
+        s.spaces[0].tabs[0].editor.replace("select 'offline SQL'",.SQLite)
+        let extra = s.message(0,42,.Desk(.New))
+        s.request_close(0,pool,w)?
+        s.route(move extra,pool,store,w,0)?
+        let covered = s.message(0,42,.Desk(.New))
+        s.route(move covered,pool,store,w,0)?
+        assert s.spaces[0].tabs.len() == 1 && s.closing is .Some(req) && req.silent
+        let _ = s.autosave(w,store,pool,true)
+        assert s.writing == old && !s.quit && w.incoming.len() == 0
+        assert w.replies.try_send(prior.save(store)) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && !s.quit && s.writing > old
+        let write = w.incoming.try_recv()?
+        assert write.archive.tabs[0].sql == "select 'offline SQL'"
+        assert w.replies.try_send(ArchiveReceipt { serial: old,result: .Ok(.None) }) is .Ok(_)
+        let _ = s.autosave(w,store,pool,false)
+        assert !s.quit && s.writing == write.serial
+        s.spaces[0].transaction = .Active
+        assert w.replies.try_send(write.save(store)) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && !s.quit
+        assert s.closing is .Some(req) && req.review.transaction && !req.silent && req.choice.is_none()
+        s.answer_close(0,.KeepDrafts,w)
+        assert s.autosave(w,store,pool,true) && !s.quit
+        let final_write = w.incoming.try_recv()?
+        assert w.replies.try_send(final_write.save(store)) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && s.quit
+        assert store.recover()? == s.snapshot()
+    }
+}
+
+test "restored-only edits keep their owner, and discard removes every phase only after a durable receipt" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-close-scope")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let pool = Workers.new()
+        defer pool.close()
+        for keep in [false,true] {
+            let s = closing_fixture()
+            for phase in [RecoveryPhase.Stale,.InTransaction,.RolledBack,.Staged] {
+                s.spaces[0].detached.push(saved_draft("one","phase-$phase",phase))
+            }
+            let old = s.snapshot()
+            store.checkpoint(old)?
+            s.request_close(1,pool,w)?
+            assert s.closing is .Some(req) && req.review.restored == 5 && req.review.rows == 0 &&
+                req.offers(.DiscardEdits) && req.offers(.KeepDrafts) && req.reason().contains("already have been applied")
+            s.answer_close(0,if keep { .KeepDrafts } else { .DiscardEdits },w)
+            assert s.autosave(w,store,pool,true)
+            let next = w.incoming.try_recv()?
+            assert !next.archive.workspaces[0].open && next.archive.workspaces[0].staged.is_empty() != keep
+            assert next.archive.workspaces[1] == old.workspaces[1]
+            assert s.spaces.len() == 2 && s.spaces[0].detached.len() == 5 && store.recover()? == old
+            assert w.replies.try_send(next.save(store)) is .Ok(_)
+            assert s.autosave(w,store,pool,false)
+            assert s.spaces.len() == 1 && s.spaces[0].id == 2 && s.spaces[0].detached == old.workspaces[1].staged
+            assert s.archived.len() == 1 && s.archived[0].layout.staged.is_empty() != keep
+            assert store.recover()?.workspaces[0].staged == s.archived[0].layout.staged
+            let i = s.space(Profile.offline("Draft","one"))
+            assert !s.spaces[i].online && s.spaces[i].staged.is_none() && s.spaces[i].running == 0
+            assert s.spaces[i].tabs[0].editor.text == "SELECT 'keep';"
+            assert s.spaces[i].detached.len() == if keep { 5 } else { 0 }
+        }
+    }
+}
+
+test "cancellation and changed same-count drafts immediately compensate a filtered checkpoint in FIFO order" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-close-compensate")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let pool = Workers.new()
+        defer pool.close()
+        for cancel in [false,true] {
+            let s = closing_fixture()
+            s.request_close(1,pool,w)?
+            s.answer_close(0,.DiscardEdits,w)
+            assert s.autosave(w,store,pool,true)
+            let filtered = w.incoming.try_recv()?
+            let serial = filtered.serial
+            assert filtered.archive.workspaces[0].staged.is_empty()
+            if cancel { s.answer_close(0,.Cancel,w) }
+            else { s.spaces[0].detached[0].changes = r#"[{"Delete":{"original":[["id",{"Text":"2"}]]}}]"# }
+            let evidence = filtered.save(store)
+            assert evidence.result is .Ok(.Some(image)) && image == store.recover()?
+            assert w.replies.try_send(move evidence) is .Ok(_)
+            let _ = s.autosave(w,store,pool,false)
+            assert s.closing.is_none() == cancel && !s.quit && s.spaces.len() == 2
+            let restore = w.incoming.try_recv()?
+            assert restore.serial > serial && restore.archive == s.snapshot()
+            assert restore.archive.workspaces[0].open && restore.archive.workspaces[0].staged.len() == 1
+            let receipt = restore.save(store)
+            assert receipt.result is .Ok(.None)
+            assert w.replies.try_send(move receipt) is .Ok(_)
+            assert s.autosave(w,store,pool,false) == !cancel
+            assert s.writing == 0 && store.recover()? == s.snapshot()
+            assert s.closing.is_none() || s.closing is .Some(req) && req.choice.is_none()
+        }
+    }
+}
+
+test "a failed discard or disconnected writer requires an explicit new loss decision and keeps live edits" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-close-fail")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        for disconnected in [false,true] {
+            let w = ArchiveWriter.new()
+            defer w.close()
+            let s = closing_fixture()
+            if disconnected { w.incoming.close() }
+            s.request_close(0,pool,w)?
+            if !disconnected {
+                let old = s.message(0,1,.CloseAnswer(.KeepDrafts))
+                s.answer_close(0,.DiscardEdits,w)
+                assert s.autosave(w,store,pool,true)
+                let failed = w.incoming.try_recv()?
+                assert w.replies.try_send(ArchiveReceipt { serial: failed.serial,result: .Err(.Storage("Disk unavailable")) }) is .Ok(_)
+                assert s.autosave(w,store,pool,false)
+                let restore = w.incoming.try_recv()?
+                assert restore.archive == s.snapshot()
+                s.route(move old,pool,store,w,0)?
+                assert w.replies.try_send(failed.save(store)) is .Ok(_)
+                assert w.replies.try_send(restore.save(store)) is .Ok(_)
+                assert s.autosave(w,store,pool,false) && store.recover()? == s.snapshot()
+            }
+            assert !s.quit && s.closing is .Some(req) && req.offers(.WithoutSaving) &&
+                !req.offers(.KeepDrafts) && !req.offers(.DiscardEdits)
+            s.answer_close(0,.KeepDrafts,w)
+            s.answer_close(0,.DiscardEdits,w)
+            assert s.closing is .Some(req) && req.choice.is_none()
+            s.answer_close(0,.WithoutSaving,w)
+            assert s.autosave(w,store,pool,true) && s.quit
+            assert s.spaces[0].detached.len() == 1 && s.spaces[1].detached.len() == 1
+        }
+    }
+}
+
+test "a successful retry clears only the previous storage warning and never authorizes a new error" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-close-retry")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        for late in [false,true] {
+            let s = closing_fixture()
+            s.spaces[0].notice("SQL draft retained")
+            s.storage_failure(.Storage("Storage temporarily unavailable"))
+            assert !s.spaces[0].problem && s.spaces[0].status == "SQL draft retained"
+            s.request_close(0,pool,w)?
+            assert s.closing is .Some(req) && req.review.storage && !req.review.problem && req.reason().contains("will retry")
+            s.answer_close(0,.DiscardEdits,w)
+            assert s.autosave(w,store,pool,true)
+            let next = w.incoming.try_recv()?
+            assert next.archive.workspaces[0].staged.is_empty()
+            if late { s.spaces[0].notice("Unexpected session loss",true) }
+            assert w.replies.try_send(next.save(store)) is .Ok(_)
+            assert s.autosave(w,store,pool,false) && s.storage_error.is_empty()
+            if late {
+                assert !s.quit && s.closing is .Some(req) && req.review.problem && !req.review.storage && req.choice.is_none()
+                let restore = w.incoming.try_recv()?
+                assert restore.archive == s.snapshot()
+                assert w.replies.try_send(restore.save(store)) is .Ok(_)
+                assert s.autosave(w,store,pool,false) && !s.quit
+            } else { assert s.quit && s.spaces[0].detached.is_empty() }
+            assert store.recover()? == s.snapshot()
+        }
+    }
+}
+
+test "state save failure before or during discard preserves the exact unfiltered session before fallback" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-close-state")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        private_directory(dir.join("state.json")?)?
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        for late in [false,true] {
+            let s = closing_fixture()
+            let original = s.snapshot()
+            store.checkpoint(original)?
+            s.dirty = !late
+            s.request_close(0,pool,w)?
+            s.answer_close(0,.DiscardEdits,w)
+            assert s.autosave(w,store,pool,true)
+            if late {
+                let filtered = w.incoming.try_recv()?
+                assert w.replies.try_send(filtered.save(store)) is .Ok(_)
+                s.dirty = true
+                assert s.autosave(w,store,pool,false)
+            }
+            let state = w.states.incoming.try_recv()?
+            assert state.serial == s.saving && !s.quit && w.incoming.len() == 0
+            assert w.states.replies.try_send(state.save()) is .Ok(_)
+            assert s.autosave(w,store,pool,false) && !s.state_error.is_empty()
+            assert s.dirty && !s.quit && s.closing is .Some(req) && req.offers(.WithoutSaving)
+            s.answer_close(0,.WithoutSaving,w)
+            if late {
+                let _ = s.autosave(w,store,pool,true)
+                assert !s.quit
+                let restore = w.incoming.try_recv()?
+                assert restore.archive == original
+                assert w.replies.try_send(restore.save(store)) is .Ok(_)
+            }
+            assert s.autosave(w,store,pool,true) && s.quit
+            assert s.snapshot() == original && store.recover()? == original
+        }
+    }
+}
+
+test "a stopped state worker still allows compensation on either side of the Discard receipt" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-close-lost-writer")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        for received in [true,false] {
+            let w = ArchiveWriter.new()
+            defer w.close()
+            let s = closing_fixture()
+            let original = s.snapshot()
+            s.request_close(0,pool,w)?
+            s.answer_close(0,.DiscardEdits,w)
+            assert s.autosave(w,store,pool,true)
+            let discard = w.incoming.try_recv()?
+            assert discard.archive.workspaces[0].staged.is_empty()
+            let published = discard.save(store)
+            assert store.recover()? != original
+            if received {
+                assert w.replies.try_send(published.clone()) is .Ok(_)
+                s.dirty = true
+                assert s.autosave(w,store,pool,false) && s.saving != 0
+                let _ = w.states.incoming.try_recv()?
+            }
+            w.states.stop()
+            assert s.autosave(w,store,pool,false) && !s.quit
+            assert s.closing is .Some(req) && !req.review.available && req.offers(.WithoutSaving)
+            assert w.can_checkpoint() && !w.ready()
+            let undo = w.incoming.try_recv()?
+            assert undo.archive == original && undo.serial > published.serial
+            s.answer_close(0,.WithoutSaving,w)
+            if !received { assert w.replies.try_send(move published) is .Ok(_) }
+            let _ = s.autosave(w,store,pool,true)
+            assert !s.quit && s.writing == undo.serial
+            assert w.replies.try_send(undo.save(store)) is .Ok(_)
+            assert s.autosave(w,store,pool,false) && s.quit && store.recover()? == original
+        }
+    }
+}
+
+test "shutdown drains a queued Discard and its cancellation with reply channels closed and parked senders" {
+    provide { std.sys.Host,Native,std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-stop-writers")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let pool = Workers.new()
+        defer pool.close()
+        let s = closing_fixture()
+        let pending = w.incoming.sink()
+        defer pending.release()
+        let history = w.states.incoming.sink()
+        defer history.release()
+        {
+            let lock = store.lock()?
+            defer std.sys.close_quiet(move lock)
+            s.request_close(1,pool,w)?
+            s.answer_close(0,.DiscardEdits,w)
+            assert s.autosave(w,store,pool,true)
+            s.answer_close(0,.Cancel,w)
+            assert w.incoming.len() == 2
+            s.state.history.push(HistoryEntry { sql: "SELECT 47;" })
+            s.dirty = true
+            s.queue_state(w.states,store)?
+            w.stop()
+            scope {
+                let recovery = fork { w.start(store) }
+                let state = fork { w.states.start() }
+                std.tasks.Task.join_ok(move recovery)
+                std.tasks.Task.join_ok(move state)
+            }
+            assert w.incoming.len() == 0 && w.states.incoming.len() == 0
+        }
+        let reopened = store.lock()?
+        defer std.sys.close_quiet(move reopened)
+        assert pending.try_send(ArchiveWrite { serial: 10,archive: s.snapshot(),purpose: .Recovery }) is .Err(.Closed { .. })
+        assert history.try_send(StateWrite { serial: 11,store: store.clone(),state: State {} }) is .Err(.Closed { .. })
+        assert store.recover()? == s.snapshot() && store.load()?.history == s.state.history
+    }
+}
+
+test "close prompts reject other hosts, former satellite epochs and a choice from a cancelled prompt" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let store = Store { path: "" }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let s = closing_fixture()
+        s.toggle_window(0)
+        let stale = s.message(1,1,.CloseWorkspace)
+        s.toggle_window(0)
+        s.toggle_window(0)
+        s.route(move stale,pool,store,w,0)?
+        assert s.closing.is_none()
+        let fresh = s.message(1,1,.CloseWorkspace)
+        s.route(move fresh,pool,store,w,0)?
+        let main = s.message(0,2,.CloseAnswer(.DiscardEdits))
+        let old = s.message(1,1,.CloseAnswer(.DiscardEdits))
+        s.route(move main,pool,store,w,0)?
+        assert s.closing is .Some(req) && req.window == 1 && req.choice.is_none() && req.review.restored == 1
+        let cancel = s.message(1,1,.CloseAnswer(.Cancel))
+        s.route(move cancel,pool,store,w,0)?
+        s.request_close(1,pool,w)?
+        s.route(move old,pool,store,w,0)?
+        assert s.closing is .Some(req) && req.choice.is_none() && s.spaces.len() == 2
+        s.answer_close(1,.Cancel,w)
+        let quit = s.message(0,0,.Quit)
+        s.route(move quit,pool,store,w,0)?
+        assert s.closing is .Some(req) && req.window == 0 && req.review.restored == 2
+        s.answer_close(1,.Cancel,w)
+        assert s.closing.is_some()
+        s.answer_close(0,.Cancel,w)
+        assert s.closing.is_none() && s.spaces[0].separate && s.active == 1 && !s.quit
+    }
+}
+
+test "neither a finishing operation nor an unsaved parameter form grants permission to close" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let store = Store { path: "" }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let s = Workbench {}
+        s.new_form(.PostgreSQL,.General)
+        s.request_close(0,pool,w)?
+        assert s.manager.page is .List && s.closing.is_none() && !s.quit
+        let _ = s.space(Profile.offline())
+        s.spaces[0].running = 21
+        s.request_close(0,pool,w)?
+        assert s.closing is .Some(req) && req.review.busy && !req.offers(.KeepDrafts)
+        s.answer_close(0,.KeepDrafts,w)
+        s.spaces[0].running = 0
+        s.spaces[0].transaction = .Unknown
+        assert s.autosave(w,store,pool,true)
+        assert s.closing is .Some(req) && req.review.unknown && req.choice.is_none() && !req.silent
+        s.answer_close(0,.Cancel,w)
+        s.spaces[0].transaction = .Idle
+        s.spaces[0].tabs[0].editor.replace("SELECT :n",.SQLite)
+        s.spaces[0].ask_parameters(Intent { scope: .All })?
+        s.spaces[0].param(.Input(0,"do-not-persist"),pool,s.state.preferences,0)?
+        s.request_close(0,pool,w)?
+        assert s.closing is .Some(req) && req.offers(.DiscardEdits) && !req.offers(.KeepDrafts)
+        assert !std.json.encode(s.snapshot()).contains("do-not-persist")
+        s.answer_close(0,.Cancel,w)
+        assert s.closing.is_none() && s.spaces[0].panel is .Parameters(f) && f.fields[0].text == "do-not-persist"
+        assert s.writing == 0 && w.incoming.len() == 0 && pool.inputs[1].len() == 0
+    }
+}
+
+test "a live row and restored edits are independently guarded when the latest capture becomes invalid" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-close-live")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.paste_text("blue")?
+            d.detached.push(saved_draft(p.id,"other",.RolledBack))
+            let s = Workbench { spaces: [move d],last: 1,browser: false }
+            let original = s.snapshot()
+            assert original.workspaces[0].staged.len() == 2
+            store.checkpoint(original)?
+            s.request_close(1,pool,w)?
+            assert s.closing is .Some(r) && r.review.rows == 1 && r.review.restored == 1 && r.offers(.KeepDrafts)
+            s.answer_close(0,.DiscardEdits,w)
+            assert s.autosave(w,store,pool,true)
+            let discard = w.incoming.try_recv()?
+            assert discard.archive.workspaces[0].staged.is_empty()
+            // Replace the live intent without publishing a matching marker.
+            let st = std.mem.replace(mut s.spaces[0].staged,.None) ?? fail Error.Input("Missing live edit")
+            st.batch.rows[0].intent.values[0].value = .Text("gold")
+            s.spaces[0].staged = .Some(move st)
+            assert w.replies.try_send(discard.save(store)) is .Ok(_)
+            assert s.autosave(w,store,pool,false)
+            assert s.closing is .Some(r) && !r.review.captured && !r.offers(.KeepDrafts) && r.offers(.DiscardEdits)
+            let restore = w.incoming.try_recv()?
+            assert restore.archive == original
+            assert w.replies.try_send(restore.save(store)) is .Ok(_)
+            assert s.autosave(w,store,pool,false) && store.recover()? == original
+            s.answer_close(0,.KeepDrafts,w)
+            assert s.closing is .Some(req) && req.choice.is_none()
+            s.answer_close(0,.DiscardEdits,w)
+            // Invalid edits can also change without changing row count.
+            let again = std.mem.replace(mut s.spaces[0].staged,.None) ?? fail Error.Input("Dropped the draft")
+            again.batch.rows[0].intent.values[0].value = .Text("lime")
+            s.spaces[0].staged = .Some(move again)
+            assert s.autosave(w,store,pool,true) && w.incoming.len() == 0
+            assert s.closing is .Some(req) && req.choice.is_none()
+            s.answer_close(0,.DiscardEdits,w)
+            assert s.autosave(w,store,pool,true)
+            let final_write = w.incoming.try_recv()?
+            assert w.replies.try_send(final_write.save(store)) is .Ok(_)
+            assert s.autosave(w,store,pool,false) && s.spaces.is_empty() && s.browser
+            assert store.recover()?.workspaces[0].staged.is_empty() && s.archived[0].layout.staged.is_empty()
+            assert pool.inputs[1].try_recv()?.work is .Close
+            assert scalar("SELECT name FROM items WHERE id=1")? == "red"
+        }
+    }
+}
+
+test "a failed session retirement restores a closed workspace and a failed clean write cannot quit silently" {
+    provide { std.sys.Host,Native } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-close-retire")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let s = closing_fixture()
+        s.spaces[0].online = true
+        s.spaces[1].running = 900
+        let original = s.snapshot()
+        pool.inputs[1].close()
+        s.request_close(1,pool,w)?
+        assert s.closing is .Some(r) && !r.review.busy && r.review.restored == 1
+        s.answer_close(0,.DiscardEdits,w)
+        assert s.autosave(w,store,pool,true)
+        let write = w.incoming.try_recv()?
+        assert !write.archive.workspaces[0].open && write.archive.workspaces[0].staged.is_empty()
+        assert w.replies.try_send(write.save(store)) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && !s.quit && s.spaces.len() == 2
+        let restore = w.incoming.try_recv()?
+        assert restore.archive == original && s.snapshot() == original && s.spaces[1].running == 900
+        assert w.replies.try_send(restore.save(store)) is .Ok(_)
+        assert s.autosave(w,store,pool,false) && store.recover()? == original
+        assert s.closing is .Some(r) && r.choice.is_none() && !r.silent
+        s.answer_close(0,.Cancel,w)
+        let home = Workbench {}
+        home.request_close(0,pool,w)?
+        assert home.autosave(w,store,pool,true) && home.closing is .Some(r) && r.silent
+        let clean = w.incoming.try_recv()?
+        assert clean.archive.tabs.is_empty() && clean.archive.workspaces.is_empty()
+        w.replies.close()
+        assert home.autosave(w,store,pool,false) && !home.quit
+        assert home.closing is .Some(r) && !r.silent && r.offers(.WithoutSaving) && !r.offers(.KeepDrafts)
+        home.answer_close(0,.Cancel,w)
+        assert home.closing.is_none() && home.browser && !home.quit
+    }
+}

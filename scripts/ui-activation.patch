@@ -1,0 +1,160 @@
+--- a/host/abi.blood
++++ b/host/abi.blood
+@@ -415,6 +415,9 @@
+     /// post-pass callback.
+     fn adopt(host: u64) -> u64 = "blood_ui_adopt"
+     fn set_visible(host: u64, visible: u64) -> u64 = "blood_ui_set_visible"
++    /// Request activation in response to input on `source`. The window manager
++    /// decides whether to grant focus. Neither window changes ownership.
++    fn activate(source: u64, destination: u64) -> u64 = "blood_ui_activate"
+     fn set_title(host: u64, title: [u8]) -> u64 = "blood_ui_set_title"
+     /// Updates native window chrome theme (`0` = dark, `1` = light); returns `1` on success, `0` when rejected or unsupported.
+     fn set_theme(host: u64, light: u64) -> u64 = "blood_ui_set_theme"
+--- a/ui_host_abi_gen.h
++++ b/ui_host_abi_gen.h
+@@ -118,6 +118,7 @@
+ extern uint64_t blood_ui_close(uint64_t host);
+ extern uint64_t blood_ui_adopt(uint64_t host);
+ extern uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible);
++extern uint64_t blood_ui_activate(uint64_t source, uint64_t destination);
+ extern uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title_ptr, uint64_t title_len);
+ extern uint64_t blood_ui_set_theme(uint64_t host, uint64_t light);
+ extern uint64_t blood_ui_set_window_level(uint64_t host, uint64_t level);
+--- a/win/shell_win.c
++++ b/win/shell_win.c
+@@ -2300,6 +2300,10 @@
+     return 1uLL;
+ }
+ 
++uint64_t blood_ui_activate(uint64_t source, uint64_t destination) {
++    (void)source; (void)destination; return 0;
++}
++
+ // 4b. blood_ui_set_title
+ uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_len) {
+     BORROW_SHELL(s, host);
+--- a/mac/shell_mac.m
++++ b/mac/shell_mac.m
+@@ -2542,6 +2542,15 @@
+     return 1;
+ }
+ 
++uint64_t blood_ui_activate(uint64_t source, uint64_t destination) {
++    if (![NSThread isMainThread]) return 0;
++    BORROW_SHELL(from, source);
++    BORROW_SHELL(to, destination);
++    if (!from || !to || from->headless || to->headless || !from->window || !to->window || to->no_key) return 0;
++    if (from == to) return 1;
++    return blood_ui_set_visible(destination, 1);
++}
++
+ uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_len) {
+     BORROW_SHELL(s, host);
+     if (!s || (title_len > 0uLL && !title)) return 0;
+--- a/linux/protocols_linux.c
++++ b/linux/protocols_linux.c
+@@ -7,6 +7,8 @@
+ #include "third_party/xdg-shell-protocol.c"
+ #undef WL_PRIVATE
+ #include "third_party/xdg-decoration-unstable-v1-protocol.c"
++#undef WL_PRIVATE
++#include "third_party/xdg-activation-v1-protocol.c"
+ #if UI_LINUX_HAS_TEXT_INPUT && __has_include("third_party/text-input-unstable-v3-protocol.c")
+ #undef WL_PRIVATE
+ #include "third_party/text-input-unstable-v3-protocol.c"
+--- a/linux/shell_linux.h
++++ b/linux/shell_linux.h
+@@ -10,6 +10,7 @@
+ #if UI_LINUX_HAS_SHELL
+ #include "third_party/xdg-shell-client-protocol.h"
+ #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
++#include "third_party/xdg-activation-v1-client-protocol.h"
+ #if UI_LINUX_HAS_TEXT_INPUT
+ #include "third_party/text-input-unstable-v3-client-protocol.h"
+ #endif
+@@ -124,6 +125,10 @@
+     uint32_t              wl_comp_ver;
+     int32_t               wl_buffer_scale;
+     struct xdg_wm_base   *xdg_base;
++    struct xdg_activation_v1 *activation;
++    struct xdg_activation_token_v1 *activation_pending;
++    uint64_t activation_destination;
++    uint32_t input_serial;
+     struct zxdg_decoration_manager_v1 *deco_mgr;
+     struct zxdg_toplevel_decoration_v1 *deco;
+     struct wl_seat       *wl_seat;
+--- a/linux/wayland_linux.c
++++ b/linux/wayland_linux.c
+@@ -409,6 +409,7 @@
+     uint32_t kc = key + 8u;
+     if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+         wl_clip_set_serial(s, ser);
++        s->input_serial = ser;
+         key_down(s, kc);
+         if (s->xkb_map && s->rep_rate > 0 && xkb_keymap_key_repeats(s->xkb_map, kc)) {
+             s->rep_active = true;
+@@ -469,6 +470,7 @@
+     (void)p; (void)t;
+     LinuxShell *s = d;
+     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
++    if (state == WL_POINTER_BUTTON_STATE_PRESSED) s->input_serial = ser;
+     if (button < 0x110u || button > 0x112u) return;
+     uint32_t mods = s->xkb_st ? xkb_mods(s->xkb_st) : 0u;
+     ui_linux_push(s, (HostEvent){ .kind = state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP,
+@@ -722,6 +724,8 @@
+     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0 && !s->xdg_base) {
+         s->xdg_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 2u ? ver : 2u);
+         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
++    } else if (strcmp(iface, xdg_activation_v1_interface.name) == 0 && !s->activation) {
++        s->activation = wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1);
+     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !s->deco_mgr) {
+         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
+ #if UI_LINUX_HAS_TEXT_INPUT
+@@ -771,6 +775,9 @@
+ }
+ 
+ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
++    if (s->activation_pending) xdg_activation_token_v1_destroy(s->activation_pending);
++    if (s->activation) xdg_activation_v1_destroy(s->activation);
++    s->activation_pending = NULL; s->activation = NULL;
+     wl_clip_release(s);
+ #if UI_LINUX_HAS_TEXT_INPUT
+     if (s->ti) { zwp_text_input_v3_destroy(s->ti); s->ti = NULL; }
+--- a/linux/x11_linux.c
++++ b/linux/x11_linux.c
+@@ -1093,6 +1093,7 @@
+             }
+         } else if (type == XCB_KEY_PRESS) {
+             const xcb_key_press_event_t *kp = (const xcb_key_press_event_t *)ev;
++            s->input_serial = kp->time;
+             bool is_rep = x11_repeat_consume_press(
+                 &s->x11_has_rel, s->x11_last_rel_detail, s->x11_last_rel_time,
+                 synthetic, (uint8_t)kp->detail, (uint32_t)kp->time, (uint32_t)XCB_CURRENT_TIME);
+@@ -1137,6 +1138,7 @@
+         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
+             if (!s->ignores_mouse) {
+                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
++                if (type == XCB_BUTTON_PRESS) s->input_serial = bp->time;
+                 uint32_t mods = ((bp->state & XCB_MOD_MASK_SHIFT) ? MOD_SHIFT : 0u)
+                     | ((bp->state & XCB_MOD_MASK_CONTROL) ? MOD_PRIMARY : 0u)
+                     | ((bp->state & XCB_MOD_MASK_1) ? MOD_ALT : 0u)
+--- a/linux/shell_linux.c
++++ b/linux/shell_linux.c
+@@ -532,6 +532,7 @@
+ #ifdef UI_LINUX_SHELL_UNITY
+ #include "wayland_linux.c"
+ #include "x11_linux.c"
++#include "../../activation_linux.h"
+ #endif
+ 
+ // --- Shared dispatch -------------------------------------------------------------------------
+@@ -1763,6 +1764,9 @@
+ 
+ // Unified WindowHost ABI (blood_ui_*, headless build without Wayland/XCB headers).
+ uint64_t blood_ui_capabilities(void) { return 0uLL; }
++uint64_t blood_ui_activate(uint64_t source, uint64_t destination) {
++    (void)source; (void)destination; return 0;
++}
+ uint64_t blood_ui_now_ns(void) { return 0uLL; }
+ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+     return blood_linux_open_kind(w, h, title, title_len, kind);

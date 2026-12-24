@@ -1,0 +1,331 @@
+namespace rowboat
+
+test "current statement keeps SQLite triggers, PostgreSQL rules and continued escape strings intact" {
+    let trigger = "CREATE TEMP TRIGGER t AFTER INSERT ON x BEGIN INSERT INTO y VALUES(CASE WHEN new.x=1 THEN ';' ELSE 'END' END); UPDATE y SET x=';'; END; SELECT 8;"
+    let ranges = statement_ranges(trigger,.SQLite)?
+    assert ranges.len() == 2 && trigger[0..ranges[0].end].ends_with("END;")
+    assert trigger[ranges[1].start..ranges[1].end] == "SELECT 8;"
+    assert current_span(ranges,ranges[0].end)? == ranges[1]
+    assert current_span(ranges,trigger.len())? == ranges[1]
+    assert statement_ranges("CREATE RULE r AS ON INSERT TO x DO (INSERT INTO y VALUES(1); INSERT INTO y VALUES(2);); SELECT 3;",.PostgreSQL)?.len() == 2
+    let continued = "SELECT E'one' -- more\n'continued\\';still'; SELECT 2"
+    assert statement_ranges(continued,.PostgreSQL)?.len() == 2
+    let sql = "-- lead\nSELECT 'é;🙂', E'a\\';b'; /* outer /* nested ; */ */ SELECT $$tag$$x;y$$tag$$; SELECT \"semi;colon\";"
+    assert statement_ranges(sql,.PostgreSQL)?.len() == 3
+    for item in ["SELECT 'oops","SELECT 'x\0'",r"DO $x$BEGIN RAISE NOTICE 'x'; END;", "COPY x FROM STDIN;",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE SQL BEGIN ATOMIC SELECT 1; SELECT 2; END;", "\\i other.sql", "SELECT (1; SELECT 2;"] {
+        let ed = Editor.new(item,.PostgreSQL)
+        assert (try ed.run_span(.Current)).is_err()
+        assert ed.run_span(.All)?.end == item.len()
+        ed.select(0,item.len())
+        assert ed.run_span(.Selection)?.end == item.len()
+    }
+    assert (try statement_ranges("CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1;",.SQLite)).is_err()
+    assert (try statement_ranges(".read other.sql",.SQLite)).is_err()
+}
+
+test "SQLite trigger identifiers are ordinary objects and trigger delimiters ignore quoted or commented END" {
+    for head in ["CREATE TABLE trigger (n INTEGER);","CREATE VIEW trigger AS SELECT 1;","CREATE INDEX trigger ON t(n);"] {
+        let ranges = statement_ranges("$head DELETE FROM trigger;",.SQLite)?
+        assert ranges.len() == 2 && ranges[0].end == head.len() && ranges[1].start == head.len()+1
+    }
+    let body = "CREATE TEMPORARY /* ; */ TRIGGER t AFTER INSERT ON x BEGIN SELECT CASE WHEN 1 THEN ';' END; /* ; END; */ SELECT 2; END"
+    assert statement_ranges(body,.SQLite)?.len() == 1
+    assert statement_ranges("$body -- note\n; SELECT 3;",.SQLite)?.len() == 2
+    assert (try statement_ranges("$body -- note",.SQLite)) is .Err(issue) && issue.offset == 0
+    let prefix = "SELECT 42;"
+    let selects = "SELECT 1;".repeat(4096)
+    let too_many = "$prefix CREATE TRIGGER t AFTER INSERT ON x BEGIN $selects END;"
+    assert (try statement_ranges(too_many,.SQLite)) is .Err(issue) && issue.offset == prefix.len() && issue.cause is .Limit(_)
+}
+
+test "Locate issue uses local UTF-8 offsets and cannot submit adjacent SQL or move another pane" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        let d = Desk.new(1,Profile.offline(),Explorer {},true)
+        let prefix = "DELETE FROM invoices;\nSELECT '東京', "
+        for (head,tail) in [(prefix.clone(),"'unfinished"),(prefix.clone(),"/* note"),(prefix.clone(),")"),(prefix.clone(),"\\i script"),
+            (prefix.clone(),r"$tag$body;"),("${prefix}'one'\n'","\\two';"),("${prefix}(",""),("SELECT 'λ'; BEGIN ","ATOMIC SELECT 1; END;")] {
+            let ed = Editor.new("$head$tail",.PostgreSQL)
+            ed.split = true
+            ed.select(0,6)
+            ed.second = true
+            assert ed.statements is .Err(issue) && issue.offset == head.len()
+            d.tabs[0].editor = move ed
+            d.grid_focus = true
+            assert (try d.run(pool,state.preferences,Intent { scope: .Current })).is_err()
+            d.act(.SelectStatement,pool,state,0)?
+            let shown = d.tabs[0].editor
+            assert !d.grid_focus && shown.second && shown.caret() == head.len() && shown.scope() is .Current
+            assert shown.left.session.selection.caret == 6 && shown.text == "$head$tail"
+            assert shown.run_span(.All)?.end == shown.text.len() && d.problem && d.running == 0
+            assert pool.inputs[1].try_recv().is_err() && state.history.is_empty()
+        }
+    }
+}
+
+test "Current uses the next statement in trivia and the final one at EOF across dialects" {
+    verify.property(name: "statement_carets",seed: 0x116ac7u64,trials: 400u64,shrink_replays: 64u64) { mut t =>
+        let engine = if t.pick(2) == 0 { Engine.PostgreSQL } else { Engine.SQLite }
+        let examples = ["SELECT '雪;'", "SELECT ('a'';b')", "/* ; */ SELECT 12", "SELECT \"a;b\"",
+            if engine is .PostgreSQL { r"SELECT $a$;$a$" } else { "SELECT `a;b`" }]
+        let gaps = ["","\n","  \t","\r\n","  ; ;  "]
+        let sql = ""
+        let expected: Vec<Span> = []
+        for _ in 0..t.pick(24)+1 {
+            sql.push(gaps[t.pick(gaps.len())])
+            let start = sql.len()
+            sql.push(examples[t.pick(examples.len())])
+            sql.push(";")
+            expected.push(Span { start,end: sql.len() })
+        }
+        sql.push(" -- end")
+        let pos = sql.floor_char_boundary(t.pick(sql.len()+1))
+        let wanted = expected[expected.len()-1]
+        for r in expected {
+            if pos < r.end { wanted = r; break }
+        }
+        let got = statement_ranges(sql,engine) ?? []
+        got == expected && (try current_span(got,pos)) is .Ok(span) && span == wanted
+    }
+}
+
+test "parameters share one dialect scanner with expansion and survive neither history nor recovery" {
+    provide { std.sys.Host } {
+        let sql = "SELECT :v::text, ':missing', E'\\':missing', \"a:missing\", $$$$:missing$$$$, $$tag$$:missing$$tag$$ /* outer :missing /* :missing */ */ -- :missing\r, :v, :n, :b, :null"
+        let t = parameters(sql,.PostgreSQL)?
+        assert t.names == ["v","n","b","null"] && t.positions.len() == 5
+        let values = parameter_values(r#"{"v":"O'Reilly\\x","n":100.10,"b":true,"null":null}"#)?
+        let expanded = t.expand(sql,.PostgreSQL,values)?
+        assert expanded.starts_with("SELECT E'O''Reilly\\\\x'::text")
+        assert expanded.ends_with("E'O''Reilly\\\\x', E'100.10', E'true', NULL")
+        assert (try t.expand(sql,.PostgreSQL,parameter_values("{}")?)).is_err()
+        assert (try parameter_values(r#"{"x":[]}"#)).is_err()
+        let other = "SELECT `:a`, [:b], :x, ':y', :x -- :z\r :ignored\n, :name"
+        assert parameters(other,.SQLite)?.names == ["x","name"]
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(2,Profile.offline("Test"),Explorer {},true)
+        d.tabs[0].editor = Editor.new("SELECT :private; SELECT 2;",.SQLite)
+        let prefs = Preferences {}
+        let intent = Intent { scope: .Current }
+        d.run(pool,prefs,intent)?
+        let .Parameters(original) = d.panel else { fail Error.Input("Expected private fields") }
+        let form = original.clone()
+        assert d.running == 0 && (try form.text()).is_err()
+        form.fields[0].text = "secret-not-on-disk"
+        let raw = form.text()?
+        form.check(d,raw,true)?
+        d.tabs[0].editor.select(20,20)
+        assert (try form.check(d,raw,true)).is_err()
+        d.tabs[0].editor.select(0,0)
+        d.tabs[0].parameters = move raw
+        d.panel = .None
+        d.run(pool,prefs,intent)?
+        assert d.running != 0
+        let .Some(source) = d.tabs[0].source else { fail Error.Input("Expected run source") }
+        assert source.current(d) && source.executed() is .Some(sent) && sent == "SELECT 'secret-not-on-disk';"
+        let state = State {}
+        let key = TaskKey { workspace: 2,document: d.tabs[0].id,serial: d.running }
+        let report = Report { error: .Some(.Query("error: secret-not-on-disk")),position: .Some(1) }
+        assert d.finish(Finished { key,answer: .Executed(move report) },mut state)
+        assert state.history[0].sql == "SELECT :private;" && d.tabs[0].position.is_none()
+        assert !std.json.encode(state).contains("secret-not-on-disk")
+        let s = Workbench { spaces: [move d] }
+        assert !std.json.encode(s.snapshot()).contains("secret-not-on-disk")
+    }
+}
+
+test "explicit SQL validates all quoted regions before submission and keeps grammar checks with the server" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(1,Profile.offline(),Explorer {},true)
+        for bad in ["'unfinished","/* unclosed","\"label","[column","`table","'a\0b'"] {
+            let sql = "DELETE FROM items; SELECT $bad"
+            d.tabs[0].editor = Editor.new(sql,.SQLite)
+            d.tabs[0].editor.select(0,sql.len())
+            for scope in [RunScope.Selection,.All] {
+                d.run(pool,Preferences {},Intent { scope })?
+                assert d.panel is .Parameters(form) && form.scan_issue.is_some() && !form.can_run(d)
+                assert (try d.param(.Done(true),pool,Preferences {},0)).is_err()
+                assert d.running == 0 && pool.inputs[1].try_recv().is_err()
+                d.panel = .None
+            }
+        }
+        let sql = "SELECT (:one, :one::int, :two, ':ignored', :one"
+        let template = parameters(sql,.PostgreSQL)?
+        assert template.names == ["one","two"] && template.positions.len() == 4
+        assert template.expand(sql,.PostgreSQL,parameter_values(r#"{"one":1,"two":null}"#)?)? ==
+            "SELECT (E'1', E'1'::int, NULL, ':ignored', E'1'"
+        assert (try template.expand("SELECT (:two, :one::int, :two, ':ignored', :one",.PostgreSQL,parameter_values(r#"{"one":1,"two":null}"#)?)).is_err()
+        assert (try parameters("SELECT 'a\\', :arg",.PostgreSQL)).is_err()
+        let semis = ";".repeat(262145)
+        assert parameters("${semis}SELECT :n",.SQLite)?.names == ["n"]
+    }
+}
+
+test "Current rejects invalid UTF-8 selections and locates trailing escapes and comment-only buffers" {
+    let ed = Editor.new("SELECT '雪';",.SQLite)
+    ed.left.session.selection = ui.doc.Selection { anchor: 1,caret: 9 }
+    for scope in [RunScope.Current,.Selection,.All] { assert (try ed.run_span(scope)).is_err() }
+    for sql in ["SELECT E'x\\","SELECT E'x'\r'続\\"] {
+        ed = Editor.new(sql,.PostgreSQL)
+        assert ed.statements is .Err(issue) && issue.offset == 8
+        ed.select_statement()?
+        assert ed.caret() == 8
+    }
+    ed = Editor.new("-- comment\n ;",.SQLite)
+    ed.select(0,5)
+    ed.select_statement()?
+    assert ed.caret() == 5 && ed.selected_text().is_empty()
+    assert ed.current_issue() is .Some(issue) && issue.offset == 5
+}
+
+test "parameter field types distinguish empty text, SQL NULL, invalid JSON and multiline input" {
+    let d = Desk.new(1,Profile.offline(),Explorer {},true)
+    let form = ParamDraft { input: d.sql_inputs(),scope: Intent { scope: .Selection },span: Span {},names: ["x","y","z"] }
+    form.load(r#"{"x":null,"y":"","z":true,"unused":"retained"}"#,.SQLite)
+    assert form.fields[0].kind is .Null && form.fields[1].kind is .Empty && form.fields[2].kind is .Boolean
+    assert parameter_values(form.text()?)?.contains("unused")
+    form.fields[2].text = "yes"
+    assert (try form.text()).is_err()
+    form.fields[2].kind = .Number
+    assert (try form.text()).is_err()
+    form.fields[2].text = "125.01"
+    assert form.text()?.contains("125.01")
+    form.load(r#"{"x":"first\nsecond"}"#,.SQLite)
+    assert form.raw.is_some() && form.fields.is_empty()
+    assert form.text()?.contains(r"first\nsecond")
+    let broken = r#"{"x":"\ud800"}"#
+    form.load(broken,.SQLite)
+    assert form.raw is .Some(ed) && ed.text == broken && form.fields.is_empty() && form.values.is_empty()
+    assert (try form.text()).is_err() && (try form.checked_text(true)).is_err()
+    assert !same_parameters(broken,"{}")?
+}
+
+test "raw and typed parameters agree on exact decimals, duplicate names and unpaired surrogate rejection" {
+    let sql = "SELECT :n, :text, :empty, :missing"
+    let raw = r#"{"n":[],"\u006e":1234567890123456789012345.000E002,"text":"\ud83d\udcbb","empty":"","missing":null}"#
+    let values = parameter_values(raw)?
+    assert values.len() == 4 && parameter_values(" \u{3000}\n\u{a0}")?.is_empty()
+    assert parameters(sql,.SQLite)?.expand(sql,.SQLite,values)? ==
+        "SELECT '1234567890123456789012345.000e+002', '💻', '', NULL"
+    assert same_parameters(raw,r#"{"text":"💻","n":1234567890123456789012345.000e+002,"empty":"","missing":null}"#)?
+    assert !same_parameters(raw,r#"{"text":"💻","n":1234567890123456789012345.000e+2,"empty":"","missing":null}"#)?
+    for bad in [r#"{"x":1,"x":[]}"#,r#"{"x":"\ud800"}"#,r#"{"\udc00":true}"#] {
+        assert (try parameter_values(bad)).is_err()
+    }
+    let field = Parameter { name: "n",kind: .Number,text: " 123" }
+    assert (try field.value(false)).is_err()
+    field.text = "123\n"
+    assert (try field.value(true)).is_err()
+    field.text = "-0.120E000"
+    assert field.value(false)? is .Some(value) && value.encode() == "-0.120e+000"
+    let d = Desk.new(1,Profile.offline(),Explorer {},true)
+    let form = ParamDraft { input: d.sql_inputs(),scope: Intent { scope: .All },span: Span {},names: ["n"] }
+    form.load(raw,.SQLite,true)
+    assert form.text()? == raw
+    form.load(raw,.SQLite)
+    assert same_parameters(form.text()?,raw)? && form.fields[0].text == "1234567890123456789012345.000e+002"
+}
+
+test "parameter focus follows missing and invalid values; Run requires a verified live scope" {
+    let d = Desk.new(2,Profile.offline("Test"),Explorer {},true)
+    let tab = d.tabs[0].id
+    d.tabs[0].editor = Editor.new("SELECT :a,:b,:c",.SQLite)
+    d.tabs[0].parameters = r#"{"a":"supplied","b":null}"#
+    d.ask_parameters(Intent { scope: .Current })?
+    let .Parameters(original) = std.mem.replace(mut d.panel,.None) else { fail Error.Input("Expected fields") }
+    assert original.can_run(d) && original.focus == 2
+    let key = field_target("parameters").child("fields")
+    assert original.field_key(2) == key.child("p2").child("field")
+    assert original.field_key(1) == key.child("p1").child("type").child("kind").child("items").child("SQL NULL")
+    original.fields[1].kind = .Number
+    original.fields[1].text = "0e"
+    assert (try original.checked_text(true)).is_err() && original.focus == 1
+    original.fields[1].text = "-0.10e2"
+    assert original.checked_text(true)?.contains("-0.10e+2")
+    assert (try original.checked_text(false)).is_err() && original.focus == 2
+    original.fields[2].kind = .Empty
+    let body = original.checked_text(false)?
+    assert body.contains(r#""c": """#)
+    d.transaction = .Failed
+    assert !original.can_run(d)
+    d.transaction = .Idle
+    d.unverified = "recheck"
+    assert !original.can_run(d)
+    d.unverified = ""
+    d.tabs[0].editor.replace("EXPLAIN ",.SQLite)
+    assert !original.can_run(d) && (try original.check(d,body,true)).is_err()
+    assert d.tabs[0].id == tab
+}
+
+test "parameter form restores failed edits and rejects stale runs before publishing tab values" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(7,Profile.offline("Test"),Explorer {},true)
+        d.tabs[0].editor = Editor.new("SELECT :a,:b",.SQLite)
+        d.ask_parameters(Intent { scope: .Current })?
+        d.param(.Input(0,"first"),pool,Preferences {},0)?
+        d.param(.Type(1,.Boolean),pool,Preferences {},0)?
+        d.param(.Input(1,"1"),pool,Preferences {},0)?
+        assert (try d.param(.Done(true),pool,Preferences {},0)).is_err()
+        let .Parameters(shown) = d.panel else { fail Error.Input("Lost parameter edits") }
+        assert shown.focus == 1 && shown.fields[0].text == "first" && shown.fields[1].text == "1"
+        d.param(.Input(1,"true"),pool,Preferences {},0)?
+        d.param(.Switch,pool,Preferences {},0)?
+        assert d.panel is .Parameters(form) && form.raw.is_some()
+        for _ in 0..32 { let _ = pool.queue(d.id,1,.Relations)? }
+        assert (try d.param(.Done(true),pool,Preferences {},0)) is .Err(.Limit(_))
+        assert d.tabs[0].parameters == "{}" && d.running == 0
+        assert d.panel is .Parameters(f) && f.can_run(d) && f.text()?.contains("first")
+        d.online = false
+        assert (try d.param(.Done(true),pool,Preferences {},0)).is_err()
+        assert d.tabs[0].parameters == "{}" && d.running == 0
+        d.param(.Done(false),pool,Preferences {},0)?
+        assert d.panel is .None && d.tabs[0].parameters.contains("first")
+    }
+}
+
+test "parameter drafts bind exact editor text, statement range, connection and original values" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(4,Profile.offline("Demo"),Explorer { schema: "main" },true)
+        let original = "SELECT :n; SELECT 1"
+        let raw = r#"{ "n": 1.00, "z": false }"#
+        d.tabs[0].editor = Editor.new(original,.SQLite)
+        d.tabs[0].parameters = raw.clone()
+        let revision = d.tabs[0].editor.document.rev()
+        d.ask_parameters(Intent { scope: .Current })?
+        d.tabs[0].editor = Editor.new("SELECT :n; SELECT 2",.SQLite)
+        assert d.tabs[0].editor.document.rev() == revision
+        assert d.panel is .Parameters(f) && !f.can_run(d)
+        assert (try d.param(.Done(true),pool,Preferences {},0)).is_err()
+        d.tabs[0].editor = Editor.new(original,.SQLite)
+        d.tabs[0].editor.select(16,16)
+        assert d.panel is .Parameters(f) && !f.can_run(d)
+        assert (try d.param(.Done(true),pool,Preferences {},0)).is_err()
+        d.tabs[0].editor.select(0,0)
+        d.explorer.schema = "other"
+        assert (try d.param(.Done(true),pool,Preferences {},0)).is_err()
+        d.explorer.schema = "main"
+        d.id += 1
+        assert (try d.param(.Done(false),pool,Preferences {},0)).is_err()
+        d.id -= 1
+        d.tabs[0].parameters = "{}"
+        assert (try d.param(.Done(false),pool,Preferences {},0)).is_err()
+        d.tabs[0].parameters = raw.clone()
+        assert d.panel is .Parameters(f) && f.can_run(d) && d.running == 0
+        d.param(.Done(false),pool,Preferences {},0)?
+        assert d.tabs[0].parameters == raw && d.panel is .None && d.running == 0
+        assert same_parameters(raw,r#"{"z":false,"n":1.00}"#)?
+        assert !same_parameters(raw,r#"{"z":false,"n":1}"#)?
+        assert !same_parameters(raw,r#"{"z":false,"n":"1.00"}"#)?
+        assert !same_parameters(raw,r#"{"z":null,"n":1.00}"#)?
+    }
+}

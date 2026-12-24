@@ -14,8 +14,11 @@ Do not post a working credential or private key to demonstrate a problem.
   system keyring; session passwords remain in memory.
 - SQL, snippets, history and recovery can contain sensitive literals even when
   profile credentials are omitted. Treat local data and exports accordingly.
-- Read-only mode is a workbench policy, not a database privilege boundary. Use
-  restricted database roles; trusted server functions can have external effects.
+- Use restricted database roles alongside read-only mode. Server functions can
+  have external effects. [MCP](docs/MCP.md) exposes every supported profile in
+  its selected data directory. Give clients a dedicated store.
+- Review context before sending it to an [external agent](docs/USAGE.md#optional-ai).
+  Shell access in trusted investigation mode can reach beyond Rowboat.
 - Review generated mutation SQL before Apply. Direct SQL and EXPLAIN ANALYZE can
   execute changes; cancellation does not guarantee rollback of earlier statements.
 - Vendored dependency security fixes require rebuilt releases. Platform/signing

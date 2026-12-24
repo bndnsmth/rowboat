@@ -1,0 +1,124 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum RoleTool {
+    Directory,Inspect,Matrix,Create,Attributes,Limits,SetPassword,ClearPassword,Rename,Drop,
+    GrantMembership,RevokeMembership,Grant,Revoke
+}
+
+fn role_tools() -> Vec<RoleTool> {
+    [.Directory,.Inspect,.Matrix,.Create,.Attributes,.Limits,.SetPassword,.ClearPassword,.Rename,.Drop,
+        .GrantMembership,.RevokeMembership,.Grant,.Revoke]
+}
+
+fn RoleTool.label(tool: RoleTool) -> str {
+    match tool {
+        .Directory => "Roles and privileges", .Inspect => "Inspect privileges", .Matrix => "Effective access",
+        .Create => "Create role", .Attributes => "Alter role attributes", .Limits => "Account limits and expiry",
+        .SetPassword => "Set password", .ClearPassword => "Clear role password", .Rename => "Rename role",
+        .Drop => "Drop role", .GrantMembership => "Grant role membership", .RevokeMembership => "Revoke role membership",
+        .Grant => "Grant privileges", .Revoke => "Revoke privileges"
+    }
+}
+
+fn RoleTool.write(tool: RoleTool) -> bool { !(tool is .Directory || tool is .Inspect || tool is .Matrix) }
+
+fn privilege_tool(revoke: bool) -> RoleTool { if revoke { .Revoke } else { .Grant } }
+
+fn RoleProvider.features(provider: RoleProvider) -> RoleFeatures {
+    match provider { .PgCatalog(features) => features }
+}
+
+fn RoleProvider.supports(provider: RoleProvider,op: RoleTool) -> bool {
+    let f = provider.features()
+    match op {
+        .Directory => f.directory, .Inspect => f.inspect, .Matrix => f.matrix,
+        .Create => f.create, .Attributes => f.attributes, .Limits => f.limits,
+        .SetPassword => f.set_password, .ClearPassword => f.clear_password,
+        .Rename => f.rename, .Drop => f.drop_role,
+        .GrantMembership => f.grant_membership, .RevokeMembership => f.revoke_membership,
+        .Grant => f.grant, .Revoke => f.revoke
+    }
+}
+
+fn EngineDescriptor.has_role(d: EngineDescriptor,op: RoleTool) -> bool {
+    d.origin.is_some() && d.tools.roles is .Some(p) && p.supports(op)
+}
+
+fn RoleProvider.require(provider: RoleProvider,op: RoleTool) fails { Error } {
+    if !provider.supports(op) { fail .Unsupported("Role operation unavailable: ${op.label()}") }
+}
+
+fn Engine.role_for(e: Engine,op: RoleTool) -> RoleProvider fails { Error } {
+    let provider = e.role_provider()?
+    provider.require(op)?
+    provider
+}
+
+/// Inspect the actual payload: creation can include a password and a patch
+/// can combine attribute flags with limits, regardless of the opening form.
+fn RoleChange.admit(change: RoleChange,provider: RoleProvider,secret: bool) fails { Error } {
+    if secret { provider.require(.SetPassword)? }
+    match change.action {
+        .Create(a) | .Patch(a) => {
+            if change.action is .Create(_) { provider.require(.Create)? }
+            if a.limit.is_some() || a.until.is_some() { provider.require(.Limits)? }
+            for flag in role_flags() { if a.get(flag).is_some() { provider.require(.Attributes)?; break } }
+        }
+        .SetPassword => provider.require(.SetPassword)?
+        .ClearPassword => provider.require(.ClearPassword)?
+        .Rename(_) => provider.require(.Rename)?
+        .Drop => provider.require(.Drop)?
+        .Membership { revoke,.. } => provider.require(if revoke { .RevokeMembership } else { .GrantMembership })?
+        .Privileges(g) => provider.require(privilege_tool(g.revoke))?
+    }
+}
+
+fn RoleProvider.password_verifier(provider: RoleProvider,s: Session,role: str,password: str) -> str
+    needs { Native } fails { Error } {
+    provider.require(.SetPassword)?
+    match provider { .PgCatalog(_) => pg_verifier(s.pg_handle()?.raw,role,password)? }
+}
+
+fn Engine.role_provider(e: Engine) -> RoleProvider fails { Error } {
+    if !e.supports(.Roles) { fail .Unsupported("This server tool is unavailable for ${e.label()}") }
+    e.descriptor().tools.roles ?? fail .Unsupported("Role management unavailable")
+}
+
+fn RoleProvider.validate_identifier(provider: RoleProvider,name: str) fails { Error } {
+    match provider {
+        .PgCatalog(_) => CatalogNames.PgName.validate(name)?
+    }
+}
+
+fn RoleRequest.preview(req: RoleRequest,provider: RoleProvider) -> DdlPlan fails { Error } {
+    req.change.admit(provider,req.password.is_some())?
+    match provider { .PgCatalog(features) => pg_role_preview(req,features)? }
+}
+
+priv fn prepare_role(provider: RoleProvider,req: RoleRequest) -> (DdlPlan,RoleReview) needs { Database } fails { Error } {
+    let plan = req.preview(provider)?
+    match provider {
+        .PgCatalog(_) => {
+            let proof = with_catalog_scope(.Restricted) { pg_role_evidence(req.change)? }?
+            let verifier: Option<str> = if req.password is .Some(pw) { .Some(Database.verifier(req.change.name,pw)?) } else { .None }
+            (move plan,RoleReview { change: req.change.clone(),proof,verifier })
+        }
+    }
+}
+
+priv fn role_current(provider: RoleProvider,r: RoleReview,plan: DdlPlan) -> bool needs { Database } fails { Error } {
+    r.change.admit(provider,r.verifier.is_some())?
+    match provider {
+        .PgCatalog(features) => {
+            if pg_role_display(r.change,r.verifier.is_some(),features)? != plan { return false }
+            let _ = select_sql("SET LOCAL search_path = pg_catalog")?
+            r.proof == pg_role_evidence(r.change)?
+        }
+    }
+}
+
+priv fn submit_password(provider: RoleProvider,r: RoleReview) needs { Database } fails { Error } {
+    r.change.admit(provider,true)?
+    match provider { .PgCatalog(features) => pg_submit_password(r,features)? }
+}

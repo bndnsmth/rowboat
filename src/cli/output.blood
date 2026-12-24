@@ -1,0 +1,435 @@
+namespace rowboat
+
+fn pretty(json: str) -> str {
+    std.json.format_pretty(json) ?? json.clone()
+}
+
+fn stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(text) ?? fail .Output("Standard output closed")
+}
+
+fn out_line(text: str) needs { std.sys.Stdio } fails { Error } {
+    stdout(text)?
+    if !text.ends_with("\n") { stdout("\n")? }
+}
+
+priv fn output_parent(path: std.path.OsPath) -> std.path.OsPath fails { Error } {
+    let p = path.parent() ?? fail .Input("Expected a filename")
+    if p.len == 0 { std.path.OsPath.from_str(".") } else { std.path.OsPath.from_bytes(p) }
+}
+
+@derive(Copy)
+priv enum Publication { Export, Backup }
+
+priv fn sync_staged(temp: std.path.OsPath,fd: std.os.Fd,kind: Publication) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.sync(fd,.Stable) ?? fail .Output("Could not sync staged file")
+    let written = std.sys.Fs.stat_fd(fd) ?? fail .Output("Could not inspect completed file")
+    let named = std.sys.Fs.stat_os(temp) ?? fail .Output("Staged file removed")
+    if written != named || (written.len == 0 && kind is .Backup) {
+        fail .Conflict("Staged file changed before publication")
+    }
+}
+
+priv fn publish_exclusive(temp: std.path.OsPath,path: std.path.OsPath) needs { std.sys.Fs } fails { Error } {
+    let parent = output_parent(path)?
+    std.sys.Fs.link_os(temp,path) ?? fail .Output("Cannot publish file; existing files are preserved")
+    std.sys.Fs.sync_dir_os(parent) ?? fail .Output("File published; could not sync destination directory")
+}
+
+/// Providers may require a final destination check after the slow flush.
+/// The caller owns removal of the staging name on every path.
+@inline
+priv fn publish_checked(temp: std.path.OsPath, fd: std.os.Fd, path: std.path.OsPath, t: Ticket, kind: Publication,
+    validate: || -> Result<(),Error> from { validate })
+    needs { Native, std.sys.Fs } fails { Error } {
+    sync_staged(temp,fd,kind)?
+    t.check()?
+    if validate() is .Err(problem) { fail problem }
+    publish_exclusive(temp,path)?
+}
+
+priv fn publish_transfer(temp: std.path.OsPath, fd: std.os.Fd, path: std.path.OsPath, t: Ticket, kind: Publication)
+    needs { Native, std.sys.Fs } fails { Error } {
+    publish_checked(temp,fd,path,t,kind) { .Ok(()) }?
+}
+
+fn output(text: str, destination: Option<std.path.OsPath>) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let .Some(path) = destination else { stdout(text)?; return }
+    new_output(text,path)?
+}
+
+fn new_output(text: str, path: std.path.OsPath) needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.AtomicFile.create_os(path, 384) ?? fail .Output("Cannot create output in destination directory")
+    let (temp,fd) = file.into_parts()
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,text) ?? fail .Output("Writing output failed")
+    sync_staged(temp,fd,.Export)?
+    publish_exclusive(temp,path)?
+}
+
+fn json_cell(mut w: std.json.Writer, cell: Cell, stream: bool = false) {
+    match cell {
+        .Null => if stream { w.str("Null") } else { w.null() }
+        .Text(value) => if stream {
+            w.begin_object()
+            w.field_str("Text", value)
+            w.end_object()
+        } else { w.str(value) }
+        .Binary(bytes) => w.object { mut o =>
+            if stream { o.field("Binary", bytes) }
+            else { o.field_str(r"$binary", std.enc.hex_str(bytes)) }
+        }
+    }
+}
+
+fn json_rows(mut w: std.json.Writer, rows: Vec<Vec<Cell>>, stream: bool = false) {
+    w.begin_array()
+    for row in rows {
+        w.begin_array()
+        for cell in row { json_cell(mut w, cell, stream) }
+        w.end_array()
+    }
+    w.end_array()
+}
+
+fn result_fields(mut w: std.json.Writer, g: Grid) {
+    w.field("columns", g.columns)
+    w.key("rows")
+    json_rows(mut w, g.rows)
+    if g.complete {
+        w.field_u64("rows_seen", g.seen)
+        w.field_u64("rows_affected", g.affected)
+        w.field_bool("truncated", g.truncated)
+        w.field_u64("elapsed_ms", g.elapsed_ms)
+    } else {
+        w.field_null("rows_seen")
+        w.field_null("rows_affected")
+        w.field_null("truncated")
+        w.field_null("elapsed_ms")
+    }
+    w.field_u64("rows_returned", g.rows.len())
+    w.field_bool("complete", g.complete)
+}
+
+fn envelope(report: Report, connection_id: str = "", newline: bool = true) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field_u64("version", 1)
+        if !connection_id.is_empty() { o.field_str("connection_id",connection_id) }
+        o.field_bool("ok", report.error.is_none())
+        if report.error is .Some(e) {
+            o.field_str("status", e.status())
+            o.field_object("error") { mut err =>
+                err.field_str("code", e.code())
+                err.field_str("message", e.message())
+            }
+        } else {
+            o.field_str("status", "complete")
+            o.field_null("error")
+        }
+        o.field_array("results") { mut results =>
+            for i in 0..report.results.len() {
+                results.object { mut item =>
+                    item.field_u64("index", i)
+                    result_fields(mut item, report.results[i])
+                }
+            }
+        }
+        o.field_u64("elapsed_ms", report.elapsed_ms)
+    }
+    if newline { w.newline() }
+    w.finish()
+}
+
+struct StreamState {
+    partial: bool = false
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn send_line(line: [u8], t: Ticket, state: std.sync.Mutex<StreamState>) needs { Native } fails { Error } {
+    let partial = false
+    errdefer { if partial { state.with { mut s => s.partial = true } } }
+    write_interruptible(line, t, mut partial)?
+}
+
+/// Append a complete event before writing so a partial line still suppresses
+/// terminal output. Only the framing is fixed; std.json escapes every value.
+fn stream_line(mut out: std.bytes.Bytes, index: u64, rows: Vec<Vec<Cell>>) {
+    out.push_str(r#"{"event":"rows","result_index":"#)
+    out.push_u64(index)
+    out.push_str(r#","rows":["#)
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        for j in 0..rows[i].len() {
+            if j > 0 { out.push_byte(',') }
+            match rows[i][j] {
+                .Null => out.push_str(r#""Null""#)
+                .Text(s) => {
+                    out.push_str(r#"{"Text":"#)
+                    std.json.push_str(mut out,s)
+                    out.push_byte('}')
+                }
+                .Binary(data) => {
+                    out.push_str(r#"{"Binary":"#)
+                    jsonrpc.write_json_value_into(data,mut out)
+                    out.push_byte('}')
+                }
+            }
+        }
+        out.push_byte(']')
+    }
+    out.push_str("]}\n")
+}
+
+layer NdJson(t: Ticket, state: std.sync.Mutex<StreamState>): Events needs { Native } {
+    fn schema(index: u64, columns: Vec<Column>, metadata: Metadata) fails { Error } {
+        let w = std.json.Writer.new()
+        w.object { mut event =>
+            event.field_str("event", "schema")
+            event.field_u64("result_index", index)
+            if metadata is .Complete { event.field("columns", columns) }
+            else { event.field_array("columns") { mut _empty => () } }
+            event.field_bool("metadata_complete", metadata is .Complete)
+        }
+        w.newline()
+        send_line(w.view_of(), t, state)?
+    }
+    fn rows(index: u64, _columns: Vec<Column>, move values: Vec<Vec<Cell>>) fails { Error } {
+        let line = state.with { mut s => std.mem.take(mut s.scratch) }
+        stream_line(mut line,index,values)
+        send_line(line.view_of(),t,state)?
+        // Keep ordinary batches warm, but release oversized escaped data.
+        if line.cap() <= MIB {
+            line.clear()
+            state.with { mut s => s.scratch = std.mem.take(mut line) }
+        }
+    }
+    fn end(index: u64, grid: Grid) fails { Error } {
+        let w = std.json.Writer.new()
+        w.object { mut event =>
+            event.field_str("event", "result_end")
+            event.field_u64("result_index", index)
+            event.field_u64("rows_affected", grid.affected)
+            event.field_u64("rows_seen", grid.seen)
+            event.field_u64("rows_emitted", grid.emitted)
+            event.field_u64("elapsed_ms", grid.elapsed_ms)
+            event.field_bool("truncated", grid.truncated)
+        }
+        w.newline()
+        send_line(w.view_of(), t, state)?
+    }
+}
+
+fn terminal(report: Report) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        if report.error is .Some(e) {
+            o.field_str("event", "error")
+            o.field_str("message", e.message())
+            o.field_bool("cancelled", e is .Deadline || e is .SetupTimeout || e is .Cancelled(_))
+            o.field_str("code", e.code())
+        } else {
+            o.field_str("event", "complete")
+            o.field_u64("result_count", report.results.len())
+            o.field_u64("elapsed_ms", report.elapsed_ms)
+        }
+    }
+    w.newline()
+    w.finish()
+}
+
+fn headers(columns: Vec<Column>) fails { Error } {
+    let names = Set.new<str>()
+    for column in columns {
+        if column.name.is_empty() { fail .Output("Column names must not be empty") }
+        if !names.insert(column.name.clone()) { fail .Output("Duplicate column name: ${column.name}") }
+    }
+}
+
+fn row_object(mut w: std.json.Writer, columns: Vec<Column>, row: Vec<Cell>) {
+    w.begin_object()
+    for i in 0..columns.len() {
+        w.key(columns[i].name)
+        json_cell(mut w, row[i])
+    }
+    w.end_object()
+}
+
+/// A single grid has fixed indentation. Escape each header once and avoid
+/// keeping compact and pretty copies of the whole result alive together.
+priv fn pretty_grid(g: Grid) -> Option<str> {
+    if g.rows.is_empty() { return .Some("[]") }
+    let keys = g.columns.map { c => "\n    ${std.json.encode(c.name)}: " }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..g.rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("\n  {")
+        for j in 0..keys.len() {
+            if j > 0 { out.push_byte(',') }
+            out.push_str(keys[j])
+            match g.rows[i][j] {
+                .Null => out.push_str("null")
+                .Text(s) => std.json.push_str(mut out,s)
+                .Binary(data) => {
+                    out.push_str("{\n      \"$$binary\": \"")
+                    out.push_str(std.enc.hex_str(data))
+                    out.push_str("\"\n    }")
+                }
+            }
+            if out.len() > std.json.DEFAULT_MAX_PRETTY_OUTPUT { return .None }
+        }
+        if !keys.is_empty() { out.push_str("\n  ") }
+        out.push_byte('}')
+    }
+    out.push_str("\n]")
+    if out.len() > std.json.DEFAULT_MAX_PRETTY_OUTPUT { return .None }
+    .Some(out.into_str() ?? return .None)
+}
+
+fn grid_json(g: Grid) -> str fails { Error } {
+    headers(g.columns)?
+    if pretty_grid(g) is .Some(text) { return text }
+    // format_pretty falls back to compact output above its default budget.
+    let w = std.json.Writer.new()
+    w.array { mut list =>
+        for row in g.rows { row_object(mut list, g.columns, row) }
+    }
+    w.finish()
+}
+
+fn Cell.csv_text(cell: Cell) -> str {
+    match cell {
+        .Null => "\\N"
+        .Binary(bytes) => "\\x${std.enc.hex_str(bytes)}"
+        .Text(text) => if text.starts_with("\\") { "\\$text" } else { text.clone() }
+    }
+}
+
+priv fn csv_field(mut b: std.bytes.Bytes, text: str, single: bool) {
+    if single && text.is_empty() { b.push_str("\"\"") }
+    else { csv.write_field(mut b,text,csv.Options.rfc4180()) }
+}
+
+priv fn csv_row(mut b: std.bytes.Bytes, row: Vec<Cell>) {
+    if row.is_empty() { return }
+    for i in 0..row.len() {
+        if i > 0 { b.push_byte(',') }
+        if row[i] is .Text(text) && !text.starts_with("\\") {
+            csv_field(mut b,text,row.len() == 1)
+        } else { csv_field(mut b,row[i].csv_text(),row.len() == 1) }
+    }
+    b.push_byte('\n')
+}
+
+fn csv_record(mut b: std.bytes.Bytes, fields: Vec<str>) {
+    if fields.is_empty() { return }
+    for i in 0..fields.len() {
+        if i > 0 { b.push_byte(',') }
+        csv_field(mut b,fields[i],fields.len() == 1)
+    }
+    b.push_byte('\n')
+}
+
+fn insert_prefix(engine: Engine, table: Table, columns: Vec<Column>) -> str {
+    let names = columns.map { c => engine.quote(c.name) }
+    let fields = std.text.join(names, ", ")
+    let name = table.sql_name(engine)
+    "INSERT INTO $name ($fields) VALUES ("
+}
+
+fn render_row(mut b: std.bytes.Bytes, format: Format, engine: Engine, prefix: str, columns: Vec<Column>, row: Vec<Cell>) fails { Error } {
+    if row.len() != columns.len() { fail .Output("Row has an unexpected width") }
+    match format {
+        .Table => {
+            for i in 0..row.len() {
+                if i > 0 { b.push_byte('\t') }
+                if row[i] is .Text(text) {
+                    if std.bytes.find_any2(text,'\t','\n').is_some() { b.push_str(text.replace("\t","\\t").replace("\n","\\n")) }
+                    else { b.push_str(text) }
+                } else { b.push_str(row[i].display()) }
+            }
+            b.push_byte('\n')
+        }
+        .Csv => csv_row(mut b,row)
+        .Sql => {
+            b.push_str(prefix)
+            let syntax = engine.descriptor().literals
+            for i in 0..row.len() {
+                if i > 0 { b.push_str(", ") }
+                syntax.append(mut b,row[i])
+            }
+            b.push_str(");\n")
+        }
+        .Json | .Jsonl => {
+            let w = std.json.Writer.from_bytes(std.mem.take(mut b))
+            row_object(mut w, columns, row)
+            if format is .Jsonl { w.newline() }
+            b = w.finish_bytes()
+        }
+        _ => fail .Output("Unsupported export format")
+    }
+}
+
+fn render_rows(mut b: std.bytes.Bytes, format: Format, engine: Engine, table: Table, columns: Vec<Column>, rows: Vec<Vec<Cell>>) fails { Error } {
+    let prefix = if format is .Sql { insert_prefix(engine, table, columns) } else { "" }
+    for row in rows { render_row(mut b,format,engine,prefix,columns,row)? }
+}
+
+fn csv_grid(g: Grid) -> str fails { Error } {
+    if g.columns.is_empty() && !g.rows.is_empty() { fail .Output("Cannot encode a zero-column CSV row") }
+    headers(g.columns)?
+    let out = std.bytes.Bytes.new()
+    for i in 0..g.columns.len() {
+        if i > 0 { out.push_byte(',') }
+        csv_field(mut out,g.columns[i].name,g.columns.len() == 1)
+    }
+    if !g.columns.is_empty() { out.push_byte('\n') }
+    for row in g.rows {
+        if row.len() != g.columns.len() { fail .Output("Row has an unexpected width") }
+        csv_row(mut out,row)
+    }
+    out.into_str() ?? fail .Output("Output is not UTF-8")
+}
+
+fn render_grid(g: Grid, format: Format, engine: Engine, table: Table = Table { schema: "", name: "" }) -> str fails { Error } {
+    if format is .Json { return grid_json(g)? }
+    if format is .Csv { return csv_grid(g)? }
+    let out = std.bytes.Bytes.new()
+    if format is .Table {
+        for i in 0..g.columns.len() {
+            if i > 0 { out.push_byte('\t') }
+            out.push_str(g.columns[i].name)
+        }
+        out.push_byte('\n')
+    } else {
+        headers(g.columns)?
+        if format is .Sql && table.name.is_empty() { fail .Input("INSERT SQL output requires a table: use export --format sql") }
+    }
+    render_rows(mut out, format, engine, table, g.columns, g.rows)?
+    out.into_str() ?? fail .Output("Output is not UTF-8")
+}
+
+fn rendered(report: Report, format: Format, engine: Engine) -> str fails { Error } {
+    if format is .JsonEnvelope { return envelope(report) }
+    if format is .Jsonl { return terminal(report) }
+    let out = ""
+    if report.results.len() == 1 {
+        out = render_grid(report.results[0], format, engine)?
+    } else if format is .Json {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for g in report.results {
+            headers(g.columns)?
+            w.array { mut list => for row in g.rows { row_object(mut list, g.columns, row) } }
+        }
+        w.end_array()
+        out = pretty(w.finish())
+    } else {
+        for grid in report.results { out.push(render_grid(grid, format, engine)?) }
+    }
+    if !out.ends_with("\n") { out.push("\n") }
+    out
+}

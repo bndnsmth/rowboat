@@ -1,0 +1,50 @@
+namespace rowboat
+
+test "backup client controls accept messages only when available and visible" {
+    let d = snapshot_fixture()
+    let form = TransferForm { mode: .Backup,owner: "",session: d.session_owner(),target: "",destination: "",tab: 2,image: "cached" }
+    for engine in engines() {
+        d.engine = engine
+        for mode in [TransferMode.Backup,.Restore,.Import,.Entire] {
+            form.mode = mode
+            let client = engine.supports(.BackupClient) && mode.database()
+            form.native_client = false
+            assert form.accepts(.Native,d) == client
+            assert form.accepts(.Image("new"),d) == client
+            if mode.database() { assert (form.runtime(d)? is .Podman("cached")) == client }
+            form.native_client = true
+            assert form.accepts(.Native,d) == client
+            assert !form.accepts(.Image("new"),d)
+            assert form.runtime(d)? is .Native
+        }
+    }
+}
+
+test "backup controls enforce SSH transport before file selection and restore review" {
+    let p = Profile { engine: .Postgres,host: "db.example",port: 5432,database: "db",username: "user",
+        ssh: .Some(Tunnel { host: "jump",port: 22,username: "user" }),..Profile.offline("db","pg") }
+    let d = Desk.new(1,move p,Explorer { target: "one",database: "db" },true)
+    for mode in [TransferMode.Backup,.Restore] {
+        d.profile.host = "db.example"
+        d.show_transfer(mode,BackupDefaults {})?
+        let .Transfer(f) = std.mem.replace(mut d.panel,.None) else { fail Error.Input("Expected transfer") }
+        f.path = "backup.sql"
+        assert !f.accepts(.Native,d) && f.accepts(.Image("cached"),d) && f.accepts(.Start,d)
+        if mode is .Restore { assert f.work(d,false)? is .Review(_) }
+        else { assert f.work(d,false)? is .Backup(_,.Podman(_),_) }
+        f.native_client = true
+        assert !f.accepts(.Choose,d) && !f.accepts(.Start,d)
+        assert (try f.work(d,false)) is .Err(.Unsupported(_))
+        f.native_client = false
+        f.image = ""
+        assert !f.accepts(.Start,d) && (try f.work(d,false)) is .Err(.Input(_))
+        f.image = "cached"
+        for host in ["127.0.0.1","::1"] {
+            d.profile.host = host.clone()
+            assert d.transfer_reason(mode).contains("DNS hostname")
+            assert (try d.show_transfer(mode,BackupDefaults {})) is .Err(.Conflict(_))
+            assert !f.accepts(.Native,d) && !f.accepts(.Image("cached"),d) && !f.accepts(.Start,d)
+            assert (try f.work(d,false)) is .Err(.Conflict(_))
+        }
+    }
+}

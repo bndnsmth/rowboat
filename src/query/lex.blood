@@ -1,0 +1,490 @@
+namespace rowboat
+
+@derive(Copy, Eq, Show)
+enum TokenKind { Word, Quoted, Literal, Symbol, Comment, Number, Parameter }
+
+@derive(Eq, Show)
+struct Token {
+    kind: TokenKind
+    unfinished: bool = false
+    start: u64
+    stop: u64
+    depth: u64
+    key: str
+}
+
+fn Token.raw(t: Token, source: str) -> str { source[t.start..t.stop].clone() }
+fn Token.word(t: Token, name: str) -> bool { t.kind is .Word && t.key == name }
+fn Token.identifier(t: Token) -> bool { t.kind is .Word || t.kind is .Quoted }
+
+fn white(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128 }
+fn ident_byte(b: u8) -> bool { letter(b) || digit(b) || b == '$' }
+fn sql_head_end(text: str,start: u64) -> u64 {
+    let at = start
+    while at < text.len() && std.text.is_ascii_alpha(text.byte(at)) { at += 1 }
+    at
+}
+fn upper(s: str) -> str { std.text.ascii_upper_str(s) }
+fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+/// sql.ident validates portable names. Catalog components are opaque: even
+/// dots, whitespace and the delimiter itself belong to a single identifier.
+priv fn delimit(name: str,mark: str) -> str {
+    let escaped = name.replace(mark,"$mark$mark")
+    "$mark$escaped$mark"
+}
+
+fn Engine.quote(engine: Engine,name: str) -> str { engine.descriptor().quote(name) }
+
+fn EngineDescriptor.quote(d: EngineDescriptor,name: str) -> str {
+    let mark = ""
+    mark.push_char(std.text.Char(d.dialect.caps().quote_byte.to_u32()))
+    delimit(name,mark)
+}
+
+fn Table.sql_name(t: Table,engine: Engine) -> str {
+    let leaf = engine.quote(t.name)
+    if t.schema.is_empty() { leaf } else { "${engine.quote(t.schema)}.$leaf" }
+}
+
+/// Stable spelling for display, identity keys and fixed-dialect providers.
+fn quote(name: str) -> str { delimit(name,"\"") }
+fn Table.quoted(t: Table) -> str { "${quote(t.schema)}.${quote(t.name)}" }
+
+/// Comments and quoted regions are opaque to both the token lexer and the
+/// editor boundary scan. Keep the first literal backslash separate from
+/// backslashes in comments between continued PostgreSQL string segments.
+@derive(Copy)
+struct SqlRegion {
+    kind: TokenKind
+    stop: u64
+    unfinished: bool = false
+    slash: Option<u64> = .None
+}
+
+priv fn quoted_span(source: str, start: u64, end: u8, escape: bool) -> SqlRegion {
+    let i = start + 1
+    let n = source.len()
+    let part = SqlRegion { kind: if end == '\'' { .Literal } else { .Quoted },stop: n }
+    while i < n {
+        let b = source.byte(i)
+        i += 1
+        if b == '\\' {
+            if escape { if i < n { i += 1 } }
+            else if part.slash.is_none() { part.slash = .Some(i-1) }
+            continue
+        }
+        if b != end { continue }
+        if end != ']' && i < n && source.byte(i) == end { i += 1; continue }
+        part.stop = i
+        return part
+    }
+    part.unfinished = true
+    part
+}
+
+/// In PostgreSQL newline-separated string segments continue the escape
+/// mode of the first segment. A block comment ends that continuation.
+fn pg_continuation(text: str, end: u64) -> Option<u64> {
+    let i = end
+    let line = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if white(b) || b == 11 {
+            if b == '\r' || b == '\n' { line = true }
+            i += 1
+        } else if b == '-' && i+1 < text.len() && text.byte(i+1) == '-' {
+            while i < text.len() && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+        } else { break }
+    }
+    if line && i < text.len() && text.byte(i) == '\'' { .Some(i) } else { .None }
+}
+
+/// Statement scans join continued strings. Highlighting and completion need
+/// separate segments so that comments between them remain visible.
+@derive(Copy,Eq)
+enum QuoteMode { Standard, Legacy, Segment, EscapeSegment, ReadPolicy, Edit }
+
+fn sql_region(source: str,start: u64,engine: Engine,mode: QuoteMode = .Standard) -> Option<SqlRegion> {
+    // Legacy single-region callers check unfinished regions before advancing.
+    let syntax = engine.syntax() ?? return .Some(SqlRegion { kind: .Literal,stop: source.len(),unfinished: true })
+    syntax.quotes.region(source,start,mode)
+}
+
+fn QuoteRules.region(r: QuoteRules,source: str,start: u64,mode: QuoteMode = .Standard) -> Option<SqlRegion> {
+    let n = source.len()
+    let b = source.byte(start)
+    let i = start+1
+    let next: u8 = if i < n { source.byte(i) } else { 0 }
+    // The edit and export grammars both restrict SQLite -- comments.
+    // Editing admits backtick names; exporting uses a separate read policy.
+    let sample = mode is .ReadPolicy && r.restricted_read
+    let editing = mode is .Edit
+    if b == '-' && next == '-' {
+        if (sample || editing && r.restricted_read) && i+1 < n && source.byte(i+1) > 32 &&
+            source.byte(i+1) != 127 { return .None }
+        while i < n && source.byte(i) != '\n' && (!r.bare_cr || source.byte(i) != '\r') { i += 1 }
+        return .Some(SqlRegion { kind: .Comment,stop: i,unfinished: true })
+    }
+    if b == '/' && next == '*' {
+        i += 1
+        let level = 1u64
+        while i < n && level > 0 {
+            if source.byte(i) == '*' && i+1 < n && source.byte(i+1) == '/' {
+                level -= 1
+                i += 2
+            } else if r.nested_comments && source.byte(i) == '/' && i+1 < n && source.byte(i+1) == '*' {
+                level += 1
+                i += 2
+            } else { i += 1 }
+        }
+        return .Some(SqlRegion { kind: .Comment,stop: i,unfinished: level != 0 })
+    }
+    if b == '\'' || b == '"' || !sample && r.alternate_names && (b == '`' || !editing && b == '[') {
+        if editing { return .Some(quoted_span(source,start,b,false)) }
+        let escape = b == '\'' && (r.escape_strings || sample) && (mode is .Legacy || mode is .EscapeSegment ||
+            start > 0 && (source.byte(start-1) == 'e' || source.byte(start-1) == 'E') &&
+            (start == 1 || !ident_byte(source.byte(start-2))))
+        let whole = quoted_span(source,start,if b == '[' { ']' } else { b },escape)
+        if sample { whole.kind = .Literal }
+        if r.continued_strings && b == '\'' && (mode is .Standard || mode is .Legacy || mode is .ReadPolicy) {
+            while pg_continuation(source,whole.stop) is .Some(at) {
+                let part = quoted_span(source,at,b,escape)
+                if whole.slash.is_none() { whole.slash = part.slash }
+                whole.stop = part.stop
+                whole.unfinished = part.unfinished
+            }
+        }
+        return .Some(whole)
+    }
+    if b == '$' && !editing && r.dollar_quotes && !digit(next) && (mode is .ReadPolicy || start == 0 || !ident_byte(source.byte(start-1))) {
+        while i < n && (letter(source.byte(i)) || digit(source.byte(i))) { i += 1 }
+        if i < n && source.byte(i) == '$' {
+            let tag = source[start..i+1]
+            let end = source.find_from(tag,i+1) ?? n
+            return .Some(SqlRegion { kind: .Literal,stop: std.num.min(n,end+tag.len()),unfinished: end == n })
+        }
+    }
+    .None
+}
+
+/// Only a non-E string with a literal backslash needs a second scan.
+/// A different end changes which text can contain commands or parameters.
+fn QuoteRules.ambiguous(r: QuoteRules,text: str,start: u64,part: SqlRegion) -> bool {
+    if !r.escape_strings || part.slash.is_none() || text.byte(start) != '\'' { return false }
+    let legacy = r.region(text,start,.Legacy) ?? return true
+    legacy.unfinished || legacy.stop != part.stop
+}
+
+fn SqlRegion.check(part: SqlRegion,opener: u8) fails { Error } {
+    if !part.unfinished || opener == '-' { return }
+    if opener == '/' { fail .Input("Unterminated SQL comment") }
+    if opener == '$' { fail .Input("Unterminated dollar quote") }
+    fail .Input("Unterminated SQL quote")
+}
+
+/// Only completion accepts unfinished parser tokens.
+@derive(Copy,Eq)
+enum TokenUse { Statement, Edit, Format, Suggest }
+
+/// Draft identifiers can start with a number. Suggestions use conservative
+/// PostgreSQL backslash handling even before we know the session settings.
+fn completion_tokens(source: str,engine: Engine) -> Vec<Token> fails { Error } {
+    lex(source,engine,.Suggest)?
+}
+
+/// Completion and SQL helper checks both delimit words at Unicode
+/// punctuation, with two SQL-specific exceptions: `_` and `$`.
+fn query_word_end(source: str,start: u64) -> u64 {
+    let at = start
+    while at < source.len() {
+        let b = source.byte(at)
+        if b < 128 {
+            if !ident_byte(b) { break }
+            at += 1
+        } else {
+            let ch = std.text.decode_char_bounded(source,at,source.len())
+            if !word_alphanumeric(ch.c) { break }
+            at += ch.len
+        }
+    }
+    at
+}
+
+/// All offsets, including those returned to the editor, are UTF-8 bytes.
+fn lex(source: str, engine: Engine, mode: TokenUse = .Statement) -> Vec<Token> fails { Error } {
+    let syntax = engine.syntax()?
+    syntax.tokens(source,mode)?
+}
+
+fn SqlSyntax.tokens(s: SqlSyntax,source: str,mode: TokenUse) -> Vec<Token> fails { Error } {
+    let formatting = mode is .Format
+    let draft = mode is .Suggest
+    let strict = !draft
+    let editing = mode is .Edit
+    let quotes: QuoteMode = if draft { .EscapeSegment } else if editing { .Edit } else { .Standard }
+    let count: u64 = 0
+    let n = source.len()
+    let i: u64 = 0
+    let out: Vec<Token> = []
+    let depth: u64 = 0
+    while i < n {
+        let start = i
+        let b = source.byte(i)
+        i += 1
+        if white(b) || editing && b == 11 { continue }
+        if formatting && s.layout.skip_bom && b == 239 && start+3 <= n &&
+            source.byte(start+1) == 187 && source.byte(start+2) == 191 {
+            i = start+3
+            continue
+        }
+        if b == 0 && strict { fail .Input("SQL contains NUL") }
+        let next: u8 = if i < n { source.byte(i) } else { 0 }
+        let kind = TokenKind.Symbol
+        let unfinished = false
+        if formatting && s.layout.hex_blobs && (b == 'x' || b == 'X') && next == '\'' {
+            i += 1
+            let content = i
+            while i < n && hex_digit(source.byte(i)) { i += 1 }
+            if i >= n || source.byte(i) != '\'' || (i - content) % 2 != 0 { fail .Input("Invalid SQLite blob literal at byte $start") }
+            i += 1
+            kind = .Literal
+        } else if formatting && !s.layout.dollar_params && (b == ':' || b == '$' || b == '@' || b == '#' || b == '?') {
+            i = parameter_end(source, start)?
+            kind = .Parameter
+        } else if formatting && s.layout.dollar_params && b == '$' && digit(next) {
+            while i < n && digit(source.byte(i)) { i += 1 }
+            kind = .Parameter
+        } else if s.quotes.region(source,start,quotes) is .Some(part) {
+            i = part.stop
+            kind = part.kind
+            unfinished = part.unfinished
+            if strict { part.check(b)? }
+            if formatting && s.layout.quoted_strings && b == '\'' { kind = .Quoted }
+        } else if draft && ident_byte(b) {
+            let end = query_word_end(source,start)
+            if end > start { i = end; kind = .Word }
+            else {
+                let ch = std.text.decode_char_bounded(source,start,n)
+                i = start+ch.len
+                if std.text.is_whitespace(ch.c) { continue }
+            }
+        } else if letter(b) {
+            while i < n && ident_byte(source.byte(i)) { i += 1 }
+            kind = .Word
+        } else if formatting && (digit(b) || (b == '.' && digit(next))) {
+            i = s.layout.numeric_end(source,start)?
+            kind = .Number
+        } else if editing && digit(b) {
+            while i < n && digit(source.byte(i)) { i += 1 }
+            if i+1 < n && source.byte(i) == '.' && digit(source.byte(i+1)) {
+                i += 2
+                while i < n && digit(source.byte(i)) { i += 1 }
+            }
+            kind = .Number
+        } else if digit(b) {
+            while i < n && (digit(source.byte(i)) || source.byte(i) == '.') { i += 1 }
+            kind = .Number
+        } else if b == ')' {
+            if depth == 0 && strict { fail .Input("Unbalanced SQL parentheses") }
+            depth = std.u64.saturating_sub(depth, 1)
+        } else if formatting && b != '(' {
+            i = s.layout.operator_end(source,start)?
+        }
+        if kind is .Comment && !draft && !formatting {
+            if editing && b == '/' {
+                let comment = source[start..i]
+                if comment.starts_with("/*!") || comment.starts_with("/*+") ||
+                    comment.starts_with("/*M!") || comment.starts_with("/*m!") {
+                    fail .Input("Hints and executable comments are unsupported for editing")
+                }
+            }
+            continue
+        }
+        if draft && !(kind is .Comment) {
+            count += 1
+            if count > 32768 { fail .Limit("SQL completion exceeds 32768 tokens") }
+            if b == '(' && depth >= 32 { fail .Limit("SQL completion nesting exceeds 32") }
+            if i-start > 1024 && (kind is .Word || kind is .Quoted && unquote(source[start..i].clone()).len() > 1024) {
+                fail .Limit("SQL identifier exceeds 1024 bytes")
+            }
+        }
+        let key = match kind {
+            .Word => upper(source[start..i].clone())
+            .Symbol => source[start..i].clone()
+            .Quoted => if i > start + 1 && source.is_char_boundary(i - 1) {
+                upper(source[start + 1..i - 1].clone().replace("\"\"", "\""))
+            } else { "" }
+            _ => ""
+        }
+        out.push(Token { kind, unfinished, start, stop: i, depth, key: move key })
+        if b == '(' { depth += 1 }
+        if out.len() > 262144 { fail .Limit("SQL exceeds the token limit") }
+    }
+    if depth != 0 && strict { fail .Input("Unbalanced SQL parentheses") }
+    out
+}
+
+@derive(Copy, Eq, Show)
+enum Policy { Editor, Sample }
+@derive(Copy, Eq, Show)
+enum ReadKind { Select, Show, Explain, Describe }
+@derive(Copy, Eq, Show)
+enum SavepointAction { Create, RollbackTo, Release }
+@derive(Copy, Eq, Show)
+enum Action { Read(ReadKind), Begin, End { commit: bool, chain: bool }, Savepoint(SavepointAction) }
+struct Statement { kind: Action, text: str, start: u64 = 0 }
+
+priv fn read_control(d: EngineDescriptor,text: str,tokens: [Token]) -> Statement fails { Error } {
+    let first = tokens[0].key
+    let k: u64 = 1
+    if k < tokens.len && (tokens[k].word("TRANSACTION") || tokens[k].word("WORK")) { k += 1 }
+    if first == "BEGIN" || first == "START" {
+        if first == "START" && (tokens.len < 2 || !tokens[1].word("TRANSACTION")) { fail .Input("Expected START TRANSACTION") }
+        if k != tokens.len && !(k + 2 == tokens.len && tokens[k].word("READ") && tokens[k + 1].word("ONLY")) {
+            fail .Input("Read-only sessions require BEGIN READ ONLY")
+        }
+        return Statement { kind: .Begin, text: "BEGIN READ ONLY" }
+    }
+    let rollback = first == "ROLLBACK" || first == "ABORT"
+    if first == "SAVEPOINT" || first == "RELEASE" || (rollback && k < tokens.len && tokens[k].word("TO")) {
+        if rollback { k += 1 } else { k = 1 }
+        if first != "SAVEPOINT" && k < tokens.len && tokens[k].word("SAVEPOINT") { k += 1 }
+        if k + 1 != tokens.len || !tokens[k].identifier() { fail .Input("Invalid savepoint command") }
+        let name = if tokens[k].kind is .Word { lower(tokens[k].key) }
+            else { unquote(tokens[k].raw(text)) }
+        let command = if rollback { TransactionControl.RollbackTo(move name) }
+            else if first == "RELEASE" { TransactionControl.Release(move name) }
+            else { TransactionControl.Savepoint(move name) }
+        return Statement { kind: command.action(),text: command.render(d) }
+    }
+    if first == "COMMIT" || first == "END" || first == "ROLLBACK" || first == "ABORT" {
+        let chain = k + 2 == tokens.len && tokens[k].word("AND") && tokens[k+1].word("CHAIN")
+        if k == tokens.len || chain || k + 3 == tokens.len && tokens[k].word("AND") && tokens[k+1].word("NO") && tokens[k+2].word("CHAIN") {
+            return Statement { kind: .End { commit: !rollback,chain },text: if rollback { "ROLLBACK" } else { "COMMIT" } }
+        }
+    }
+    fail .Input("Read-only mode does not allow $first")
+}
+
+@derive(Copy)
+priv enum ReadPrefix { None, Unicode, SetConfig }
+
+/// A query only needs its current policy state and source range. Retain
+/// tokens solely for canonicalizing the short transaction-control grammar.
+priv struct ReadCheck {
+    query: Option<ReadKind> = .None
+    controls: Vec<Token> = []
+    depth: u64 = 0
+    select: bool = false
+    prefix: ReadPrefix = .None
+}
+
+priv fn ReadCheck.token(mut check: ReadCheck,text: str,start: u64,stop: u64,kind: TokenKind,policy: Policy) fails { Error } {
+    let word = text[start..stop]
+    if check.query.is_none() && check.controls.is_empty() {
+        if !(kind is .Word) || word.len() > 11 { fail .Input("Read-only mode requires an allowed SQL command") }
+        if std.text.eq_ignore_ascii_case(word,"SELECT") || std.text.eq_ignore_ascii_case(word,"WITH") { check.query = .Some(.Select) }
+        else if policy is .Sample { fail .Input("Expected one SELECT statement") }
+        else if std.text.eq_ignore_ascii_case(word,"VALUES") || std.text.eq_ignore_ascii_case(word,"TABLE") { check.query = .Some(.Select) }
+        else if std.text.eq_ignore_ascii_case(word,"SHOW") { check.query = .Some(.Show) }
+        else if std.text.eq_ignore_ascii_case(word,"EXPLAIN") { check.query = .Some(.Explain) }
+        else if std.text.eq_ignore_ascii_case(word,"DESC") || std.text.eq_ignore_ascii_case(word,"DESCRIBE") { check.query = .Some(.Describe) }
+    }
+    if check.query.is_none() {
+        if check.controls.len() >= 5 || !(kind is .Word || kind is .Quoted) { fail .Input("Invalid transaction command") }
+        let key = if kind is .Word { upper(text[start..stop].clone()) } else { "" }
+        check.controls.push(Token { start,stop,kind,key,depth: 0 })
+        return
+    }
+    if kind is .Symbol {
+        let b = text.byte(start)
+        if b == '&' && check.prefix is .Unicode { fail .Input("Unicode SQL escapes are ambiguous in read-only mode") }
+        if b == '(' && check.prefix is .SetConfig { fail .Input("Read-only mode does not allow set_config") }
+        if b == '(' { check.depth += 1 }
+        if b == ')' { check.depth = std.u64.saturating_sub(check.depth,1) }
+    }
+    check.prefix = .None
+    if kind is .Word {
+        if std.text.eq_ignore_ascii_case(word,"INTO") { fail .Input("Read-only mode does not allow SELECT INTO") }
+        if policy is .Sample {
+            if check.depth == 0 && std.text.eq_ignore_ascii_case(word,"SELECT") { check.select = true }
+            if QueryGuard.Tool.restricted(word) { fail .Input("Sampling does not allow mutations, output or locks") }
+        }
+        if std.text.eq_ignore_ascii_case(word,"U") { check.prefix = .Unicode }
+        if std.text.eq_ignore_ascii_case(word,"SET_CONFIG") { check.prefix = .SetConfig }
+    } else if kind is .Quoted && std.text.eq_ignore_ascii_case(word,"\"SET_CONFIG\"") { check.prefix = .SetConfig }
+}
+
+/// AND CHAIN starts a new transaction. Plain endings remain available
+/// even when the adapter cannot safely start a manual transaction.
+priv fn EngineDescriptor.admit_control(d: EngineDescriptor,action: Action) fails { Error } {
+    match action {
+        .Begin | .End { chain: true,.. } => {
+            if !d.supports(.ManualTransactions) { fail .Unsupported("Cannot verify the SQL context inside a transaction") }
+        }
+        .Savepoint(_) => {
+            if d.transactions.savepoints is .Unsupported { fail .Unsupported("Savepoints are unavailable") }
+        }
+        .End { chain: false,.. } | .Read(_) => ()
+    }
+}
+
+priv fn ReadCheck.finish(check: ReadCheck,d: EngineDescriptor,text: str,start: u64,end: u64,policy: Policy,mut out: Vec<Statement>) fails { Error } {
+    if check.query.is_none() && check.controls.is_empty() { return }
+    if out.len() == 256 { fail .Query("More than 256 statements; split the batch") }
+    if check.query is .Some(kind) {
+        if policy is .Sample && !check.select { fail .Input("Expected a top-level SELECT") }
+        let span = trim_space_span(text,start,end)
+        out.push(Statement { kind: .Read(kind),text: text[span.start..span.end].clone(),start: span.start })
+    } else {
+        let command = read_control(d,text,check.controls)?
+        d.admit_control(command.kind)?
+        command.start = check.controls[0].start
+        out.push(move command)
+    }
+}
+
+/// Validate the entire batch before dispatch. A later forbidden command
+/// must never follow a partially executed prefix. The server checks syntax,
+/// including parentheses, at its own per-statement Parse boundary.
+fn read_statements(text: str, engine: Engine, policy: Policy) -> Vec<Statement> fails { Error } {
+    engine.descriptor().read_batch(text,policy)?
+}
+
+fn EngineDescriptor.read_batch(d: EngineDescriptor,text: str,policy: Policy) -> Vec<Statement> fails { Error } {
+    let syntax = sql_syntax(d.dialect)?
+    if policy is .Sample && text.len() > 65536 { fail .Limit("SQL exceeds 64 KiB") }
+    if text.contains("\0") { fail .Input("SQL contains NUL") }
+    let out: Vec<Statement> = []
+    let check = ReadCheck {}
+    let start = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let b = text.byte(at)
+        let from = at
+        at += 1
+        if white(b) || b == 11 { continue }
+        if b == ';' {
+            check.finish(d,text,start,from,policy,mut out)?
+            check = ReadCheck {}
+            start = at
+            continue
+        }
+        let kind = TokenKind.Symbol
+        if syntax.quotes.region(text,from,.ReadPolicy) is .Some(part) {
+            part.check(b)?
+            if part.kind is .Comment { at = part.stop; continue }
+            kind = part.kind
+            at = part.stop
+        } else if ident_byte(b) && !(syntax.quotes.dollar_quotes && b == '$') {
+            while at < text.len() && ident_byte(text.byte(at)) { at += 1 }
+            kind = .Word
+        }
+        check.token(text,from,at,kind,policy)?
+    }
+    check.finish(d,text,start,text.len(),policy,mut out)?
+    if policy is .Sample && out.len() != 1 { fail .Input("Expected exactly one read-only statement") }
+    out
+}

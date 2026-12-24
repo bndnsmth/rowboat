@@ -1,0 +1,1224 @@
+namespace rowboat
+
+@derive(Copy, Eq, ui.Choice)
+enum DocumentMode { SQL, Data, Structure }
+
+struct Tab {
+    id: u64
+    title: str
+    editor: Editor = Editor {}
+    mode: DocumentMode = .SQL
+    table: Option<Table> = .None
+    page: Page = Page {}
+    structure: Option<Structure> = .None
+    structure_search: str = ""
+    results: Vec<Sheet> = []
+    index: u64 = 0
+    progress: QueryProgress = QueryProgress {}
+    prior: Option<PriorResult> = .None
+    problem: str = ""
+    position: Option<u64> = .None
+    plan: Option<Plan> = .None
+    plan_source: Option<CapturedSql> = .None
+    outline: PlanOutline = PlanOutline {}
+    display_plan: bool = false
+    parameters: str = "{}"
+    source: Option<RunSource> = .None
+    binding: Option<SqlDocument> = .None
+    restore: Option<TableView> = .None
+    resume_issue: Option<ResumeIssue> = .None
+    layout: Option<TableView> = .None
+    parked: Option<TablePosition> = .None
+    filter_id: Option<str> = .None
+    pending_filter: Option<Option<str>> = .None
+    fresh: bool = false
+    execution: u64 = 0
+    result_started: str = ""
+    pending_start: str = ""
+    trail: Trail = Trail {}
+}
+
+struct Desk {
+    id: u64
+    profile: Profile
+    engine: Engine
+    online: bool
+    unverified: str = ""
+    databases: Vec<str> = []
+    explorer: Explorer
+    discovery: Discovery = .Settled
+    resuming: Option<ResumeRequest> = .None
+    indexing: u64 = 0
+    indexed: bool = false
+    partial: bool = false
+    relations: Vec<Relation> = []
+    recent_tables: Vec<Table> = []
+    explorer_focus: bool = false
+    sidebar: Sidebar = Sidebar {}
+    tabs: Vec<Tab> = []
+    closed: Vec<ClosedTab> = []
+    detached: Vec<Checkpoint> = []
+    staged: Option<StagedEdits> = .None
+    dock: ReviewDock = ReviewDock {}
+    panes: PaneSizes = PaneSizes {}
+    query_inspector: Option<InspectorLayout> = .None
+    preview_tab: Option<u64> = .None
+    table_id: u64 = 0
+    strip: StripPosition = StripPosition {}
+    sql_id: u64 = 0
+    other_sql: Option<u64> = .None
+    right_pane: bool = false
+    separate: bool = false
+    host_epoch: u64 = 0
+    login_serial: u64 = 0
+    generation: u64 = 0
+    activity: u64 = 0
+    actions: Option<ActionMenu> = .None
+    panel: Panel = .None
+    session_secret: Option<str> = .None
+    connection_issue: Option<ConnectionIssue> = .None
+    active: u64 = 0
+    last: u64 = 0
+    running: u64 = 0
+    suggesting: u64 = 0
+    suggest_at: u64 = 0
+    editor_rect: ui.Rect = ui.Rect.zero()
+    grid_rect: ui.Rect = ui.Rect.zero()
+    suggestion_note: str = ""
+    operation: str = ""
+    jobs: ActivityLog = ActivityLog {}
+    started: u64 = 0
+    transaction: Transaction = .Idle
+    search: str = ""
+    status: str = ""
+    problem: bool = false
+    document_status: bool = false
+    page: u64 = 0
+    sidebar_w: f32 = 244.0
+    drag: f32 = 0.0
+    tab_close: Option<TabClose> = .None
+    tab_close_serial: u64 = 0
+    library_serial: u64 = 0
+    picker_serial: u64 = 0
+    value_serial: u64 = 0
+    row_serial: u64 = 0
+    tool_serial: u64 = 0
+    file: Option<PendingFile> = .None
+    plan_review: u64 = 0
+    popup: Option<GridMenu> = .None
+    pins: Snapshots = Snapshots {}
+    monitor: Monitor = Monitor {}
+    assistant: Assistant = Assistant {}
+    approval: Option<Approval> = .None
+    lossless: bool = false
+    show_find: bool = false
+    grid_focus: bool = false
+    focus_request: u64 = 0
+}
+
+@derive(Copy)
+enum Divider { Explorer(f32), Editor(f32) }
+
+enum DeskMsg {
+    New
+    Tab(TabTarget)
+    ScrollTabs(StripPosition)
+    Close
+    Reopen
+    Resume(Option<u64>)
+    Answer(u64,bool)
+    Search(str)
+    Group(u64,bool)
+    TreeMove(ui.KeyIn)
+    TreeOpen(bool)
+    Refresh(str)
+    Relation(Table,bool)
+    KeepPreview
+    Data
+    Structure
+    RefreshPage
+    Page(ResultTarget,PageTurn)
+    Run(bool)
+    RunKey { tab: u64,second: bool,all: bool }
+    Scope(RunScope)
+    Capture(Option<ResultTarget>)
+    SelectStatement
+    GoError
+    Details(u64,u64)
+    CopyDetails
+    Plan(bool)
+    ShowPlan(bool)
+    Begin
+    Finish(bool)
+    Stop
+    Disconnect
+    Edit(u64,bool,ui.InputEvent,f32,f32)
+    Split
+    SplitResize(ui.DragEvent,f32)
+    Mirror
+    Expand
+    Comment
+    Complete(CompletionMode)
+    Accept(u64,u64)
+    Format
+    Result(ResultTarget,ResultAction)
+    Grid(ResultTarget,ui.InputEvent)
+    OpenFind
+    ToggleFocus
+    FocusGrid
+    FocusExplorer
+    Definition
+    DefinitionSearch(str)
+    DefinitionSource(Table)
+    CopyDefinition
+    Inspect
+    Copy(CopyAs)
+    CopyRow
+    SelectRow
+    Resize(ui.DragEvent,Divider)
+    ExplorerPage(bool)
+}
+
+/// Both constructors install at least one SQL tab before publishing a desk.
+/// Recovery supplies its own editors, document bindings and cursor positions.
+priv fn empty_desk(id: u64, move profile: Profile, move explorer: Explorer, online: bool) -> Desk {
+    // A missing or unsupported owner keeps its draft and never gains a
+    // session merely because the editor needs a default syntax.
+    let kind = try profile.kind()
+    let engine = if kind is .Ok(e) { e } else { FILE_ENGINE }
+    Desk { id, engine, profile: move profile, explorer: move explorer, online: online && kind.is_ok() }
+}
+
+fn Desk.new(id: u64, move profile: Profile, move explorer: Explorer, online: bool) -> Desk {
+    let d = empty_desk(id,move profile,move explorer,online)
+    d.new_tab("")
+    if !d.explorer.warning.is_empty() { d.notice(d.explorer.warning.clone(),true) }
+    else if d.online { d.notice("Connected to ${d.profile.name}") }
+    else { d.notice("Offline SQL. Connect to run a statement.") }
+    d
+}
+
+fn Desk.notice(mut d: Desk, move text: str, problem: bool = false) {
+    d.status = move text
+    d.problem = problem
+    d.document_status = false
+}
+
+fn Desk.new_tab(mut d: Desk, text: str) {
+    if d.active < d.tabs.len() {
+        d.dismiss_suggestions()
+        if d.tabs[d.active].table.is_some() { d.table_id = d.tabs[d.active].id }
+    }
+    d.strip = StripPosition {}
+    d.assistant.focus = false
+    d.explorer_focus = false
+    d.show_find = false
+    d.grid_focus = false
+    d.last += 1
+    d.sql_id = d.last
+    d.active = d.tabs.len()
+    d.tabs.push(Tab { id: d.last,title: "Query ${d.last}",editor: Editor.new(text,d.engine) })
+    d.document_status = true
+    d.show_document_status()
+}
+
+fn Desk.tab_for(d: Desk, id: u64) -> Option<u64> {
+    for i in 0..d.tabs.len() { if d.tabs[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Desk.focus_sql(mut d: Desk, n: u64) {
+    if n >= d.tabs.len() || !(d.tabs[n].mode is .SQL) { return }
+    let changed = n != d.active
+    if changed { d.dismiss_suggestions() }
+    if d.tabs[d.active].table.is_some() { d.table_id = d.tabs[d.active].id }
+    d.strip = StripPosition {}
+    if d.other_sql == .Some(d.tabs[n].id) {
+        d.other_sql = .Some(d.sql_id)
+        d.right_pane = !d.right_pane
+    }
+    d.sql_id = d.tabs[n].id
+    d.assistant.focus = false
+    d.explorer_focus = false
+    d.show_find = false
+    d.grid_focus = false
+    d.active = n
+    if changed { d.document_status = true; d.show_document_status() }
+}
+
+fn Desk.split_editors(mut d: Desk) {
+    if d.other_sql.is_some() {
+        d.other_sql = .None
+        d.right_pane = false
+        return
+    }
+    if !(d.tabs[d.active].mode is .SQL) { return }
+    let i = d.active
+    d.tabs[i].editor.split = false
+    d.tabs[i].editor.second = false
+    d.right_pane = false
+    for tab in d.tabs {
+        if tab.mode is .SQL && tab.id != d.tabs[i].id {
+            d.other_sql = .Some(tab.id)
+            return
+        }
+    }
+    d.new_tab("")
+    d.other_sql = .Some(d.last)
+    d.sql_id = d.tabs[i].id
+    d.active = i
+    d.show_document_status()
+}
+
+fn Desk.queue(mut d: Desk, pool: Workers, move job: Work, label: str,document: Option<u64> = .None)
+    needs { std.sys.Clock } fails { Error } {
+    if !d.online { fail .Conflict("This workspace is offline") }
+    if d.running != 0 { fail .Conflict("${d.operation} is still running in this workspace") }
+    if d.staged.is_some() && !(job is .Refresh(ns) && ns == d.explorer.selected && d.retry_staged_context()) &&
+        !(job is .ApplyRows(_)) && !(job is .Complete { .. }) {
+        fail .Conflict("Apply or revert your staged edits first")
+    }
+    if d.transaction is .Unknown { fail .Conflict("Session state is unknown. Check the outcome before reconnecting.") }
+    if d.transaction is .Failed && !(job is .Finish(false)) { fail .Conflict("Roll back the failed transaction before continuing.") }
+    if job is .Begin {
+        d.engine.require(.ManualTransactions)?
+        if !(d.transaction is .Idle) { fail .Conflict("A transaction is already active.") }
+    }
+    if job is .Finish(_) && d.transaction is .Idle { fail .Conflict("There is no active transaction.") }
+    if !(job is .Finish(false)) && !(job is .Refresh(_)) && !d.unverified.is_empty() { fail .Conflict(d.unverified.clone()) }
+    let kind = operation_kind(job)
+    let slot = if document is .Some(id) { d.tab_for(id) ?? fail .Conflict("The original document is closed") } else { d.active }
+    let reading = TableRequest.capture(d.tabs[slot],job)
+    // Keep ordinary SQL usable after a denied or oversized catalog. Explicit
+    // retry, transaction controls and reviewed writes can renew the catalog.
+    let context: ContextRequest = if kind.editor_sql() && !d.explorer.warning.is_empty() { .Identity }
+        else { .Catalog(d.explorer.selected.clone()) }
+    let queued = std.sys.Clock.now()
+    pool.withdraw_suggestions(d.suggesting)
+    let serial = pool.queue(d.id,d.tabs[slot].id,move job,queued,move context)?
+    d.begin_job(serial,kind,label,queued)
+    d.jobs.table = move reading
+    d.tabs[slot].pending_start = std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+fn Desk.dismiss_suggestions(mut d: Desk) {
+    d.suggest_at = 0
+    d.suggestion_note = ""
+    d.tabs[d.active].editor.dismiss_suggestions()
+}
+
+fn Desk.suggestions_allowed(d: Desk) -> bool {
+    d.tabs[d.active].mode is .SQL && d.running == 0 && d.panel is .None && d.approval.is_none() &&
+        d.staged.is_none() && d.tab_close.is_none() && d.tabs[d.active].editor.linked.is_none() && !d.tabs[d.active].editor.composing() &&
+        d.actions.is_none() && d.popup.is_none() && !d.grid_focus && !d.show_find && !d.explorer_focus && !d.assistant.focus &&
+        d.tabs[d.active].editor.span().start == d.tabs[d.active].editor.span().end
+}
+
+fn Desk.check_suggestions(mut d: Desk,pool: Workers,visible: bool) -> bool {
+    let allowed = visible && d.suggestions_allowed()
+    if !allowed { d.dismiss_suggestions() }
+    if d.suggesting != 0 && d.tabs[d.active].editor.offer != d.suggesting {
+        // Keep the serial until the worker reports session health.
+        pool.withdraw_suggestions(d.suggesting)
+    }
+    allowed
+}
+
+fn Desk.completions(mut d: Desk, pool: Workers, mode: CompletionMode) fails { Error } {
+    d.suggest_at = 0
+    let i = d.active
+    let automatic = mode is .Automatic
+    if !d.suggestions_allowed() || automatic && d.suggesting != 0 { return }
+    pool.withdraw_suggestions(d.suggesting)
+    d.tabs[i].editor.dismiss_suggestions()
+    let caret = d.tabs[i].editor.caret()
+    if d.tabs[i].editor.text.len() > 262144 { if !automatic { fail .Limit("Suggestions support up to 256 KiB of SQL") }; return }
+    let local: Option<Engine> = if !d.online || !(d.transaction is .Idle) || !d.unverified.is_empty() { .Some(d.engine) } else { .None }
+    let work = Work.Complete { text: d.tabs[i].editor.text.clone(),caret,schema: d.explorer.selected.clone(),mode,local }
+    d.suggesting = pool.queue(d.id,d.tabs[i].id,move work)?
+    d.tabs[i].editor.offer = d.suggesting
+    d.tabs[i].editor.completion_revision = d.tabs[i].editor.document.rev()
+    d.tabs[i].editor.completion_caret = caret
+    if !automatic { d.focus_request += 1 }
+}
+
+fn Desk.deliver(mut d: Desk, i: u64, move found: Suggestions) {
+    if i == d.active && d.tabs[i].editor.offer != 0 && d.suggestions_allowed() && d.tabs[i].editor.document.rev() == d.tabs[i].editor.completion_revision &&
+        d.tabs[i].editor.caret() == d.tabs[i].editor.completion_caret {
+        d.suggestion_note = ""
+        if found.reason is .Some(note) && (note.starts_with("Metadata unavailable") || note.starts_with("Some columns unavailable")) {
+            d.suggestion_note = note.clone()
+        }
+        if found.items.is_empty() { return }
+        d.tabs[i].editor.selected = 0
+        d.tabs[i].editor.deliberate = false
+        d.tabs[i].editor.completion = .Some(move found)
+    }
+}
+
+fn Desk.open_table(mut d: Desk, pool: Workers, t: Table, describe: bool, state: State)
+    needs { std.sys.Clock } fails { Error } {
+    if d.running != 0 { fail .Conflict("Wait for the active operation first") }
+    if d.staged.is_some() { fail .Conflict("Apply or revert your staged edits first") }
+    let index = d.tabs.len()
+    let tables: u64 = 0
+    for i in 0..d.tabs.len() {
+        if d.tabs[i].table is .Some(table) {
+            tables += 1
+            if table == t { index = i }
+        }
+    }
+    let added = index == d.tabs.len()
+    if added {
+        if tables >= 24 { fail .Limit("Close a table tab before opening another") }
+        d.last += 1
+        d.tabs.push(Tab { id: d.last,title: t.name.clone(),table: .Some(t.clone()),mode: .Data,
+            page: Page { limit: page_limit(state.preferences.page_size) } })
+    }
+    errdefer { if added { let _ = try d.tabs.pop() } }
+    if !added && d.tabs[index].retained_page(describe) && d.can_navigate() {
+        let dest = d.tabs[index].target()
+        d.select_tab(dest,pool,state)?
+        d.table_view_page(if describe { .Structure } else { .Data },pool,state)?
+    } else { d.activate_table(index,describe,pool,state)? }
+    if d.preview_tab == .Some(d.tabs[index].id) { d.preview_tab = .None }
+}
+
+fn Desk.browse_page(mut d: Desk, pool: Workers, move page: Page, preferred: u64) needs { std.sys.Clock } fails { Error } {
+    if d.tabs[d.active].restore.is_some() { fail .Conflict("Verify this table before loading data") }
+    let .Some(t) = d.tabs[d.active].table else { fail .Input("Open a table first") }
+    d.queue(pool,.Browse { table: t.clone(), page: Page.for_browse(move page,preferred) },"Fetching rows")?
+    d.tabs[d.active].pending_filter = .None
+    if d.tabs[d.active].mode is .Structure { d.show_find = false }
+    d.tabs[d.active].mode = .Data
+    d.tabs[d.active].fresh = false
+}
+
+fn Desk.show_structure(mut d: Desk, pool: Workers) needs { std.sys.Clock } fails { Error } {
+    if d.tabs[d.active].restore.is_some() { fail .Conflict("Verify this table before loading metadata") }
+    let .Some(t) = d.tabs[d.active].table else { fail .Input("Open a table first") }
+    d.queue(pool,.Describe(t.clone()),"Reading structure")?
+    d.show_find = false
+    d.tabs[d.active].fresh = false
+    d.tabs[d.active].mode = .Structure
+}
+
+fn Desk.run(mut d: Desk, pool: Workers, prefs: Preferences, intent: Intent)
+    needs { std.sys.Clock } fails { Error } {
+    let i = d.active
+    if !(d.tabs[i].mode is .SQL) { fail .Input("Switch to a SQL document first") }
+    if !(d.panel is .None) || d.approval.is_some() || d.actions.is_some() || d.popup.is_some() || d.tab_close.is_some() {
+        fail .Conflict("Close the current dialog or menu before running SQL")
+    }
+    if !d.online { fail .Conflict("Connect this workspace to run SQL") }
+    if d.running != 0 { fail .Conflict("Wait for the current operation") }
+    if d.transaction is .Unknown || !d.unverified.is_empty() { fail .Conflict("Verify the session before running SQL") }
+    if d.transaction is .Failed { fail .Conflict("Roll back the failed transaction before continuing.") }
+    if d.staged.is_some() { fail .Conflict("Apply or revert your staged edits first") }
+    // Reject unavailable intents before parameter expansion can open a dialog.
+    if intent.kind is .Analyze && d.analysis_blocker() is .Some(e) { fail e }
+    if intent.kind is .Editing {
+        let reason = d.edit_capture_reason()
+        if !reason.is_empty() { fail .Conflict(move reason) }
+    }
+    let span = d.tabs[i].editor.run_span(intent.scope)?
+    let sql = d.tabs[i].editor.text[span.start..span.end].clone()
+    if blank_text(sql) { fail .Input("Enter SQL to run") }
+    let text = try {
+        let template = parameters(sql,d.engine)?
+        template.expand(sql,d.engine,parameter_values(d.tabs[i].parameters)?)?
+    } catch {
+        e => { d.ask_parameters(intent)?; d.notice(e.message(),true); return }
+    }
+    d.dismiss_suggestions()
+    d.focus_request += 1
+    if intent.kind is .Estimate || intent.kind is .Analyze {
+        let source = d.plan_capture(move sql,move text)
+        if intent.kind is .Analyze { d.request_analysis(move source)? }
+        else { d.start_plan(pool,move source,.Estimate)? }
+    } else {
+        let editing = intent.kind is .Editing
+        let available = d.available(prefs,.Some(d.tabs[i].id))
+        let prior = if editing { d.tabs[i].prior_cost() } else { 0u64 }
+        let room = std.u64.saturating_sub(available,prior+512)
+        let source = d.capture_run(intent,span,text,room)
+        let bytes = if editing { std.num.min(EDIT_BYTES,available/2) } else { available/2 }
+        if bytes < 512 || source.retained() > room { fail .Limit(SHARED_LIMIT) }
+        let options = Options { limit: std.num.min(100000u64,prefs.query_row_limit),bytes,collector: bytes,
+            delivery: if editing { .EditStream } else { .Stream }, schema: .BeforeRead,
+            first_immediately: true,batch_rows: 512,max_cell: MIB,max_batch: MIB }
+        if editing { d.queue(pool,.Capture { text: move text,options },"Verifying editable SELECT")? }
+        else { d.queue(pool,.Run { text: move text,options },"Running SQL")? }
+        d.query_inspector = d.sql_inspector(d.tabs[i])
+        let location = if source.capture is .Linked(_) { d.tabs[i].editor.range_label(span) } else { "" }
+        d.tabs[i].start_stream(options,move location)
+        d.tabs[i].progress.pending_template = move sql
+        d.tabs[i].source = .Some(move source)
+        d.show_find = false
+    }
+    d.tabs[i].problem = ""
+}
+
+fn Desk.close_tab(mut d: Desk, state: State) {
+    if d.file.is_some() { return }
+    let tab = d.tabs.remove(d.active) ?? return
+    d.strip = StripPosition {}
+    if d.preview_tab == .Some(tab.id) { d.preview_tab = .None }
+    if d.other_sql == .Some(tab.id) { d.other_sql = .None; d.right_pane = false }
+    let undo = ClosedTab { owner: d.owner(),title: tab.title.clone(),index: d.active }
+    if tab.table.is_some() {
+        undo.view = tab.table_view(d.explorer,d.profile.id,state)
+        undo.bytes = std.json.encode(undo.view).len()
+    } else {
+        undo.cursor = tab.editor.caret()
+        undo.sql = move tab.editor.text
+        undo.binding = move tab.binding
+        undo.bytes = undo.title.len()+undo.sql.len()+std.json.encode(undo.binding).len()
+    }
+    if (tab.table.is_none() || undo.view.is_some()) && undo.bytes <= DOCUMENT_LIMIT {
+        let bytes = undo.bytes
+        for old in d.closed { bytes += old.bytes }
+        d.closed.push(move undo)
+        let drop = 0u64
+        while d.closed.len()-drop > 24 || bytes > DOCUMENT_LIMIT {
+            bytes -= d.closed[drop].bytes
+            drop += 1
+        }
+        d.closed.drop_front(drop)
+    }
+    d.after_tab_close(tab.table.is_some())
+}
+
+fn Desk.reopen_reason(d: Desk) -> str {
+    if d.closed.is_empty() || d.closed[d.closed.len()-1].owner != d.owner() { return "No recently closed tab in this workspace" }
+    d.library_reason()
+}
+
+fn Desk.reopen(mut d: Desk, pool: Workers, state: State) needs { std.sys.Clock } fails { Error } {
+    if !(d.panel is .None) || d.actions.is_some() || d.popup.is_some() { return }
+    let reason = d.reopen_reason()
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    if d.closed[d.closed.len()-1].view is .Some(view) {
+        let count: u64 = 0
+        for n in 0..d.tabs.len() {
+            if d.tabs[n].table is .Some(t) && t == view.table {
+                let target = d.tabs[n].target()
+                d.select_tab(target,pool,state)?
+                if d.preview_tab == .Some(target.tab) { d.preview_tab = .None }
+                let _ = d.closed.pop() ?? return
+                return
+            }
+            if d.tabs[n].table.is_some() { count += 1 }
+        }
+        if count >= 24 { fail .Limit("Close a table tab before reopening another") }
+    }
+    let entry = d.closed.pop() ?? return
+    if entry.view is .Some(view) { d.saved_table(view,state.preferences.page_size) }
+    else {
+        d.new_tab(entry.sql)
+        d.tabs[d.active].title = move entry.title
+        d.tabs[d.active].binding = move entry.binding
+        d.tabs[d.active].track_file()
+        d.tabs[d.active].editor.select(entry.cursor,entry.cursor)
+    }
+    let tab = d.tabs.pop() ?? return
+    d.active = std.num.min(entry.index,d.tabs.len())
+    d.tabs.insert(d.active,move tab) ?? fail .Conflict("Unable to restore closed tab")
+    d.strip = StripPosition {}
+    if d.tabs[d.active].restore.is_some() { d.resume(pool,state)? }
+}
+
+fn clip_write(host: u64, text: str) needs { ui.WindowHost } fails { Error } {
+    if text.len() > CLIPBOARD_BYTES { fail .Limit("Clipboard text exceeds 16 MiB") }
+    if !ui.engine.host_clipboard_write(host,text) { fail .Output("The system clipboard is unavailable") }
+}
+
+/// The toolkit's single-line field history is 1 MiB. SQL and rectangular
+/// pastes have a separate limit and must never substitute invalid bytes.
+fn clip_read(host: u64) -> str needs { ui.WindowHost } fails { Error } {
+    if host == 0 { fail .Input("No clipboard text available") }
+    provide { std.mem.Arena } {
+        let empty = std.slice.new<u8>(0,0)
+        let n = ui.WindowHost.clipboard_read(host,mut empty)
+        // The native hosts report an empty text offer separately from a
+        // missing selection. A grid can intentionally stage empty text.
+        if n == std.u64.MAX { return "" }
+        if n == 0 { fail .Input("No clipboard text available") }
+        if n > CLIPBOARD_BYTES { fail .Limit("Clipboard text exceeds 16 MiB") }
+        let data = std.slice.new<u8>(n,0)
+        if ui.WindowHost.clipboard_read(host,mut data) != n { fail .Conflict("The clipboard changed. Try pasting again.") }
+        std.text.from_utf8_slice(data) ?? fail .Input("Clipboard text is not valid UTF-8")
+    }
+}
+
+fn Editor.handle(mut ed: Editor, second: bool, e: ui.InputEvent, advance: f32, line_h: f32, engine: Engine, host: u64)
+    needs { ui.WindowHost } fails { Error } {
+    if ed.composing() && e.kind is .Key { key,.. } {
+        if key is .Escape { ed.preedit = .None }
+        return
+    }
+    if ed.plain_limit != 0 && e.kind is .Text { text } { ed.accept_size(text.len())? }
+    if e.kind is .Key { key,.. } {
+        let chord = ui.edit_key(key,e.mods)
+        if chord is .Copy || chord is .Cut {
+            let text = ed.selected_text()
+            if !text.is_empty() {
+                clip_write(host,text)?
+                if chord is .Cut { ed.replace("",engine) }
+            }
+            return
+        }
+        if chord is .Paste {
+            let text = clip_read(host)?
+            if text.is_empty() { return }
+            ed.accept_size(text.len())?
+            ed.replace(text,engine)
+            return
+        }
+    }
+    ed.input(second,e,advance,line_h,engine)
+}
+
+fn Editor.accept_size(ed: Editor,n: u64) fails { Error } {
+    if ed.plain_limit == 0 { return }
+    let selected = ed.span()
+    if ed.text.len()-(selected.end-selected.start)+n > ed.plain_limit {
+        fail .Limit("This text field accepts up to ${ed.plain_limit/1024} KiB.")
+    }
+}
+
+fn order_page(mut page: Page, name: str, extra: bool) {
+    page.offset = 0
+    let ascending = true
+    for i in 0..page.sort.len() {
+        if page.sort[i].column == name {
+            if extra { page.sort[i].ascending = !page.sort[i].ascending; return }
+            if i == 0 { ascending = !page.sort[i].ascending }
+            break
+        }
+    }
+    if !extra { page.sort.clear() }
+    page.sort.push(Ordering { column: name.clone(),ascending })
+}
+
+/// Native text and grid surfaces handle Escape themselves while idle. A live
+/// job has priority even when one of those surfaces holds keyboard focus.
+fn DeskMsg.cancels_job(action: DeskMsg) -> bool {
+    match action {
+        .Stop => true
+        .Edit(_,_,e,_,_) | .Grid(_,e) => e.kind is .Key { key: .Escape,.. } && e.mods == ui.Mods {}
+        _ => false
+    }
+}
+
+fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host: u64)
+    needs { Native, ui.WindowHost, std.sys.Clock,std.sys.Random } fails { Error } {
+    let prefs = state.preferences
+    let i = d.active
+    let j = d.tabs[i].index
+    let has_grid = d.tabs[i].has_grid() && d.panel is .None
+    if action is .Grid(target,_) && (target != d.result_target() || !d.tabs[i].has_grid() || !(d.panel is .None)) { return }
+    if d.tabs[i].editor.composing() {
+        match action {
+            .Comment | .Format | .Complete(_) | .Definition | .Expand | .SelectStatement | .Accept(_,_) |
+            .Run(_) | .RunKey { .. } | .Scope(_) | .Plan(_) | .Capture(_) => return
+            _ => ()
+        }
+    }
+    if d.tab_close.is_some() && !(action is .Answer(_,_) || action is .Edit(_,_,e,_,_) && e.kind is .Blur) { return }
+    if d.file.is_some() && !d.file_input(action) { return }
+    if d.running != 0 && action.cancels_job() {
+        if !d.stop_reason().is_empty() { return }
+        if d.pins.running == d.running { d.pins.cancelled = true }
+        d.jobs.cancelling = true
+        interrupt(pool.gate,d.running)
+        d.focus_request += 1
+        d.notice("Cancelling operation…")
+        return
+    }
+    match move action {
+        .New => if d.can_navigate() { d.new_tab("") }
+        .Close => d.close_document(pool,state)?
+        .Answer(serial,yes) => d.answer_document(serial,yes,pool,state)?
+        .Reopen => d.reopen(pool,state)?
+        .Resume(reset) => if d.can_navigate() { d.resume(pool,state,reset)? }
+        .Tab(target) => d.select_tab(target,pool,state)?
+        .ScrollTabs(position) => if d.can_navigate() && position.owner == d.tabs[i].id && position.count == d.tabs.len() {
+            d.strip = position
+        }
+        .Search(text) => if d.can_browse_session() { d.filter_explorer(move text) }
+        .Group(group,refresh) => if d.can_browse_session() { d.toggle_group(group,refresh,pool)? }
+        .TreeMove(key) => if d.can_browse_session() { d.tree_move(key) }
+        .TreeOpen(preview) => if d.can_browse_session() { d.tree_open(pool,state,preview)? }
+        .FocusExplorer => if d.can_navigate() && d.can_browse_session() {
+            d.assistant.focus = false
+            d.explorer_focus = true; d.show_find = false; d.grid_focus = false; d.focus_request += 1
+        }
+        .FocusGrid => if has_grid {
+            d.request_grid_focus()
+            d.tabs[i].results[j].focus_grid()
+        }
+        .Definition => d.inspect_source(pool,.Editor)?
+        .DefinitionSource(t) => if d.panel is .Definition(f) && f.offers(t) && f.session == d.session_owner() {
+            d.queue(pool,.LookupName(t.clone()),"Reading structure")?
+            // A relation filter does not describe the columns in that
+            // relation. Keep any new search entered while it is loading.
+            let .Definition(next) = std.mem.replace(mut d.panel,.None) else { return }
+            next.search = ""
+            next.requested = .Some(move t)
+            d.panel = .Definition(move next)
+            d.tool_serial += 1
+            d.expect_tool()
+        }
+        .DefinitionSearch(text) => if d.panel is .Definition(_) {
+            let .Definition(next) = std.mem.replace(mut d.panel,.None) else { return }
+            next.search = move text
+            d.panel = .Definition(move next)
+        } else if d.panel is .None && d.tabs[i].mode is .Structure {
+            d.tabs[i].structure_search = move text
+            d.assistant.focus = false
+            d.explorer_focus = false
+            d.show_find = true
+        }
+        .CopyDefinition => if d.panel is .Definition(f) && f.info is .Some(info) {
+            clip_write(host,info.definition)?
+            d.notice("Copied definition")
+        } else if d.panel is .None && d.tabs[i].mode is .Structure && d.tabs[i].structure is .Some(info) {
+            clip_write(host,info.definition)?
+            d.notice("Copied definition")
+        }
+        .Refresh(ns) => if ns == d.explorer.selected { d.queue(pool,.Refresh(move ns),"Refreshing catalog")? }
+        .Relation(t,preview) => d.pick_table(pool,t,preview,state)?
+        .KeepPreview => if d.preview_tab == .Some(d.tabs[i].id) { d.preview_tab = .None }
+        .Data => d.table_view_page(.Data,pool,state)?
+        .Structure => d.table_view_page(.Structure,pool,state)?
+        .RefreshPage => d.table_view_page(.Refresh,pool,state)?
+        .Page(target,turn) => {
+            if target != d.result_target() || !(d.panel is .None) { return }
+            let reason = d.navigation_reason()
+            if !reason.is_empty() { fail .Conflict(reason) }
+            let page = d.tabs[i].turn_page(turn)?
+            d.browse_page(pool,move page,prefs.page_size)?
+        }
+        .Run(current) => d.run(pool,prefs,Intent { scope: if current { d.tabs[i].editor.scope() } else { .All } })?
+        .RunKey { tab,second,all } => {
+            let ed = d.tabs[i].editor
+            if tab != d.tabs[i].id || !(d.tabs[i].mode is .SQL) || ed.second != second || !ed.pane().focused ||
+                d.grid_focus || d.explorer_focus || d.show_find || !(d.panel is .None) ||
+                d.assistant.open && (d.assistant.focus || d.assistant.confirm) { return }
+            let scope = if all { RunScope.All } else { ed.scope() }
+            d.run(pool,prefs,Intent { scope })?
+        }
+        .Scope(scope) => d.run(pool,prefs,Intent { scope })?
+        .Capture(rerun) => {
+            let scope = d.tabs[i].editor.scope()
+            if rerun is .Some(target) {
+                if target != d.result_target() { fail .Conflict("The result changed. Review it again.") }
+                scope = d.matching_result_scope(true) ?? fail .Conflict("Use the original single-table SELECT, scope, parameters and session, or choose Run for editing.")
+            }
+            d.run(pool,prefs,Intent { scope,kind: .Editing })?
+        }
+        .SelectStatement => {
+            if !(d.tabs[i].mode is .SQL) || !(d.panel is .None) { return }
+            d.tabs[i].editor.select_statement()?
+            d.focus_sql(i)
+            d.focus_request += 1
+            if d.tabs[i].editor.current_issue() is .Some(issue) { d.notice(issue.cause.message(),true) }
+        }
+        .GoError => {
+            let at = d.tabs[i].error_position(d.generation) ?? fail .Conflict("The previous error location is no longer available.")
+            d.tabs[i].editor.select(at,at)
+            d.focus_sql(i)
+            d.focus_request += 1
+        }
+        .Details(tab,execution) => if tab == d.tabs[i].id && execution == d.tabs[i].execution && d.panel is .None {
+            d.dismiss_suggestions()
+            d.open_tool(.Execution)
+        }
+        .CopyDetails => if d.panel is .Execution {
+            clip_write(host,d.tabs[i].execution_details())?
+            d.notice("Copied query details")
+        }
+        .Plan(analyze) => d.run(pool,prefs,Intent { scope: d.tabs[i].editor.scope(),kind: if analyze { .Analyze } else { .Estimate } })?
+        .ShowPlan(value) => d.tabs[i].display_plan = value
+        .Begin => {
+            d.queue(pool,.Begin,"Beginning transaction")?
+            d.focus_request += 1
+        }
+        .Finish(commit) => {
+            d.queue(pool,.Finish(commit),if commit { "Committing" } else { "Rolling back" })?
+            d.focus_request += 1
+        }
+        .Stop => ()
+        .Disconnect => {
+            if !(d.transaction is .Idle) { fail .Conflict("Finish the transaction before disconnecting") }
+            d.queue(pool,.Disconnect,"Disconnecting")?
+        }
+        .Edit(id,second,e,advance,line_h) => {
+            if !(d.panel is .None) && !(e.kind is .Blur) { return }
+            let n = d.tab_for(id) ?? return
+            if !(d.tabs[i].mode is .SQL) || (n != i && d.other_sql != .Some(id)) { return }
+            if e.kind is .Down { .. } || e.kind is .Focus { d.focus_sql(n) }
+            if n != d.active && (e.kind is .Text { .. } || e.kind is .Key { .. } || e.kind is .Composing { .. }) { return }
+            let revision = d.tabs[n].editor.document.rev()
+            d.tabs[n].editor.handle(second,e,advance,line_h,d.engine,host)?
+            if e.kind is .Key { .. } || e.kind is .Down { .. } || e.kind is .Text { .. } || e.kind is .Composing { .. } {
+                d.suggest_at = 0
+                if e.kind is .Key { key: .Escape,.. } { d.dismiss_suggestions() }
+                if d.tabs[n].editor.completion.is_none() { d.suggestion_note = "" }
+            }
+            if e.kind is .Text { text } && suggestion_trigger(text) &&
+                revision != d.tabs[n].editor.document.rev() && d.suggestions_allowed() {
+                d.suggest_at = std.sys.Clock.now()+150000000
+            }
+        }
+        .Split => { d.dismiss_suggestions(); d.split_editors() }
+        .SplitResize(e,w) => {
+            if e.kind is .Start { d.drag = (d.panes.split ?? 500).to_f32() }
+            d.panes.split = .Some(positive(clamp(d.drag+e.dx*1000.0/std.num.max(480.0,w),50.0,950.0)).to_u16())
+        }
+        .Mirror => {
+            d.dismiss_suggestions()
+            d.other_sql = .None
+            d.right_pane = false
+            d.tabs[i].editor.split = !d.tabs[i].editor.split
+            if !d.tabs[i].editor.split { d.tabs[i].editor.second = false }
+        }
+        .Expand => if d.can_navigate() && CommandAction.Expand.reason(d).is_empty() { d.tabs[i].editor.trigger(state,d.engine)? }
+        .Comment => d.tabs[i].editor.toggle_comments(d.engine)
+        .Complete(mode) => d.completions(pool,mode)?
+        .Accept(offer,n) => if d.suggestions_allowed() && offer == d.tabs[i].editor.offer && d.tabs[i].editor.completion.is_some() {
+            d.tabs[i].editor.accept(n,d.engine)
+            d.suggestion_note = ""
+            d.focus_request += 1
+        }
+        .Format => if CommandAction.Key(.Format).reason(d).is_empty() { d.tabs[i].editor.format(d.engine)? }
+        .Result(target,value) => d.result_action(target,move value)
+        .Grid(_,e) => if has_grid {
+            if d.popup.is_some() { return }
+            if d.tabs[i].results[j].reject_press(e) { return }
+            // Whole-row selection and range edits require an idle grid.
+            // Ordinary cell navigation, scrolling and inspection stay local.
+            if d.running != 0 && (e.kind is .Key { key: .Space,.. } || e.kind is .Key { key: .Delete,.. } ||
+                e.kind is .Down { button: .Left,.. } && e.x < d.tabs[i].results[j].gutter &&
+                e.y < d.tabs[i].results[j].area().bottom) { return }
+            if e.kind is .Key { key: .Char { ch },.. } && (e.mods == ui.Mods { cmd: true }) {
+                if ch == 'c' { d.copy_selection(host,.TSV)?; return }
+                if ch == 'v' && d.running == 0 { d.range_input(.Paste,host)?; return }
+            }
+            if e.kind is .Key { key: .Delete,.. } && (e.mods == ui.Mods {}) { d.range_input(.Clear,host)?; return }
+            if e.kind is .Down { .. } || e.kind is .Focus {
+                d.assistant.focus = false
+                d.grid_focus = true
+                d.explorer_focus = false
+                d.show_find = false
+                d.dismiss_suggestions()
+            }
+            if e.kind is .Down { button: .Right,.. } || e.kind is .Key { key: .F(10),.. } && e.mods.shift {
+                d.open_grid_menu(e)?
+                return
+            }
+            if e.kind is .Down { button: .Left,clicks: 1,.. } && (e.mods == ui.Mods {}) && d.tabs[i].mode is .Data &&
+                d.tabs[i].fresh && d.navigation_reason().is_empty() {
+                if d.tabs[i].results[j].link_at(e.x,e.y) is .Some(pos) {
+                    d.tabs[i].results[j].drag = .None
+                    d.tabs[i].results[j].select(pos,false)
+                    d.show_links(pool,true)?
+                    return
+                }
+            }
+            if d.tabs[i].results[j].handle(e) is .Some(col) {
+                if d.tabs[i].mode is .Data {
+                    let page = d.tabs[i].page.clone()
+                    if e.mods.cmd { page.sort.clear(); page.offset = 0 }
+                    else { order_page(mut page,d.tabs[i].results[j].source.columns[col].name,e.mods.shift) }
+                    d.browse_page(pool,move page,prefs.page_size)?
+                } else if e.mods.cmd { d.tabs[i].results[j].sort.clear(); d.tabs[i].results[j].rebuild() }
+                else { d.tabs[i].results[j].order(col,e.mods.shift) }
+            } else if d.tabs[i].results[j].activated(e) {
+                d.tabs[i].results[j].drag = .None
+                if d.running == 0 && d.row_reason(.Update).is_empty() { d.fill_form()? }
+                else { d.record_input(.Inspect,host)? }
+            }
+            if d.running != 0 && d.tabs[i].results[j].drag is .Select(_) { d.tabs[i].results[j].drag = .None }
+            if e.kind is .Key { key: .Escape,.. } { d.query_dock_changed() }
+        }
+        .OpenFind => d.open_find()
+        .ToggleFocus => if has_grid {
+            if d.grid_focus && !d.show_find && !d.explorer_focus && d.tabs[i].mode is .SQL {
+                d.grid_focus = false
+                d.focus_request += 1
+            } else {
+                d.request_grid_focus()
+                d.tabs[i].results[j].focus_grid()
+            }
+        }
+        .Inspect => if has_grid {
+            let covered = d.dock.shown && d.review_target(d.dock.index).is_some() && !d.assistant.open
+            if covered { d.dock.shown = false }
+            let open = covered || !d.tabs[i].results[j].inspect
+            d.tabs[i].results[j].show_record(open)
+            d.query_dock_changed()
+            d.request_grid_focus()
+        }
+        .CopyRow => if has_grid { d.copy_selection(host,.TSV,.SelectedRows)? }
+        .SelectRow => if has_grid && d.running == 0 && d.tabs[i].results[j].selected {
+            let cell = d.tabs[i].results[j].focus
+            d.tabs[i].results[j].select(cell,false,.Row)
+            d.request_grid_focus()
+        }
+        .Copy(format) => if has_grid { d.copy_selection(host,format)? }
+        .Resize(e,divider) => {
+            if e.kind is .Start { d.drag = match divider { .Explorer(w) => w, .Editor(h) => h } }
+            if divider is .Explorer(_) { d.sidebar_w = clamp(d.drag+e.dx,182.0,560.0) }
+            else { d.panes.editor = .Some(positive(clamp(d.drag+e.dy,80.0,1800.0)).to_u16()) }
+        }
+        .ExplorerPage(next) => if d.can_browse_session() {
+            if next && d.tree(d.page).total <= (d.page+1)*EXPLORER_PAGE { return }
+            d.page = if next { d.page+1 } else { std.u64.saturating_sub(d.page,1) }
+            d.sidebar.cursor = d.page*EXPLORER_PAGE
+            d.sidebar.reveal = true
+        }
+    }
+}
+
+fn Tab.store(mut tab: Tab, move report: Report) {
+    tab.execution += 1
+    tab.progress = QueryProgress {}
+    tab.prior = .None
+    tab.index = 0
+    tab.display_plan = false
+    tab.results.clear()
+    tab.problem = ""
+    tab.fresh = report.error.is_none()
+    if report.error is .Some(e) {
+        tab.problem = if e is .Cancelled(_) { "Cancelled. Earlier statements may already have committed." } else { e.message() }
+    }
+    tab.position = .None
+    if report.position is .Some(at) && tab.source is .Some(source) { tab.position = source.map_position(at) }
+    for g in move report.results { tab.results.push(Sheet.new(move g)) }
+}
+
+fn Desk.finish(mut d: Desk, move done: Finished, mut state: State) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if done.key.workspace != d.id { return false }
+    if d.discovery is .Reading(serial) && serial == done.key.serial {
+        d.finish_discovery(move done)
+        return false
+    }
+    // Catalog lookups have no foreground slot. If one loses the physical
+    // session, stop offering Run even when completion fell back to keywords.
+    if d.online && done.key.workspace == d.id && done.key.serial != 0 && done.transaction is .Unknown &&
+        (done.key.serial == d.indexing || done.key.serial == d.suggesting) {
+        if done.key.serial == d.suggesting { d.suggesting = 0 }
+        d.transaction = .Unknown
+        d.accept_context(.Unchanged)
+        if d.running == 0 { d.notice(d.unverified.clone(),true) }
+        return false
+    }
+    if done.key.serial == d.indexing && d.indexing != 0 {
+        d.indexing = 0
+        if move done.answer is .Relations(list) { d.accept_relations(move list) }
+        else { d.partial = true }
+        return false
+    }
+    if done.key.serial == d.suggesting && d.suggesting != 0 {
+        d.suggesting = 0
+        if d.running == 0 && d.suggest_at == 0 && done.key.workspace == d.id && d.tabs[d.active].editor.offer == done.key.serial &&
+            d.tabs[d.active].id == done.key.document &&
+            move done.answer is .Suggestions(found) { d.deliver(d.active,move found) }
+        return false
+    }
+    if done.key.serial != d.running || d.running == 0 { return false }
+    if d.jobs.tool is .Some(request) && done.key.document != request.document { return false }
+    if d.jobs.table is .Some(read) {
+        if done.key.document != read.tab { return false }
+        if !read.accepts(d,done.answer) { done.answer = .Failed(.Conflict("The requested table view changed. Refresh the view.")) }
+    } else if done.answer is .Browsed(_,_,_) || done.answer is .Described(_,_) { return false }
+    if d.jobs.cancelling && (d.jobs.tool.is_some() && withdrawable(done.answer) ||
+        done.answer is .Refreshed(_) && (done.transaction is .Idle || done.transaction is .Active) ||
+        d.jobs.table.is_some() && (done.transaction is .Idle || done.transaction is .Active)) {
+        done.answer = .Failed(.Cancelled(2))
+    }
+    if d.staged.is_some() && done.answer is .Refreshed(info) &&
+        (info.target != d.explorer.target || info.selected != d.explorer.selected) {
+        done.answer = .Failed(.Conflict("The reviewed destination is unavailable. Staged edits were kept."))
+    }
+    let earlier = std.mem.replace(mut d.jobs.follow_up,.None)
+    defer {
+        if move earlier is .Some(prior) {
+            if d.problem { d.notice("${prior.message}  ·  Refresh: ${d.status}",true) }
+            else if prior.problem { d.notice(move prior.message,true) }
+            else { d.notice("${prior.message}  ·  ${d.status}") }
+        }
+    }
+    let table_cancelled = d.jobs.table.is_some() && done.answer is .Failed(.Cancelled(_))
+    let job = d.jobs.kind.outcome(done)
+    d.record_job(job,done.elapsed_ms)
+    if done.key.serial == d.pins.running && d.pins.running != 0 {
+        if move done.answer is .Compared(job,result) { d.finish_comparison(move job,move result,done.elapsed_ms) }
+        return false
+    }
+    d.running = 0
+    if std.mem.replace(mut d.jobs.tool,.None) is .Some(request) {
+        d.finish_tool(request,move done,state)
+        return false
+    }
+    // A completed SQL batch can detach a SQLite file or remove the selected
+    // PostgreSQL schema. Deliver its result (or the transaction receipt) to
+    // the original document before removing any vanished table documents.
+    let sql = d.jobs.kind.editor_sql()
+    let changed_scope = (sql || d.jobs.kind is .Transaction) && d.staged.is_none() &&
+        done.transaction is .Idle && done.context is .Verified(info) && info.warning.is_empty() &&
+        info.selected != d.explorer.selected
+    defer { if changed_scope { d.drop_table_tabs(true); d.search = "" } }
+    // COMMIT and ROLLBACK typed in the editor do not come through the
+    // transaction buttons. Never reuse rows from a transaction that ended.
+    // Keep the layout and wait for an explicit visit before fetching rows.
+    let ended = d.transaction is .Active && (done.transaction is .Idle || done.transaction is .Unknown)
+    let invalidated = done.answer is .Executed(report) && report.invalidate_page
+    if sql && (ended || invalidated) && !changed_scope && d.staged.is_none() {
+        for n in 0..d.tabs.len() { d.park_table(n,state) }
+    }
+    d.transaction = done.transaction
+    d.accept_context(move done.context)
+    if std.mem.replace(mut d.sidebar.loading,.None) is .Some(requested) {
+        d.group_loaded(requested,move done.answer)
+        return false
+    }
+    let i = d.tabs.len()
+    for n in 0..d.tabs.len() { if d.tabs[n].id == done.key.document { i = n; break } }
+    if i == d.tabs.len() { return false }
+    d.notice("Finished in ${done.elapsed_ms} ms")
+    if table_cancelled {
+        let t = d.tabs[i]
+        let status = if !d.unverified.is_empty() { "Table read cancelled · ${d.unverified}" }
+            else if t.trail.pending.is_some() { "Navigation cancelled · original table retained" }
+            else if t.mode is .Structure { "Structure read cancelled" }
+            else if t.has_grid() { "Table refresh cancelled · previous rows are read-only" }
+            else { "Table read cancelled" }
+        d.tabs[i].trail.pending = .None
+        d.tabs[i].pending_filter = .None
+        d.notice(move status,true)
+        return false
+    }
+    if std.mem.replace(mut d.tabs[i].trail.pending,.None) is .Some(trip) {
+        try { d.arrive(i,move trip,move done.answer,state,done.elapsed_ms)? } catch { e => d.notice(e.message(),true) }
+        return false
+    }
+    match move done.answer {
+        .Closed => d.disconnect(state)
+        .Databases(names) => {
+            d.databases = move names
+            d.notice("Choose a database")
+        }
+        .Open(p,info,password) => d.switched(move p,move info,move password)
+        .Applied(report) => d.complete_edits(move report)
+        .Executed(report) => return d.finish_query(i,move report,move done.timing,done.elapsed_ms,mut state)
+        .Browsed(name,page,data) => {
+            if d.tabs[i].table != .Some(name.clone()) { d.notice("The requested table has changed",true); return false }
+            try { check_table_page(mut data,d.available(state.preferences,.Some(d.tabs[i].id)))? }
+            catch { e => { d.tabs[i].pending_filter = .None; d.notice(e.message(),true); return false } }
+            let view = d.tabs[i].table_view(d.explorer,d.profile.id,state)
+            let position: Option<TablePosition> = if d.tabs[i].page == page && d.tabs[i].has_grid() {
+                .Some(d.tabs[i].results[d.tabs[i].index].position())
+            } else if d.tabs[i].parked.is_some() && Page.for_browse(d.tabs[i].page.clone(),page.limit) == page {
+                std.mem.replace(mut d.tabs[i].parked,.None)
+            } else { .None }
+            d.tabs[i].parked = .None
+            d.tabs[i].layout = .None
+            if std.mem.replace(mut d.tabs[i].pending_filter,.None) is .Some(id) { d.tabs[i].filter_id = move id }
+            d.tabs[i].page = move page
+            d.tabs[i].result_started = d.tabs[i].pending_start.clone()
+            d.tabs[i].structure = move data.info
+            d.tabs[i].store(Report { results: [move data.grid],elapsed_ms: done.elapsed_ms })
+            d.size_rows(state.preferences)
+            if view is .Some(layout) {
+                d.tabs[i].results[0].restore_layout(layout)
+                if layout.shape != column_digest(d.tabs[i].results[0].source.columns) { d.notice("Columns changed · view reset") }
+                else if position is .Some(p) && !d.tabs[i].results[0].restore_position(p) {
+                    d.notice("Original row changed, missing or unverified · selection cleared")
+                }
+            }
+        }
+        .Described(name,info) => {
+            if d.tabs[i].table != .Some(name.clone()) { d.notice("The requested table has changed",true); return false }
+            if info.retained() > d.available(state.preferences,.Some(d.tabs[i].id)) { d.notice(SHARED_LIMIT.clone(),true); return false }
+            // A metadata-only refresh cannot renew a former row snapshot.
+            d.park_table(i,state)
+            if d.tabs[i].layout is .Some(old) && old.shape != column_digest(info.columns) {
+                d.tabs[i].layout = .None
+                d.tabs[i].parked = .None
+                d.notice("Columns changed · view reset")
+            }
+            d.tabs[i].structure = .Some(move info)
+            d.tabs[i].fresh = true
+        }
+        .Suggestions(found) => d.deliver(i,move found)
+        .Explained(plan) => d.tabs[i].show_plan(move plan,done.key.serial)
+        .Changed(receipt) => {
+            let label = match receipt {
+                .Begun => "Transaction active"
+                .Committed => "Transaction committed"
+                .RolledBack => "Transaction rolled back"
+            }
+            if d.unverified.is_empty() { d.notice(move label) }
+            else { d.notice("$label · ${d.unverified}",true) }
+        }
+        .Refreshed(info) => {
+            if !info.warning.is_empty() { d.notice("Context verified · Explorer unavailable: ${info.warning}",true) }
+            else {
+                if !d.unverified.is_empty() { d.notice("Database context verified") }
+                if info.selected != d.explorer.selected { d.drop_table_tabs(); d.search = "" }
+            }
+            d.accept_context(.Verified(move info))
+            d.page = 0
+        }
+        .Failed(e) => {
+            if d.tabs[i].streaming() {
+                return d.finish_query(i,Report { error: .Some(move e) },move done.timing,done.elapsed_ms,mut state)
+            }
+            if d.jobs.kind is .Explain || d.jobs.kind is .Analyze {
+                let parameterized = d.tabs[i].plan_source is .Some(src) && src.sql != src.execution
+                d.tabs[i].clear_plan()
+                let why = if parameterized { "Parameterized query failed · details omitted" } else { e.message() }
+                d.tabs[i].problem = if d.jobs.kind is .Analyze { "ANALYZE: $why" } else { "EXPLAIN: $why" }
+                d.notice(d.tabs[i].problem.clone(),true)
+                return false
+            }
+            if d.jobs.kind is .Refresh && !(e is .Cancelled(_)) {
+                d.accept_context(.Unverified("Unable to verify context. Refresh or reconnect."))
+                if e is .Deadline { d.notice("Database context verification timed out. Refresh or reconnect.",true); return false }
+            }
+            d.tabs[i].pending_filter = .None
+            if d.staged is .Some(st) && st.submitting { d.complete_edits(ApplyReport { error: .Some(move e) }); return false }
+            d.notice(e.message(),true)
+        }
+        _ => ()
+    }
+    false
+}
+
+fn Workbench.finish(mut s: Workbench, move done: Finished, pool: Workers)
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.syncing is .Some(lease) && lease.serial == done.key.serial { s.live_reply(move done,pool); return }
+    if s.finish_restore(done,pool) { return }
+    if done.key.serial == s.pending && done.key.workspace == s.target {
+        s.pending = 0
+        let auto = move s.autorun
+        s.autorun = .None
+        let testing = s.testing
+        s.testing = .None
+        match move done.answer {
+            .Open(p,info,secret) => {
+                let i = s.index(s.target) ?? s.spaces.len()
+                let launch = auto is .Some(a) && i == s.active && i < s.spaces.len() && !s.browser && a.current(s.spaces[i])
+                if i < s.spaces.len() {
+                    let search = if s.spaces[i].explorer_focus { s.spaces[i].search.clone() } else { "" }
+                    s.spaces[i].renew(move p,move info,s.state,move secret)
+                    s.spaces[i].search = move search
+                }
+                else {
+                    let d = Desk.new(s.target,move p,move info,true)
+                    d.generation = 1
+                    d.session_secret = move secret
+                    s.spaces.push(move d)
+                }
+                s.spaces[i].discovery = .Pending
+                if s.spaces[i].separate {
+                    if s.browser && (s.reconnect.is_some() || s.assign.is_some()) { s.activation = .Some(s.target) }
+                } else {
+                    s.active = i
+                    s.browser = false
+                }
+                s.draft = ConnectForm {}
+                s.manager = Manager {}
+                s.assign = .None
+                s.reconnect = .None
+                s.status = ""
+                if (try select_profile(s.state.connections,s.spaces[i].profile.id,true)).is_ok() {
+                    s.state.last_connection_id = .Some(s.spaces[i].profile.id.clone())
+                    s.dirty = true
+                }
+                if !s.preview.is_empty() {
+                    s.spaces[i].tabs[0].editor = Editor.new(s.preview,s.spaces[i].engine)
+                    s.spaces[i].run(pool,s.state.preferences,Intent { scope: .All })?
+                } else if launch { s.spaces[i].run(pool,s.state.preferences,Intent { scope: .All })? }
+                else if auto.is_none() { s.spaces[i].resume(pool,s.state)? }
+                else { s.spaces[i].notice("Startup draft changed. Review it before running.") }
+            }
+            .Tested(version) => if testing == .Some(s.revision) {
+                s.draft.verified = true
+                s.notice("Connection verified  ·  $version")
+            }
+            .Failed(err) => {
+                if testing.is_some() && testing != .Some(s.revision) { return }
+                if s.index(s.target) is .Some(i) {
+                    if done.transaction is .Unknown { s.draft.expire_replacement() }
+                    s.spaces[i].transaction = done.transaction
+                    s.spaces[i].accept_context(.Unchanged)
+                    s.spaces[i].notice(err.message(),true)
+                    if !s.spaces[i].online && err is .Attention(issue) {
+                        s.spaces[i].connection_issue = .Some(issue)
+                        if issue is .Authentication { s.spaces[i].session_secret = .None }
+                    }
+                }
+                s.draft.verified = false
+                if s.browser && err is .Attention(issue) {
+                    s.manager.issue = .Some(if testing.is_some() { .Probe(issue) } else { .Connect(issue) })
+                }
+                s.notice(err.message(),true)
+            }
+            _ => ()
+        }
+        return
+    }
+    for i in 0..s.spaces.len() {
+        if s.spaces[i].id == done.key.workspace {
+            if s.spaces[i].file is .Some(f) && f.key.serial == done.key.serial {
+                let covered = s.closing.is_some() || !s.workspace_visible(i)
+                try { s.spaces[i].finish_file(move done,pool,s.state,covered)? }
+                catch { e => s.spaces[i].notice(e.message(),true) }
+                return
+            }
+            let covered = !s.workspace_visible(i) || s.closing is .Some(c) && (c.workspace == 0 || c.workspace == done.key.workspace)
+            if s.spaces[i].resuming is .Some(request) && request.key.serial == done.key.serial {
+                if request.key != done.key || done.key.serial != s.spaces[i].running { return }
+                s.spaces[i].finish_resume(move done,pool,s.state,covered)
+                s.recollect(i)
+                return
+            }
+            // A late check must not turn a detached batch into pending edits
+            // under a close review, or navigate a workspace in the background.
+            // Still deliver the worker's transaction and session state.
+            if covered && (done.answer is .Checked(_) || done.answer is .Validated(_)) {
+                done.answer = .Failed(.Conflict("The workspace changed. Saved edits remain detached."))
+            }
+            let applied = done.answer is .Applied(r) && (r.state is .Committed || r.state is .InTransaction) ||
+                done.answer is .Transferred(.Imported(_))
+            let conflict = done.answer is .Applied(r) && r.state is .RolledBack && r.conflict.is_some()
+            let tab = done.key.document
+            let current = done.key.serial != 0 && done.key.serial == s.spaces[i].running &&
+                !(s.spaces[i].jobs.tool is .Some(request) && (request.document != tab || !request.current(s.spaces[i])))
+            let transaction = current && s.spaces[i].jobs.kind is .Transaction
+            let changed = done.answer is .Changed(_)
+            if s.spaces[i].finish(move done,mut s.state) {
+                s.dirty = true
+                s.refresh_libraries(true)
+            }
+            if transaction { s.spaces[i].after_transaction(changed,pool,s.state) }
+            if conflict && current && !covered && s.spaces[i].panel is .Recovery(_) && s.spaces[i].transaction is .Idle &&
+                s.spaces[i].unverified.is_empty() {
+                let cause = s.spaces[i].status.clone()
+                try {
+                    s.spaces[i].check_saved_row(.Compare,pool)?
+                    s.spaces[i].jobs.follow_up = .Some(PrimaryOutcome { message: cause.clone(),problem: true })
+                } catch { e => s.spaces[i].notice("$cause  ·  ${e.message()}",true) }
+            }
+            if applied && current && s.spaces[i].tabs[s.spaces[i].active].id == tab {
+                s.spaces[i].after_write(pool,s.state)
+            }
+            s.recollect(i)
+            return
+        }
+    }
+}

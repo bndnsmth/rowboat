@@ -1,0 +1,28 @@
+[
+  {
+    "CreateTable": {
+      "table": { "schema": "main", "name": "catalog" },
+      "columns": [
+        { "name": "id", "data_type": "Integer", "nullable": false, "default": null },
+        { "name": "sku", "data_type": { "VarChar": 80 }, "nullable": false },
+        { "name": "price", "data_type": { "Decimal": { "precision": 10, "scale": 2 } }, "nullable": true, "default": { "RawExpression": "0.00" } },
+        { "name": "notes", "data_type": "Text", "nullable": true, "default": { "Literal": { "Text": "Supplier's notes" } } }
+      ],
+      "primary_key": { "name": "catalog_id", "columns": ["id"] },
+      "indexes": [{ "name": "catalog_price", "columns": ["price"], "unique": false }],
+      "foreign_keys": []
+    }
+  },
+  {
+    "AddUnique": {
+      "table": { "schema": "main", "name": "catalog" },
+      "unique": { "name": "catalog_sku", "columns": ["sku"] }
+    }
+  },
+  {
+    "AddCheck": {
+      "table": { "schema": "main", "name": "catalog" },
+      "check": { "name": "positive", "expression": "price >= 0" }
+    }
+  }
+]

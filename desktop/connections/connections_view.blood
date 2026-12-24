@@ -1,0 +1,523 @@
+namespace rowboat
+
+fn Entry.key(e: Entry) -> str { "entry${ui.Choice.index(e)}" }
+
+fn Entry.row(e: Entry) -> str {
+    match e {
+        .Name | .Group => "name"
+        .Host | .Port => "endpoint"
+        .Database | .User => "login"
+        .JumpHost | .JumpPort => "jump"
+        _ => ""
+    }
+}
+
+fn Workbench.manager_focus(s: Workbench) -> ui.Id {
+    let top = ui.key("window").child("manager").child("body")
+    if s.manager.page is .List { return top.child("rail").child("search") }
+    if s.manager.page is .Details { return top.child("center").child("card").child("foot").child("actions").child("open") }
+    let form = top.child("center").child("card").child("body")
+    if s.manager.page is .Import || s.manager.page is .Export {
+        return form.child(Entry.Portable.key()).child("field").child("value")
+    }
+    if !(s.manager.page is .Edit) { return ui.Id.none() }
+    let e = if s.manager.compact_session() && !s.manager.locating { Entry.Password } else { s.draft.focus }
+    if !s.manager.accepts_field(s.draft.engine.descriptor(),e) { return ui.Id.none() }
+    let row = e.row()
+    let container = if row.is_empty() { form } else { form.child(row) }
+    container.child(e.key()).child("field").child("value")
+}
+
+fn draw_manager(s: Workbench, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let bg = fill(mut v,p.bg)
+    let rail = if v.width() >= 920.0 { 274.0 } else { 218.0 }
+    let editing = s.manager.page is .Edit
+    let h = if editing && s.draft.engine.supports(.NetworkAddress) && !s.manager.compact_session() { 700.0 }
+        else if editing && s.manager.session_fields { 570.0 }
+        else if editing && s.manager.session_only && s.replacement() is .Some(r) && r.rows != 0 { 535.0 }
+        else if editing && s.manager.session_only && (s.unknown_owner() || s.manager.locating) { 490.0 }
+        else if s.manager.page is .Import { 619.0 }
+        else if s.manager.page is .Remove && s.manager.definitions.any() { 525.0 }
+        else if editing && !s.manager.session_only { 533.0 }
+        else if s.manager.page is .List { 436.0 } else { 410.0 }
+    let vp = ui.Size { w: v.width()-rail-1.0,h: v.height()-40.0 }
+    let frame = s.dialogs.frame(0,.Connections,vp,.Some(ui.Size { w: std.num.min(652.0,vp.w-45.0),h: std.num.min(h,vp.h-40.0) }))
+    // The same resize preference follows the user from a short profile to
+    // Import. Leave room for the path, paging and a complete reviewed row.
+    let preview = s.manager.page is .Import && s.manager.incoming.is_some()
+    let minimum = if preview { 392.0 } else { 316.0 }
+    frame.size.h = std.num.min(frame.room.h,std.num.max(frame.size.h,minimum))
+    let w = frame.size.w
+    v.col("manager",ui.Box { h: .Fill,style: bg }) { mut v =>
+        v.row("body",ui.Box.fill()) { mut v =>
+            connection_rail(mut v,s,p,rail)
+            rule(mut v,"line",p,true)
+            v.col("center",ui.Box { h: .Fill,align: .Center,justify: .Center }) { mut v =>
+                let border = if s.problem { p.error } else if editing && s.draft.verified { p.green } else { p.line }
+                let style = box_style(mut v,p.side,border,13.0)
+                v.col("card",ui.Box { style,w: .Fixed(w),h: .Fixed(frame.size.h) }) { mut v =>
+                    v.describe_dialog()
+                    manager_heading(mut v,s,p,w,frame)
+                    rule(mut v,"above",p)
+                    let tight = frame.size.h < 385.0 || preview && frame.size.h < 480.0
+                    let body = ui.Box { h: .Fill,pad: ui.Insets.xy(22.0,if tight { 10.0 } else { 18.0 }),gap: if tight { 8.0 } else { 13.0 } }
+                    if preview {
+                        v.col("body",body) { mut v => manager_body(mut v,s,p,w-44.0) }
+                    } else {
+                        v.scroll("body",body) { mut v => manager_body(mut v,s,p,w-44.0) }
+                    }
+                    if !s.status.is_empty() { manager_notice(mut v,s,p,w) }
+                    rule(mut v,"below",p)
+                    v.stack("foot",ui.Box { h: .Fixed(65.0) }) { mut v =>
+                        manager_actions(mut v,s,p,w)
+                        dialog_grip(mut v,frame,p)
+                    }
+                }
+            }
+        }
+        rule(mut v,"line",p)
+        let bottom = bar(mut v,p.panel,39.0,8.0)
+        v.row("footer",bottom) { mut v =>
+            chip(mut v,"preferences","Preferences",.Settings(.Open(.Appearance)),p)
+            if !s.writable || s.has_storage_error() { storage_warning(mut v,s,p) }
+            v.space()
+            if s.active < s.spaces.len() && !s.spaces[s.active].separate {
+                chip(mut v,"back","Return to ${short_text(s.spaces[s.active].profile.name,28)}",.Activate(s.spaces[s.active].id),p,false,.Hug,29.0,s.browser_reason())
+            } else {
+                p.label(mut v,"action","New SQL tab",p.muted,12.0)
+                p.label(mut v,"shortcut",shortcut_label(s.keys,.New),p.body,12.0,ui.FACE_MONO)
+            }
+        }
+    }
+    if s.manager.writing() { return }
+    v.key(.Escape,ui.Mods {},if s.pending != 0 && s.testing.is_none() { .Stop(s.pending) } else { .Manage(.Back) })
+    if s.pending != 0 && s.testing.is_none() { return }
+    for k in s.keys {
+        if k.action is .New && s.manager.browsing() { v.key(k.key,k.mods,.Offline) }
+        if k.action is .Connection && s.manager.browsing() && s.writable || k.action is .Settings { v.key(k.key,k.mods,shortcut_action(k.action)) }
+    }
+    if editing { v.key(.Enter,ui.Mods { cmd: true },.Manage(.Save(true))) }
+}
+
+fn connection_rail(mut v: ui.View<Msg>,s: Workbench,p: Palette,width: f32) {
+    let bg = fill(mut v,p.side)
+    let count = if s.profiles is .Some(rows) { rows.items.len() } else { 0 }
+    let blocked = s.browser_reason()
+    let saving = if blocked.is_empty() { s.profile_reason() } else { blocked.clone() }
+    let export = if saving.is_empty() { s.profile_reason(true) } else { saving.clone() }
+    let pad = ui.Insets.xy(15.0,18.0)
+    pad.top += titlebar_clearance(std.os.macos()).h
+    v.col("rail",ui.Box { w: .Fixed(width),h: .Fill,style: bg,gap: 14.0,pad }) { mut v =>
+        v.row("title",ui.Box.row(11.0)) { mut v =>
+            mark(mut v,31.0)
+            p.label(mut v,"name","Rowboat",p.text,19.0,ui.FACE_SEMIBOLD)
+        }
+        rule(mut v,"line",p)
+        action(mut v,"new","+   New connection",.New,p,false,.Fill,36.0,saving)
+        light_field(mut v,"search","Find a connection…",s.manager.search,p,.Fill) { move text => .Manage(.Search(move text)) }
+        v.field_name("Find a connection")
+        if blocked.is_empty() && s.profiles is .Some(f) {
+            v.on_key(.Up,ui.Mods {},.Manage(.Browse(f.serial,.Step(.Previous))))
+            v.on_key(.Down,ui.Mods {},.Manage(.Browse(f.serial,.Step(.Next))))
+            v.on_key(.Home,ui.Mods {},.Manage(.Browse(f.serial,.Step(.First))))
+            v.on_key(.End,ui.Mods {},.Manage(.Browse(f.serial,.Step(.Last))))
+            v.on_key(.PageUp,ui.Mods {},.Manage(.Browse(f.serial,.Page(false))))
+            v.on_key(.PageDown,ui.Mods {},.Manage(.Browse(f.serial,.Page(true))))
+            v.on_key(.Enter,ui.Mods {},.Manage(.Select(f.serial,.None)))
+        }
+        v.row("count",ui.Box.row(5.0)) { mut v =>
+            p.label(mut v,"title","CONNECTIONS",p.muted,11.0,ui.FACE_SEMIBOLD)
+            v.space()
+            p.label(mut v,"count","$count",p.muted,12.0)
+        }
+        if s.profiles is .Some(f) { connection_list(mut v,s,f,p,width) } else { v.space() }
+        rule(mut v,"bottom",p)
+        v.row("files",ui.Box.row(6.0)) { mut v =>
+            chip(mut v,"import","Import…",.Manage(.Import),p,false,.Fill,29.0,saving)
+            chip(mut v,"export","Export…",.Manage(.Export(false)),p,false,.Fill,29.0,export)
+        }
+        action(mut v,"scratch","Write SQL offline",.Offline,p,false,.Fill,35.0,blocked)
+    }
+}
+
+fn manager_heading(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32,frame: DialogFrame) {
+    let (title,hint) = match s.manager.page {
+        .List => if s.assign.is_some() { ("Connect this draft","Select a saved connection or create one below.") }
+            else { ("Connections","Choose a saved connection or start a new workspace.") }
+        .Details => {
+            let location = ConnectionEditor.for_adapter(s.draft.engine.descriptor()).location()
+            (s.draft.name.clone(),"${s.draft.engine.label()}  ·  $location database")
+        }
+        .Remove => ("Remove connection?",s.draft.name.clone())
+        .Edit => if s.manager.locating { ("Locate ${s.draft.engine.label()} file","Open an existing file for this session. The saved path stays unchanged.") }
+            else if s.manager.session_fields { ("Edit session","These changes leave the saved profile and keyring untouched.") }
+            else if s.manager.session_only { ("Reconnect","Temporary objects and session settings will be lost.") }
+            else if s.draft.original.is_some() { ("Connection settings","Save changes to this profile or test them first.") }
+            else { ("New connection","Test the connection or save it for later.") }
+        .Import => ("Import connections","Review portable profiles before adding them to Rowboat.")
+        .Export => ("Export connections","Passwords, TLS and SSH key paths are omitted.")
+    }
+    v.describe(0,title)
+    let compact = frame.size.h < 360.0 || s.manager.incoming.is_some() && frame.size.h < 445.0
+    let room = w-if s.manager.page is .List { 88.0 } else { 126.0 }
+    v.row("heading",ui.Box { h: .Fixed(if compact { 57.0 } else { 84.0 }),align: .Center,gap: 8.0,pad: ui.Insets.xy(22.0,9.0) }) { mut v =>
+        v.col("text",ui.Box { gap: 6.0 }) { mut v =>
+            let heading = fitted_label(mut v,title,room,p.font(22.0,ui.FACE_SEMIBOLD))
+            p.label(mut v,"title",heading,p.text,22.0,ui.FACE_SEMIBOLD)
+            if !compact {
+                let detail = fitted_label(mut v,hint,room,p.font(13.0))
+                p.label(mut v,"detail",detail,p.muted,13.0)
+                v.describe(0,hint)
+            }
+        }
+        dialog_zoom(mut v,frame,p)
+        if !(s.manager.page is .List) { chip(mut v,"close","×",.Manage(.Back),p,false,.Fixed(29.0)) }
+    }
+}
+
+fn manager_notice(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
+    let color = if s.problem { p.error } else if s.manager.job != 0 || s.pending != 0 { p.accent } else { p.green }
+    let font = p.font(12.5,ui.FACE_MEDIUM)
+    let lines = label_lines(mut v,s.status,w-44.0,font)
+    v.col("feedback",ui.Box { pad: ui.Insets.xy(22.0,9.0),gap: 3.0 }) { mut v =>
+        if s.problem { v.describe(ui.ALERT,s.status) }
+        if s.pending != 0 || s.manager.job != 0 { activity_signal(mut v,p,w-44.0) }
+        for i in 0..lines.len() {
+            let text = fitted_label(mut v,lines[i],w-44.0,font)
+            p.label(mut v,"line$i",text,color,12.5,ui.FACE_MEDIUM)
+        }
+        if s.problem && s.manager.issue is .Some(problem) && s.pending == 0 && s.manager.job == 0 {
+            let issue = problem.cause()
+            if !remedy(issue).enabled(s.draft.engine.descriptor()) { return }
+            let label = if remedy(issue) is .Retry && s.manager.retry_test() {
+                "Test again"
+            } else { remedy(issue).label() }
+            chip(mut v,"recover",label,.Manage(.Recover),p,true)
+        }
+    }
+}
+
+struct ConnectionChoice {
+    key: str
+    title: str
+    description: str
+    engine: Engine
+    section: ConnectionSection = .General
+}
+
+fn ConnectionChoice.action(choice: ConnectionChoice) -> ManageMsg {
+    if choice.section is .Url && choice.engine.info().primary_url { .StartUrl }
+    else { .Start(choice.engine,choice.section) }
+}
+
+/// Keep the original accessibility keys on the default entry points.
+/// Other engines have stable keys independent of registry order.
+fn connection_choices() -> Vec<ConnectionChoice> {
+    let choices = Vec.new<ConnectionChoice>()
+    for engine in engines() {
+        let info = engine.info()
+        let EngineInfo { key,label,primary_url,.. } = move info
+        let d = engine.descriptor()
+        let (title,description) = connection_invitation(d,label)
+        choices.push(ConnectionChoice { key,title,description,engine })
+        if Entry.Url.enabled(d) {
+            let key = if primary_url { "url" } else { "url:${engine.wire()}" }
+            let title = if primary_url { "Connection URL…" } else { "$label URL…" }
+            let description = if primary_url { "Fill a profile from a private connection URL." } else { "Fill a $label profile from a private URL." }
+            choices.push(ConnectionChoice { key,title,description,engine,section: .Url })
+        }
+    }
+    choices
+}
+
+fn manager_body(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
+    let f = s.draft
+    match s.manager.page {
+        .List => {
+            if !s.writable {
+                p.label(mut v,"restricted","Profile storage is read-only or unavailable.",p.amber,14.0,ui.FACE_MEDIUM)
+                p.label(mut v,"available","Open a saved connection or write SQL offline.",p.body)
+                return
+            }
+            for choice in connection_choices() {
+                let style = v.style(ui.Style { bg: .Some(rgb(p.panel)),hover_bg: .Some(rgb(p.hover)),
+                    border: .Some(rgb(p.line)),border_w: 1.0,radius: 8.0 })
+                v.row(choice.key,ui.Box { h: .Fixed(71.0),style,pad: ui.Insets.xy(16.0,8.0),align: .Center,gap: 10.0 }) { mut v =>
+                    v.on_click(.Manage(choice.action()))
+                    v.describe(0,"${choice.title} · ${choice.description}")
+                    v.col("option",ui.Box { gap: 5.0 }) { mut v =>
+                        p.label(mut v,"title",choice.title,p.text,14.0,ui.FACE_MEDIUM)
+                        p.label(mut v,"desc",choice.description,p.muted,12.0)
+                    }
+                    p.label(mut v,"open","›",p.accent,20.0)
+                }
+            }
+        }
+        .Details | .Remove => {
+            if f.original is .Some(item) { connection_details(mut v,item,p,w) }
+            if s.manager.page is .Remove {
+                p.label(mut v,"notice","Database files, drafts and history will be kept.",p.amber)
+                let defs = s.manager.definitions
+                if defs.any() {
+                    p.label(mut v,"linked","Filters: ${defs.filters.len()}  ·  Dashboards: ${defs.dashboards.len()}  ·  Custom metrics: ${defs.metrics.len()}",p.body)
+                    check_box(mut v,"definitions","Also delete these saved definitions",s.manager.remove_definitions,.Manage(.RemoveDefinitions),p)
+                }
+                if s.accepts_connection(.Forget) { check_box(mut v,"forget","Forget the system keyring password",s.manager.forget,.Manage(.Forget),p) }
+            } else {
+                if f.original is .Some(item) && s.owner(item.id) is .Some(i) {
+                    let d = s.spaces[i]
+                    let status = d.session_status()
+                    let location = if d.separate { "separate window" } else { "this window" }
+                    p.label(mut v,"owner","${status.label()} · $location",status.color(p))
+                }
+            }
+        }
+        .Edit => connection_fields(mut v,s,p,w)
+        .Export | .Import => {
+            connection_entry(mut v,f,.Portable,"Connection document","Path to .json file",s.manager.path,p)
+            if s.manager.page is .Export {
+                if s.manager.single {
+                    let label = fitted_label(mut v,"Selected profile: ${f.name}",w,p.font(13.0))
+                    p.label(mut v,"which",label,p.accent)
+                }
+                else { p.label(mut v,"which","All supported profiles",p.accent) }
+                p.label(mut v,"notice","Database file paths are included. Existing files are kept.",p.body,12.0)
+            } else if s.manager.incoming is .Some(preview) { profile_preview(mut v,preview,p,w) }
+            else {
+                p.label(mut v,"limit","Choose a portable JSON file up to 5 MiB.",p.muted,12.0)
+                p.label(mut v,"notice","Preview leaves saved profiles unchanged.",p.muted,12.0)
+            }
+        }
+    }
+}
+
+fn connection_details(mut v: ui.View<Msg>,item: Profile,p: Palette,w: f32) {
+    let policy = if item.read_only { "Read only" } else { "Read / write" }
+    let group = if item.group.is_empty() { "Ungrouped" } else { item.group.clone() }
+    p.label(mut v,"group",short_text("$group  ·  $policy",positive(w/7.8)),p.body,13.0,ui.FACE_MEDIUM)
+    let target = item.endpoint()
+    let columns = positive(w/std.num.max(5.0,v.measure_text("0000000000",p.font(13.0,ui.FACE_MONO))/10.0))
+    let lines = wrap_source(short_text(target,512),std.num.max(12u64,columns))
+    v.col("endpoint",ui.Box { gap: 2.0 }) { mut v =>
+        v.describe(0,target)
+        for i in 0..lines.len() { p.label(mut v,"line$i",lines[i],p.accent,13.0,ui.FACE_MONO) }
+    }
+    if (try item.kind()) is .Ok(engine) && engine.supports(.NetworkAddress) {
+        let tls = if engine.supports(.Tls) { "  ·  TLS: ${item.ssl_mode}" } else { "" }
+        p.label(mut v,"login",short_text("User: ${item.username}$tls",positive(w/7.6)),p.body)
+        if engine.supports(.Ssh) && item.ssh is .Some(t) { p.label(mut v,"jump",short_text("SSH: ${t.username}@${t.host}:${t.port}",positive(w/7.6)),p.body) }
+    }
+}
+
+fn connection_field(mut v: ui.View<Msg>,p: Palette,bad: bool) -> ui.FieldSpec {
+    let style = v.style(ui.Style { bg: .Some(rgb(p.field)),color: .Some(rgb(p.text)),
+        border: .Some(rgb(if bad { p.error } else { p.line })),hover_border: .Some(rgb(p.muted)),
+        radius: 6.0,border_w: 1.0,pad: ui.Insets.xy(10.0,5.0),font: p.font(13.5) })
+    ui.FieldSpec { h: .Fixed(34.0),style }
+}
+
+fn connection_entry(mut v: ui.View<Msg>,f: ConnectForm,e: Entry,title: str,hint: str,value: str,p: Palette,
+    width: ui.Sizing = .Fill) {
+    let bad = f.invalid == .Some(e)
+    let spec = connection_field(mut v,p,bad)
+    v.col(e.key(),ui.Box { w: width,gap: 5.0 }) { mut v =>
+        p.label(mut v,"title",title,if bad { p.error } else { p.body },12.5,ui.FACE_MEDIUM)
+        v.row("field",ui.Box.row(7.0)) { mut v =>
+            if e.kind() is .Private {
+                let private = if e is .Url { f.net.url.mask.clone() } else { f.net.password.mask.clone() }
+                v.text_field("value",hint,private,spec) { move edit => .Manage(.Private(e,move edit)) }
+                if e is .Url { v.on_key(.Enter,ui.Mods {},.Manage(.Fill(false))) }
+            } else {
+                v.field("value",hint,value,spec) { move change => .Manage(.Type(e,move change)) }
+            }
+            v.field_name(title)
+            if e.kind() is .Path { action(mut v,"choose","Browse…",.Manage(.Choice(e)),p) }
+        }
+    }
+}
+
+fn connection_fields(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
+    let f = s.draft
+    let d = f.engine.descriptor()
+    let credentials = Entry.Password.enabled(d)
+    if s.manager.compact_session() {
+        if f.original is .Some(profile) { connection_details(mut v,profile,p,w) }
+        if s.manager.accepts_field(d,.Path) { connection_entry(mut v,f,.Path,"Existing database file",f.engine.connection_example(),f.path,p) }
+        if credentials { connection_entry(mut v,f,.Password,"Session password","Use saved credentials","",p) }
+        if s.unknown_owner() { replacement_warning(mut v,s,p) }
+        return
+    }
+    if f.original.is_none() {
+        let options = engines()
+        let labels = [engine.label() for engine in options]
+        let selected = for i in 0..options.len() { if options[i] == f.engine { break i } } else { 0u64 }
+        ui.kit.segments(mut v,"engine",labels,selected,w,p.theme()) { n =>
+            .Manage(.Engine(options[n]))
+        }
+    }
+    let network = ConnectionEditor.for_adapter(d) is .ServerLogin
+    if network {
+        let sections = connection_sections(d)
+        let selected = for i in 0..sections.len() { if f.section == sections[i] { break i } } else { 0u64 }
+        if sections.len() > 1 {
+            let labels: Vec<str> = [section.title() for section in sections]
+            ui.kit.segments(mut v,"section",labels,selected,w,p.theme()) { n =>
+                .Manage(.Section(sections[n]))
+            }
+        }
+        let section = f.section.available(d)
+        if !(section is .General) {
+            network_fields(mut v,f,p,w,section)
+            if s.unknown_owner() { replacement_warning(mut v,s,p) }
+            return
+        }
+    } else {
+        connection_entry(mut v,f,.Path,"Database file",f.engine.connection_example(),f.path,p)
+    }
+    v.row("name",ui.Box.row(13.0)) { mut v =>
+        connection_entry(mut v,f,.Name,"Connection name","Display name",f.name,p)
+        connection_entry(mut v,f,.Group,"Group","Optional group",f.group,p)
+    }
+    if network { network_fields(mut v,f,p,w,.General,s.manager.session_only) }
+    v.row("policy",ui.Box.row(10.0)) { mut v =>
+        check_box(mut v,"readonly","Read only",f.read_only,.Manage(.ReadOnly),p)
+        if !network { check_box(mut v,"create","Create file if missing",f.create,.Manage(.Create),p) }
+        else if credentials && !s.manager.session_only { check_box(mut v,"remember","Remember in system keyring",f.net.remember,.Manage(.Remember),p) }
+    }
+    if !network { p.label(mut v,"hint","Test opens existing files only.",p.muted,12.0) }
+    else if credentials {
+        if s.manager.session_only { p.label(mut v,"hint","Changing the destination clears the session password.",p.muted,12.0) }
+        else if f.original.is_some() { check_box(mut v,"forget","Forget the previous password on save",s.manager.forget,.Manage(.Forget),p) }
+        else { p.label(mut v,"hint","Passwords stay in memory unless you choose Remember.",p.muted,12.0) }
+    }
+    if s.accepts_connection(.CopyUrl) {
+        v.row("share",ui.Box.row(9.0)) { mut v =>
+            chip(mut v,"copy","Copy password-free URL",.Manage(.CopyUrl),p)
+            if d.supports(.Tls) && w >= 468.0 { p.label(mut v,"paths","Includes configured TLS paths.",p.muted,12.0) }
+        }
+    }
+    if credentials && f.net.password.imported.is_some() {
+        p.label(mut v,"exact","Imported line breaks are retained until you edit the password.",p.amber,12.0)
+    }
+    if s.unknown_owner() { replacement_warning(mut v,s,p) }
+}
+
+fn replacement_warning(mut v: ui.View<Msg>,s: Workbench,p: Palette) {
+    let review = s.replacement() ?? return
+    p.label(mut v,"warning","The previous session could not be verified. SQL will not be replayed.",p.amber,12.0)
+    if review.rows != 0 {
+        let label = if review.rows == 1 { "1 staged change" } else { "${review.rows} staged changes" }
+        p.label(mut v,"evidence","$label will be saved for inspection only.",p.amber,12.0)
+    }
+    let checked = s.draft.acknowledged is .Some(accepted) && accepted == review
+    check_box(mut v,"ack","I understand that previous outcomes may be unknown.",checked,
+        .Manage(.Acknowledge(move review)),p)
+}
+
+fn network_fields(mut v: ui.View<Msg>,f: ConnectForm,p: Palette,w: f32,section: ConnectionSection,session: bool = false) {
+    let n = f.net
+    match section {
+        .General => {
+            v.row("endpoint",ui.Box.row(13.0)) { mut v =>
+                connection_entry(mut v,f,.Host,"Host","localhost",n.host,p)
+                connection_entry(mut v,f,.Port,"Port",f.engine.descriptor().port_hint(),n.port,p,.Fixed(106.0))
+            }
+            v.row("login",ui.Box.row(13.0)) { mut v =>
+                connection_entry(mut v,f,.Database,"Database","Database",n.database,p)
+                connection_entry(mut v,f,.User,"Username","Username",n.username,p)
+            }
+            if !Entry.Password.enabled(f.engine.descriptor()) { return }
+            let title = if session { "Session password" } else { "Password" }
+            let saved = f.original is .Some(original) && !n.password.supplied && (try n.profile(f.engine.descriptor(),"preview")) is .Ok(candidate) && candidate.same_login(original)
+            connection_entry(mut v,f,.Password,title,if saved { "Use saved credentials" } else { "Optional password" },"",p)
+        }
+        .Url => {
+            connection_entry(mut v,f,.Url,"Connection URL",f.engine.connection_example(),"",p)
+            v.row("parse",ui.Box.row(9.0)) { mut v =>
+                action(mut v,"paste","Paste URL",.Manage(.Fill(true)),p)
+                action(mut v,"fill","Fill fields",.Manage(.Fill(false)),p,true)
+            }
+            p.label(mut v,"hint","Parsing clears the URL. Review the fields before connecting.",p.muted)
+            if f.engine.supports(.Tls) { p.label(mut v,"options","Options: sslmode, sslrootcert, sslcert, sslkey",p.muted,12.0,ui.FACE_MONO) }
+        }
+        .Tls => {
+            p.label(mut v,"label","TLS mode",p.body,13.0,ui.FACE_MEDIUM)
+            let modes = f.engine.descriptor().tls_modes()
+            let index: u64 = 0
+            for i in 0..modes.len() { if modes[i] == n.mode { index = i } }
+            ui.kit.segments(mut v,"mode",modes,index,w,p.theme()) { i => .Manage(.Tls(modes[i].clone())) }
+            connection_entry(mut v,f,.Ca,"CA certificate","System or local trust root",n.ca,p)
+            connection_entry(mut v,f,.Cert,"Client certificate","Optional .crt or .pem",n.cert,p)
+            connection_entry(mut v,f,.Key,"Client private key","Optional .key or .pem",n.key,p)
+            p.label(mut v,"hint","Verify-full checks the server certificate and host name.",p.muted,12.0)
+        }
+        .Ssh => {
+            check_box(mut v,"enable","Connect through an SSH tunnel",n.ssh,.Manage(.Ssh),p)
+            if n.ssh {
+                v.row("jump",ui.Box.row(13.0)) { mut v =>
+                    connection_entry(mut v,f,.JumpHost,"SSH host","Jump server",n.jump_host,p)
+                    connection_entry(mut v,f,.JumpPort,"SSH port","22",n.jump_port,p,.Fixed(106.0))
+                }
+                connection_entry(mut v,f,.JumpUser,"SSH username","Username",n.jump_user,p)
+                connection_entry(mut v,f,.Identity,"Identity file","Optional · use SSH agent",n.identity,p)
+            }
+            p.label(mut v,"trust","OpenSSH requires an already trusted host key.",p.muted,12.0)
+        }
+    }
+}
+
+fn manager_actions(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
+    v.row("actions",ui.Box { h: .Fixed(65.0),align: .Center,gap: 8.0,pad: ui.Insets.xy(18.0,0.0) }) { mut v =>
+        if s.pending != 0 { action(mut v,"stop","Cancel",.Stop(s.pending),p); return }
+        if s.manager.task is .Export { p.label(mut v,"busy","Waiting for the file to be saved…",p.muted); return }
+        if s.manager.writing() { p.label(mut v,"busy","Updating keyring…",p.muted); return }
+        match s.manager.page {
+            .List => {
+                p.label(mut v,"sql","No database needed",p.muted,12.5)
+                v.space()
+                action(mut v,"offline","SQL draft workspace",.Offline,p,true)
+            }
+            .Details => {
+                let existing = s.draft.original is .Some(item) && s.owner(item.id).is_some()
+                let restricted = s.profile_reason()
+                let remove = if existing { "Close the workspace first" } else { restricted.clone() }
+                let title = if existing { "Switch to workspace" } else { "Open workspace" }
+                let font = p.font(13.0,ui.FACE_MEDIUM)
+                let compact = v.measure_text("EditRemove…Export…",font)+v.measure_text(title,font)+156.0 > w
+                chip(mut v,"edit","Edit",.Manage(.Edit),p,false,.Hug,29.0,restricted)
+                chip(mut v,"remove","Remove…",.Manage(.Remove),p,false,.Hug,29.0,remove)
+                chip(mut v,"export","Export…",.Manage(.Export(true)),p,false,.Hug,29.0,restricted)
+                v.space()
+                action(mut v,"open",if !compact { title } else if existing { "Switch" } else { "Open" },.Manage(.Open),p,true)
+                v.describe(0,title)
+            }
+            .Remove => {
+                chip(mut v,"back","Cancel",.Manage(.Back),p)
+                v.space()
+                action(mut v,"remove","Remove saved connection",.Manage(.ConfirmRemove),p,true)
+            }
+            .Edit => {
+                if s.manager.compact_session() { chip(mut v,"fields","Edit session…",.Manage(.EditSession),p) }
+                else if s.manager.session_only && w >= 470.0 { chip(mut v,"back","Cancel",.Manage(.Back),p) }
+                action(mut v,"test","Test connection",.Manage(.Test),p)
+                v.space()
+                if !s.manager.session_only { action(mut v,"save","Save",.Manage(.Save(false)),p) }
+                let title = if s.manager.session_only {
+                    if s.unknown_owner() { if w < 495.0 { "Replace session" } else { "Replace session & reconnect" } } else { "Reconnect" }
+                } else if s.unknown_owner() { "Save & replace session" }
+                else { "Save & Connect" }
+                action(mut v,"connect",title,.Manage(.Save(true)),p,true)
+            }
+            .Import | .Export => {
+                chip(mut v,"back","Cancel",.Manage(.Back),p)
+                v.space()
+                if s.manager.job != 0 { return }
+                if s.manager.page is .Export { action(mut v,"export","Export",.Manage(.Transfer(.Export(s.manager.path_revision))),p,true) }
+                else if s.manager.incoming is .Some(review) {
+                    action(mut v,"import","Import ${review.items.len()}",.Manage(.Transfer(.Import(review.serial))),p,true)
+                } else { action(mut v,"preview","Preview",.Manage(.Transfer(.Preview(s.manager.path_revision))),p,true) }
+            }
+        }
+    }
+}

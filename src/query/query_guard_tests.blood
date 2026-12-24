@@ -1,0 +1,127 @@
+namespace rowboat
+
+test "offline SQL admission binds MCP reads to the profile dialect" {
+    for engine in [Engine.SQLite,Engine.PostgreSQL] {
+        for sql in ["-- empty","SELECT 1; SELECT 2","SELECT 'unfinished","DELETE FROM t",
+                "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x","SELECT 1 AS copy","SELECT * FROM t FOR UPDATE"] {
+            assert (try Inspection.Query(sql.clone(),100).admit(engine)) is .Err(.Input(_))
+            assert (try Inspection.Explain(sql.clone()).admit(engine)) is .Err(.Input(_))
+        }
+        let quoted = if engine is .SQLite { "SELECT `a;DELETE`" } else { r"SELECT $$; DELETE$$" }
+        for sql in [quoted,"VALUES (1)","TABLE items","SELECT 1 /* keep */","SELECT ("] {
+            for op in [Inspection.Query(" $sql; -- tail",1),Inspection.Explain(" $sql; -- tail")] {
+                assert op.admit(engine)? is .Some(input) && input.engine == engine && input.sql == sql
+            }
+        }
+    }
+    assert (try Inspection.Query(r"SELECT $$; DELETE$$",1).admit(.SQLite)).is_err()
+    assert (try Inspection.Explain("SELECT `a;DELETE`").admit(.PostgreSQL)).is_err()
+}
+
+test "offline SQL admission preserves CLI estimate and analyze policies" {
+    for analyze in [false,true] {
+        for sql in ["SELECT 1; SELECT 2","SELECT 1; /* unfinished","-- empty","SELECT 'unfinished"] {
+            let command = Command.Explain { sql: sql.clone(),format: .Raw,analyze }
+            assert (try check_command(.PostgreSQL,command)) is .Err(.Input(_))
+        }
+    }
+    for sql in ["DELETE FROM t","TABLE t","VALUES (1)","SELECT * FROM t FOR UPDATE"] {
+        let command = Command.Explain { sql: " $sql; -- tail",format: .Tree,analyze: false }
+        assert check_command(.PostgreSQL,command)? is .Some(p) && p.intent is .Estimate && p.sql == "EXPLAIN (FORMAT JSON)\n$sql\n;"
+        assert check_command(.SQLite,command)? is .Some(s) && s.sql == "EXPLAIN QUERY PLAN\n$sql\n;"
+        assert (try check_command(.PostgreSQL,.Explain { sql: sql.clone(),format: .Json,analyze: true })) is .Err(.Input(_))
+    }
+    let command = Command.Explain { sql: " WITH t AS (SELECT ';') VALUES (1); -- tail",format: .Raw,analyze: true }
+    assert check_command(.PostgreSQL,command)? is .Some(p) && p.intent is .Analyze &&
+        p.sql == "EXPLAIN (ANALYZE TRUE, FORMAT JSON)\nWITH t AS (SELECT ';') VALUES (1)\n;"
+    assert (try check_command(.SQLite,command)) is .Err(.Unsupported(_))
+}
+
+test "views protect enclosing delimiters while standalone requests defer syntax to the engine" {
+    for s in ["SELECT (","SELECT 1)","SELECT 1) UNION (SELECT 2","WITH t AS (SELECT 1"] {
+        assert (try QueryGuard.View.check(s,.PostgreSQL)).is_err()
+        assert strict_read(s,.PostgreSQL)? == s
+        assert PlanIntent.Estimate.input(s,.PostgreSQL)? == s
+        assert PlanIntent.Analyze.input(s,.PostgreSQL)? == s
+        assert read_statements(s,.PostgreSQL,.Editor)?[0].text == s
+    }
+    for s in ["SELECT '(;)'",r#"SELECT 1 AS ")"";(""#,r"SELECT $$) ; ($$",r"SELECT E'it\'s fine;)'",
+            "SELECT /* ( /* ; */ ) */ (1)","SELECT 2 -- )\r","WITH x AS (SELECT 1) TABLE x"] {
+        let _ = QueryGuard.View.check(s,.PostgreSQL)?
+        assert (try QueryGuard.View.check("$s\n;",.PostgreSQL)).is_err()
+    }
+    for s in [r"SELECT 'ends\'",r"SELECT 'safe\'; DELETE FROM data; -- '","SELECT 'a'\n'b\\'",
+            "SELECT 1; 'tail'","SELECT 1; /*unfinished","SELECT (; COMMIT","; SELECT 1","SELECT 1;;"] {
+        for g in [QueryGuard.Tool,QueryGuard.View,QueryGuard.Plan(.Estimate),QueryGuard.Plan(.Analyze)] {
+            assert (try g.check(s,.PostgreSQL)).is_err()
+        }
+    }
+}
+
+test "tool and plan admission use Unicode word boundaries and preserve engine-specific whitespace" {
+    for word in ["ΔUPDATE","_FOR",r"f$LOCK","UPDATE42","MERGEλ","雪DELETE","\"INTO\""] {
+        let sql = "SELECT 1 AS $word"
+        assert strict_read(sql,.PostgreSQL)? == sql && PlanIntent.Analyze.input(sql,.PostgreSQL)? == sql
+    }
+    for word in ["🎯UPDATE","DELETE・x","x・LOCK","💡fOr","a\u{2003}INTO"] {
+        let sql = "SELECT 1 AS $word"
+        assert (try strict_read(sql,.PostgreSQL)).is_err()
+        assert (try PlanIntent.Analyze.input(sql,.PostgreSQL)).is_err()
+        assert PlanIntent.Estimate.input(sql,.PostgreSQL)? == sql
+    }
+    for s in ["SELECT 1 AS CALL","SELECT 1 AS COPY"] {
+        assert (try strict_read(s,.PostgreSQL)).is_err()
+        assert PlanIntent.Analyze.input(s,.PostgreSQL)? == s
+    }
+    for engine in [Engine.SQLite,Engine.PostgreSQL] {
+        let sql = "\u{2003}SELECT 'é' /* keep */\u{2003}"
+        assert strict_read(" \n$sql\t; /* finish */",engine)? == sql
+        assert (try strict_read("SELECT 1;\u{2003}",engine)).is_err()
+        assert (try strict_read("SELECT 1;\u{b}",engine)).is_err()
+        let boundary = "SELECT 1${" ".repeat(65528)}"
+        assert strict_read(boundary,engine)? == "SELECT 1"
+        assert (try strict_read("$boundary ",engine)).is_err()
+    }
+}
+
+test "sampling and streaming export have a single bounded SELECT policy" {
+    for engine in [Engine.PostgreSQL,Engine.SQLite] {
+        let text = "/* report */ WITH t AS (SELECT ';)') SELECT 1 FROM t"
+        let parts = read_statements(";;\u{b} $text\u{b};; -- end",engine,.Sample)?
+        assert parts.len() == 1 && parts[0].text == text && parts[0].start == 4
+        assert read_statements("SELECT (",engine,.Sample)?[0].text == "SELECT ("
+        for s in ["SELECT 1; SELECT 2","WITH t AS (SELECT 2) VALUES (1)","SELECT * FROM t FOR SHARE",
+                "SELECT set_config /* separator */ ('TimeZone','UTC',true)","SELECT U /* u */ & 'x'",
+                "SELECT * INTO x FROM t","SELECT 1; COMMIT","SHOW work_mem","TABLE t","VALUES(42)"] {
+            assert (try read_statements(s,engine,.Sample)).is_err()
+        }
+        let boundary = "SELECT 1${" ".repeat(65528)}"
+        assert read_statements(boundary,engine,.Sample)?[0].text == "SELECT 1"
+        assert (try read_statements("$boundary ",engine,.Sample)).is_err()
+    }
+    for s in ["SELECT 1 AS [for]","SELECT `a;b`","SELECT 1 --DELETE"] {
+        assert (try read_statements(s,.SQLite,.Sample)).is_err()
+        assert strict_read(s,.SQLite)? == s
+    }
+    let many = "SELECT ${"1+".repeat(135000)}2"
+    assert read_statements(many,.PostgreSQL,.Editor)?[0].text == many
+    assert PlanIntent.Analyze.input(many,.PostgreSQL)? == many
+    assert read_statements("SELECT 1;".repeat(256),.PostgreSQL,.Editor)?.len() == 256
+    assert (try read_statements("SELECT 1;".repeat(257),.PostgreSQL,.Editor)) is .Err(.Query(_))
+}
+
+test "quoted SQL and comments preserve the only executable statement through tool validation" {
+    verify.property(name: "guarded_statement",seed: 0x513cd0u64,trials: 512u64,shrink_replays: 100u64) { mut t =>
+        let engine = if t.pick(2) == 0 { Engine.PostgreSQL } else { Engine.SQLite }
+        let atoms = ["'x'';y'","'λ;UPDATE'", "1 /* FOR; */","(2)","\"LOCK;\"",
+            if engine is .SQLite { "`a;DELETE`" } else { r"$a$; DELETE$a$" }]
+        let text = "/* ; */ SELECT 1"
+        for _ in 0..t.pick(18)+1 { text.push(", ${atoms[t.pick(atoms.len())]}") }
+        let ends = [";","\n;\t","\r\n; -- trailing\n","; /* empty */\n"]
+        let whole = "$text${ends[t.pick(ends.len())]}"
+        let tails = [";","'foo'","/*more*/ ;","COMMIT","SELECT 42","DELETE FROM x"]
+        let extra = "$whole${tails[t.pick(tails.len())]}"
+        (try strict_read(whole,engine)) is .Ok(sql) && sql == text &&
+            (try strict_read(extra,engine)).is_err() && (try PlanIntent.Estimate.input(extra,engine)).is_err()
+    }
+}

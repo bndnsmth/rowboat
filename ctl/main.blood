@@ -1,0 +1,12 @@
+namespace rowboatctl
+
+pub fn main() -> u8 {
+    provide { std.sys.Env.Snapshot,std.sys.SystemStdio } {
+        let start = provide { rowboat.StartupDrivers,rowboat.Drivers } { rowboat.prepare_cli() }
+        match start {
+            .Exit(code) => code
+            .Run(args) => provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemProcess,
+                std.sys.Random.Live, rowboat.Drivers, std.tasks.PoolTasks } { rowboat.control(args) }
+        }
+    }
+}

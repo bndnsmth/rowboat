@@ -1,0 +1,264 @@
+namespace rowboat
+
+/// Only an explicit Analyze request may dispatch an executing profile.
+/// MCP and normal Explain actions construct Estimate unconditionally.
+@derive(Copy,Eq)
+enum PlanIntent { Estimate, Analyze }
+
+@derive(std.Json)
+struct PlanNode {
+    operation: str
+    relation: Option<str> = .None
+    access: Option<str> = .None
+    estimates: Map<str,str> = Map.new<str,str>()
+    actual: Map<str,str> = Map.new<str,str>()
+    predicates: Map<str,str> = Map.new<str,str>()
+    children: Vec<PlanNode> = []
+    raw: std.json.Value
+}
+
+@derive(std.Json)
+struct Plan {
+    engine: str
+    mode: str = "explain"
+    raw_format: str = "json"
+    raw_report: str
+    raw_json: str = ""
+    timing: Map<str,str> = Map.new<str,str>()
+    roots: Vec<PlanNode> = []
+    warnings: Vec<str> = []
+}
+
+@derive(std.Json)
+struct PlanRow { id: i64, parent: i64, aux: i64, detail: str }
+
+/// Retain the source order, native IDs, and arbitrary detail text. A plan is
+/// valid only if every node belongs to one bounded tree rooted at sentinel 0.
+priv fn children_of(rows: Vec<PlanRow>, parent: i64, level: u64, mut visited: u64) -> Vec<PlanNode> fails { Error } {
+    let children: Vec<PlanNode> = []
+    for r in rows {
+        if r.parent != parent { continue }
+        if level >= 128 { fail .Limit("SQLite plan exceeds depth 128") }
+        visited += 1
+        let node = PlanNode { operation: r.detail.clone(), raw: load_json(std.json.encode(r))? }
+        if r.detail.starts_with("SCAN ") { node.access = .Some("SCAN") }
+        if r.detail.starts_with("SEARCH ") { node.access = .Some("SEARCH") }
+        if r.id != 0 { node.children = children_of(rows, r.id, level + 1, mut visited)? }
+        children.push(move node)
+    }
+    children
+}
+
+fn sqlite_plan(g: Grid) -> Plan fails { Error } {
+    if g.truncated || g.rows.len() > 1000 || g.columns.len() != 4 { fail .Limit("Expected an intact SQLite plan of at most 1000 rows") }
+    if g.columns[0].name != "id" || g.columns[1].name != "parent" ||
+        (g.columns[2].name != "notused" && g.columns[2].name != "aux") || g.columns[3].name != "detail" {
+        fail .Query("Unrecognized SQLite query-plan columns")
+    }
+    let rows: Vec<PlanRow> = []
+    let ids = Set.new<i64>()
+    let size: u64 = 0
+    for row in g.rows {
+        if row.len() != 4 { fail .Query("Expected four cells per SQLite plan row") }
+        let .Text(key) = row[0] else { fail .Query("Missing SQLite plan ID") }
+        let .Text(owner) = row[1] else { fail .Query("Missing SQLite parent ID") }
+        let .Text(extra) = row[2] else { fail .Query("Missing SQLite plan auxiliary field") }
+        let .Text(detail) = row[3] else { fail .Query("Missing SQLite plan detail") }
+        let id = std.num.parse_i64(key) ?? fail .Query("Invalid SQLite plan ID")
+        let parent = std.num.parse_i64(owner) ?? fail .Query("Invalid SQLite parent ID")
+        let aux = std.num.parse_i64(extra) ?? fail .Query("Invalid SQLite plan auxiliary field")
+        if id < 0 || parent < 0 { fail .Query("SQLite plan IDs must be nonnegative") }
+        if !ids.insert(id) { fail .Query("Duplicate SQLite plan ID") }
+        size += detail.len()
+        if size > MIB { fail .Limit("SQLite plan details exceed 1 MiB") }
+        rows.push(PlanRow { id, parent, aux, detail: detail.clone() })
+    }
+    let count: u64 = 0
+    let roots = children_of(rows, 0, 0, mut count)?
+    if count != rows.len() { fail .Query("Missing or cyclic parent in SQLite plan") }
+    let plan = Plan { engine: "Sqlite", raw_format: "sqlite_query_plan", raw_report: std.json.encode_pretty(rows), roots }
+    if rows.is_empty() { plan.warnings.push("SQLite returned no query-plan rows for this statement; no runtime measurements are available") }
+    plan
+}
+
+priv fn plan_fields(v: std.json.Value, names: [str], mut out: Map<str,str>, mut warnings: Vec<str>) {
+    for name in names {
+        let field = v.get(name) ?? continue
+        match field {
+            .Number { value } => { let _ = out.put(name.clone(),exact_json_number(value)) }
+            .Str { value } => {
+                // Validate the grammar without rounding a metric or rewriting
+                // the server's string (including exponent and trailing zeroes).
+                if (try std.json.decode<std.json.Number>(value)).is_ok() { let _ = out.put(name.clone(),value.clone()) }
+                else { warnings.push("Invalid numeric plan field $name; retained raw value") }
+            }
+            _ => warnings.push("Non-numeric plan field $name; retained raw value")
+        }
+    }
+}
+
+priv fn pg_plan_node(v: std.json.Value, depth: u64, mut count: u64, mut warnings: Vec<str>) -> PlanNode fails { Error } {
+    count += 1
+    if depth > 64 || count > 4096 { fail .Limit("PostgreSQL plan exceeds the viewer limits") }
+    let operation = item(v,"Node Type").as_str() ?? {
+        warnings.push("Plan node has no textual Node Type")
+        "Unknown"
+    }
+    let node = PlanNode { operation, relation: item(v,"Relation Name").as_str(), access: item(v,"Index Name").as_str(), raw: v.clone() }
+    plan_fields(v, ["Startup Cost","Total Cost","Plan Rows","Plan Width"], mut node.estimates, mut warnings)
+    plan_fields(v, ["Actual Startup Time","Actual Total Time","Actual Rows","Actual Loops",
+        "Rows Removed by Filter","Rows Removed by Join Filter","Heap Fetches"], mut node.actual, mut warnings)
+    for name in ["Filter","Hash Cond","Index Cond","Join Filter","Merge Cond","Recheck Cond"] {
+        if item(v, name).as_str() is .Some(text) { let _ = node.predicates.put(name.clone(), text.clone()) }
+    }
+    if (try v.get("Plans")) is .Ok(children) {
+        if children is .List { items } {
+            for i in 0..items.len() {
+                if items[i].is_object() { node.children.push(pg_plan_node(items[i], depth+1, mut count, mut warnings)?) }
+                else { warnings.push("Non-object PostgreSQL child plan retained in raw") }
+            }
+        } else { warnings.push("PostgreSQL Plans is not an array") }
+    }
+    node
+}
+
+fn pg_plan(raw: str, intent: PlanIntent = .Estimate) -> Plan fails { Error } {
+    if raw.len() > 8 * MIB { fail .Limit("Plan exceeds 8 MiB") }
+    let p = Plan { engine: "Postgres", raw_report: raw.clone(), raw_json: raw.clone(), mode: if intent is .Analyze { "analyze" } else { "explain" } }
+    let count: u64 = 0
+    if load_json(raw)? is .List { items } {
+        for i in 0..items.len() {
+            plan_fields(items[i], ["Planning Time","Execution Time"], mut p.timing, mut p.warnings)
+            let v = item(items[i], "Plan")
+            if v.is_object() { p.roots.push(pg_plan_node(v, 1, mut count, mut p.warnings)?) }
+            else { p.warnings.push("PostgreSQL entry has no object-valued Plan; retained raw document") }
+        }
+    } else { p.warnings.push("Unsupported PostgreSQL JSON root (expected array)") }
+    if p.roots.is_empty() { p.warnings.push("No supported plan tree decoded; use raw JSON") }
+    p
+}
+
+fn display_safe(value: str) -> str {
+    let text = ""
+    for c: u32 in value.chars() {
+        match c {
+            9 => text.push("\\t")
+            10 => text.push("\\n")
+            13 => text.push("\\r")
+            92 => text.push("\\\\")
+            _ => if c < 32 || (c >= 127 && c <= 159) || (c >= 8234 && c <= 8238) {
+                let hex = std.bytes.Bytes.new()
+                hex.push_hex(c.to_u64(), 1, .Lower)
+                text.push("\\u{${hex.into_str_lossy()}}")
+            } else { text.push_scalar(c) }
+        }
+    }
+    text
+}
+
+@derive(Copy)
+priv enum PlanField { Predicate, Metric, Time }
+
+priv fn plan_lines(mut text: str, fields: Map<str,str>, prefix: str, kind: PlanField) {
+    let names = fields.keys()
+    names.sort()
+    for name in names {
+        let value = fields.get(name) ?? ""
+        text.push("$prefix${plan_label(name)}: ")
+        // Native metrics have already passed the JSON number grammar.
+        // Preserve their exact spelling, including optional whitespace.
+        if kind is .Predicate { text.push(plan_label(value)) } else { text.push(value) }
+        if kind is .Time { text.push(" ms") }
+        text.push("\n")
+    }
+}
+
+priv fn tree_node(mut out: str, node: PlanNode, indent: str) {
+    out.push("$indent- ${plan_label(node.operation)}")
+    if node.relation is .Some(name) { out.push(" on ${plan_label(name)}") }
+    if node.access is .Some(name) { out.push(" [${plan_label(name)}]") }
+    out.push("\n")
+    plan_lines(mut out, node.estimates, "$indent  estimate ",.Metric)
+    plan_lines(mut out, node.actual, "$indent  actual ",.Metric)
+    plan_lines(mut out, node.predicates, "$indent  ",.Predicate)
+    for child in node.children { tree_node(mut out, child, "$indent  ") }
+}
+
+fn Plan.tree(plan: Plan) -> str {
+    let strategy = plan.raw_format == "sqlite_query_plan"
+    let text = if plan.mode == "analyze" { "Actual query profile (EXPLAIN ANALYZE; query executed)\n" }
+        else if strategy { "SQLite query strategy (EXPLAIN QUERY PLAN; no runtime measurements)\n" }
+        else { "Estimated query plan (EXPLAIN only; no ANALYZE)\n" }
+    plan_lines(mut text, plan.timing, "",.Time)
+    for note in plan.warnings { text.push("Warning: ${plan_label(note)}\n") }
+    for root in plan.roots { tree_node(mut text, root, "") }
+    if plan.roots.is_empty() {
+        text.push(if strategy { "SQLite returned no query-plan rows for this statement.\n" }
+            else { "No supported tree decoded. Use --format json to inspect the original plan.\n" })
+    }
+    text.trim()
+}
+
+/// A user-confirmed profile runs once in the caller's session. It permits
+/// SELECT functions and WITH ... VALUES, unlike a bounded metric sample.
+/// The read-only driver policy remains in force on restricted connections.
+fn PlanIntent.input(intent: PlanIntent,text: str,engine: Engine) -> str fails { Error } {
+    let span = QueryGuard.Plan(intent).check(text,engine)?
+    text[span.start..span.end].clone()
+}
+
+/// A native strategy listing carries no cost estimates or runtime counters.
+fn PlanProvider.strategy_only(p: PlanProvider) -> bool {
+    match p { .QueryPlan => true, .JsonPlan => false }
+}
+
+struct PlanStatement { engine: Engine, intent: PlanIntent, sql: str }
+
+fn PlanIntent.statement(intent: PlanIntent,text: str,engine: Engine) -> PlanStatement fails { Error } {
+    let span = QueryGuard.Plan(intent).check(text,engine)?
+    let prefix = match engine.descriptor().plans {
+        .QueryPlan => "EXPLAIN QUERY PLAN"
+        .JsonPlan => if intent is .Analyze { "EXPLAIN (ANALYZE TRUE, FORMAT JSON)" } else { "EXPLAIN (FORMAT JSON)" }
+    }
+    PlanStatement { engine,intent,sql: "$prefix\n${text[span.start..span.end]}\n;" }
+}
+
+fn PlanStatement.grid(statement: PlanStatement) -> Grid needs { Database } fails { Error } {
+    if statement.engine != Database.engine() { fail .Conflict("EXPLAIN engine changed") }
+    let r = execute(statement.sql, Options { limit: if statement.intent is .Analyze { 1 } else { 1000 }, plan: true })
+    let grid = r.single()?
+    if grid.truncated { fail .Limit("Truncated EXPLAIN result") }
+    grid
+}
+
+fn decode_plan(grid: Grid, engine: Engine, intent: PlanIntent) -> Plan fails { Error } {
+    if grid.truncated { fail .Limit("Truncated EXPLAIN result") }
+    if intent is .Analyze { engine.require(.Analyze)? }
+    let plan = match engine.descriptor().plans {
+        .QueryPlan => sqlite_plan(grid)?
+        .JsonPlan => decode_pg_plan(grid,intent)?
+    }
+    plan.engine = engine.wire()
+    plan
+}
+
+priv fn decode_pg_plan(grid: Grid,intent: PlanIntent) -> Plan fails { Error } {
+    if grid.rows.len() != 1 || grid.rows[0].len() != 1 || (intent is .Estimate && grid.columns.len() != 1) {
+        fail .Query("Expected a single native EXPLAIN document")
+    }
+    let .Text(raw) = grid.rows[0][0] else { fail .Query("Missing native EXPLAIN document") }
+    pg_plan(raw,intent)?
+}
+
+fn explain_plan(text: str, intent: PlanIntent) -> Plan needs { Database } fails { Error } {
+    decode_plan(intent.statement(text,Database.engine())?.grid()?,Database.engine(),intent)?
+}
+
+fn PlanStatement.render(statement: PlanStatement, format: PlanFormat) -> str needs { Database } fails { Error } {
+    let grid = statement.grid()?
+    if format is .Raw && statement.intent is .Estimate { return raw_results([move grid]) }
+    let plan = decode_plan(grid,statement.engine,statement.intent)?
+    if format is .Raw { return move plan.raw_report }
+    if format is .Tree { return plan.tree() }
+    std.json.encode_pretty(plan)
+}

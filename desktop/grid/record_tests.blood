@@ -1,0 +1,287 @@
+namespace rowboat
+
+test "queued inspector actions expire when only the opposite selection corner changes" {
+    let d = snapshot_fixture()
+    d.tabs[1].results[0].inspect = true
+    d.tabs[1].results[0].select(Point { col: 1 },false)
+    d.tabs[1].results[0].select(Point { row: 1 },true)
+    let grid = d.grid_origin()?
+    assert grid.selection() == .Some(Region { first: Point {},last: Point { row: 1,col: 1 } })
+    let old = RecordOrigin.Live(grid.clone())
+    let queued = old.control(.Search("stale"))
+    d.tabs[1].results[0].select(Point { row: 1 },false)
+    let next = d.grid_origin()?
+    assert grid.focus == next.focus && grid.physical == next.physical && grid != next
+    let .Record(action) = move queued else { fail Error.Input("Expected inspector action") }
+    let _ = d.tabs[1].results[0].record_action(.Live(move next),move action)?
+    assert d.tabs[1].results[0].record.search.is_empty()
+    d.tabs[1].results[0].selected = false
+    let empty = d.grid_origin()?
+    d.tabs[1].results[0].anchor = Point {}
+    assert empty.selection().is_none() && empty == d.grid_origin()?
+}
+
+test "only structured candidates spend the record tree budget, including JSON scalar columns" {
+    let room = RecordBudget {}
+    for plain in ["0","null","\"string\"","plain","x".repeat(TREE_BYTES+1)] {
+        assert !room.admit("TEXT",plain) && !room.admit("雪雪",plain)
+    }
+    assert room.bytes == 262144 && !room.limited
+    assert room.admit("JSONB","0") && room.admit("json","null") && room.admit("jSoN","\"value\"")
+    assert room.admit("TEXT","\u{a0}[]") && room.admit("DYNAMIC","  {}")
+    assert room.bytes == 262124
+    room.bytes = TREE_BYTES
+    assert room.admit("JSON","x".repeat(TREE_BYTES+1)) && room.bytes == 0
+    assert !room.admit("","[]") && room.limited
+}
+
+test "the query dock follows SQL tabs, a failed editing refresh and reconnect without sharing record state" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let p = Profile.offline("Shop","shop")
+        let d = Desk.new(1,p.clone(),Explorer {},true)
+        let state = State {}
+        let grid = Grid { columns: [Column { name: "id" }],rows: [[.Text("1")]],complete: true,seen: 1,emitted: 1 }
+        d.tabs[0].store(Report { results: [grid.clone()] })
+        d.act(.Inspect,pool,state,0)?
+        let origin = RecordOrigin.Live(d.grid_origin()?)
+        d.record_input(.Pane(origin.clone(),.Dock(true)),0)?
+        d.record_input(.Pane(origin,.Search("private field")),0)?
+        let saved = InspectorLayout { open: true,bottom: true }
+        assert d.query_inspector == .Some(saved)
+        d.new_tab("SELECT id FROM items")
+        assert d.capture(state).layout.view.query_inspector == .Some(saved)
+        d.run(pool,state.preferences,Intent { scope: .All })?
+        let key = TaskKey { workspace: d.id,document: d.tabs[1].id,serial: d.running }
+        d.frame(key,.Schema(0,grid.columns.clone()),2,state.preferences,pool)
+        d.frame(key,.End(0,0,0,false,3),3,state.preferences,pool)
+        let done = Grid { columns: grid.columns.clone(),complete: true,elapsed_ms: 3 }
+        assert d.finish(Finished { key,answer: .Executed(Report { results: [move done] }) },mut state)
+        assert d.tabs[1].results[0].inspector_layout() == .Some(saved) && !d.tabs[1].results[0].selected
+        assert d.tabs[1].results[0].record.search.is_empty()
+        let escape = input_at(.Key { key: .Escape,repeat: false },0.0,0.0)
+        d.act(.Grid(d.result_target(),move escape),pool,state,0)?
+        let closed = InspectorLayout { bottom: true,open: false }
+        d.focus_sql(0)
+        assert d.sql_inspector(d.tabs[0]) == .Some(closed) && d.tabs[0].results[0].record.search == "private field"
+        d.tabs[0].editor.replace("SELECT id FROM items",.SQLite)
+        d.run(pool,state.preferences,Intent { scope: .All,kind: .Editing })?
+        let retry = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+        d.frame(retry,.Schema(0,grid.columns.clone()),1,state.preferences,pool)
+        d.frame(retry,.Rows(0,[[.Text("2")]]),2,state.preferences,pool)
+        d.act(.Inspect,pool,state,0)?
+        let current = RecordOrigin.Live(d.grid_origin()?)
+        d.record_input(.Pane(current,.Dock(false)),0)?
+        assert d.finish(Finished { key: retry,answer: .Failed(.Deadline) },mut state)
+        let right = InspectorLayout { open: true,bottom: false }
+        assert d.tabs[0].progress.phase is .Finished(.Previous) && d.sql_inspector(d.tabs[0]) == .Some(right)
+        assert d.tabs[0].results[0].source.value(0,0) == "1" && d.tabs[0].results[0].record.search == "private field"
+        d.focus_sql(1)
+        assert d.sql_inspector(d.tabs[1]) == .Some(right) && d.tabs[1].results[0].record.search.is_empty()
+        d.renew(move p,Explorer {},state,.None)
+        assert d.query_inspector == .Some(right) && d.tabs[0].results.is_empty() && d.tabs[1].results.is_empty()
+        assert !std.json.encode(d.capture(state).layout).contains("private field")
+    }
+}
+
+test "pinned record inspection follows the original row, never a live edit or another pin" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let dir = std.r#test.TempDir.with_prefix("rowboat-record")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let raw = r#"{"a/~":[123456789012345678901234567890],"string":"\u96ea"}"#
+        let d = snapshot_fixture()
+        d.tabs[1].results[0].source.rows[0][1] = .Text(raw.clone())
+        d.tabs[1].results[0].select(Point { col: 1 },false)
+        d.tabs[1].results[0].inspect = true
+        let _ = d.tabs[1].results[0].assigned.put(1,.Binary([0,128,255]))
+        let live = RecordOrigin.Live(d.grid_origin()?)
+        let original = FieldTarget { origin: live.clone(),column: 1 }
+        let draft = FieldTarget { origin: live.clone(),column: 1,staged: true }
+        assert d.tabs[1].results[0].record_action(live,.Field(original.clone(),.Copy))? is .Copy(a,false) && a == raw
+        assert d.tabs[1].results[0].record_action(live,.Field(draft.clone(),.Copy))? is .Copy("0x0080ff",false)
+        assert d.tabs[1].results[0].record_action(live,.Inspect)? is .Value(f) && f.target.staged && f.body.text.contains("00 80 ff")
+        d.pin(Preferences {})?
+        d.pins.items[0].sheet.select(Point { col: 1 },false)
+        d.tabs[1].results[0].source.rows[0][1] = .Text("new live result")
+        let app = Workbench { browser: false,spaces: [move d] }
+        let open = app.spaces[0].pin_origin()?.control(.Show(true))
+        app.route(app.message(0,4,move open),pool,store,writer,0)?
+        assert app.spaces[0].pins.items[0].sheet.inspect
+        let origin = app.spaces[0].pin_origin()?
+        let field = FieldTarget { origin: origin.clone(),column: 1 }
+        assert !app.spaces[0].document_input(original.action(.Open))
+        assert !app.spaces[0].document_input(draft.action(.Copy))
+        assert app.spaces[0].document_input(field.action(.Open))
+        let invalid = FieldTarget { origin: origin.clone(),column: 1,staged: true }
+        assert (try app.spaces[0].pins.items[0].sheet.record_action(origin,.Field(invalid,.Copy))).is_err()
+        for (op,expected,path) in [(FieldAction.Copy,raw.clone(),false),(.Node(2,false),"123456789012345678901234567890",false),
+                (.Node(2,true),"/1/a~1~0/0",true),(.Node(3,false),r#""\u96ea""#,false)] {
+            let result = app.spaces[0].pins.items[0].sheet.record_action(origin,.Field(field.clone(),op))?
+            assert result is .Copy(actual,pointer) && expected == actual && path == pointer
+        }
+        app.route(app.message(0,4,origin.control(.Search("雪"))),pool,store,writer,0)?
+        app.route(app.message(0,4,field.action(.Toggle(0))),pool,store,writer,0)?
+        app.route(app.message(0,4,field.action(.Open)),pool,store,writer,0)?
+        assert app.spaces[0].panel is .Value(f) && f.description.starts_with("Pinned") && f.body.read_only && f.body.text == raw
+        let dismiss = app.message(0,4,.Dismiss)
+        let late = app.message(0,4,.Record(.Copy))
+        app.route(app.message(0,4,.Record(.Format)),pool,store,writer,0)?
+        assert !app.current_message(late) && !app.current_message(dismiss)
+        assert app.spaces[0].panel is .Value(f) && f.formatted && f.body.text.contains("\n")
+        app.route(app.message(0,4,.Record(.Format)),pool,store,writer,0)?
+        assert app.spaces[0].panel is .Value(f) && !f.formatted && f.body.text == raw
+        app.route(app.message(0,4,.Dismiss),pool,store,writer,0)?
+        assert app.spaces[0].panel is .Snapshots && app.spaces[0].pins.active == 1
+        assert app.spaces[0].pins.items[0].sheet.record.search == "雪" && app.spaces[0].pins.items[0].sheet.record.expanded.contains(field.base())
+        assert app.spaces[0].pins.items[0].sheet.assigned.is_empty()
+        assert app.spaces[0].tabs[1].results[0].record.search.is_empty() && app.spaces[0].tabs[1].results[0].record.expanded.is_empty()
+        let first = app.spaces[0].pin_origin()?
+        let earlier = FieldTarget { origin: first.clone(),column: 1 }
+        app.spaces[0].pins.items[0].sheet.select(Point { row: 1,col: 1 },false)
+        let second = app.spaces[0].pin_origin()?
+        assert (try app.spaces[0].record_input(.Field(earlier,.Open),0)) is .Err(Error.Conflict(_))
+        let cell = FieldTarget { origin: second.clone(),column: 1 }
+        assert app.spaces[0].pins.items[0].sheet.record_action(second,.Field(cell.clone(),.Copy))? is .Copy("NULL",false)
+        assert app.spaces[0].tabs[1].results[0].selected_point() == .Some(Point { col: 1 })
+        assert app.spaces[0].tabs[1].results[0].display_cell(0,1) == .Binary([0,128,255])
+        let queued = app.message(0,4,cell.action(.Open))
+        app.spaces[0].panel = .None
+        app.spaces[0].pin(Preferences {})?
+        assert !app.current_message(queued) && app.spaces[0].pin_origin()? != second
+        for page in [PinPage.Source,.Mapping,.Choose(1,false),.Differences] {
+            app.spaces[0].pins.page = page
+            assert (try app.spaces[0].pin_origin()).is_err() && !app.spaces[0].document_input(cell.action(.Open))
+        }
+        assert app.spaces[0].running == 0 && pool.inputs[1].len() == 0
+    }
+}
+
+test "a 124 point record dock keeps its header fixed and scrolls whole intrinsic fields and copy actions into view" {
+    let payload = r#"{"nested":[true,null,9007199254740993]}"#
+    let d = snapshot_fixture()
+    let sh = Sheet.new(Grid { columns: [Column { name: "id" },Column { name: "name" },Column { name: "payload" }],
+        rows: [[.Text("1"),.Text("雪".repeat(170)),.Text(payload.clone())]],complete: true })
+    sh.select(Point {},false)
+    sh.inspect = true
+    d.tabs[1].results[0] = move sh
+    let app = Workbench { browser: false,spaces: [move d] }
+    let origin = RecordOrigin.Live(app.spaces[0].grid_origin()?)
+    let inspector = app.spaces[0].result_target().output_id().child("inspector")
+    let fields = inspector.child(origin.fields_key(0))
+    let controls = inspector.child("header")
+    for (w,h,size) in [(960.0f32,640.0f32,124u16),(700.0,600.0,180),(1200.0,800.0,380)] {
+        app.spaces[0].panes.inspector_height = .Some(size)
+        let scene = ui.Scene.open<WindowMessage>(512,w,h)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        let grid = scene.rect_of(app.spaces[0].grid_id()) ?? fail Error.Input("Missing grid")
+        let pane = scene.rect_of(inspector) ?? fail Error.Input("Missing inspector")
+        let body = scene.rect_of(fields) ?? fail Error.Input("Missing scroll body")
+        let search = scene.rect_of(fields.child("search")) ?? fail Error.Input("Missing search")
+        let close = scene.rect_of(controls.child("close")) ?? fail Error.Input("Missing close")
+        let dock = scene.rect_of(controls.child("dock")) ?? fail Error.Input("Missing dock")
+        if w < 1000.0 { assert pane.h == size.to_f32() && grid.y+grid.h <= pane.y }
+        else { assert grid.x+grid.w <= pane.x && pane.h == grid.h }
+        assert pane.y+pane.h <= h && pane.x+pane.w <= w && grid.h >= 80.0
+        assert body.h >= 60.0 && body.y+body.h <= pane.y+pane.h
+        assert close.y+close.h <= body.y && dock.y+dock.h <= body.y && close.x+close.w <= pane.x+pane.w
+        assert search.y >= body.y && search.y+search.h <= body.y+body.h
+        let reached = false
+        for _ in 0..40 {
+            let bottom = body.y-scene.scroll_of(fields)
+            for c in 0..3 {
+                let group = fields.child("values").child("field$c")
+                let field = scene.rect_of(group) ?? fail Error.Input("Missing field")
+                let buttons = group.child("actions${c*2*TREE_BYTES}")
+                let copy = scene.rect_of(buttons.child("copy")) ?? fail Error.Input("Missing Copy")
+                let path = scene.rect_of(buttons.child("path")) ?? fail Error.Input("Missing Path")
+                assert field.y >= bottom && copy.y >= field.y && copy.y+copy.h <= field.y+field.h
+                assert copy.w > 20.0 && path.x >= copy.x+copy.w && path.x+path.w <= field.x+field.w
+                bottom = field.y+field.h
+                if c == 2 && copy.y >= body.y && path.y >= body.y && copy.y+copy.h <= body.y+body.h && path.y+path.h <= body.y+body.h {
+                    for (button,expected) in [(copy,payload.clone()),(path,"/2")] {
+                        let x = button.x+button.w/2.0
+                        let y = button.y+button.h/2.0
+                        app.inbox.clear()
+                        scene.input_with(mut app,.Down { x,y },feedback_draw,feedback_update)
+                        scene.input_with(mut app,.Up { x,y },feedback_draw,feedback_update)
+                        let click = app.inbox.pop() ?? fail Error.Input("Unreachable inspector action")
+                        let .Record(action) = move click.action else { fail Error.Input("Record action expected") }
+                        let result = app.spaces[0].tabs[1].results[0].record_action(origin,move action)?
+                        assert result is .Copy(actual,_) && actual == expected
+                    }
+                    reached = true
+                }
+            }
+            if reached { break }
+            scene.input_with(mut app,.Wheel { x: body.x+body.w/2.0,y: body.y+body.h/2.0,dy: 16.0,precise: true },feedback_draw,feedback_update)
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        }
+        assert reached && !app.spaces[0].tabs[1].results[0].bottom
+        assert scene.rect_of(controls.child("dock")) == .Some(dock) && scene.rect_of(controls.child("close")) == .Some(close)
+    }
+}
+
+test "automatic SQL docking follows the 74th column and preserves rows, selection and preferred divider on resize" {
+    let app = Workbench { browser: false }
+    let d = Desk.new(7,Profile.offline("Workshop"),Explorer {},true)
+    let g = Grid { complete: true,seen: 20,emitted: 20 }
+    for i in 0..74 { g.columns.push(Column { name: "field$i" }) }
+    for r in 0..20 {
+        let row: Vec<Cell> = []
+        for c in 0..74 { row.push(.Text("value $r:$c")) }
+        g.rows.push(move row)
+    }
+    d.tabs[0].editor.replace("SELECT * FROM wide_table",.SQLite)
+    d.tabs[0].store(Report { results: [move g] })
+    d.tabs[0].progress.phase = .Finished(.Complete)
+    d.size_rows(app.state.preferences)
+    d.tabs[0].results[0].inspect = true
+    d.tabs[0].results[0].select(Point { col: 73 },false)
+    d.request_grid_focus()
+    let origin = RecordOrigin.Live(d.grid_origin()?)
+    let inspector = d.result_target().output_id().child("inspector")
+    let fields = inspector.child(origin.fields_key(0))
+    let grid = d.grid_id()
+    app.spaces.push(move d)
+    let scene = ui.Scene.open<WindowMessage>(768,1280.0,800.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    for (w,h,custom) in [(1280.0f32,800.0f32,false),(960.0,640.0,false),(960.0,640.0,true),(640.0,480.0,true),(1280.0,800.0,true)] {
+        if custom { app.spaces[0].panes.editor = .Some(510) }
+        scene.input_with(mut app,.Resize { width: w,height: h },feedback_draw,feedback_update)
+        scene.invalidate()
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        let view = scene.rect_of(grid) ?? fail Error.Input("Missing selected grid")
+        let _ = app.spaces[0].tabs[0].results[0].resize_view(view.w,view.h)
+        scene.invalidate()
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        let sh = app.spaces[0].tabs[0].results[0]
+        let area = sh.area()
+        assert sh.focus == Point { col: 73 } && !sh.bottom
+        if sh.widths[73] <= area.right-area.left { assert sh.scroll_x == area.x.maximum }
+        else {
+            // In a short 640-point window one column can be wider than the
+            // grid. Its label and leading text must still be in view.
+            assert sh.column_x(73,area) == area.left && area.right-area.left >= 80.0
+        }
+        assert area.bottom-sh.header_h >= sh.row_h*3.0
+        let pane = scene.rect_of(inspector) ?? fail Error.Input("Missing inspector")
+        let body = scene.rect_of(fields) ?? fail Error.Input("Missing scroll area")
+        let last = scene.rect_of(fields.child("values").child("field73")) ?? fail Error.Input("Missing selected field")
+        if w == 960.0 { assert pane.y >= view.y+view.h } else { assert pane.x >= view.x+view.w }
+        if !custom { assert last.y >= body.y && last.y+last.h/2.0 <= body.y+body.h }
+        assert pane.y+pane.h <= h && pane.x+pane.w <= w && view.w >= 145.0
+        assert app.spaces[0].initial_key() == grid && app.spaces[0].tabs[0].editor.text == "SELECT * FROM wide_table"
+        if custom { assert app.spaces[0].panes.editor == .Some(510) }
+    }
+}

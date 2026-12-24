@@ -1,0 +1,195 @@
+namespace rowboat
+
+@derive(Eq, Show)
+enum Error {
+    Input(str)
+    Connect(str)
+    Attention(ConnectionIssue)
+    Query(str)
+    Output(str)
+    Conflict(str)
+    Unconfirmed(str)
+    Deadline
+    SetupTimeout
+    Cancelled(i32)
+    Limit(str)
+    Unsupported(str)
+    Storage(str)
+}
+
+fn Error.message(e: Error) -> str {
+    match e {
+        .Input(s) => s.clone()
+        .Connect(s) => s.clone()
+        .Attention(issue) => issue.message()
+        .Query(s) => s.clone()
+        .Output(s) => s.clone()
+        .Conflict(s) | .Unconfirmed(s) => s.clone()
+        .Deadline => "Query deadline exceeded; earlier statements may already have committed"
+        .SetupTimeout => "Connection setup timed out"
+        .Cancelled(n) => {
+            let signal = if n == 15 { "SIGTERM" } else { "SIGINT" }
+            "Query cancelled by $signal; earlier statements may already have committed"
+        }
+        .Limit(s) => s.clone()
+        .Unsupported(s) => s.clone()
+        .Storage(s) => s.clone()
+    }
+}
+
+fn Error.code(e: Error) -> str {
+    match e {
+        .Input(_) => "input_error"
+        .Connect(_) | .Attention(_) => "connection_error"
+        .Deadline | .SetupTimeout => "timeout"
+        .Cancelled(_) => "cancelled"
+        .Output(_) => "output_error"
+        .Limit(_) => "response_limit"
+        .Conflict(_) => "conflict"
+        .Storage(_) => "storage_error"
+        .Unsupported(_) => "unsupported"
+        .Query(_) | .Unconfirmed(_) => "query_error"
+    }
+}
+
+fn Error.status(e: Error) -> str {
+    match e { .Deadline | .SetupTimeout => "timeout", .Cancelled(_) => "cancelled", _ => "error" }
+}
+
+fn Error.exit_code(e: Error) -> u8 {
+    match e { .Deadline | .SetupTimeout => 124, .Cancelled(n) => if n == 15 { 143 } else { 130 }, _ => 1 }
+}
+
+@derive(Copy, Eq, std.Json)
+enum FileMode { OpenExisting, CreateIfMissing }
+
+@derive(Eq, std.Json)
+struct FileOptions {
+    path: str
+    mode: FileMode = .OpenExisting
+}
+
+@derive(Eq, std.Json)
+struct Tunnel {
+    host: str
+    port: u16
+    username: str
+    identity_file: Option<str> = .None
+}
+
+/// Only these fields cross the saved-profile boundary. Passwords and ephemeral
+/// transport state live in the connection request, never in this record. All
+/// non-optional fields must be present on disk, including read-only policy.
+@derive(Eq, std.Json)
+struct Profile {
+    id: str
+    name: str
+    group: str
+    engine: ProfileEngine
+    host: str
+    port: u16
+    database: str
+    username: str
+    ssl_mode: str
+    ssl_ca: Option<str> = .None
+    ssl_cert: Option<str> = .None
+    ssl_key: Option<str> = .None
+    color: str
+    read_only: bool
+    ssh: Option<Tunnel> = .None
+    @std.Json(omit_empty: true)
+    file: Option<FileOptions> = .None
+}
+
+/// UI defaults are explicit at construction and never used by the state reader.
+fn Profile.offline(name: str = "Offline", id: str = "") -> Profile {
+    Profile { id: id.clone(), name: name.clone(), group: "Development", engine: FILE_ENGINE.descriptor().profile,
+        host: "", port: 0, database: "", username: "", ssl_mode: "disable", color: "blue", read_only: false }
+}
+
+fn Profile.kind(p: Profile) -> Engine fails { Error } {
+    p.engine.executable()?
+}
+
+@derive(Eq, Show)
+enum Cell { Null, Text(str), Binary(Vec<u8>) }
+
+/// Source ordinals in display order. Keep the count even while the export
+/// worker owns the grid's rows. An empty filtered result is still indexed.
+@derive(Eq)
+enum RowProjection { Identity(u64), Indexed(Vec<u64>) }
+
+@inline
+fn RowProjection.len(p: RowProjection) -> u64 {
+    match p { .Identity(n) => n, .Indexed(rows) => rows.len() }
+}
+
+fn RowProjection.is_empty(p: RowProjection) -> bool { p.len() == 0 }
+
+@inline
+fn RowProjection.at(p: RowProjection,i: u64) -> u64 {
+    match p {
+        .Identity(n) => { assert i < n; i }
+        .Indexed(rows) => rows[i]
+    }
+}
+
+fn Cell.display(c: Cell) -> str {
+    match c {
+        .Null => "NULL"
+        .Text(s) => s.clone()
+        .Binary(bytes) => "0x${std.enc.hex_str(bytes)}"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+struct Column {
+    name: str
+    data_type: str = ""
+    nullable: bool = true
+    primary_key: bool = false
+    default_value: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+struct Table { schema: str, name: str }
+
+@derive(Eq, Show, std.Json)
+struct Relation { table: Table, kind: str }
+
+@derive(Eq, Show)
+struct Origin { schema: str = "", table: str = "", column: str = "", oid: u32 = 0, number: i32 = 0 }
+
+/// The display cell owns text and bytes. Keep numeric storage and exact
+/// float bits independently, even when the formatted values are identical.
+@derive(Copy, Eq, Show, std.Json)
+enum StorageClass { Null, Integer(i64), Real(u64), Text, Blob }
+
+struct Grid {
+    columns: Vec<Column> = []
+    references: Vec<bool> = []
+    origins: Vec<Origin> = []
+    rows: Vec<Vec<Cell>> = []
+    storage: Vec<Vec<StorageClass>> = []
+    edits: Option<EditCapture> = .None
+    edit_reason: str = ""
+    seen: u64 = 0
+    emitted: u64 = 0
+    affected: u64 = 0
+    elapsed_ms: u64 = 0
+    truncated: bool = false
+    complete: bool = false
+}
+
+struct Report {
+    // A page read before this batch may no longer belong to the current
+    // transaction, even when the final session status is still Active.
+    invalidate_page: bool = false
+    results: Vec<Grid> = []
+    elapsed_ms: u64 = 0
+    first_row_ms: Option<u64> = .None
+    error: Option<Error> = .None
+    position: Option<u64> = .None
+    server_timeout: bool = false
+    server_rejected: bool = false
+}

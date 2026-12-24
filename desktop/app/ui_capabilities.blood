@@ -1,0 +1,106 @@
+namespace rowboat
+
+/// A new engine normally reuses an existing form. Only a genuinely new
+/// connection shape needs to select an editor here.
+@derive(Copy,Eq)
+enum ConnectionEditor { FilePath, ServerLogin }
+
+fn ConnectionEditor.for_adapter(d: EngineDescriptor) -> ConnectionEditor {
+    match d.connection { .File => .FilePath, .Network => .ServerLogin }
+}
+
+fn ConnectionEditor.location(editor: ConnectionEditor) -> str {
+    match editor { .FilePath => "Local", .ServerLogin => "Network" }
+}
+
+fn ConnectionEditor.first_field(editor: ConnectionEditor) -> Entry {
+    match editor { .FilePath => .Path, .ServerLogin => .Host }
+}
+
+fn connection_invitation(d: EngineDescriptor,label: str) -> (str,str) {
+    match ConnectionEditor.for_adapter(d) {
+        .FilePath => ("Open $label file…","Use an existing database or create a new file.")
+        .ServerLogin => {
+            let options = [section.title() for section in [ConnectionSection.Tls,.Ssh] if section.enabled(d)]
+            let detail = if options.is_empty() { "host and database" } else { "host, database, ${std.text.join(options," and ")}" }
+            ("$label…","Set up a $detail.")
+        }
+    }
+}
+
+/// A connection switch replaces the session. Both other selectors only
+/// change Explorer. They can coexist with a database switch independently.
+@derive(Copy,Eq)
+enum ExplorerScope { Connection, Attachment, SearchPath }
+
+fn ExplorerScope.for_adapter(d: EngineDescriptor) -> ExplorerScope {
+    match d.namespaces { .Attached => .Attachment, .Schemas => .SearchPath }
+}
+
+struct SelectorLabels { title: str,kind: str,tag: str }
+
+fn ExplorerScope.labels(scope: ExplorerScope) -> SelectorLabels {
+    match scope {
+        .Connection => SelectorLabels { title: "Database · connection",kind: "Database",tag: "DB" }
+        .Attachment => SelectorLabels { title: "Database",kind: "Database",tag: "DB" }
+        .SearchPath => SelectorLabels { title: "Schema · explorer filter",kind: "Schema",tag: "Schema" }
+    }
+}
+
+fn ExplorerScope.command(scope: ExplorerScope) -> str {
+    match scope {
+        .Connection => "Switch database…"
+        .Attachment => "Choose attached database…"
+        .SearchPath => "Choose Explorer schema…"
+    }
+}
+
+fn ExplorerScope.hint(scope: ExplorerScope,schema: str) -> str {
+    match scope {
+        .Connection => "Switch keeps SQL tabs. New workspace saves a separate profile without the password."
+        .Attachment => "Choose the main database, a temporary database or an attachment on this connection."
+        .SearchPath => "Filter the Explorer only. SQL still uses the current search path · ${short_text(schema,28)}"
+    }
+}
+
+fn ExplorerScope.choice(scope: ExplorerScope,e: Engine) -> str {
+    match scope { .Connection | .Attachment => e.label(), .SearchPath => "Schema" }
+}
+
+/// In a schema-based catalog the restored table can move the filter to its
+/// own schema. A restored main table must leave a selected attachment alone.
+fn ExplorerScope.follows_schema(scope: ExplorerScope) -> bool {
+    match scope { .Connection | .Attachment => false, .SearchPath => true }
+}
+
+fn reconstructed_ddl(e: Engine) -> bool { e.descriptor().catalog.policy().reconstructed_ddl }
+fn detailed_constraints(e: Engine) -> bool { e.descriptor().catalog.policy().detailed_constraints }
+fn strategy_plan(e: Engine) -> bool { e.descriptor().plans.strategy_only() }
+
+/// Use the worker's transaction policy before staging or showing Apply.
+fn edit_scope_reason(d: EngineDescriptor,tx: Transaction,query: bool) -> str {
+    if (try d.transactions.edit_scope(tx,query)).is_ok() { return "" }
+    if tx is .Active { "Finish the open transaction" } else { "Verify the session first" }
+}
+
+fn internal_index(e: Engine,name: str) -> bool {
+    e.descriptor().catalog.internal_index(name)
+}
+
+fn capability_reason(e: Engine,feature: Capability) -> str {
+    if e.supports(feature) { return "" }
+    if feature is .Analyze { return "${e.label()} does not support EXPLAIN ANALYZE" }
+    "Unsupported by ${e.label()}"
+}
+
+/// These tools require an idle session. ANALYZE instead uses the SQL run
+/// checks and the captured statement's transaction and target checks.
+fn Desk.database_reason(d: Desk,feature: Capability = .SwitchDatabase,write: bool = false) -> str {
+    let unsupported = capability_reason(d.engine,feature)
+    if !unsupported.is_empty() { return unsupported }
+    let reason = d.session_reason()
+    if !reason.is_empty() { return reason }
+    if write && d.profile.read_only { return "Read-only connection" }
+    if feature is .Objects && d.explorer.selected.is_empty() { return "Choose an Explorer schema" }
+    ""
+}

@@ -1,0 +1,155 @@
+namespace rowboat
+
+test "the shared document strip reveals new and restored SQL, keeps user scroll and never runs a query" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench { browser: false }
+        let d = Desk.new(1,Profile.offline(),Explorer {},false)
+        for n in 1..12 { d.new_tab("SELECT $n") }
+        d.tabs[11].title = "History query · very long title 雪"
+        s.spaces.push(move d)
+        let restored = Workbench {}
+        restored.restore(s.snapshot())?
+        assert restored.spaces[0].active == 11 && restored.spaces[0].tabs[11].editor.text == "SELECT 11"
+        let scene = ui.Scene.open<WindowMessage>(512,960.0,640.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let key = workspace_id(1).child("documents")
+        let _ = scene.step_with(restored,mut shell,text,feedback_draw)
+        let bar = scene.rect_of(key) ?? fail Error.Input("No document strip")
+        let current = scene.rect_of(key.child("doc12")) ?? fail Error.Input("Active tab missing")
+        let list = scene.rect_of(key.child("tabs")) ?? fail Error.Input("No overflow picker")
+        assert current.x >= bar.x && current.x+current.w <= list.x && list.x+list.w <= bar.x+bar.w
+        assert scene.rect_of(key.child("doc1")).is_none()
+        let offset = restored.spaces[0].tab_strip(positive((bar.w-183.0)/(13.0*7.6)))
+        let .Send(.Desk(msg)) = offset.scroll(input_at(.Wheel { dx: -70.0,dy: 0.0,precise: true },0.0,0.0)) else {
+            fail Error.Input("Wheel was ignored")
+        }
+        restored.spaces[0].act(move msg,pool,restored.state,0)?
+        for _ in 0..2 {
+            scene.invalidate()
+            let _ = scene.step_with(restored,mut shell,text,feedback_draw)
+            assert scene.rect_of(key.child("doc12")).is_none()
+            assert restored.spaces[0].active == 11
+        }
+        restored.spaces[0].act(.Tab(TabTarget { tab: 2 }),pool,restored.state,0)?
+        scene.invalidate()
+        let _ = scene.step_with(restored,mut shell,text,feedback_draw)
+        let active = scene.rect_of(key.child("doc2")) ?? fail Error.Input("Second document unavailable")
+        assert active.x >= bar.x && active.x+active.w <= bar.x+bar.w
+        assert pool.inputs[1].len() == 0 && restored.state.history.is_empty()
+    }
+}
+
+test "closing either split editor promotes its visible peer and reopening restores only the closed document" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        for right in [false,true] {
+            let d = Desk.new(1,Profile.offline(),Explorer {},false)
+            d.tabs[0].editor = Editor.new("SELECT 'hidden';",.SQLite)
+            d.new_tab("SELECT 21;")
+            d.tabs[1].editor.select(7,7)
+            d.new_tab("SELECT 42;")
+            d.tabs[2].editor.select(8,8)
+            d.other_sql = .Some(2)
+            d.right_pane = true
+            if !right { d.focus_sql(1) }
+            let peer = d.other_sql ?? fail Error.Input("Missing peer")
+            let closed = d.tabs[d.active].editor.text.clone()
+            d.close_tab(state)
+            assert d.active == 1 && d.tabs[1].id == peer && d.sql_id == peer
+            assert d.other_sql.is_none() && !d.right_pane && d.tabs[1].editor.caret() == if right { 7 } else { 8 }
+            assert d.initial_key() == d.editor_id(d.tabs[1],false)
+            let a = d.capture(state)
+            assert a.layout.active_tab == peer && a.layout.split_tab.is_none() && a.layout.focused_pane == 0
+            d.act(.Reopen,pool,state,0)?
+            assert d.tabs[d.active].editor.text == closed && d.active == if right { 2 } else { 1 }
+            assert d.other_sql.is_none() && !d.right_pane && d.closed.is_empty() && d.sql_id == d.tabs[d.active].id
+            assert d.running == 0 && state.history.is_empty() && pool.inputs[1].len() == 0
+        }
+    }
+}
+
+test "the document picker includes every tab and rejects withdrawn or retargeted tables" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        d.preview_tab = .Some(2)
+        for i in 0..91 { d.new_tab("SELECT $i") }
+        let s = Workbench { browser: false,spaces: [move d] }
+        let _ = s.picker(.Show(.Documents),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.items.len() == 93 && f.selected == .Some(92)
+        let _ = s.picker(.Text("main.items"),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.items.len() == 1 && f.items[0].detail.contains("Preview")
+        let before = s.spaces[0].tabs[1].target()
+        s.spaces[0].tabs[1].table = .Some(Table { schema: "main",name: "other" })
+        assert (try s.picker(.Choose(.None,false),pool)).is_err()
+        assert s.spaces[0].panel is .Picker(f) && f.items[0].target == Destination.OpenDocument(before.clone())
+        s.spaces[0].tabs[1].table = before.table.clone()
+        let _ = s.picker(.Text("Query 93"),pool)?
+        assert (try s.picker(.Choose(.Some(.OpenDocument(before)),false),pool)).is_err()
+        let _ = s.picker(.Text("Query 1"),pool)?
+        let _ = s.picker(.Choose(.None,false),pool)?
+        assert s.spaces[0].active == 0 && s.spaces[0].panel is .None && s.spaces[0].running == 0
+        assert pool.inputs[0].len() == 0 && s.state.history.is_empty()
+    }
+}
+
+test "SQL and database destinations preserve independent selections, live rows and the suspended table on offline restore" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-navigate")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State { connections: [p.clone()] }
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE other(id INTEGER PRIMARY KEY, label TEXT)")?
+            let _ = select_sql("INSERT INTO other VALUES (1,'retained')")?
+            let d = row_fixture(p)?
+            d.tabs[0].editor = Editor.new("SELECT 34",d.engine)
+            d.tabs[0].store(Report { results: [Grid { columns: [Column { name: "col" }],rows: [[.Text("34")]] }] })
+            let table = Table { schema: "main",name: "other" }
+            d.open_table(pool,table,false,state)?
+            complete_fixture(mut d,pool,mut state)?
+            d.tabs[2].results[0].select(Point { col: 1 },false)
+            let prior = d.tabs[2].execution
+            let editor = CommandAction.ShowEditor.action(d)
+            let .Desk(to_sql) = move editor else { fail Error.Input("Missing editor destination") }
+            d.act(move to_sql,pool,state,0)?
+            assert d.active == 0 && d.table_slot() == .Some(2)
+            assert d.tabs[0].results[0].source.value(0,0) == "34"
+            let archive = d.capture(state)
+            assert !archive.layout.view.on_table && archive.layout.view.selected == 1
+            let s = Workbench { state: state.clone() }
+            s.restore_group(move archive)
+            assert s.spaces[0].active == 0 && s.spaces[0].table_slot() == .Some(2)
+            assert s.spaces[0].tabs[2].restore.is_some() && s.spaces[0].tabs[2].results.is_empty()
+            let _ = select_sql("UPDATE other SET label = 'changed'")?
+            let .Desk(to_table) = CommandAction.ShowDatabase.action(d) else { fail Error.Input("Missing table destination") }
+            d.act(move to_table,pool,state,0)?
+            assert d.active == 2 && d.tabs[2].execution == prior && d.tabs[2].results[0].focus.col == 1
+            assert d.tabs[2].results[0].source.value(0,1) == "retained"
+            d.fill_form()?
+            d.act(.Tab(TabTarget { tab: 1 }),pool,state,0)?
+            d.act(.New,pool,state,0)?
+            assert d.active == 2 && d.tabs.len() == 3 && d.panel is .Fill(_)
+            d.panel = .None
+            d.act(.Tab(TabTarget { tab: 1 }),pool,state,0)?
+            d.close_tab(state)
+            assert d.tabs.len() == 3 && d.tabs[d.active].mode is .SQL && d.tabs[d.active].editor.text.is_empty()
+            assert d.table_slot() == .Some(1) && d.tabs[1].results[0].source.value(0,1) == "retained"
+            assert pool.inputs[1].len() == 0 && state.history.is_empty()
+        }
+    }
+}

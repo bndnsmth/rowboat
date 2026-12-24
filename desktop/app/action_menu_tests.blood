@@ -1,0 +1,185 @@
+namespace rowboat
+
+fn menu_fixture() -> Workbench {
+    let s = Workbench { browser: false,last: 81 }
+    s.spaces.push(Desk.new(13,Profile.offline("Draft"),Explorer {},false))
+    s.spaces.push(Desk.new(28,Profile { group: "QA",database: "original", ..Profile.offline("Warehouse") },Explorer { database: "active" },true))
+    s.spaces.push(Desk.new(81,Profile.offline("Archive"),Explorer {},false))
+    s.spaces[1].separate = true
+    s
+}
+
+fn ActionMenu.position(f: ActionMenu,item: MenuTarget) -> u64 {
+    for i in 0..f.targets.len() { if f.targets[i] == item { return i } }
+    f.targets.len()
+}
+
+test "workspace menu counts all windows and highlights only activity outside its owner" {
+    let s = menu_fixture()
+    assert s.spaces[1].caption() == "QA · Warehouse  /  active"
+    assert !s.other_activity(13) && s.workspace_hint(13).starts_with("3 open workspaces")
+    assert s.spaces[2].workspace_status() == "Offline"
+    s.spaces[1].transaction = .Active
+    assert s.other_activity(13) && !s.other_activity(28)
+    assert s.spaces[1].workspace_status() == "Separate window · TX open"
+    s.spaces[1].transaction = .Unknown
+    s.spaces[1].running = 4
+    s.spaces[1].problem = true
+    assert s.spaces[1].workspace_status() == "Separate window · Running · TX unknown · Error"
+    let f = s.action_list(s.spaces[0],.Workspaces)?
+    assert f.targets[f.position(.Activate(13))].checked(s.spaces[0]) == .Some(true)
+    assert f.targets[f.position(.Activate(28))].checked(s.spaces[0]) == .Some(false)
+    assert f.position(.Attach(28)) < f.targets.len()
+    let other = s.action_list(s.spaces[1],.Workspaces)?
+    assert other.position(.Attach(28)) == other.targets.len()
+}
+
+test "menu focus wraps, skips disabled commands and never reuses an earlier menu action" {
+    let s = menu_fixture()
+    // Compare is present but disabled on an offline PostgreSQL workspace.
+    s.spaces[0] = Desk.new(13,designer_desk(URL_ENGINE).profile.clone(),Explorer {},false)
+    let editor = s.spaces[0].initial_key()
+    let _ = s.menu_input(0,.Show(.Workspaces))?
+    let old = s.spaces[0].focus_request
+    assert s.spaces[0].initial_key() == action_scroll().child("item1")
+    let _ = s.menu_input(0,.Step(old,.Next))?
+    assert s.spaces[0].actions is .Some(menu) && menu.targets[2] == MenuTarget.Command(.CompareLive) && !menu.entries[2].is_selectable()
+    assert s.spaces[0].initial_key() == action_scroll().child("item3")
+    let _ = s.menu_input(0,.Step(old,.First))?
+    let _ = s.menu_input(0,.Step(old,.Previous))?
+    let .Some(f) = s.spaces[0].actions else { assert false; return }
+    assert f.state.highlighted == .Some((f.targets.len()-1).to_u32())
+    let _ = s.menu_input(0,.Step(old,.Next))?
+    assert s.spaces[0].initial_key() == action_scroll().child("item1")
+    let _ = s.menu_input(0,.Dismiss(old))?
+    assert s.spaces[0].initial_key() == editor
+    let _ = s.menu_input(0,.Show(.Query))?
+    assert s.menu_input(0,.Choose(old,.Some(1)))?.is_none()
+    assert s.spaces[0].menu_open(.Query)
+    let serial = s.spaces[0].focus_request
+    assert s.menu_input(0,.Choose(serial,.None))? is .Some(.Library(.Show(.OpenFile)))
+    assert s.spaces[0].initial_key() == editor
+}
+
+test "menu activation and attachment bind retained ids across closing, moving and reordering" {
+    let s = menu_fixture()
+    s.spaces[1].generation = 44
+    s.spaces[1].transaction = .Active
+    let f = s.action_list(s.spaces[0],.Workspaces)?
+    let activate = f.position(.Activate(81))
+    let attach = f.position(.Attach(28))
+    let _ = s.menu_input(0,.Show(.Workspaces))?
+    let serial = s.spaces[0].focus_request
+    let _ = s.spaces.remove(2)?
+    assert (try s.menu_input(0,.Choose(serial,.Some(activate)))).is_err()
+    assert s.active == 0 && s.spaces[1].separate
+    let _ = s.menu_input(0,.Show(.Workspaces))?
+    let current = s.spaces[0].focus_request
+    assert s.menu_input(0,.Choose(current,.Some(attach)))? is .Some(.Attach(28))
+    s.toggle_window(1)
+    assert s.active == 1 && !s.spaces[1].separate
+    assert s.spaces[1].generation == 44 && s.spaces[1].transaction is .Active
+    assert s.menu_input(0,.Choose(current,.Some(attach)))?.is_none() && !s.spaces[1].separate
+}
+
+test "an open query menu cannot run SQL after a change of document or connection" {
+    let s = menu_fixture()
+    s.spaces[1].new_tab("select 42")
+    for change in [true,false] {
+        let _ = s.menu_input(1,.Show(.Query))?
+        let .Some(f) = s.spaces[1].actions else { assert false; return }
+        let run = f.position(.Command(.RunAll))
+        let serial = f.serial
+        if change { s.spaces[1].generation += 1 } else { s.spaces[1].new_tab("select 52") }
+        assert (try s.menu_input(1,.Choose(serial,.Some(run)))).is_err()
+        assert s.spaces[1].running == 0 && s.spaces[1].actions.is_none()
+    }
+}
+
+/// The real Scene enforces modal barriers before the application receives
+/// input. Testing menu_input alone cannot catch a shortcut on the wrong node.
+test "modal shortcuts reach only the presented menu and release focus back to the grid" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let app = menu_fixture()
+        let sh = Sheet.new(Grid { columns: [Column { name: "id" },Column { name: "label" }],
+            rows: [[.Text("1"),.Text("A")],[.Text("2"),.Text("B")]] })
+        sh.select(Point {},false)
+        app.spaces[0].tabs[0].results.push(move sh)
+        app.spaces[0].grid_focus = true
+        let grid = app.spaces[0].initial_key()
+        let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,960.0,640.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        scene.input_with(mut app,.Focus { id: grid },feedback_draw,feedback_update)
+        assert scene.focused() == grid
+        for group in [true,false] {
+            if group { let _ = app.menu_input(0,.Show(.Workspaces))? }
+            else { app.spaces[0].open_grid_menu(input_at(.Down { button: .Right,clicks: 1 },72.0,58.0))? }
+            let serial = app.spaces[0].focus_request
+            let first = app.spaces[0].initial_key()
+            assert first != grid && !first.is_none()
+            scene.invalidate()
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            assert scene.rect_of(first) is .Some(r) && r.w > 0.0 && r.h > 0.0
+            scene.input_with(mut app,.Focus { id: first },feedback_draw,feedback_update)
+            assert scene.focused() == first
+            app.inbox.clear()
+            scene.input_with(mut app,.Key { key: .Down },feedback_draw,feedback_update)
+            assert app.inbox.len() == 1 && app.inbox[0].workspace == 13 && app.inbox[0].window == 0
+            let .Actions(step) = app.inbox[0].action else { assert false; return }
+            assert step is .Step(id,.Next) && id == serial
+            if group { let _ = app.menu_input(0,step)? }
+            else { let _ = app.spaces[0].grid_menu(step,pool)? }
+            let next = app.spaces[0].initial_key()
+            assert next != first && next != grid
+            scene.invalidate()
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            scene.input_with(mut app,.Focus { id: next },feedback_draw,feedback_update)
+            assert scene.focused() == next
+            app.inbox.clear()
+            scene.input_with(mut app,.Key { key: .Escape },feedback_draw,feedback_update)
+            assert app.inbox.len() == 1
+            let .Actions(close) = app.inbox[0].action else { assert false; return }
+            assert close is .Dismiss(id) && id == serial
+            if group { let _ = app.menu_input(0,close)? }
+            else { let _ = app.spaces[0].grid_menu(close,pool)? }
+            assert app.spaces[0].initial_key() == grid
+            scene.invalidate()
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            scene.input_with(mut app,.Focus { id: grid },feedback_draw,feedback_update)
+            assert scene.focused() == grid
+            app.inbox.clear()
+            scene.input_with(mut app,.Key { key: .Enter,mods: ui.Mods { cmd: true } },feedback_draw,feedback_update)
+            assert scene.focused() == grid && app.inbox.is_empty()
+            scene.input_with(mut app,.Key { key: .End,mods: ui.Mods { cmd: true } },feedback_draw,feedback_update)
+            assert app.inbox.len() == 1 && app.inbox[0].action is .Desk(.Grid(target,e)) &&
+                target == app.spaces[0].result_target() && e.kind is .Key { key: .End,.. } && e.mods.cmd
+        }
+    }
+}
+
+test "a queued grid choice cannot target a reopened menu or a replaced result" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(5,Profile.offline(),Explorer {},true)
+        d.tabs[0].results.push(Sheet.new(Grid { columns: [Column { name: "id" }],rows: [[.Text("42")]] }))
+        let click = input_at(.Down { button: .Right,clicks: 1 },72.0,58.0)
+        d.open_grid_menu(click)?
+        let first = d.focus_request
+        assert d.grid_menu(.Dismiss(first),pool)?.is_none()
+        d.open_grid_menu(click)?
+        let second = d.focus_request
+        assert first != second && d.grid_menu(.Choose(first,.Some(1)),pool)?.is_none() && d.popup.is_some()
+        d.tabs[0].execution += 1
+        assert (try d.grid_menu(.Choose(second,.Some(1)),pool)).is_err() && d.popup.is_none()
+        d.open_grid_menu(click)?
+        let last = d.focus_request
+        assert d.grid_menu(.Step(last,.Next),pool)?.is_none()
+        assert d.grid_menu(.Choose(last,.None),pool)? is .Some(.Desk(.Copy(.Headers)))
+    }
+}

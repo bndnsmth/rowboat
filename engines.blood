@@ -1,0 +1,345 @@
+namespace rowboat
+
+/// Only executable engines belong here.
+@derive(Copy, Eq, Show, cli.Value)
+enum Engine {
+    @cli.Value(name: "sqlite") SQLite
+    @cli.Value(name: "postgres") PostgreSQL
+}
+
+/// Unsupported profiles retain their stored identity but cannot open a session.
+@derive(Copy, Eq, Show, std.Json)
+enum ProfileEngine { Postgres, Sqlite, @std.Json(rename: "MySql") Unsupported }
+
+fn ProfileEngine.wire(e: ProfileEngine) -> str {
+    match e { .Postgres => "Postgres", .Sqlite => "Sqlite", .Unsupported => "MySql" }
+}
+
+/// A SQLite profile can store its path solely in the file field.
+fn Profile.file_only_profile(p: Profile) -> Option<Profile> {
+    if !(p.engine is .Sqlite) || p.file.is_none() { return .None }
+    .Some(Profile { database: "",..p.clone() })
+}
+
+const FILE_ENGINE: Engine = .SQLite
+const URL_ENGINE: Engine = .PostgreSQL
+
+fn engines() -> [Engine; 2] { [FILE_ENGINE, URL_ENGINE] }
+
+/// Stable entry keys survive reordering. The URL shortcut has an existing
+/// accessibility identity; other URL entries are qualified by wire name.
+struct EngineInfo { key: str, label: str, schema: str, primary_url: bool = false }
+
+@inline
+fn Engine.info(e: Engine) -> EngineInfo {
+    match e {
+        .SQLite => EngineInfo { key: "file",label: "SQLite",schema: "main" }
+        .PostgreSQL => EngineInfo { key: "pg",label: "PostgreSQL",schema: "public",primary_url: true }
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum EngineDriver { Sqlite3, Libpq }
+@derive(Eq, Show)
+enum ConnectionKind { File(FilePathRules), Network(NetworkDefaults) }
+@derive(Copy, Eq, Show)
+enum FilePathRules { SqliteFile }
+/// Login fields seed new forms only. URLs may omit port and TLS mode.
+@derive(Eq, Show)
+struct NetworkDefaults { port: u16, database: str, username: str, tls_mode: str }
+@derive(Copy, Eq, Show)
+enum UrlProvider { PgUrl }
+/// Protocol compatibility does not imply ownership of another engine's
+/// scheme. Each registration chooses the spelling used by clients and exports.
+@derive(Eq, Show)
+struct UrlRegistration {
+    parser: UrlProvider
+    scheme: str
+    alias: str = ""
+}
+@derive(Copy, Eq, Show)
+enum TlsProvider { PgModes }
+@derive(Copy, Eq, Show)
+enum NamespaceKind { Attached, Schemas }
+@derive(Copy, Eq, Show)
+enum DatabaseSelection { Fixed, Reconnect }
+@derive(Copy, Eq, Show)
+enum CatalogProvider { Pragma, PgCatalog }
+@derive(Copy, Eq, Show)
+enum PlanProvider { QueryPlan, JsonPlan }
+@derive(Copy, Eq, Show)
+enum BackupProvider { OnlineSnapshot, PgDump }
+@derive(Copy, Eq, Show)
+enum SchemaProvider { NativeAlter, ServerDdl }
+@derive(Copy, Eq, Show)
+enum EditProvider { FileReservation, TableLock }
+@derive(Copy, Eq, Show)
+enum OriginProof { Always, DirectQuery }
+@derive(Copy, Eq, Show)
+enum OriginalComparison { SqliteExact, PgProjection }
+@derive(Copy, Eq, Show)
+enum ValueModel { StorageClasses, DeclaredTypes }
+@derive(Copy, Eq, Show)
+enum TransactionFailure { Statement, Transaction }
+@derive(Copy, Eq, Show)
+enum SavepointSupport { Unsupported, Supported }
+@derive(Copy, Eq, Show)
+struct TransactionPolicy {
+    failure: TransactionFailure
+    savepoints: SavepointSupport
+}
+@derive(Copy, Eq, Show)
+enum IdentifierRules { Insensitive, FoldLower }
+/// Delimiting a SQL identifier does not necessarily prevent truncation.
+/// This limit applies to live identities, independently of case folding.
+@derive(Copy, Eq, Show)
+enum CatalogNames { Verbatim, PgName }
+@derive(Copy, Eq, Show)
+enum LiteralSyntax { HexBlob, EscapeString }
+
+/// These policies vary independently of the driver. In particular, a
+/// statement-level error policy says nothing about whether it is safe to
+/// export inside a transaction or how a disconnected lease is detected.
+@derive(Copy, Eq, Show)
+enum IdleVerification { Local, Probe }
+@derive(Copy, Eq, Show)
+enum ExportScope { Idle, IncludeActive }
+@derive(Copy, Eq, Show)
+struct SessionPolicy {
+    verify_idle: IdleVerification
+    exports: ExportScope
+    describe_empty: bool
+}
+
+@derive(Eq, Show)
+struct ConnectionFeatures {
+    url: Option<UrlRegistration> = .None
+    credentials: bool = false
+    tls: Option<TlsProvider> = .None
+    ssh: bool = false
+}
+
+/// A compatible server may implement only a subset of the provider's
+/// statements. Unsupported actions are opt-in for each registration.
+@derive(Copy, Eq, Show)
+struct SchemaFeatures {
+    alter_column: bool = false
+    rename_index: bool = false
+    alter_constraints: bool = false
+    schemas: bool = false
+    databases: bool = false
+    cascade: bool = false
+}
+
+/// Independent optional providers. A PostgreSQL-compatible connection can
+/// have a narrower catalog, for instance, without inheriting role management.
+@derive(Copy, Eq, Show)
+enum OriginProvider { PgSession }
+@derive(Copy, Eq, Show)
+enum InspectionProvider { PgCatalog }
+@derive(Copy, Eq, Show)
+enum MetricsProvider { PgCatalog }
+@derive(Copy, Eq, Show)
+enum RoleProvider { PgCatalog(RoleFeatures) }
+@derive(Copy, Eq, Show)
+struct RoleFeatures {
+    directory: bool = false
+    inspect: bool = false
+    matrix: bool = false
+    create: bool = false
+    attributes: bool = false
+    limits: bool = false
+    set_password: bool = false
+    clear_password: bool = false
+    rename: bool = false
+    drop_role: bool = false
+    grant_membership: bool = false
+    revoke_membership: bool = false
+    grant: bool = false
+    revoke: bool = false
+}
+@derive(Copy, Eq, Show)
+struct ObjectKinds {
+    views: bool = false
+    materialized_views: bool = false
+    functions: bool = false
+    procedures: bool = false
+    triggers: bool = false
+    sequences: bool = false
+}
+@derive(Copy, Eq, Show)
+enum ObjectProvider { PgCatalog(ObjectKinds) }
+@derive(Copy, Eq, Show)
+enum ComparisonProvider { PgCatalog }
+@derive(Copy, Eq, Show)
+struct ServerTools {
+    inspection: Option<InspectionProvider> = .None
+    metrics: Option<MetricsProvider> = .None
+    roles: Option<RoleProvider> = .None
+    objects: Option<ObjectProvider> = .None
+    comparison: Option<ComparisonProvider> = .None
+}
+
+/// Pure and usable offline, including before there is a Database to borrow.
+/// Required providers have no defaults: new adapters must choose explicitly.
+@derive(Eq, Show)
+struct EngineDescriptor {
+    profile: ProfileEngine
+    driver: EngineDriver
+    connection: ConnectionKind
+    transport: ConnectionFeatures
+    namespaces: NamespaceKind
+    selection: DatabaseSelection
+    dialect: sql.Dialect
+    identifiers: IdentifierRules
+    names: CatalogNames
+    literals: LiteralSyntax
+    catalog: CatalogProvider
+    plans: PlanProvider
+    analyze: bool
+    backup: BackupProvider
+    ddl: SchemaProvider
+    changes: SchemaFeatures
+    edits: EditProvider
+    origin_proof: OriginProof
+    comparison: OriginalComparison
+    values: ValueModel
+    transactions: TransactionPolicy
+    session: SessionPolicy
+    origin: Option<OriginProvider>
+    tools: ServerTools
+}
+
+@inline
+fn Engine.descriptor(e: Engine) -> EngineDescriptor {
+    match e {
+        .SQLite => EngineDescriptor {
+            profile: .Sqlite, driver: .Sqlite3, connection: .File(.SqliteFile),
+            transport: ConnectionFeatures {}, namespaces: .Attached, selection: .Fixed,
+            dialect: .Sqlite, identifiers: .Insensitive, names: .Verbatim, literals: .HexBlob, catalog: .Pragma,
+            plans: .QueryPlan, analyze: false, backup: .OnlineSnapshot, ddl: .NativeAlter,
+            changes: SchemaFeatures {},
+            edits: .FileReservation, values: .StorageClasses,
+            origin_proof: .Always, comparison: .SqliteExact,
+            session: SessionPolicy { verify_idle: .Local, exports: .IncludeActive, describe_empty: true },
+            transactions: TransactionPolicy { failure: .Statement, savepoints: .Supported },
+            origin: .None, tools: ServerTools {}
+        }
+        .PostgreSQL => EngineDescriptor {
+            profile: .Postgres, driver: .Libpq,
+            connection: .Network(NetworkDefaults { port: 5432, database: "postgres", username: "postgres", tls_mode: "prefer" }),
+            transport: ConnectionFeatures {
+                url: .Some(UrlRegistration { parser: .PgUrl, scheme: "postgresql", alias: "postgres" }),
+                credentials: true, tls: .Some(.PgModes), ssh: true
+            },
+            namespaces: .Schemas, selection: .Reconnect,
+            dialect: .Postgres, identifiers: .FoldLower, names: .PgName, literals: .EscapeString, catalog: .PgCatalog,
+            plans: .JsonPlan, analyze: true, backup: .PgDump, ddl: .ServerDdl,
+            changes: SchemaFeatures { alter_column: true, rename_index: true, alter_constraints: true,
+                schemas: true, databases: true, cascade: true },
+            edits: .TableLock, values: .DeclaredTypes,
+            origin_proof: .DirectQuery, comparison: .PgProjection,
+            session: SessionPolicy { verify_idle: .Probe, exports: .Idle, describe_empty: false },
+            transactions: TransactionPolicy { failure: .Transaction, savepoints: .Supported },
+            origin: .Some(.PgSession), tools: ServerTools {
+                inspection: .Some(.PgCatalog), metrics: .Some(.PgCatalog),
+                roles: .Some(.PgCatalog(RoleFeatures { directory: true,inspect: true,matrix: true,create: true,
+                    attributes: true,limits: true,set_password: true,clear_password: true,rename: true,drop_role: true,
+                    grant_membership: true,revoke_membership: true,grant: true,revoke: true })),
+                objects: .Some(.PgCatalog(ObjectKinds { views: true,materialized_views: true,
+                    functions: true,procedures: true,triggers: true,sequences: true })), comparison: .Some(.PgCatalog)
+            }
+        }
+    }
+}
+
+/// Implemented features only. A positive answer never grants write access,
+/// replaces database permissions or bypasses a workspace/session check.
+@derive(Copy, Eq, Show)
+enum Capability {
+    DatabaseFile, NetworkAddress, ConnectionUrl, Credentials, Tls, Ssh, SwitchDatabase, Analyze,
+    InspectServer, Metrics, Roles, Objects, Compare, ManualTransactions, SchemaReview,
+    AlterColumn, RenameIndex, AlterConstraints, Schemas, Databases, Cascade,
+    BackupClient, ExportInTransaction
+}
+
+@inline
+fn EngineDescriptor.supports(d: EngineDescriptor, feature: Capability) -> bool {
+    match feature {
+        .DatabaseFile => d.connection is .File
+        .NetworkAddress => d.connection is .Network
+        .ConnectionUrl => d.connection is .Network && d.transport.url.is_some()
+        .Credentials => d.connection is .Network && d.transport.credentials
+        .Tls => d.tls_provider().is_some()
+        .Ssh => d.connection is .Network && d.transport.ssh
+        .SwitchDatabase => d.selection is .Reconnect
+        .Analyze => d.analyze
+        .InspectServer => d.tools.inspection.is_some()
+        .Metrics => d.tools.metrics.is_some() && d.origin.is_some()
+        .Roles => d.origin.is_some() && d.tools.roles is .Some(p) && p.features() != RoleFeatures {}
+        .Objects => d.origin.is_some() && d.tools.objects is .Some(p) && p.kinds().any()
+        .Compare => d.tools.comparison.is_some() && d.origin.is_some()
+        .ManualTransactions => (try d.transactions.read_scope(.Active,.Context)).is_ok()
+        .SchemaReview => match d.ddl { .NativeAlter => true, .ServerDdl => d.origin.is_some() }
+        .AlterColumn => d.changes.alter_column
+        .RenameIndex => d.changes.rename_index
+        .AlterConstraints => d.changes.alter_constraints
+        .Schemas => d.changes.schemas
+        .Databases => d.changes.databases
+        .Cascade => d.changes.cascade
+        .BackupClient => d.backup.uses_client()
+        .ExportInTransaction => d.session.exports is .IncludeActive
+    }
+}
+
+@inline
+fn Engine.supports(e: Engine, feature: Capability) -> bool { e.descriptor().supports(feature) }
+
+fn Engine.require(e: Engine, feature: Capability) fails { Error } {
+    if e.supports(feature) { return }
+    match feature {
+        .Analyze => fail .Unsupported("${e.label()}: ANALYZE unavailable; not executing EXPLAIN ANALYZE")
+        .Objects => fail .Unsupported("Object catalog is unavailable for ${e.label()}")
+        .ManualTransactions => fail .Unsupported("Cannot verify the SQL context inside a transaction on ${e.label()}")
+        .SchemaReview => fail .Unsupported("Live schema changes are unavailable for ${e.label()}")
+        _ => fail .Unsupported("This server tool is unavailable for ${e.label()}")
+    }
+}
+
+fn Engine.from_wire(name: str) -> Engine fails { Error } {
+    for e in engines() { if e.wire() == name { return e } }
+    fail .Unsupported("Unknown or disabled database engine")
+}
+
+/// A plan may only cross a namespace mapping within the same engine.
+/// Two independently supported engines need not speak the same DDL.
+fn Engine.comparable(source: Engine,destination: Engine) -> bool {
+    source == destination && source.supports(.Compare) && destination.supports(.Compare)
+}
+
+fn Engine.label(e: Engine) -> str { e.info().label }
+
+fn Engine.schema(e: Engine) -> str { e.info().schema }
+
+fn Engine.wire(e: Engine) -> str { e.descriptor().profile.wire() }
+
+@inline
+fn Engine.dialect(e: Engine) -> sql.Dialect { e.descriptor().dialect }
+
+fn ProfileEngine.executable(p: ProfileEngine) -> Engine fails { Error } {
+    match p {
+        .Sqlite => .SQLite
+        .Postgres => .PostgreSQL
+        .Unsupported => fail .Unsupported("This build supports PostgreSQL and SQLite.")
+    }
+}
+
+fn ProfileEngine.supports(p: ProfileEngine, feature: Capability) -> bool {
+    let e = p.executable() ?? return false
+    e.supports(feature)
+}
+
+fn ProfileEngine.label(p: ProfileEngine) -> str {
+    let e = p.executable() ?? return "Unavailable"
+    e.label()
+}

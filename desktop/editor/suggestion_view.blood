@@ -1,0 +1,61 @@
+namespace rowboat
+
+/// Place the offer relative to the active pane, including its own scroll.
+/// The menu has no backdrop and never changes editor or results geometry.
+fn suggestion_frame(ed: Editor,r: ui.Rect,viewport: ui.Size,advance: f32,line: f32,width: f32,height: f32) -> Option<ui.Rect> {
+    if r.w <= 0.0 || r.h <= 0.0 { return .None }
+    let pane = ed.pane()
+    let cx = 58.0+ed.column(ed.caret()).to_f32()*advance-pane.scroll_x
+    let cy = 12.0+ed.line(ed.caret()).to_f32()*line-pane.session.scroll_y
+    if cx < 46.0 || cx > r.w || cy+line < 0.0 || cy > r.h { return .None }
+    let x = clamp(r.x+cx-9.0,6.0,viewport.w-width-6.0)
+    let y = r.y+cy+line+3.0
+    if y+height > viewport.h-6.0 && r.y+cy-height >= 9.0 { y = r.y+cy-height-3.0 }
+    .Some(ui.Rect.new(x,clamp(y,6.0,viewport.h-height-6.0),width,height))
+}
+
+fn suggestion_menu(mut v: ui.View<Msg>,ed: Editor,result: Suggestions,r: ui.Rect,p: Palette,pt: f32) {
+    let count = result.items.len()
+    if ed.selected >= count { return }
+    let start = ed.selected/7*7
+    let end = std.num.min(start+7,count)
+    let size = ui.Size { w: v.width(),h: v.height() }
+    let advance = std.num.max(1.0,v.measure_text("0000000000",p.font(pt,ui.FACE_MONO))/10.0)
+    let scaled = p.base_size/13.0
+    let width = std.num.min(396.0*scaled,size.w-12.0)
+    let item = 29.0*scaled
+    let height = (end-start).to_f32()*item+27.0*scaled+11.0
+    let rect = suggestion_frame(ed,r,size,advance,pt+8.0,width,height) ?? return
+    let layer = v.style(ui.Style { overlay: true,blocks_input: false })
+    let card = v.style(ui.Style { overlay: true,blocks_input: true,bg: .Some(rgb(p.panel)),
+        border: .Some(rgb(p.line)),border_w: 1.0,radius: 8.0,shadow_blur: 14.0,shadow_dy: 4.0,shadow_alpha: 0.22 })
+    let pad = ui.Insets { top: rect.y,left: rect.x,right: 0.0,bottom: 0.0 }
+    v.col("suggest",ui.Box { h: .Fill,pad,style: layer }) { mut v =>
+        v.col("menu",ui.Box { w: .Fixed(width),h: .Fixed(height),style: card,pad: ui.Insets.all(5.0) }) { mut v =>
+            v.describe(ui.EXPANDED,"SQL suggestions")
+            for i in start..end {
+                let s = result.items[i]
+                let chosen = ed.selected == i
+                let bg = if chosen && ed.deliberate { p.active } else { p.panel }
+                let row = v.style(ui.Style { bg: .Some(rgb(bg)),hover_bg: .Some(rgb(p.hover)),radius: 5.0 })
+                v.row("option$i",ui.Box { h: .Fixed(item),pad: ui.Insets.xy(8.0,0.0),gap: 8.0,align: .Center,style: row }) { mut v =>
+                    v.on_click(.Desk(.Accept(ed.offer,i)))
+                    v.describe(if chosen && ed.deliberate { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"${s.label} · ${s.detail}")
+                    p.label(mut v,"name",short_text(s.label,if chosen { 24 } else { 31 }),if chosen { p.accent } else { p.text },13.0,ui.FACE_MEDIUM)
+                    if chosen { p.label(mut v,"accept",if ed.deliberate { "Enter ↵" } else { "Tab ⇥" },p.muted,11.0) }
+                    v.space()
+                    p.label(mut v,"detail",short_text(s.detail,17),p.muted,11.0)
+                }
+            }
+            rule(mut v,"line",p)
+            v.row("keys",ui.Box { h: .Fill,pad: ui.Insets.xy(8.0,0.0),align: .Center }) { mut v =>
+                let hint = if ed.deliberate { "↑↓ choose  ·  Tab or Enter insert  ·  Esc dismiss" }
+                    else { "↑↓ choose  ·  Tab insert  ·  Enter newline" }
+                p.label(mut v,"hint",hint,p.muted,11.0)
+                v.space()
+                let more = if result.truncated { "+" } else { "" }
+                p.label(mut v,"item","${ed.selected+1} / $count$more",p.muted,11.0)
+            }
+        }
+    }
+}

@@ -1,0 +1,146 @@
+namespace rowboat
+
+/// A queued file action is for the path that was displayed, even if a
+/// chooser or a later keystroke arrives first. Import owns one worker
+/// receipt and cannot be inferred from a second Preview.
+@derive(Copy)
+enum ProfileAction { Preview(u64), Import(u64), Export(u64) }
+
+fn Manager.document(mut m: Manager,move path: str) {
+    m.path = move path
+    m.path_revision += 1
+    m.incoming = .None
+}
+
+struct ProfileReview {
+    serial: u64
+    items: Vec<Profile>
+    view: PickerView = PickerView { stride: 76.0 }
+    target: u64 = 0
+}
+
+fn Workbench.portable(mut s: Workbench,action: ProfileAction,pool: Workers,store: Store)
+    needs { StatePublication } fails { Error } {
+    if !s.writable { fail .Storage("Profile storage is read-only or unavailable.") }
+    if s.manager.job != 0 { fail .Conflict("Wait for the current operation.") }
+    match action {
+        .Export(revision) | .Preview(revision) => {
+            if revision != s.manager.path_revision { fail .Conflict("The path changed. Review the connection document again.") }
+        }
+        .Import(_) => ()
+    }
+    let path = s.manager.path.clone()
+    check_text(path,"Connection document path")?
+    match action {
+        .Export(_) => {
+            if !(s.manager.page is .Export) { fail .Conflict("Review the export destination.") }
+            let list: Vec<Profile> = if s.manager.single { [s.current_profile()?] } else { supported(s.state.connections) }
+            if list.is_empty() { fail .Input("There are no connections to export.") }
+            s.manage_job(pool,.Export,.Profiles(.Export(move path,move list)),"Exporting connections…")?
+        }
+        .Preview(_) => {
+            if !(s.manager.page is .Import) || s.manager.incoming.is_some() { return }
+            s.manage_job(pool,.Preview(path.clone()),.Profiles(.Preview(move path)),"Reading connections…")?
+        }
+        .Import(serial) => {
+            if !(s.manager.page is .Import) || !(s.manager.incoming is .Some(preview) && preview.serial == serial) {
+                fail .Conflict("The preview changed. Review the file again.")
+            }
+            let .Some(review) = s.manager.incoming else { return }
+            let next = s.state.clone()
+            next.merge(review.items)?
+            let count = review.items.len()
+            s.publish(store,move next)?
+            s.manager = Manager {}
+            s.draft = ConnectForm {}
+            s.notice("Imported ${quantity(count,"connection")}. Existing profiles were preserved.")
+        }
+    }
+}
+
+/// Page past the last *complete* row. When only one row fits, revealing it
+/// at the bottom can leave a sliver of the previous row at the top.
+fn preview_target(v: PickerView,last: u64,key: MenuKey) -> u64 {
+    let at = positive(v.offset/v.stride)
+    let first = if at.to_f32()*v.stride+0.5 < v.offset { at+1 } else { at }
+    let after = positive((v.offset+v.height+0.5)/v.stride)
+    let step = std.num.max(1u64,positive(v.height/v.stride))
+    match key {
+        .First => 0
+        .Last => last
+        .Previous => std.num.min(last,std.u64.saturating_sub(first,step))
+        .Next => std.num.min(last,after+step-1)
+    }
+}
+
+fn Manager.preview_page(mut m: Manager,key: MenuKey) {
+    let review = std.mem.replace(mut m.incoming,.None) ?? return
+    defer m.incoming = .Some(move review)
+    if review.items.is_empty() { return }
+    review.target = preview_target(review.view,review.items.len()-1,key)
+    review.view.reveal = true
+}
+
+fn ProfileReview.scroll_key(f: ProfileReview) -> str { "profiles:${f.serial}" }
+
+fn Manager.measure_preview(mut m: Manager,mut scene: ui.Scene<WindowMessage>) -> bool {
+    let f = std.mem.replace(mut m.incoming,.None) ?? return false
+    defer m.incoming = .Some(move f)
+    let list = ui.key("window").child("manager").child("body").child("center").child("card").child("body").child(f.scroll_key())
+    f.view.measure(mut scene,list,f.items.len(),.Some(f.target))
+}
+
+fn preview_endpoint(item: Profile,d: EngineDescriptor) -> (str,str) {
+    let group = if item.group.is_empty() { "Ungrouped" } else { item.group.clone() }
+    if !d.supports(.NetworkAddress) { return (item.endpoint(),move group) }
+    let tls = if d.supports(.Tls) { "TLS: ${item.ssl_mode} · " } else { "" }
+    let route = if d.supports(.Ssh) && item.ssh is .Some(jump) {
+        "SSH: ${jump.username}@${jump.host}:${jump.port} · "
+    } else { "" }
+    ("${item.username} @ ${item.endpoint()}","$tls$route$group")
+}
+
+fn profile_preview(mut v: ui.View<Msg>,f: ProfileReview,p: Palette,w: f32) {
+    let count = f.items.len()
+    let at = f.view.shown(count)
+    v.row("summary",ui.Box { h: .Fixed(28.0),align: .Center,gap: 5.0 }) { mut v =>
+        p.label(mut v,"count",quantity(count,"connection"),p.body,13.0,ui.FACE_MEDIUM)
+        v.space()
+        if count.to_f32()*f.view.stride > f.view.height {
+            chip(mut v,"first","First",.Manage(.PreviewPage(.First)),p)
+            chip(mut v,"prev","↑",.Manage(.PreviewPage(.Previous)),p)
+            v.describe(0,"Previous preview page")
+            chip(mut v,"next","↓",.Manage(.PreviewPage(.Next)),p)
+            v.describe(0,"Next preview page")
+            chip(mut v,"last","Last",.Manage(.PreviewPage(.Last)),p)
+        }
+    }
+    v.scroll(f.scroll_key(),ui.Box { h: .Fill }) { mut v =>
+        v.list("list",ui.Box { h: .Fixed(count.to_f32()*f.view.stride) },at) { mut v =>
+            for i in at.first..at.end {
+                let item = f.items[i]
+                let engine = item.engine.label()
+                let policy = if item.read_only { "Read only" } else { "Read / write" }
+                let (target,options) = if (try item.kind()) is .Ok(e) { preview_endpoint(item,e.descriptor()) }
+                    else { ("Unavailable","Unsupported connection") }
+                v.col("item$i",ui.Box { h: .Fixed(f.view.stride),gap: 4.0,pad: ui.Insets.xy(3.0,6.0) }) { mut v =>
+                    v.describe(0,"${i+1} of $count · ${item.name} · $engine · $target · $policy · $options")
+                    v.row("summary",ui.Box.row(9.0)) { mut v =>
+                        let detail = "$engine · $policy"
+                        let room = std.num.max(30.0,w-v.measure_text(detail,p.font(12.0))-25.0)
+                        let name = fitted_label(mut v,item.name,room,p.font(13.5,ui.FACE_MEDIUM))
+                        p.label(mut v,"name",name,p.text,13.5,ui.FACE_MEDIUM)
+                        v.space()
+                        p.label(mut v,"policy",detail,p.muted,12.0)
+                    }
+                    let endpoint = fitted_label(mut v,target,w-16.0,p.font(12.0,ui.FACE_MONO))
+                    p.label(mut v,"target",endpoint,p.body,12.0,ui.FACE_MONO)
+                    let transport = fitted_label(mut v,options,w-16.0,p.font(12.0))
+                    p.label(mut v,"transport",transport,p.muted,12.0)
+                }
+            }
+        }
+    }
+    v.key(.PageUp,ui.Mods {},.Manage(.PreviewPage(.Previous)))
+    v.key(.PageDown,ui.Mods {},.Manage(.PreviewPage(.Next)))
+}

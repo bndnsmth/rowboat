@@ -1,0 +1,928 @@
+namespace rowboat
+
+test "stream recovery distinguishes ignored frames, display updates and mixed transitions" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-frame-recovery")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+        defer runner.close()
+        let d = Desk.new(1,Profile.offline(),Explorer {},false)
+        d.running = 7
+        // Keep the independent elapsed-seconds timer quiet.
+        d.started = std.sys.Clock.now()+60000000000
+        d.tabs[0].progress.phase = .Running
+        let key = TaskKey { workspace: 1,document: 1,serial: 7 }
+        let stale = TaskKey { workspace: 1,document: 1,serial: 6 }
+        let s = Workbench { spaces: [move d],last: 1,browser: false }
+        assert pool.output.try_send(Finished { key: stale,answer: .Frame(.Schema(0,[])) }) is .Ok(_)
+        assert !s.turn(pool,store,w,runner) && !s.recovery_pending
+        assert pool.output.try_send(Finished { key,answer: .Frame(.Schema(0,[Column { name: "id" }])) }) is .Ok(_)
+        assert pool.output.try_send(Finished { key,answer: .Frame(.Rows(0,[[.Text("1")]])) }) is .Ok(_)
+        assert s.turn(pool,store,w,runner) && s.recovery_pending
+        let initial = s.snapshot()
+        let _ = s.queue_archive(w,move initial)?
+        let write = w.incoming.try_recv()?
+        let receipt = write.save(store)
+        assert receipt.result is .Ok(.None)
+        assert w.replies.try_send(move receipt) is .Ok(_)
+        assert !s.turn(pool,store,w,runner) && s.writing == 0
+        assert pool.output.try_send(Finished { key,answer: .Frame(.Rows(0,[[.Text("2")]])) }) is .Ok(_)
+        assert s.turn(pool,store,w,runner) && !s.recovery_pending
+        assert s.spaces[0].tabs[0].results[0].source.rows.len() == 2 && s.snapshot() == store.recover()?
+        s.changed()
+        let since = s.recovery_since
+        assert pool.output.try_send(Finished { key,answer: .Frame(.Rows(0,[[.Text("3")]])) }) is .Ok(_)
+        assert s.turn(pool,store,w,runner) && s.recovery_pending && s.recovery_since == since
+        s.recovery_pending = false
+        assert pool.output.try_send(Finished { key,answer: .Frame(.End(0,3,0,false,4)) }) is .Ok(_)
+        assert s.turn(pool,store,w,runner) && s.recovery_pending
+        s.recovery_pending = false
+        // Out-of-order rows produce a visible error; later rows are ignored.
+        for first in [true,false] {
+            assert pool.output.try_send(Finished { key,answer: .Frame(.Rows(0,[[.Text("3")]])) }) is .Ok(_)
+            assert s.turn(pool,store,w,runner) == first && !s.recovery_pending
+            assert s.spaces[0].problem && s.spaces[0].tabs[0].progress.error.is_some()
+        }
+        assert pool.output.try_send(Finished { key,answer: .Frame(.Verifying) }) is .Ok(_)
+        assert s.turn(pool,store,w,runner) && s.recovery_pending
+        assert s.spaces[0].tabs[0].progress.phase is .Verifying
+    }
+}
+
+priv fn take_live_rows(pool: Workers) -> Vec<Vec<Cell>> fails { Error } {
+    let .Ok(reply) = pool.output.try_recv() else { fail .Input("Missing live frame") }
+    let .Frame(.Rows(0,rows)) = move reply.answer else { fail .Input("Expected live rows") }
+    move rows
+}
+
+test "live delivery bounds batch allocations across 100000 exact rows" {
+    provide { std.sys.Host,Drivers } {
+        let pool = Workers.new()
+        defer pool.close()
+        let ticket = Ticket.new(0)?
+        defer ticket.close()
+        let key = TaskKey { workspace: 1,serial: 1 }
+        let options = Options { delivery: .Stream,limit: 100000,first_immediately: true,batch_rows: 512,max_batch: MIB }
+        let c = Collector { options,start: std.sys.Clock.now() }
+        let columns: Vec<Column> = [Column { name: "id" },Column { name: "label" },Column { name: "amount" },Column { name: "note" }]
+        let sh = Sheet.new(Grid { columns: columns.clone() })
+        let input = Vec.with_capacity<Vec<Cell>>(100000)
+        for i in 1..100001 {
+            input.push([.Text("$i"),.Text("item-$i"),.Text("${(i*12347)%1000000}"),if i%11 == 0 { .Null } else { .Text("hello λ") }])
+        }
+        let batches = Vec.with_capacity<Vec<Vec<Cell>>>(197)
+        provide { Progressive(pool.output,key,ticket,c.start) } {
+            c.begin(move columns,[])?
+            assert pool.output.try_recv() is .Ok(reply) && reply.answer is .Frame(.Schema(0,_))
+            // Isolate framing from cell creation and grid projection. Keep
+            // every moved batch alive until the final receipt.
+            let before = std.perf.heap_bytes()
+            let allocs = std.perf.heap_allocs()
+            for row in move input {
+                c.row(move row)?
+                if c.pending == 0 { batches.push(take_live_rows(pool)?) }
+            }
+            c.end(0)?
+            batches.push(take_live_rows(pool)?)
+            assert pool.output.try_recv() is .Ok(end) && end.answer is .Frame(.End(0,100000,0,false,_))
+            assert std.perf.heap_bytes()-before < 3*MIB
+            assert std.perf.heap_allocs()-allocs < 220
+        }
+        assert batches.len() == 197 && batches[0].len() == 1 && batches[196].len() == 159
+        for i in 1..196 { assert batches[i].len() == 512 }
+        for batch in move batches { sh.receive(move batch,MIB)? }
+        assert sh.retained == sh.source.retained() && sh.visible.len() == 100000
+        for i in 0..100000 {
+            assert sh.visible.at(i) == i && sh.source.rows[i][0] == .Text("${i+1}")
+        }
+    }
+}
+
+test "driver errors fit a single status line without escaping line endings into the message" {
+    assert diagnostic_line("FATAL:  connection lost\r\n\n\tSSL closed\n",80) == "FATAL:  connection lost · SSL closed"
+    assert diagnostic_line(" \n日本語\n message\tline\u{202e}",80) == "日本語 · message line\\u{202e}"
+    assert diagnostic_line("abcdef\nsecond",5) == "abcd…"
+}
+
+priv fn feedback_draw(s: Workbench,mut v: ui.View<WindowMessage>) { desktop_draw(0,s,mut v) }
+
+priv fn feedback_update(mut s: Workbench,move msg: WindowMessage,move commands: ui.Cmds<WindowMessage>) -> ui.Cmds<WindowMessage> {
+    update(mut s,move msg,mut commands)
+    move commands
+}
+
+test "long targets and diagnostics stay on a single line beside the transaction and query controls" {
+    let app = Workbench { browser: false,palette: Palette { base_size: 16.0 } }
+    let profile = Profile { engine: .Postgres,host: "postgres.example.test",database: "warehouse",
+        username: "user",port: 5432,group: "Worldwide Warehouses · West · Montréal 雪", ..Profile.offline("Workshop","pg") }
+    let d = Desk.new(7,move profile,Explorer { database: "warehouse",schema: "public" },true)
+    d.unverified = "Verify this transaction"
+    d.transaction = .Failed
+    d.tabs[0].problem = "PostgreSQL: column \"wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\" does not exist"
+    d.tabs[0].progress.phase = .Finished(.Failed)
+    d.notice("Roll back the failed transaction to verify the SQL context",true)
+    app.spaces.push(move d)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let top = desk_root().child("top")
+    let foot = desk_root().child("status")
+    let body = workspace_id(7)
+    let issue = body.child("error").child("issue")
+    for width in [760.0f32,988.0,1280.0] {
+        let scene = ui.Scene.open<WindowMessage>(256,width,540.0)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        for id in [top.child("target"),issue.child("title"),issue.child("message"),foot.child("job")] {
+            let label = scene.rect_of(id) ?? fail Error.Input("No status text")
+            assert label.h <= 24.0 && label.w > 20.0 && label.y >= 0.0 && label.y+label.h <= 540.0
+        }
+        let text_row = scene.rect_of(issue.child("message")) ?? fail Error.Input("No diagnostic line")
+        let bounds = scene.rect_of(body.child("error")) ?? fail Error.Input("No diagnostic")
+        assert text_row.y >= bounds.y && text_row.y+text_row.h <= bounds.y+bounds.h
+        for id in [top.child("connect"),top.child("menu"),foot.child("tools"),foot.child("rollback"),
+            body.child("sqlbar").child("more"),body.child("error").child("details")] {
+            let button = scene.rect_of(id) ?? fail Error.Input("Missing workspace action")
+            assert button.x >= 0.0 && button.x+button.w <= width && button.w >= 24.0 && button.h >= 24.0
+        }
+    }
+}
+
+test "Find, Inspect and Copy share a narrow result bar with large counts, an existing plan and 256 results" {
+    let d = Desk.new(7,Profile.offline("Workshop"),Explorer {},true)
+    d.tabs[0].editor.replace("SELECT id FROM warehouse",.SQLite)
+    d.tabs[0].progress.phase = .Finished(.Complete)
+    d.show_find = true
+    let g = Grid { columns: [Column { name: "id" }],rows: [[.Text("21")]],seen: 1200000,truncated: true,complete: true }
+    d.tabs[0].results.push(Sheet.new(g.clone()))
+    d.tabs[0].results.push(Sheet.new(move g))
+    let app = Workbench { browser: false,palette: Palette { base_size: 16.0 },spaces: [move d] }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let bar = workspace_id(7).child("resultbar")
+    let checked = 0u64
+    for many in [false,true] {
+        if many {
+            for _ in 2..256 { app.spaces[0].tabs[0].results.push(Sheet.new(Grid {})) }
+            app.spaces[0].tabs[0].results.swap(1,255)
+            app.spaces[0].tabs[0].index = 255
+            app.spaces[0].tabs[0].plan = .Some(Plan { engine: "Sqlite",raw_report: "SCAN warehouse" })
+        }
+        for width in [760.0f32,825.0,960.0,1120.0,1280.0] {
+            let scene = ui.Scene.open<WindowMessage>(512,width,540.0)
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            let bounds = scene.rect_of(bar) ?? fail Error.Input("Result bar")
+            let previous = bounds.x
+            let ids = ["switch","prev","next","plan","stats",app.spaces[0].result_target().field(),"closeFind","inspect","copy"]
+            for name in ids {
+                if name == "plan" && !many { continue }
+                let .Some(r) = scene.rect_of(bar.child(name)) else {
+                    if !many || !(name == "prev" || name == "next") {
+                        std.test.fail_msg("Missing $name at $width, result count ${app.spaces[0].tabs[0].results.len()}")
+                    }
+                    continue
+                }
+                assert r.x >= previous && r.x+r.w <= bounds.x+bounds.w && r.w >= 22.0
+                if name == "inspect" { assert r.w >= 68.0 }
+                if name == "copy" { assert r.w >= 48.0 }
+                if name.starts_with("find") { assert r.w >= 96.0 }
+                previous = r.x+r.w
+                checked += 1
+            }
+        }
+    }
+    assert checked >= 75
+}
+
+test "native hover follows Run and timing without shifting the editor or covering its owner" {
+    let app = Workbench { browser: false }
+    let d = Desk.new(7,Profile.offline("Local"),Explorer {},true)
+    d.tabs[0].editor.replace("SELECT 1",.SQLite)
+    d.tabs[0].progress.phase = .Finished(.Complete)
+    app.spaces.push(move d)
+    let scene = ui.Scene.open<WindowMessage>(256,1280.0,800.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(app,mut shell,text,feedback_draw)
+    let body = workspace_id(7)
+    let editor = body.child("editors").child("left").index(1)
+    let original = scene.rect_of(editor)
+    assert original.is_some()
+    let tip = desk_layers().child("queryHint")
+    assert scene.rect_of(tip).is_none()
+    for button in [body.child("sqlbar").child("run"),body.child("sqlbar").child("all"),body.child("summary").child("time")] {
+        let .Some(r) = scene.rect_of(button) else { assert false; return }
+        scene.input_with(mut app,.Move { x: r.x+r.w/2.0,y: r.y+r.h/2.0 },feedback_draw,feedback_update)
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        assert scene.hovered() == button
+        assert scene.rect_of(editor) == original
+        assert scene.rect_of(tip).is_some()
+        let name = if button == body.child("summary").child("time") { "timing" } else { "scope" }
+        let .Some(hint) = scene.rect_of(tip.child(name)) else { assert false; return }
+        assert hint.w > 0.0 && hint.h > 0.0 && hint.y >= 0.0 && hint.y+hint.h < 800.0
+        assert hint.y+hint.h <= r.y || hint.y >= r.y+r.h
+    }
+    scene.input_with(mut app,.Move { x: -1.0,y: -1.0 },feedback_draw,feedback_update)
+    let _ = scene.step_with(app,mut shell,text,feedback_draw)
+    assert scene.rect_of(tip).is_none()
+}
+
+test "the automatic split fits four lines and a wide result, and resizing never overwrites a saved divider" {
+    let app = Workbench { browser: false }
+    let d = Desk.new(7,Profile.offline("Workshop"),Explorer {},true)
+    let g = Grid { complete: true,seen: 100,emitted: 100 }
+    for i in 0..12 { g.columns.push(Column { name: "column$i" }) }
+    for i in 0..100 {
+        let row: Vec<Cell> = []
+        for _ in 0..12 { row.push(.Text("$i")) }
+        g.rows.push(move row)
+    }
+    d.tabs[0].editor.replace("SELECT *\nFROM invoices\nORDER BY id\nLIMIT 100",.SQLite)
+    d.tabs[0].store(Report { results: [move g] })
+    d.tabs[0].progress.phase = .Finished(.Complete)
+    d.size_rows(app.state.preferences)
+    let body = workspace_id(7)
+    let editor = d.initial_key()
+    let grid = d.grid_id()
+    assert d.capture(app.state).layout.view.panes.editor.is_none()
+    app.spaces.push(move d)
+    for (width,height,records) in [(960.0f32,640.0f32,10u64),(1280.0,800.0,16u64),(1440.0,940.0,20u64)] {
+        let scene = ui.Scene.open<WindowMessage>(512,width,height)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        let .Some(sql) = scene.rect_of(editor) else { assert false; return }
+        let .Some(view) = scene.rect_of(grid) else { assert false; return }
+        assert sql.h >= 104.0 && sql.y+sql.h <= view.y
+        let _ = app.spaces[0].tabs[0].results[0].resize_view(view.w,view.h)
+        let sh = app.spaces[0].tabs[0].results[0]
+        assert sh.area().x.maximum > 0.0
+        assert positive((sh.area().bottom-sh.header_h)/sh.row_h) >= records
+        let time = body.child("documents").child("summary").child("time")
+        let .Some(r) = scene.rect_of(time) else { assert false; return }
+        assert r.w > 10.0 && r.x+r.w < width
+        scene.input_with(mut app,.Move { x: r.x+r.w/2.0,y: r.y+r.h/2.0 },feedback_draw,feedback_update)
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        let .Some(hint) = scene.rect_of(desk_layers().child("queryHint").child("timing")) else { assert false; return }
+        assert hint.y > r.y+r.h && hint.y+hint.h < height
+    }
+    app.spaces[0].panes.editor = .Some(510)
+    assert app.spaces[0].editor_height(app.spaces[0].tabs[0],ui.Size { w: 960.0,h: 640.0 },15.0) < 510.0
+    assert app.spaces[0].capture(app.state).layout.view.panes.editor == .Some(510)
+}
+
+test "result frames are ordered, budgeted and preserve a chosen result plus an interrupted final batch" {
+    let t = Tab { id: 1,title: "Stream" }
+    t.start_stream()
+    let columns: Vec<Column> = [Column { name: "name" }]
+    assert (try t.receive(.Rows(0,[]),0,MIB)).is_err()
+    t.receive(.Schema(0,columns.clone()),0,MIB)?
+    assert (try t.receive(.Schema(1,[]),1,MIB)).is_err()
+    assert (try t.receive(.Rows(0,[[.Null]]),2,3)).is_err()
+    assert (try t.receive(.Rows(0,[[.Null,.Text("extra")]]),2,MIB)).is_err()
+    t.receive(.Rows(0,[[.Text("First")]]),3,MIB)?
+    t.receive(.End(0,1,0,false,10),10,MIB)?
+    t.receive(.Schema(1,columns.clone()),11,MIB)?
+    t.receive(.Rows(1,[[.Text("Second")]]),12,MIB)?
+    let r = Report { first_row_ms: .Some(3),elapsed_ms: 20,error: .Some(.Cancelled(2)),results: [
+        Grid { columns: columns.clone(),complete: true,emitted: 1 },
+        Grid { columns: move columns,rows: [[.Text("Last")]],emitted: 2 }
+    ] }
+    assert t.end_stream(mut r,MIB) == 3 && t.index == 0 && !t.streaming() && !t.fresh
+    assert t.results[0].source.complete && !t.results[1].source.complete
+    assert t.results[1].visible == .Identity(2) && t.results[1].source.value(1,0) == "Last"
+    assert t.failure_summary() == "Query cancelled · 1 complete result"
+    assert t.result_notice() == "Result complete · query cancelled"
+    t.index = 1
+    assert t.result_notice() == "Incomplete · query cancelled" && t.progress.fetch_ms == 10
+    assert t.progress.first_schema == .Some(0) && t.progress.first_batch == .Some(3)
+    for sh in t.results { assert sh.retained == sh.source.retained() }
+}
+
+test "a completed statement keeps its own count and time across later failure, timeout or cancellation" {
+    let t = Tab { id: 1,title: "Write then read" }
+    t.start_stream()
+    t.receive(.Schema(0,[]),2,MIB)?
+    t.receive(.End(0,0,1,false,17),19,MIB)?
+    assert t.result_notice() == "Result complete · query still running"
+    t.receive(.Schema(1,[Column { name: "empty" }]),22,MIB)?
+    assert t.index == 0 && t.results[0].source.affected == 1
+    for (outcome,note) in [(QueryOutcome.Failed,"failed"),(.TimedOut,"timed out"),(.Cancelled,"cancelled")] {
+        t.progress.phase = .Finished(outcome)
+        t.index = 0
+        assert t.result_notice() == "Result complete · query $note"
+        assert t.time_label() == "17 ms SQL / fetch"
+        let details = t.execution_details()
+        assert details.contains("1 row affected") && !details.contains("commit")
+        t.index = 1
+        assert t.result_notice() == "Incomplete · query $note"
+        assert t.results[1].source.columns[0].name == "empty"
+    }
+    let d = designer_desk(.PostgreSQL)
+    d.transaction = .Failed
+    d.unverified = "transaction aborted"
+    t.progress.unverified = true
+    t.progress.phase = .Finished(.Failed)
+    t.index = 0
+    assert d.result_note(t) == "Transaction failed · Roll back before continuing  ·  Result complete · query failed"
+    t.index = 1
+    assert d.result_note(t).contains("Incomplete · query failed")
+    d.transaction = .Unknown
+    assert d.result_note(t).starts_with("Session check failed")
+}
+
+test "duplicate headings sort by ordinal, and an editing rerun clears local ordering before the first frame" {
+    let t = Tab { id: 1,title: "Ordinal sort" }
+    let col = Column { name: "id",data_type: "INTEGER" }
+    let g = Grid { columns: [col.clone(),col.clone()],complete: true,rows: [
+        [.Text("1"),.Text("20")],[.Text("2"),.Text("10")],[.Text("3"),.Null],
+        [.Text("4"),.Text("9007199254740993")],[.Text("5"),.Text("9007199254740992")],[.Text("6"),.Text("-2")]
+    ] }
+    t.store(Report { results: [g.clone()] })
+    t.results[0].order(1,false)
+    assert t.results[0].visible == .Indexed([2u64,5u64,1u64,0u64,4u64,3u64])
+    assert t.results[0].sort[0].col == 1 && t.results[0].sort[0].asc
+    t.results[0].order(1,false)
+    assert t.results[0].visible == .Indexed([3u64,4u64,0u64,1u64,5u64,2u64])
+    t.results[0].order(0,false)
+    assert t.results[0].sort.len() == 1 && t.results[0].sort[0].col == 0 && t.results[0].sort[0].asc
+    assert t.results[0].visible == .Indexed([0u64,1,2,3,4,5]) && t.results[0].source.rows == g.rows
+    t.results[0].order(1,false)
+    t.start_stream(Options { delivery: .EditStream })
+    assert t.results.is_empty() && t.progress.phase is .Proving && t.index == 0
+    t.receive(.Schema(0,[Column { name: "value" },Column { name: "key",data_type: "INTEGER" }]),1,MIB)?
+    t.receive(.Rows(0,[[.Text("30"),.Text("3")],[.Text("10"),.Text("2")],[.Text("20"),.Text("1")]]),2,MIB)?
+    assert t.results[0].sort.is_empty() && t.results[0].visible == .Identity(3)
+    t.results[0].order(1,false)
+    assert t.results[0].visible == .Indexed([2u64,1u64,0u64]) && t.results[0].sort[0].asc
+    assert t.results[0].source.value(0,0) == "30"
+}
+
+test "monotonic timings include the wait for each schema, independently of wall time and UI delivery" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,Buffered } {
+        let c = Collector { options: Options {},start: std.sys.Clock.now() }
+        std.sim.ClockCtrl.advance(12000000)
+        c.begin([],[])?
+        std.sim.ClockCtrl.advance(3000000)
+        c.end(3)?
+        std.sim.ClockCtrl.set_wall_skew(-9000000000)
+        std.sim.ClockCtrl.advance(6000000)
+        c.begin([Column { name: "answer" }],[])?
+        std.sim.ClockCtrl.advance(7000000)
+        c.row([.Text("42")])?
+        std.sim.ClockCtrl.advance(1000000)
+        c.end(0)?
+        assert c.report.first_row_ms == .Some(28)
+        assert c.report.results[0].elapsed_ms == 15 && c.report.results[1].elapsed_ms == 14
+        assert elapsed(c.start) == 29
+    }
+}
+
+test "result selection survives later statements, verification and a switch to a blank document" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(10,Profile.offline("Timing"),Explorer {},true)
+        let state = State {}
+        d.tabs[0].editor.replace("SELECT 10; SELECT 20; SELECT 30; SELECT 40; CREATE TABLE empty(id INTEGER)",.SQLite)
+        d.run(pool,state.preferences,Intent { scope: .All })?
+        let key = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+        let r = Report {}
+        for i in 0..5 {
+            let g = Grid { complete: true,elapsed_ms: 7 }
+            if i < 4 { g.columns.push(Column { name: "n" }); g.emitted = 1; g.seen = 1 }
+            d.frame(key,.Schema(i,g.columns.clone()),9+i*7,state.preferences,pool)
+            if i < 4 { d.frame(key,.Rows(i,[[.Text("${10+i*10}")]]),11+i*7,state.preferences,pool) }
+            d.frame(key,.End(i,g.seen,0,false,7),12+i*7,state.preferences,pool)
+            r.results.push(move g)
+            assert d.tabs[0].index == if i > 1 { 1 } else { 0 }
+            if i == 1 { d.act(.Result(d.result_target(),.Select(1)),pool,state,0)? }
+        }
+        d.frame(key,.Verifying,44,state.preferences,pool)
+        d.act(.Stop,pool,state,0)?
+        assert d.verifying() && !d.jobs.cancelling && d.running == key.serial && d.tabs[0].index == 1
+        assert d.tabs[0].result_notice().contains("verifying session")
+        assert (try d.tabs[0].receive(.Schema(5,[]),45,MIB)).is_err()
+        let time = QueryTiming { submission: .Submitted,started: d.started,queue_ms: 5,execution_ms: 35,
+            core_ms: 44,context_ms: 8,worker_ms: 52 }
+        assert d.finish(Finished { key,answer: .Executed(move r),elapsed_ms: 44,timing: .Some(move time) },mut state)
+        assert d.status.contains("5 results · 4 retained · 0 affected") && !d.problem && d.running == 0
+        assert d.tabs[0].index == 1 && d.tabs[0].results[1].source.value(0,0) == "20"
+        let details = d.tabs[0].execution_details()
+        assert details.contains("9 ms to first result schema") && details.contains("11 ms to first row batch")
+        assert details.contains("8 ms namespace verification") && details.contains("35 ms SQL / fetch")
+        assert state.history.len() == 1 && state.history[0].row_count == 4 && state.history[0].elapsed_ms == 44
+        d.new_tab("")
+        assert d.status == "Ready"
+        d.focus_sql(0)
+        assert d.status.contains("5 results")
+    }
+}
+
+test "streaming permits plain copy and read-only inspection while retaining the original cell and idle-only formats" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        let d = Desk.new(1,Profile.offline("Streaming"),Explorer {},true)
+        d.tabs[0].editor.replace("SELECT id, payload FROM items;",.SQLite)
+        d.run(pool,state.preferences,Intent { scope: .All })?
+        let op = pool.inputs[1].try_recv()?
+        let cols: Vec<Column> = [Column { name: "id",data_type: "INTEGER" },Column { name: "payload" }]
+        d.frame(op.key,.Schema(0,cols.clone()),1,state.preferences,pool)
+        for a in [CommandAction.Key(.Copy),.CopyRow,.InspectValue] { assert !a.reason(d).is_empty() }
+        let raw = r#"{"city":"雪","n":12345678901234567890}"#
+        d.frame(op.key,.Rows(0,[[.Text("20"),.Text(raw.clone())]]),2,state.preferences,pool)
+        let click = input_at(.Down { button: .Right,clicks: 1 },72.0,58.0)
+        d.open_grid_menu(input_at(.Down { button: .Right,clicks: 1 },72.0,18.0))?
+        assert d.popup.is_none()
+        d.open_grid_menu(click)?
+        assert d.popup is .Some(menu) && menu.actions == [Destination.Command(.Key(.Copy)),.Command(.CopyRow),
+            .Command(.InspectValue),.Command(.Inspect)]
+        for a in [CommandAction.Key(.Copy),.CopyRow,.InspectValue,.Inspect,.Find] { assert a.reason(d).is_empty() }
+        for a in [CommandAction.Copy(.TSV),.Copy(.Headers),.Copy(.CSV),.Copy(.JSON),.Copy(.Markdown),
+            .SelectRow,.Transfer(.Selection),.EditRow(.Update),.Fill,.Paste,.Clear,.Pin] { assert !a.reason(d).is_empty() }
+        d.frame(op.key,.Rows(0,[[.Text("30"),.Text("later")]]),3,state.preferences,pool)
+        assert d.grid_menu(.Choose(d.focus_request,.Some(1)),pool)? is .Some(.Desk(.CopyRow))
+        assert clipboard_grid(d.tabs[0].results[0].project(.Selection)?,.TSV)? == "20"
+        assert d.tabs[0].results[0].project(.SelectedRows)?.rows == [[Cell.Text("20"),.Text(raw.clone())]]
+        let target = d.result_target()
+        let space = input_at(.Key { key: .Space,repeat: false },0.0,0.0)
+        space.mods.shift = true
+        d.act(.Grid(target,move space),pool,state,0)?
+        let gutter = d.tabs[0].results[0].press_at(16.0,80.0)
+        d.act(.Grid(target,move gutter),pool,state,0)?
+        assert !d.tabs[0].results[0].whole_rows && d.tabs[0].results[0].focus == Point {}
+        assert (try d.act(.Copy(.JSON),pool,state,0)) is .Err(.Conflict(_))
+        d.act(.OpenFind,pool,state,0)?
+        d.result_action(target,.Find("雪"))
+        assert d.tabs[0].results[0].visible == .Indexed([0u64]) && d.running == op.key.serial
+        d.result_action(target,.CloseFind)
+        assert d.tabs[0].results[0].visible == .Identity(2)
+        d.tabs[0].results[0].order(0,false)
+        d.open_grid_menu(click)?
+        d.frame(op.key,.Rows(0,[[.Text("10"),.Text("earlier")]]),4,state.preferences,pool)
+        assert (try d.grid_menu(.Choose(d.focus_request,.Some(0)),pool)) is .Err(.Conflict(_))
+        d.tabs[0].results[0].select(Point { row: 1,col: 1 },false)
+        d.act(.Grid(d.result_target(),input_at(.Key { key: .Enter,repeat: false },0.0,0.0)),pool,state,0)?
+        let .Value(open) = d.panel else { assert false; return }
+        assert open.body.read_only && open.body.text == raw && open.json
+        let field = open.target.clone()
+        d.frame(op.key,.Rows(0,[[.Text("12"),.Text("new neighbour")]]),5,state.preferences,pool)
+        assert d.tabs[0].results[0].focus.row == 2
+        d.record_input(.Format,0)?
+        assert d.panel is .Value(value) && value.formatted && value.body.text.contains("雪")
+        let current = RecordOrigin.Live(d.grid_origin()?)
+        assert current != field.origin && current.same_value(field.origin)
+        assert d.tabs[0].results[0].record_action(current,.Field(field.clone(),.Copy),.Value(true))? is .Copy(value,false) && value == raw
+        d.tabs[0].results[0].select(Point { row: 1,col: 1 },false)
+        let other = RecordOrigin.Live(d.grid_origin()?)
+        assert (try d.tabs[0].results[0].record_action(other,.Field(field,.Copy),.Value(false))) is .Err(.Conflict(_))
+        d.panel = .None
+        d.frame(op.key,.End(0,4,0,false,6),6,state.preferences,pool)
+        d.frame(op.key,.Verifying,7,state.preferences,pool)
+        assert CommandAction.InspectValue.reason(d).is_empty() && !CommandAction.Copy(.CSV).reason(d).is_empty()
+        let report = Report { results: [Grid { columns: move cols,complete: true,seen: 4,emitted: 4,elapsed_ms: 6 }] }
+        assert d.finish(Finished { key: op.key,answer: .Executed(move report) },mut state)
+        assert CommandAction.Copy(.CSV).reason(d).is_empty() && state.history.len() == 1 && pool.inputs[1].len() == 0
+    }
+}
+
+test "a restored query dock follows the active result and a choice during streaming beats the final receipt" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(7,Profile.offline("Inspect"),Explorer {},true)
+        let state = State {}
+        let saved = InspectorLayout { open: true,bottom: true }
+        d.query_inspector = .Some(saved)
+        d.tabs[0].editor.replace("UPDATE items SET id=id; SELECT 1; SELECT 2;",.SQLite)
+        d.run(pool,state.preferences,Intent { scope: .All })?
+        let key = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+        let r = Report {}
+        for i in 0..3 {
+            let g = Grid { complete: true,elapsed_ms: 4 }
+            if i > 0 { g.columns.push(Column { name: "n" }); g.emitted = 1; g.seen = 1 }
+            d.frame(key,.Schema(i,g.columns.clone()),2+i*4,state.preferences,pool)
+            if i > 0 { d.frame(key,.Rows(i,[[.Text("$i")]]),3+i*4,state.preferences,pool) }
+            d.frame(key,.End(i,g.seen,0,false,4),4+i*4,state.preferences,pool)
+            r.results.push(move g)
+            if i == 1 {
+                d.result_action(d.result_target(),.Select(1))
+                assert d.tabs[0].results[1].inspector_layout() == .Some(saved)
+                assert !d.tabs[0].results[1].selected
+                d.tabs[0].results[1].record.search = "private"
+                d.act(.Inspect,pool,state,0)?
+            }
+        }
+        let closed = InspectorLayout { bottom: true,open: false }
+        assert d.tabs[0].results[2].inspector_layout() == .Some(closed)
+        d.result_action(d.result_target(),.Select(0))
+        d.result_action(d.result_target(),.Select(2))
+        assert d.tabs[0].results[2].record.search.is_empty()
+        assert d.finish(Finished { key,answer: .Executed(move r),elapsed_ms: 12 },mut state)
+        assert d.tabs[0].index == 2 && d.tabs[0].results[2].inspector_layout() == .Some(closed)
+        assert d.capture(state).layout.view.query_inspector == .Some(closed)
+    }
+}
+
+test "a picker binds all 256 results to one execution, including empty, affected and truncated results" {
+    let d = Desk.new(1,Profile.offline(),Explorer {},true)
+    d.tabs[0].start_stream(Options { limit: 2,bytes: 32*MIB })
+    for i in 0..256 {
+        let cols: Vec<Column> = if i == 0 { [] } else { [Column { name: "record" }] }
+        d.tabs[0].receive(.Schema(i,move cols),i,MIB)?
+        if i == 255 { d.tabs[0].receive(.Rows(i,[[.Text("a")],[.Text("b")]]),i,MIB)? }
+        d.tabs[0].receive(.End(i,if i == 255 { 3 } else { 0 },if i == 0 { 3 } else { 0 },i == 255,1),i,MIB)?
+    }
+    assert d.tabs[0].index == 0 && !d.tabs[0].has_grid()
+    let f = Picker.new(d,.Results)
+    f.collect(Workbench {},d,true)
+    assert f.items.len() == 256 && f.items[0].detail == "3 rows affected" && f.items[1].detail == "0 rows"
+    assert f.items[255].detail == "2 retained · partial"
+    f.step(.First)
+    assert f.selected == .Some(0)
+    f.step(.Last)
+    assert f.selected == .Some(255)
+    d.tabs[0].index = 255
+    assert d.tabs[0].result_notice().contains("2 rows per result / 32 MiB per query")
+    assert f.matches(d)
+    d.tabs[0].start_stream()
+    assert !f.matches(d)
+}
+
+test "a failed script retains its completed prefix without claiming those rows in History" {
+    provide { std.sys.Host,Native } {
+        let d = Desk.new(5,Profile.offline(),Explorer {},true)
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        d.tabs[0].editor.replace("SELECT :private; SELECT bad()",.SQLite)
+        d.tabs[0].parameters = r#"{"private":"secret-not-on-disk"}"#
+        d.run(pool,state.preferences,Intent { scope: .All })?
+        let key = TaskKey { workspace: d.id,document: 1,serial: d.running }
+        let cols: Vec<Column> = [Column { name: "first" }]
+        d.frame(key,.Schema(0,cols.clone()),2,state.preferences,pool)
+        d.frame(key,.Rows(0,[[.Text("secret-not-on-disk")]]),3,state.preferences,pool)
+        d.frame(key,.End(0,1,0,false,4),4,state.preferences,pool)
+        let report = Report { error: .Some(.Query("server echoed secret-not-on-disk")),server_timeout: true,
+            position: .Some(4),results: [Grid { columns: move cols,emitted: 1,complete: true }] }
+        assert d.finish(Finished { key,answer: .Executed(move report),timing: .Some(QueryTiming {
+            submission: .Submitted,started: d.started }) },mut state)
+        assert d.tabs[0].failure_summary() == "Query timed out · 1 complete result"
+        assert !d.tabs[0].fresh && d.tabs[0].position.is_none() && d.tabs[0].results[0].source.rows.len() == 1
+        assert state.history.len() == 1 && state.history[0].row_count == 0 && state.history[0].error.is_some()
+        assert !std.json.encode(state).contains("secret-not-on-disk")
+        assert !d.tabs[0].execution_details().contains("secret-not-on-disk")
+    }
+}
+
+/// Exercise the real driver and the same bounded channel as a worker, with
+/// at most two retained rows so the test can drain it synchronously.
+priv fn deliver_capture(mut d: Desk,pool: Workers,db: Session,t: Ticket,state: State,text: str) -> Finished
+    needs { Drivers,std.sys.Clock } fails { Error } {
+    d.tabs[0].editor.select(0,d.tabs[0].editor.text.len())
+    d.tabs[0].editor.replace(text,.SQLite)
+    d.run(pool,state.preferences,Intent { scope: .All,kind: .Editing })?
+    let job = pool.inputs[d.id%pool.inputs.len()].recv() ?? fail .Input("No editing job")
+    let .Capture { text: sql,options } = job.work else { fail .Input("Expected an editing job") }
+    assert options.delivery is .EditStream && options.limit == 2 && d.tabs[0].progress.phase is .Proving
+    let timing = QueryTiming { started: job.queued }
+    let report = provide { Progressive(pool.output,job.key,t,job.queued),Connected(db,t) } {
+        capture_select(sql,options,mut timing)
+    }
+    assert db.transaction() is .Idle
+    while pool.output.try_recv() is .Ok(reply) {
+        let .Frame(frame) = move reply.answer else { fail .Input("Worker emitted an unexpected reply") }
+        d.frame(reply.key,move frame,reply.elapsed_ms,state.preferences,pool)
+    }
+    assert d.tabs[0].progress.error.is_none()
+    d.frame(job.key,.Verifying,elapsed(job.queued),state.preferences,pool)
+    Finished { key: job.key,answer: .Executed(move report),elapsed_ms: elapsed(job.queued),timing: .Some(move timing) }
+}
+
+test "streamed SQLite proof binds exact rows, storage classes and origins; rejection restores only read-only evidence" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let tmp = std.r#test.TempDir.with_prefix("rowboat-stream-edit")?
+        defer tmp.close_quiet()
+        let p = file_profile(tmp.join("proof.db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE items(id INTEGER PRIMARY KEY, v, payload BLOB)")?
+            let _ = select_sql("INSERT INTO items VALUES(1,1.25,X'00ff'),(2,'1.25',NULL),(3,42,X'00')")?
+        }
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State { preferences: Preferences { query_row_limit: 2 } }
+        let d = Desk.new(4,p,Explorer { schema: "main" },true)
+        let text = "SELECT id, v AS value, payload FROM items ORDER BY id"
+        let ready = deliver_capture(mut d,pool,db,t,state,text)?
+        assert ready.timing is .Some(time) && time.submission is .Submitted
+        assert d.tabs[0].results.len() == 1 && d.tabs[0].results[0].source.edits.is_none()
+        assert d.tabs[0].results[0].source.complete && !d.tabs[0].fresh
+        assert d.tabs[0].results[0].source.truncated && d.tabs[0].results[0].source.seen == 3
+        let .Executed(report) = ready.answer else { fail Error.Input("Missing SQL reply") }
+        assert report.error.is_none() && report.results[0].rows.is_empty()
+        let .Some(proof) = report.results[0].edits else { fail Error.Input("No editing proof") }
+        assert proof.storage.len() == 2 && proof.storage[0] == [.Integer(1),.Real(1.25f64.to_bits()),.Blob]
+        assert proof.storage[1] == [.Integer(2),.Text,.Null] && proof.rows == d.tabs[0].results[0].source.rows
+        assert proof.spec.target.session == 8 && proof.spec.origins == report.results[0].origins
+        for n in 0..5 {
+            let copy = d.tabs[0].results[0].clone()
+            let wrong = report.results[0].clone()
+            if n == 0 { copy.source.rows[0][1] = .Text("different") }
+            if n == 1 { wrong.origins[0].table = "different" }
+            if n == 2 { wrong.columns[0].name = "different" }
+            let room = if n == 3 { origin_cost(wrong.origins)-1 } else { MIB }
+            if n < 4 { assert (try copy.confirm(move wrong,room,true)).is_err() }
+            else {
+                let available = origin_cost(wrong.origins)+proof.retained-1
+                let added = copy.confirm(move wrong,available,true)?
+                assert added == origin_cost(copy.source.origins) && copy.source.edit_reason == PROOF_LIMIT
+                assert copy.source.rows == proof.rows && copy.retained == copy.source.retained()
+            }
+            assert copy.source.edits.is_none()
+        }
+        assert d.finish(move ready,mut state)
+        assert d.tabs[0].fresh && d.tabs[0].results[0].source.edits.is_some()
+        assert d.tabs[0].results[0].source.columns[0].primary_key
+        assert d.tabs[0].results[0].retained == d.tabs[0].results[0].source.retained()
+        assert state.history[0].row_count == 2 && d.tabs[0].progress.first_batch.is_some()
+        d.tabs[0].results[0].select(Point { row: 1,col: 1 },false)
+        let bad = deliver_capture(mut d,pool,db,t,state,"SELECT v FROM items")?
+        assert bad.timing is .Some(time) && time.submission is .ProofRejected
+        assert d.tabs[0].results.is_empty() && d.tabs[0].prior.is_some()
+        assert !d.finish(move bad,mut state)
+        assert state.history.len() == 1 && d.jobs.recent[0].outcome is .NotSubmitted
+        assert d.tabs[0].source is .Some(src) && src.executed() is .Some(sent) && sent == text && !src.matches_editor(d.tabs[0])
+        assert d.tabs[0].progress.phase is .Finished(.Previous) && d.tabs[0].problem.contains("SQL not submitted")
+        assert !d.tabs[0].fresh && d.tabs[0].results[0].source.edits.is_none() && !d.row_reason(.Update).is_empty()
+        assert d.tabs[0].results[0].focus == Point { row: 1,col: 1 }
+        assert d.tabs[0].results[0].retained == d.tabs[0].results[0].source.retained()
+        let submitted = "SELECT id FROM items WHERE missing = 1"
+        let failed = deliver_capture(mut d,pool,db,t,state,submitted)?
+        assert failed.timing is .Some(time) && time.submission is .Submitted
+        assert d.finish(move failed,mut state)
+        assert state.history.len() == 2 && state.history[1].sql == submitted && state.history[1].row_count == 0
+        assert d.tabs[0].progress.phase is .Finished(.Previous) && !d.tabs[0].problem.contains("SQL not submitted")
+        assert d.tabs[0].results[0].source.rows.len() == 2
+        let empty = deliver_capture(mut d,pool,db,t,state,"SELECT id FROM items WHERE id = 0")?
+        assert d.finish(move empty,mut state)
+        assert d.tabs[0].fresh && d.tabs[0].prior.is_none() && d.tabs[0].results[0].source.rows.is_empty()
+        assert d.tabs[0].results[0].source.edits.is_some() && d.tabs[0].progress.first_batch.is_none()
+    }
+}
+
+test "live edits own their execution while a rerun requires the exact range, parameters, SQL and session" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("rowboat-binding")?
+        defer tmp.close_quiet()
+        let p = file_profile(tmp.join("items.db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(18)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State { preferences: Preferences { query_row_limit: 2 } }
+        let text = "SELECT id,name AS label FROM items WHERE id=:id"
+        let d = Desk.new(4,p,Explorer { schema: "main" },true)
+        d.tabs[0].parameters = r#"{"id":1}"#
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE items(id INTEGER PRIMARY KEY,name TEXT)")?
+            let _ = select_sql("INSERT INTO items VALUES(1,'original'),(2,'other')")?
+        }
+        let ready = deliver_capture(mut d,pool,db,t,state,text)?
+        assert d.finish(move ready,mut state) && d.current_edit_source()
+        let selected = d.result_target()
+        assert d.tabs[0].execution_details().contains("Update target: \"main\".\"items\" · 64 MiB")
+        assert CommandAction.RerunForEditing.reason(d).is_empty()
+        assert d.matching_result_scope(false) == d.matching_result_scope(true)
+        d.tabs[0].execution += 1
+        assert (try d.act(.Capture(.Some(selected)),pool,state,0)).is_err() && d.running == 0
+        d.tabs[0].execution -= 1
+        d.tabs[0].results.push(Sheet.new(Grid {}))
+        assert d.matching_result_scope(true).is_none() && d.matching_result_scope(false).is_none()
+        assert (try d.act(.Capture(.Some(selected)),pool,state,0)).is_err()
+        let _ = d.tabs[0].results.pop()?
+        d.tabs[0].results[0].source.complete = false
+        assert d.matching_result_scope(true).is_none() && d.matching_result_scope(false).is_none()
+        d.tabs[0].results[0].source.complete = true
+        d.tabs[0].display_plan = true
+        assert d.matching_result_scope(true).is_none() && d.matching_result_scope(false).is_none()
+        d.tabs[0].display_plan = false
+        d.tabs[0].editor.select(1,4)
+        assert (try d.act(.Capture(.Some(selected)),pool,state,0)).is_err()
+        d.tabs[0].editor.select(0,0)
+        d.tabs[0].parameters = r#"{"id":2}"#
+        assert (try d.act(.Capture(.Some(selected)),pool,state,0)).is_err()
+        d.tabs[0].editor.select(0,text.len())
+        d.tabs[0].editor.replace("DELETE FROM items",.SQLite)
+        assert (try d.act(.Capture(.Some(selected)),pool,state,0)).is_err()
+        assert d.running == 0 && d.current_edit_source() && d.result_target() == selected
+        d.tabs[0].results[0].select(Point { col: 1 },false)
+        d.row_form(.Update)?
+        d.form_input(.Input(1,"revised"),0)?
+        d.tabs[0].execution += 1
+        assert (try d.stage_form()).is_err() && d.staged.is_none()
+        d.tabs[0].execution -= 1
+        d.stage_form()?
+        assert d.staged is .Some(st) && st.target == selected
+        d.review(0)?
+        d.tabs[0].execution += 1
+        assert d.review_target(0).is_none() && (try d.prepare_batch()).is_err()
+        assert (try d.review_input(.Jump,0)).is_err() && (try d.review_input(.Undo,0)).is_err()
+        d.tabs[0].execution -= 1
+        d.generation += 1
+        assert !d.current_edit_source() && (try d.prepare_batch()).is_err()
+        d.generation -= 1
+        d.prepare_batch()?
+        let .Some(submitted) = d.staged else { fail Error.Input("Missing original edit") }
+        provide { Connected(db,t) } {
+            let report = submitted.batch.apply(92)
+            assert report.state is .Committed && report.affected == 1
+            d.complete_edits(move report)
+            assert select_sql("SELECT name FROM items ORDER BY id")?.strings() == ["revised","other"]
+        }
+        assert !d.current_edit_source() && d.staged.is_none() && !d.tabs[0].fresh
+        assert d.tabs[0].editor.text == "DELETE FROM items" && state.history.len() == 1 && state.history[0].sql == text
+    }
+}
+
+test "editing overflow explains a first result, restores an earlier result and never retains write authority" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(3,Profile.offline(),Explorer {},true)
+        let state = State {}
+        d.tabs[0].editor.replace("SELECT id FROM items",.SQLite)
+        for i in 0..2 {
+            let previous = d.tabs[0].prior_cost()
+            let available = d.available(state.preferences,.Some(1))
+            d.run(pool,state.preferences,Intent { scope: .All,kind: .Editing })?
+            let key = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+            let .Some(source) = d.tabs[0].source else { fail Error.Input("Missing run source") }
+            assert d.available(state.preferences)+previous+source.retained() == available
+            assert d.available(state.preferences,.None,.Some(1))+source.retained() == available
+            let cols: Vec<Column> = [Column { name: "id" }]
+            d.frame(key,.Schema(0,cols.clone()),1,state.preferences,pool)
+            d.frame(key,.Rows(0,[[.Text("row $i")]]),2,state.preferences,pool)
+            d.frame(key,.End(0,3,0,true,3),3,state.preferences,pool)
+            let r = Report { results: [Grid { columns: move cols,complete: true,edit_reason: EDIT_LIMIT,
+                emitted: 1,seen: 3,truncated: true,elapsed_ms: 3 }] }
+            assert d.finish(Finished { key,answer: .Executed(move r),
+                timing: .Some(QueryTiming { started: d.started,submission: .Submitted }) },mut state)
+            assert d.tabs[0].results[0].source.value(0,0) == "row 0" && !d.current_edit_source()
+            assert d.tabs[0].results[0].source.edits.is_none() && d.tabs[0].prior.is_none()
+            if i == 0 {
+                assert state.history[0].row_count == 1 && state.history[0].error.is_none()
+                assert d.tabs[0].fresh && d.row_reason(.Update) == EDIT_LIMIT
+                assert d.tabs[0].result_notice().contains("Read-only") && d.tabs[0].result_notice().contains("64 MiB editing limit")
+            } else {
+                assert previous > 0 && d.tabs[0].progress.phase is .Finished(.Previous) && !d.tabs[0].fresh
+                assert d.tabs[0].problem == EDIT_LIMIT && state.history[1].error == .Some(EDIT_LIMIT)
+                assert d.tabs[0].result_notice().contains("Previous result · read-only")
+                assert d.matching_result_scope(true).is_none() && d.matching_result_scope(false).is_none()
+            }
+        }
+        let prefs = Preferences { query_result_limit_mib: 16 }
+        d.tabs[0].results[0].retained = prefs.result_budget()
+        let execution = d.tabs[0].execution
+        assert (try d.run(pool,prefs,Intent { scope: .All,kind: .Editing })) is .Err(.Limit(_))
+        assert d.running == 0 && d.tabs[0].execution == execution && d.tabs[0].results[0].source.value(0,0) == "row 0"
+    }
+}
+
+test "an omitted editing attempt restores the original small selection, frees its reservation and redacts History" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = Desk.new(3,Profile.offline(),Explorer {},true)
+        let state = State { preferences: Preferences { query_result_limit_mib: 16 } }
+        let original = "SELECT id FROM customers"
+        let prefix = " ".repeat(MIB)
+        d.tabs[0].editor = Editor.new("$prefix$original",.SQLite)
+        d.tabs[0].editor.select(prefix.len(),prefix.len()+original.len())
+        d.run(pool,state.preferences,Intent { scope: .Selection })?
+        let key = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+        let cols: Vec<Column> = [Column { name: "id" }]
+        d.frame(key,.Schema(0,cols.clone()),1,state.preferences,pool)
+        d.frame(key,.Rows(0,[[.Text("79")]]),2,state.preferences,pool)
+        d.frame(key,.End(0,1,0,false,3),3,state.preferences,pool)
+        let initial = Report { results: [Grid { columns: move cols,complete: true,seen: 1,emitted: 1,elapsed_ms: 3 }] }
+        assert d.finish(Finished { key,answer: .Executed(move initial) },mut state)
+        let cost = d.tabs[0].prior_cost()
+        assert cost > 4096 && cost < 8192 && d.available(state.preferences)+cost == state.preferences.result_budget()
+        assert d.tabs[0].source is .Some(src) && src.capture is .Result(_, .Document)
+        let private_value = "private-example".repeat(2300)
+        let parameters = ":v,".repeat(32)
+        let template = "SELECT ${parameters}absent FROM customers"
+        d.tabs[0].parameters = "{\"v\":\"$private_value\"}"
+        d.tabs[0].editor = Editor.new(template,.SQLite)
+        d.run(pool,state.preferences,Intent { scope: .All,kind: .Editing })?
+        assert d.tabs[0].prior.is_some() && d.tabs[0].progress.pending_template == template
+        let .Some(failed) = d.tabs[0].source else { fail Error.Input("Missing editing attempt") }
+        assert failed.capture is .Omitted(.Submission) && failed.rewritten
+        assert d.available(state.preferences)+cost+failed.retained() == state.preferences.result_budget()
+        let second = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+        d.tabs[0].editor = Editor.new("SELECT changed",.SQLite)
+        let failure = Report { error: .Some(.Query("server echoed $private_value")),position: .Some(8) }
+        assert d.finish(Finished { key: second,answer: .Executed(move failure),
+            timing: .Some(QueryTiming { started: d.started,submission: .Submitted }) },mut state)
+        assert d.tabs[0].progress.phase is .Finished(.Previous) && d.tabs[0].prior.is_none()
+        assert d.tabs[0].progress.pending_template.is_empty() && d.tabs[0].position.is_none()
+        assert d.tabs[0].results[0].source.value(0,0) == "79" && d.tabs[0].pin_source()? == original
+        assert d.available(state.preferences)+cost == state.preferences.result_budget()
+        assert state.history.len() == 2 && state.history[1].sql == template && state.history[1].error.is_some()
+        assert !std.json.encode(state).contains("private-example") && !d.tabs[0].execution_details().contains("private-example")
+        assert d.matching_result_scope(true).is_none() && !d.current_edit_source()
+        d.tabs[0].clear_session_results()
+        assert d.available(state.preferences) == state.preferences.result_budget()
+    }
+}
+
+test "proof rejection without a grid has no History; a missing proof on a submitted run fails closed" {
+    provide { std.sys.Host,Native } {
+        let d = Desk.new(3,Profile.offline(),Explorer {},true)
+        let state = State {}
+        let pool = Workers.new()
+        defer pool.close()
+        d.tabs[0].editor.replace("SELECT id FROM items",.SQLite)
+        let intent = Intent { scope: .All,kind: .Editing }
+        d.run(pool,state.preferences,intent)?
+        let key = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+        let rejected = Finished { key,answer: .Executed(Report { error: .Some(.Input("Missing key")) }),
+            timing: .Some(QueryTiming { started: d.started,submission: .ProofRejected }) }
+        assert !d.finish(move rejected,mut state) && state.history.is_empty()
+        assert d.tabs[0].failure_summary() == "SQL not submitted" && d.tabs[0].results.is_empty()
+        d.run(pool,state.preferences,intent)?
+        let next = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: d.running }
+        let cols: Vec<Column> = [Column { name: "id" }]
+        d.frame(next,.Schema(0,cols.clone()),0,state.preferences,pool)
+        d.frame(next,.End(0,0,0,false,0),0,state.preferences,pool)
+        let r = Report { results: [Grid { columns: move cols,complete: true }] }
+        assert d.finish(Finished { key: next,answer: .Executed(move r),
+            timing: .Some(QueryTiming { started: d.started,submission: .Submitted }) },mut state)
+        assert d.tabs[0].problem.contains("Missing execution proof") && !d.tabs[0].fresh
+        assert state.history.len() == 1 && state.history[0].error.is_some()
+    }
+}
+
+test "an unverified context blocks Run and switching, and a verified switch never relabels results" {
+    provide { std.sys.Host,Native } {
+        let p = parse_url("postgres://test@localhost/db")?.profile
+        let d = Desk.new(12,p.clone(),Explorer { database: "db",schema: "a",selected: "b" },true)
+        let pool = Workers.new()
+        defer pool.close()
+        d.tabs[0].editor.replace("SELECT 1;",.PostgreSQL)
+        d.accept_context(.Unverified("check failed"))
+        let prefs = Preferences { query_result_limit_mib: 16 }
+        assert (try d.run(pool,prefs,Intent { scope: .Current })).is_err()
+        assert !d.database_reason().is_empty()
+        d.accept_context(.Identity("x",43))
+        assert d.explorer.schema == "x" && d.explorer.selected == "b"
+        assert d.explorer.epoch == 43 && d.explorer.database == "db"
+        d.run(pool,prefs,Intent { scope: .Current })?
+        let key = TaskKey { workspace: 12,document: 1,serial: d.running }
+        let cols: Vec<Column> = [Column { name: "id" }]
+        d.frame(TaskKey { workspace: 99,document: 1,serial: d.running },.Schema(0,[]),0,prefs,pool)
+        assert d.tabs[0].results.is_empty()
+        d.frame(key,.Schema(0,cols.clone()),0,prefs,pool)
+        d.frame(key,.Rows(0,[[.Text("1")]]),3,prefs,pool)
+        d.frame(key,.End(0,1,0,false,4),4,prefs,pool)
+        let state = State { preferences: prefs.clone(),connections: [p.clone()] }
+        let report = Report { results: [Grid { columns: move cols,emitted: 1,complete: true }] }
+        assert d.finish(Finished { key,answer: .Executed(move report) },mut state)
+        assert d.available(prefs) < 16*MIB && d.available(prefs,.Some(1)) == 16*MIB
+        d.transaction = .Active
+        assert !d.database_reason().is_empty()
+        d.transaction = .Idle
+        let old = d.result_target()
+        d.result_action(old,.Find("not here"))
+        assert d.show_find && d.tabs[0].results[0].visible.is_empty()
+        let next = p.clone()
+        next.database = "other"
+        d.switched(move next,Explorer { database: "other",schema: "public" },.Some("test"))
+        d.result_action(old,.Find("stale"))
+        assert !d.show_find && d.tabs[0].results[0].visible == .Identity(1)
+        assert d.tabs[0].source is .Some(src) && src.database == "db" && !src.current(d)
+        assert (try d.pin(prefs)) is .Err(.Conflict(_)) && d.pins.items.is_empty()
+        assert d.tabs[0].results[0].source.value(0,0) == "1" && !d.tabs[0].fresh
+        assert state.history.len() == 1 && state.connections[0].database == "db"
+        d.disconnect(state)
+        assert !d.online && d.session_secret.is_none() && d.tabs[0].results.is_empty()
+        assert d.tabs[0].editor.text == "SELECT 1;"
+    }
+}

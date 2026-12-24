@@ -1,0 +1,147 @@
+namespace rowboat
+
+// An agent can only emit display text and a generic progress event. Neither
+// event carries an executable command, a database handle, or a tool payload.
+service Advice {
+    fn text(value: str)
+    fn activity()
+}
+layer SilentAdvice: Advice {
+    fn text(_value: str) {}
+    fn activity() {}
+}
+
+const DISABLED_HOST_NOTICE: str = "Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."
+const AGENT_LINE_LIMIT: u64 = 262144
+
+struct AdviceDecoder {
+    provider: AgentProvider
+    trusted: bool = false
+    checking: bool = false
+    text: str = ""
+}
+
+priv fn AdviceDecoder.tool(d: AdviceDecoder) needs { Advice } fails { Error } {
+    if !d.trusted { fail .Unsupported("Agent attempted a tool action; advice request stopped") }
+    Advice.activity()
+}
+
+priv fn AdviceDecoder.extract(d: AdviceDecoder,v: std.json.Value) -> str needs { Advice } fails { Error } {
+    let kind = field_text(v,"type")
+    let problem = "${d.provider.label()} could not complete the request; check its login and model outside Rowboat"
+    match d.provider {
+        .Codex => {
+            if kind == "error" || kind == "turn.failed" { fail .Output(problem) }
+            let part = item(v,"item")
+            let name = field_text(part,"type")
+            if kind == "item.completed" && name == "error" && field_text(part,"message") == DISABLED_HOST_NOTICE { return "" }
+            if kind.starts_with("item.") && name != "agent_message" && name != "reasoning" {
+                if !d.trusted || (kind == "item.started" && name == "command_execution") { d.tool()? }
+            }
+            if kind == "item.completed" && name == "agent_message" { return field_text(part,"text") }
+        }
+        .Claude => {
+            if kind == "result" {
+                if field_bool(v,"is_error") { fail .Output(problem) }
+                if d.text.is_empty() { return field_text(v,"result") }
+            }
+            if kind == "assistant" && item(item(v,"message"),"content") is .List { items } {
+                let parts: Vec<str> = []
+                let tool = false
+                for i in 0..items.len() {
+                    match field_text(items[i],"type") {
+                        "tool_use" => { tool = true }
+                        "text" => if item(items[i],"text") is .Str { value } { parts.push(value.clone()) }
+                        _ => ()
+                    }
+                }
+                if tool { d.tool()? }
+                return std.text.join(parts,"\n")
+            }
+        }
+        .Opencode => {
+            if kind == "error" { fail .Output(problem) }
+            let part = item(v,"part")
+            if kind == "tool_use" || kind == "tool" || field_text(part,"type") == "tool" { d.tool()?; return "" }
+            if kind == "text" { return field_text(part,"text") }
+        }
+    }
+    ""
+}
+
+fn AdviceDecoder.line(mut d: AdviceDecoder,line: str) needs { Advice } fails { Error } {
+    if d.checking { d.text.push(line); return }
+    if blank_text(line) { return }
+    let event = ordered_json(line) ?? fail .Output("Agent returned an unsupported automation stream")
+    let text = d.extract(event)?
+    if text.is_empty() { return }
+    let next = if d.text.is_empty() { "" } else { "\n" }
+    if d.text.len()+text.len()+next.len() > ADVICE_LIMIT { fail .Limit("Agent advice exceeded 128 KiB; request stopped") }
+    for c: u32 in text.chars() {
+        if c == 9 || c == 10 || (c >= 32 && (c < 127 || c > 159)) { next.push_scalar(c) }
+    }
+    d.text.push(next)
+    Advice.text(next)
+}
+
+priv fn AdviceDecoder.feed(mut d: AdviceDecoder,mut line: std.bytes.Bytes,chunk: [u8],eof: bool) needs { Advice } fails { Error } {
+    let start: u64 = 0
+    for i in 0..chunk.len+1 {
+        if i < chunk.len && chunk[i] != 10 { continue }
+        let end = if i == chunk.len { i } else { i+1 }
+        if line.len()+end-start > AGENT_LINE_LIMIT { fail .Limit("Agent output exceeded the 256 KiB line limit") }
+        line.push_bytes(chunk[start..end])
+        if i < chunk.len || (eof && line.len() > 0) {
+            d.line(std.text.from_utf8_slice(line.view_of()) ?? fail .Output("Agent returned invalid UTF-8"))?
+            line.clear()
+        }
+        start = end
+    }
+}
+
+/// Interleave bounded, nonblocking writes and drains. A helper that refuses
+/// stdin, holds either pipe open, or closes both then stalls remains cancellable.
+fn run_agent(cmd: std.sys.Command,input: [u8],move decoder: AdviceDecoder,t: Ticket) -> str
+    needs { std.sys.Process,std.sys.Clock,Advice,Native } fails { Error } {
+    t.check()?
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? fail .Output("Unable to start local agent; check its executable and login outside Rowboat")
+    defer child.abort()
+    let buf = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let received: u64 = 0
+    let diagnostics: u64 = 0
+    let eof = false
+    let done = false
+    let closed = false
+    while !closed || !eof || !done {
+        t.check()?
+        let progress = false
+        if !closed {
+            let n = write_child(mut child,input[sent..input.len])?
+            sent += n
+            progress = n > 0
+            if sent == input.len { child.close_stdin(); closed = true }
+        }
+        if !eof {
+            buf.clear()
+            eof = helper_stream(mut child,mut buf,true,if progress { 0 } else if !closed { 2000000 } else { 10000000 })?
+            received += buf.len()
+            if received > 2*MIB { fail .Limit("Agent output exceeded 2 MiB; request stopped") }
+            decoder.feed(mut line,buf.view_of(),eof)?
+        }
+        if !done {
+            buf.clear()
+            done = helper_stream(mut child,mut buf,false,if eof && !progress { 2000000 } else { 0 })?
+            diagnostics += buf.len()
+            if diagnostics > 2*MIB { fail .Limit("Agent diagnostics exceeded 2 MiB; request stopped") }
+        }
+        if eof && done && !closed && !progress { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    let status = wait_child(mut child,t)?
+    if !(status is .Code { code: 0 }) {
+        fail .Output("Agent exited unsuccessfully. Check authentication, model access and CLI compatibility outside Rowboat. Diagnostics withheld because they may contain sensitive data.")
+    }
+    if !decoder.checking && blank_text(decoder.text) { fail .Output("The agent returned no advice. Check its login and model configuration outside Rowboat.") }
+    move decoder.text
+}

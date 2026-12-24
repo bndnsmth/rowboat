@@ -1,0 +1,44 @@
+namespace rowboat
+
+test "all object subsets drive editor options, explorer groups and executable comparison modes" {
+    let d = Engine.PostgreSQL.descriptor()
+    for bits in 0..64 {
+        let kinds = ObjectKinds { views: bits & 1 != 0,materialized_views: bits & 2 != 0,functions: bits & 4 != 0,
+            procedures: bits & 8 != 0,triggers: bits & 16 != 0,sequences: bits & 32 != 0 }
+        d.tools.objects = .Some(.PgCatalog(kinds))
+        assert d.supports(.Objects) == (bits != 0)
+        let choices = object_choices(d)
+        assert choices.contains(.View) == kinds.views && choices.contains(.MaterializedView) == kinds.materialized_views
+        assert !choices.contains(.Role)
+        assert tree_group(d,0) && tree_group(d,1) && !tree_group(d,6)
+        for group in 2..6 {
+            assert tree_group(d,group) == kinds.contains(group_kind(group))
+            assert tree_group(d,group) == choices.contains(group_kind(group))
+        }
+        assert LiveMode.Tables.available(d)
+        assert LiveMode.Function.available(d) == kinds.functions && LiveMode.FunctionBody.available(d) == kinds.functions
+        assert LiveMode.Procedure.available(d) == kinds.procedures && !LiveMode.ProcedureBody.available(d)
+        assert LiveMode.Trigger.available(d) == kinds.triggers && LiveMode.Sequence.available(d) == kinds.sequences
+        assert LiveMode.ViewQuery.available(d) == kinds.views
+        assert (d.comparison_support(.Some(.Procedure),.Some(.RoutineBody)) is .ReviewOnly) == kinds.procedures
+    }
+}
+
+test "a review-only comparison callback cannot reset the current form or acquire a worker" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = comparison_desks()
+        s.live_action(.Open,pool,0)?
+        s.live_action(.Mode(.Procedure),pool,0)?
+        let serial = s.spaces[1].tool_serial
+        s.live_action(.Mode(.ProcedureBody),pool,0)?
+        assert s.spaces[1].tool_serial == serial
+        assert s.spaces[1].panel is .Live(form) && form.mode is .Procedure
+        let f = LiveForm { mode: .ProcedureBody,source: .Some(s.spaces[0].session_owner()),from: "a",into: "b",name: "p" }
+        assert (try s.submit_live(mut f,pool,.None)) is .Err(.Unsupported(_))
+        assert s.syncing.is_none() && pool.inputs[1].try_recv().is_err() && pool.inputs[2].try_recv().is_err()
+        let file = designer_desk(.SQLite)
+        assert !file.can_compare_to(s.spaces[1]) && !s.spaces[1].can_compare_to(file)
+    }
+}

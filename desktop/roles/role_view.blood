@@ -1,0 +1,174 @@
+namespace rowboat
+
+fn RolePanel.focus_key(f: RolePanel) -> ui.Id {
+    if f.reading { return ui.Id.none() }
+    let key = field_target("roles")
+    if f.op is .Directory { return key.child("list").child("filter") }
+    if f.op is .Matrix { return key.child("selection").child("f0").child("input") }
+    key.child("form").child("f0").child("input")
+}
+
+fn role_panel(mut v: ui.View<Msg>,d: Desk,f: RolePanel,p: Palette,frame: DialogFrame) {
+    let mode = if d.profile.read_only { "Read only" } else { d.engine.label() }
+    panel(mut v,frame,f.op.label(),"${d.profile.name}   ·   ${f.target.database}   ·   $mode",p,panel_problem(d)) { mut v,footer =>
+        if footer { role_footer(mut v,d,f,p) }
+        else if f.reading { draw_progress(mut v,d,p,frame.content.w) }
+        else if f.op is .Directory { role_directory(mut v,d,f,p,frame.content.w) }
+        else if f.op is .Matrix { matrix_view(mut v,d,f,p,frame.content.w) }
+        else { role_form(mut v,f,p,frame.content.w) }
+    }
+    if !f.reading && !(f.op is .Directory) { v.key(.Enter,ui.Mods { cmd: true },.Role(.Submit)) }
+}
+
+fn role_footer(mut v: ui.View<Msg>,d: Desk,f: RolePanel,p: Palette) {
+    if f.reading { chip(mut v,"cancel","Cancel",.Desk(.Stop),p,true); return }
+    chip(mut v,"close",if f.op.write() { "Cancel" } else { "Close" },.Dismiss,p)
+    if f.op is .Directory {
+        if f.offset > 0 { chip(mut v,"prev","Previous",.Role(.Page(std.u64.saturating_sub(f.offset,ROLE_PAGE))),p) }
+        if !f.names.principals.is_empty() { p.label(mut v,"page","${f.offset+1}–${f.offset+f.names.principals.len()}",p.body) }
+        if f.names.next_offset is .Some(n) { chip(mut v,"next","Next",.Role(.Page(n)),p) }
+        v.space()
+        chip(mut v,"reload","Refresh",.Role(.Page(f.offset)),p)
+        if !d.profile.read_only && d.engine.descriptor().has_role(.Create) { action(mut v,"create","+  Create role",.Role(.Open(.Create,"")),p,true) }
+        return
+    }
+    if !f.op.write() && d.engine.descriptor().has_role(.Directory) { chip(mut v,"list","Browse roles",.Role(.Open(.Directory,"")),p) }
+    v.space()
+    if f.matrix.is_some() { chip(mut v,"copy","Copy JSON",.Role(.Copy),p) }
+    let label = if f.op.write() { "Review SQL" } else if f.matrix.is_some() { "Inspect again" } else { "Inspect" }
+    action(mut v,"go",label,.Role(.Submit),p,true)
+}
+
+fn role_directory(mut v: ui.View<Msg>,d: Desk,f: RolePanel,p: Palette,width: f32) {
+    v.row("list",ui.Box.row(10.0)) { mut v =>
+        light_field(mut v,"filter","Filter the current page…",f.search,p,.Fill) { move text => .Role(.Field(.Search,move text)) }
+        if width > 764.0 { p.label(mut v,"tip","Other sessions can change page boundaries.",p.muted,12.0) }
+    }
+    let query = search_key(f.search)
+    let cap = positive((width-412.0)/8.6)
+    let matches: Vec<u64> = []
+    for i in 0..f.names.principals.len() {
+        if search_key(f.names.principals[i].role).contains(query) { matches.push(i) }
+    }
+    v.row("body",ui.Box { h: .Fill,gap: 17.0 }) { mut v =>
+        v.scroll("roles${f.offset}",ui.Box { h: .Fill,gap: 4.0 }) { mut v =>
+            if matches.is_empty() { p.label(mut v,"empty","No matching roles on this page",p.muted) }
+            for i in matches {
+                let name = f.names.principals[i].role
+                let active = name == f.name
+                let style = v.style(ui.Style { bg: .Some(rgb(if active { p.active } else { p.panel })),hover_bg: .Some(rgb(p.hover)),radius: 6.0 })
+                v.row("role$i",ui.Box { h: .Fixed(36.0),align: .Center,pad: ui.Insets.xy(12.0,0.0),style }) { mut v =>
+                    v.on_click(.Role(.Choose(i)))
+                    v.describe(0,name)
+                    p.label(mut v,"name",short_text(quote(name),cap),
+                        if active { p.accent } else { p.text },13.0,ui.FACE_MONO)
+                    v.space()
+                    p.label(mut v,"arrow","›",p.muted,16.0)
+                }
+            }
+        }
+        rule(mut v,"line",p,true)
+        v.scroll("manage",ui.Box { w: .Fixed(287.0),h: .Fill,gap: 7.0 }) { mut v =>
+            let title = if f.name.is_empty() { "Choose a role" } else { short_text(quote(f.name),30) }
+            p.label(mut v,"title",title,p.text,15.0,ui.FACE_MEDIUM)
+            for op in role_tools() {
+                if op is .Directory || op is .Create || !d.engine.descriptor().has_role(op) || d.profile.read_only && op.write() { continue }
+                if op is .Attributes || op is .GrantMembership { rule(mut v,"line${op.label()}",p) }
+                chip(mut v,op.label(),op.label(),.Role(.Open(op,f.name.clone())),p,op is .Matrix,.Fill)
+            }
+        }
+    }
+}
+
+fn role_field(mut v: ui.View<Msg>,key: RoleField,title: str,hint: str,value: str,p: Palette) {
+    panel_field(mut v,"f${ui.Choice.index(key)}",FieldLabel { title: title.clone(),hint: hint.clone() },value,p) { move s => .Role(.Field(key,move s)) }
+}
+
+fn role_form(mut v: ui.View<Msg>,f: RolePanel,p: Palette,area: f32) {
+    v.scroll("form",ui.Box { h: .Fill,gap: 15.0 }) { mut v =>
+        role_field(mut v,.Name,"Role name","Exact name, without SQL quotes",f.name,p)
+        match f.op {
+            .Inspect => p.label(mut v,"info","Inspect attributes, memberships and grants, including PUBLIC.",p.muted)
+            .Create | .Attributes | .Limits => {
+                let adapter = f.target.engine.descriptor()
+                if f.op is .Create && adapter.has_role(.SetPassword) { role_password(mut v,f,p) }
+                if !(f.op is .Limits) && adapter.has_role(.Attributes) { role_flags_view(mut v,f,p) }
+                if adapter.has_role(.Limits) {
+                    v.row("limits",ui.Box.row(13.0)) { mut v =>
+                        let hint = if f.op is .Create { "Server default" } else { "Unchanged" }
+                        role_field(mut v,.Limit,"Connection limit  ·  -1 is unlimited",hint,f.limit,p)
+                        role_field(mut v,.Expiry,"Password expiry  ·  timestamp or infinity",hint,f.expiry,p)
+                    }
+                }
+            }
+            .SetPassword => role_password(mut v,f,p)
+            .ClearPassword => p.label(mut v,"warn","This removes the role's password. Password authentication will fail.",p.amber)
+            .Drop => p.label(mut v,"warn","Drop this server-wide role. The server checks for dependencies in all databases.",p.amber)
+            .Rename => role_field(mut v,.Other,"New name","New role name",f.other,p)
+            .GrantMembership | .RevokeMembership => {
+                role_field(mut v,.Other,"Member role","The role receiving or losing membership",f.other,p)
+                if f.op is .GrantMembership { check_box(mut v,"admin","With admin option",f.option,.Role(.Option),p) }
+            }
+            .Grant | .Revoke => grant_fields(mut v,f,p,area)
+            _ => ()
+        }
+    }
+}
+
+fn role_password(mut v: ui.View<Msg>,f: RolePanel,p: Palette) {
+    let spec = ui.FieldSpec { h: .Fixed(32.0),style: v.style(ui.Style { bg: .Some(rgb(p.field)),
+        color: .Some(rgb(p.text)),border: .Some(rgb(p.line)),hover_border: .Some(rgb(p.muted)),
+        radius: 6.0,border_w: 1.0,pad: ui.Insets.xy(10.0,5.0),font: p.font(13.5) }) }
+    v.col("secret",ui.Box { gap: 6.0 }) { mut v =>
+        p.label(mut v,"label","New password  ·  Hidden in the review and never saved locally",p.body,13.0,ui.FACE_MEDIUM)
+        let hint = if f.reenter { "Re-enter the password to review again" } else if f.op is .Create { "Optional password" } else { "Enter a new password" }
+        v.text_field("value",hint,f.password.mask,spec) {
+            move edit => .Role(.Secret(move edit))
+        }
+        v.field_name("New password · hidden in review and never saved locally")
+    }
+}
+
+fn role_flags_view(mut v: ui.View<Msg>,f: RolePanel,p: Palette) {
+    let create = f.op is .Create
+    let style = box_style(mut v,p.panel,p.line,8.0)
+    v.col("flags",ui.Box { gap: 4.0,pad: ui.Insets.xy(13.0,10.0),style }) { mut v =>
+        for flag in role_flags() {
+            let chosen = f.attributes.get(flag)
+            if create && chosen.is_none() { chosen = .Some(flag is .Inherit) }
+            v.row(flag.word(),ui.Box.row(6.0)) { mut v =>
+                p.label(mut v,"title",flag.word(),p.body,13.0,ui.FACE_MONO)
+                v.space()
+                if !create { chip(mut v,"keep","Unchanged",.Role(.Flag(flag,.None)),p,chosen.is_none(),.Fixed(111.0)) }
+                chip(mut v,"yes","Enabled",.Role(.Flag(flag,.Some(true))),p,chosen == .Some(true),.Fixed(93.0))
+                chip(mut v,"no","Disabled",.Role(.Flag(flag,.Some(false))),p,chosen == .Some(false),.Fixed(93.0))
+            }
+        }
+    }
+}
+
+fn grant_fields(mut v: ui.View<Msg>,f: RolePanel,p: Palette,area: f32) {
+    let width = std.num.min(465.0,area-54.0)
+    ui.kit.segments(mut v,"scope",["Table","Schema","Database","Sequence"],ui.Choice.index(f.scope),
+        width,p.theme()) { n => .Role(.Scope(ui.Choice.from_index<GrantScope>(n) ?? .Table)) }
+    v.row("object",ui.Box.row(13.0)) { mut v =>
+        role_field(mut v,.Schema,if f.scope is .Database { "Database" } else { "Schema" },"Exact name",f.schema,p)
+        if f.scope is .Table || f.scope is .Sequence {
+            role_field(mut v,.Relation,if f.scope is .Table { "Table or view" } else { "Sequence" },"Exact name",f.relation,p)
+        }
+    }
+    p.label(mut v,"label","Privileges  ·  Choose one or more",p.text,14.0,ui.FACE_MEDIUM)
+    let choices: Vec<Privilege> = [.All]
+    for word in f.grant_target().allowed() { choices.push(Privilege.parse(word) ?? continue) }
+    let count = if area > 794.0 { 4u64 } else { 3u64 }
+    for n in 0..(choices.len()+count-1)/count {
+        v.row("row$n",ui.Box.row(6.0)) { mut v =>
+            for i in n*count..std.num.min(choices.len(),(n+1)*count) {
+                let item = choices[i]
+                chip(mut v,item.word(),item.word(),.Role(.Toggle(item)),p,f.privileges.contains(item),.Fill,35.0)
+            }
+        }
+    }
+    if f.op is .Grant { check_box(mut v,"option","With grant option",f.option,.Role(.Option),p) }
+    else { p.label(mut v,"warn","Revoking a direct privilege can leave access through other roles or PUBLIC.",p.amber) }
+}

@@ -1,0 +1,323 @@
+namespace rowboat
+
+/// The public JSON format uses a single value as the payload of VarChar,
+/// Char, Array, RawExpression and Literal. All other cases have named fields.
+@derive(std.Json,Eq,Show)
+enum BaseType {
+    SmallInt,Integer,BigInt,Boolean,Text,Blob,Real,Double,Date,Json,Jsonb,Uuid,Bytea
+    VarChar { size: u32 }
+    Char { size: u32 }
+    Decimal { precision: u8,scale: u8 }
+    Time { precision: Option<u8>,timezone: bool }
+    Timestamp { precision: Option<u8>,timezone: bool }
+    Custom { schema: str,name: str }
+}
+
+@derive(Eq,Show)
+struct DataType { base: BaseType,dimensions: u64 = 0 }
+
+@derive(Eq,Show)
+enum DefaultExpr { Literal(Cell),RawExpression(str) }
+
+fn bad_field(pos: u64,expected: str) -> std.json.Bad {
+    std.json.Bad { at: pos,field: .None,expected: expected.clone(),found: .Missing }
+}
+
+priv fn read_type(v: std.json.Value,depth: u64) -> DataType fails { Error } {
+    // The enclosing JSON decoder has bounded depth. Borrow each successive
+    // array payload; cloning the remaining subtree per dimension is quadratic.
+    if v is .Object { keys,values } {
+        if keys.len() != 1 { fail .Input("Expected one type variant") }
+        let kind = keys[0]
+        match kind {
+            "Array" => return read_type(values[0],depth+1)?
+            "VarChar" | "Char" => {
+                let size = decode_value<u32>(values[0])?
+                let base: BaseType = if kind == "Char" { .Char { size } } else { .VarChar { size } }
+                return DataType { base,dimensions: depth }
+            }
+            "Decimal" | "Time" | "Timestamp" | "Custom" => ()
+            _ => fail .Input("Invalid column type")
+        }
+    }
+    DataType { base: decode_value<BaseType>(v)?,dimensions: depth }
+}
+
+impl std.Json for DataType {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) {
+        for _ in 0..x.dimensions { std.json.put(mut out,mut at,"{\"Array\":") }
+        match x.base {
+            .VarChar { size } | .Char { size } => {
+                std.json.put(mut out,mut at,if x.base is .Char { .. } { "{\"Char\":" } else { "{\"VarChar\":" })
+                std.Json.to_json(size,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            }
+            _ => std.Json.to_json(x.base,mut out,mut at)
+        }
+        for _ in 0..x.dimensions { std.json.put(mut out,mut at,"}") }
+    }
+    fn from_json(bytes: [u8],mut at: u64) -> DataType fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> DataType fails { std.json.Bad } {
+        let pos = at
+        let value: std.json.Value = std.Json.from_json_at(bytes,mut at,depth)?
+        read_type(value,0) ?? fail bad_field(pos,"data type")
+    }
+    fn absent() -> DataType fails { std.json.Bad } { fail bad_field(0,"data type") }
+}
+
+impl std.Json for Cell {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) {
+        match x {
+            .Null => std.json.put(mut out,mut at,"\"Null\"")
+            .Text(text) => {
+                std.json.put(mut out,mut at,"{\"Text\":")
+                std.json.put_str(mut out,mut at,text)
+                std.json.put(mut out,mut at,"}")
+            }
+            .Binary(data) => {
+                std.json.put(mut out,mut at,"{\"Binary\":")
+                std.Json.to_json(data,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            }
+        }
+    }
+    fn from_json(bytes: [u8],mut at: u64) -> Cell fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> Cell fails { std.json.Bad } {
+        let pos = at
+        let value: std.json.Value = std.Json.from_json_at(bytes,mut at,depth)?
+        tagged_cell(value) ?? fail bad_field(pos,"cell")
+    }
+    fn absent() -> Cell fails { std.json.Bad } { fail bad_field(0,"cell") }
+}
+
+impl std.Json for DefaultExpr {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) {
+        match x {
+            .Literal(cell) => {
+                std.json.put(mut out,mut at,"{\"Literal\":")
+                std.Json.to_json(cell,mut out,mut at)
+            }
+            .RawExpression(text) => {
+                std.json.put(mut out,mut at,"{\"RawExpression\":")
+                std.json.put_str(mut out,mut at,text)
+            }
+        }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes: [u8],mut at: u64) -> DefaultExpr fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> DefaultExpr fails { std.json.Bad } {
+        let pos = at
+        let value: std.json.Value = std.Json.from_json_at(bytes,mut at,depth)?
+        let (tag,v) = tagged_value(value) ?? fail bad_field(pos,"default")
+        match tag {
+            "Literal" => .Literal(tagged_cell(v) ?? fail bad_field(pos,"literal"))
+            "RawExpression" => .RawExpression(v.as_str() ?? fail bad_field(pos,"raw expression"))
+            _ => fail bad_field(pos,"default")
+        }
+    }
+    fn absent() -> DefaultExpr fails { std.json.Bad } { fail bad_field(0,"default") }
+}
+
+fn Engine.ddl_name(engine: Engine,name: str) -> str fails { Error } {
+    validate_name(name)?
+    engine.quote(name)
+}
+
+fn Table.ddl(t: Table,engine: Engine) -> str fails { Error } {
+    validate_name(t.name)?
+    if !t.schema.is_empty() { validate_name(t.schema)? }
+    t.sql_name(engine)
+}
+
+/// Declaration rules are independent of query operators such as ANY(array).
+@derive(Copy)
+priv enum DeclarationFeature { Arrays, Blob, ExtendedTypes, TimeModifiers }
+
+priv fn SchemaProvider.require_declaration(p: SchemaProvider,feature: DeclarationFeature) fails { Error } {
+    match p {
+        .NativeAlter => match feature {
+            .Arrays => fail .Unsupported("Arrays require PostgreSQL")
+            .Blob => ()
+            .ExtendedTypes => fail .Unsupported("This declaration requires PostgreSQL")
+            .TimeModifiers => fail .Unsupported("SQLite requires plain TIME or TIMESTAMP")
+        }
+        .ServerDdl => match feature {
+            .Blob => fail .Unsupported("Use BYTEA for PostgreSQL binary columns")
+            .Arrays | .ExtendedTypes | .TimeModifiers => ()
+        }
+    }
+}
+
+priv fn SchemaProvider.float_type(p: SchemaProvider) -> BaseType {
+    match p { .NativeAlter => .Real, .ServerDdl => .Double }
+}
+
+priv fn SchemaProvider.double_name(p: SchemaProvider) -> str {
+    match p { .NativeAlter => "DOUBLE", .ServerDdl => "DOUBLE PRECISION" }
+}
+
+fn DataType.sql(t: DataType,engine: Engine) -> str fails { Error } {
+    let grammar = engine.descriptor().ddl
+    if t.dimensions != 0 { grammar.require_declaration(.Arrays)? }
+    let text = match t.base {
+        .SmallInt => "SMALLINT"
+        .Integer => "INTEGER"
+        .BigInt => "BIGINT"
+        .Boolean => "BOOLEAN"
+        .Text => "TEXT"
+        .Real => "REAL"
+        .Double => grammar.double_name()
+        .Date => "DATE"
+        .Blob => {
+            grammar.require_declaration(.Blob)?
+            "BLOB"
+        }
+        .Json => { grammar.require_declaration(.ExtendedTypes)?; "JSON" }
+        .Jsonb => { grammar.require_declaration(.ExtendedTypes)?; "JSONB" }
+        .Uuid => { grammar.require_declaration(.ExtendedTypes)?; "UUID" }
+        .Bytea => { grammar.require_declaration(.ExtendedTypes)?; "BYTEA" }
+        .Custom { schema,name } => {
+            grammar.require_declaration(.ExtendedTypes)?
+            Table { schema: schema.clone(),name: name.clone() }.ddl(engine)?
+        }
+        .VarChar { size } | .Char { size } => {
+            if size == 0 { fail .Input("Type size must be positive") }
+            if t.base is .Char { .. } { "CHAR($size)" } else { "VARCHAR($size)" }
+        }
+        .Decimal { precision,scale } => {
+            if precision == 0 || scale > precision { fail .Input("Invalid numeric precision or scale") }
+            "DECIMAL($precision, $scale)"
+        }
+        .Time { precision,timezone } | .Timestamp { precision,timezone } => {
+            if precision.is_some() || timezone { grammar.require_declaration(.TimeModifiers)? }
+            let kind = if t.base is .Time { .. } { "TIME" } else { "TIMESTAMP" }
+            if precision is .Some(p) {
+                if p > 6 { fail .Input("Time precision must be 0–6") }
+                kind.push("($p)")
+            }
+            if timezone { kind.push(" WITH TIME ZONE") }
+            kind
+        }
+    }
+    for _ in 0..t.dimensions { text.push("[]") }
+    text
+}
+
+/// Accept catalog spellings and user-entered type names only when they
+/// round-trip through a supported declaration. Unknown names are never SQL.
+fn parse_type(input: str,engine: Engine) -> DataType fails { Error } {
+    let grammar = engine.descriptor().ddl
+    let span = trim_space_span(input,0,input.len())
+    let dimensions: u64 = 0
+    while input[span.start..span.end].ends_with("[]") {
+        grammar.require_declaration(.Arrays)?
+        dimensions += 1
+        span = trim_space_span(input,span.start,span.end-2)
+    }
+    let name = lower(input[span.start..span.end].clone())
+    let args: Vec<u32> = []
+    let suffix = ""
+    if (try name.find("(")) is .Ok(start) {
+        let end = name.find(")") ?? fail .Input("Missing closing type parenthesis")
+        if end <= start+1 { fail .Input("Missing type arguments") }
+        let parameters = name[start+1..end].clone()
+        for s in parameters.split(",") {
+            let n = std.num.parse_u32(trim_space(s)) ?? fail .Input("Expected a numeric type parameter within range")
+            args.push(n)
+        }
+        suffix = trim_space(name[end+1..name.len()])
+        name = trim_space(name[0..start])
+    }
+    let base: BaseType = match name {
+        "varchar" | "character varying" | "char" | "character" => {
+            if args.len() != 1 || !suffix.is_empty() { fail .Input("Type requires one size") }
+            if name == "char" || name == "character" { .Char { size: args[0] } } else { .VarChar { size: args[0] } }
+        }
+        "decimal" | "numeric" => {
+            if args.is_empty() || args.len() > 2 || !suffix.is_empty() || args[0] > 255 { fail .Input("Expected precision[,scale]") }
+            let scale = if args.len() == 2 { args[1] } else { 0u32 }
+            if scale > args[0] { fail .Input("Invalid decimal scale") }
+            .Decimal { precision: args[0].to_u8(),scale: scale.to_u8() }
+        }
+        "time" | "time with time zone" | "time without time zone" |
+        "timestamp" | "timestamptz" | "timestamp with time zone" | "timestamp without time zone" => {
+            if args.len() > 1 || (args.len() == 1 && args[0] > 6) ||
+                !(suffix.is_empty() || suffix == "with time zone" || suffix == "without time zone") { fail .Input("Invalid time type") }
+            let precision: Option<u8> = if args.is_empty() { .None } else { .Some(args[0].to_u8()) }
+            let timezone = name == "timestamptz" || name.ends_with("with time zone") || suffix == "with time zone"
+            if name.starts_with("timestamp") { .Timestamp { precision,timezone } } else { .Time { precision,timezone } }
+        }
+        _ => {
+            if !args.is_empty() || !suffix.is_empty() { fail .Input("Unexpected type parameters") }
+            match name {
+                "smallint" | "int2" => .SmallInt
+                "integer" | "int4" | "int" => .Integer
+                "bigint" | "int8" => .BigInt
+                "boolean" | "bool" => .Boolean
+                "text" => .Text
+                "real" | "float4" => .Real
+                "float" => grammar.float_type()
+                "double precision" | "double" | "float8" => .Double
+                "date" => .Date
+                "json" => .Json
+                "jsonb" => .Jsonb
+                "uuid" => .Uuid
+                "bytea" => .Bytea
+                "blob" => .Blob
+                _ => fail .Unsupported("Unsupported data type: $input")
+            }
+        }
+    }
+    let result = DataType { base,dimensions }
+    let _ = result.sql(engine)?
+    result
+}
+
+/// Trusted DEFAULT, CHECK and USING fragments use standard strings. Keep
+/// only open delimiters; a long flat expression needs no token buffer.
+fn expression_sql(text: str,engine: Engine) -> str fails { Error } {
+    let span = trim_space_span(text,0,text.len())
+    if span.start == span.end || text.contains("\0") { fail .Input("Expected a nonempty expression without NUL") }
+    let stack: Vec<u8> = []
+    let at = 0u64
+    while at < text.len() {
+        let b = text.byte(at)
+        if sql_region(text,at,engine) is .Some(part) {
+            if part.kind is .Comment { fail .Input("Comments are not allowed in expressions") }
+            part.check(b)?
+            at = part.stop
+            continue
+        }
+        match b {
+            ';' => fail .Input("Statement separators are not allowed in expressions")
+            '(' => stack.push(')')
+            '[' => stack.push(']')
+            ')' | ']' => if (stack.pop() ?? 0) != b { fail .Input("Unbalanced expression") }
+            _ => ()
+        }
+        at += 1
+    }
+    if !stack.is_empty() { fail .Input("Unbalanced expression") }
+    "($text)"
+}
+
+priv fn LiteralSyntax.default_literal(syntax: LiteralSyntax,v: Cell) -> str fails { Error } {
+    match syntax {
+        .HexBlob => ()
+        .EscapeString => if v is .Text(s) && s.contains("\0") { fail .Input("PostgreSQL text cannot contain NUL") }
+    }
+    syntax.literal(v)
+}
+
+fn DefaultExpr.sql(d: DefaultExpr,engine: Engine) -> str fails { Error } {
+    match d {
+        .RawExpression(text) => expression_sql(text,engine)?
+        .Literal(v) => engine.descriptor().literals.default_literal(v)?
+    }
+}

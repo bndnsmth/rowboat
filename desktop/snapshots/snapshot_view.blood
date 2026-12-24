@@ -1,0 +1,466 @@
+namespace rowboat
+
+const PIN_PAGE: u64 = 16
+
+/// Row keys and value columns scroll independently. Follow keyboard moves
+/// once after layout, then leave both wheel positions under user control.
+fn Snapshots.measure_differences(mut pins: Snapshots,mut scene: ui.Scene<WindowMessage>) -> bool {
+    let .Some(diff) = pins.compared else { return false }
+    if pins.row >= diff.rows.len() || pins.field >= pins.mapping.columns.len() { return false }
+    let body = field_target("pins").child("changes")
+    let bounds = scene.rect_of(body) ?? return false
+    let size = ui.Size { w: bounds.w,h: bounds.h }
+    if !pins.reveal && pins.viewport == size { return false }
+    let rows = body.child("rows").child("list${pins.row/PIN_ROWS*PIN_ROWS}")
+    let fields = body.child("fields").child("data${pins.field/PIN_PAGE*PIN_PAGE}")
+    let selected = rows.child("r${pins.row}")
+    let field = fields.child("cell${pins.field}")
+    if scene.rect_of(selected).is_none() || scene.rect_of(field).is_none() { return false }
+    pins.viewport = size
+    pins.reveal = false
+    let moved = scene.reveal_control(selected)
+    scene.reveal_control(field) || moved
+}
+
+fn Desk.pin_focus(d: Desk) -> ui.Id {
+    let pins = d.pins
+    let body = field_target("pins")
+    if pins.running != 0 { return ui.Id.none() }
+    if pins.renaming.is_some() { return body.child("meta").child("name") }
+    match pins.page {
+        .Grid => d.grid_id()
+        .Source => body.child("source")
+        .Choose(_,_) => body.child("search").child("filter")
+        _ => ui.Id.none()
+    }
+}
+
+fn readonly_reply(move e: ui.InputEvent,owner: SheetOwner) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key,.. } => {
+            if key is .Escape || key is .Tab || key is .F { .. } { return .Pass }
+            if e.mods.cmd && !e.mods.opt && !e.mods.ctrl && key is .Char { ch } && ch == 'c' {
+                let format = if e.mods.shift { CopyAs.Headers } else { CopyAs.TSV }
+                if owner is .Catalog { return .Send(.Catalog(.Copy(format))) }
+                return .Send(.Pins(.Copy(format)))
+            }
+            if !sheet_key(key,e.mods) { return .Pass }
+        }
+        .Down { .. } | .Move | .Up { .. } | .Wheel { .. } | .Cancel | .Focus | .Blur => ()
+        _ => return .Pass
+    }
+    if owner is .Catalog { .Send(.Catalog(.Grid(move e))) } else { .Send(.Pins(.Grid(move e))) }
+}
+
+fn snapshot_panel(mut v: ui.View<Msg>,d: Desk,prefs: Preferences,p: Palette,frame: DialogFrame) {
+    let pins = d.pins
+    let title = match pins.page {
+        .Differences => "Result comparison"
+        .Choose(_,_) | .Mapping => "Compare snapshots"
+        _ => "Pinned results"
+    }
+    let prompt = if pins.running != 0 || d.problem { d.status.clone() } else { "" }
+    let compact = frame.size.w < 740.0 || frame.size.w < 900.0 && p.base_size > 15.0
+    let text = if compact { "${pins.items.len()}/8 pins  ·  Read only  ·  Cleared on disconnect" }
+        else { "${pins.items.len()} of 8 pins  ·  ${pins.retained()/1024} KiB  ·  Read only  ·  Memory only, cleared on disconnect" }
+    let layout = frame
+    if prompt.is_empty() && !(pins.page is .Mapping) {
+        layout.content.h = std.num.max(410.0,layout.size.h)
+    }
+    panel(mut v,layout,title,text,p,prompt) { mut v,footer =>
+        if footer { pin_footer(mut v,pins,p,layout.size.w) }
+        else { pin_body(mut v,d,prefs,p,prompt,layout.content) }
+    }
+    pin_keys(mut v,pins)
+}
+
+fn pin_body(mut v: ui.View<Msg>,d: Desk,prefs: Preferences,p: Palette,prompt: str,size: ui.Size) {
+        let pins = d.pins
+        if pins.running != 0 {
+            v.space()
+            p.label(mut v,"working","Comparing retained rows. The two snapshots will be available again when this finishes.",p.body)
+            v.space()
+            return
+        }
+        let i = pins.index(pins.active) ?? return
+        let pin = pins.items[i]
+        let map = pins.page is .Mapping || pins.page is .Choose(_,_)
+        if map { pin_mapping(mut v,pins,p,size.w); return }
+        if pins.page is .Differences { pin_differences(mut v,pins,p,size,d.status); return }
+        v.row("tabs",ui.Box.row(5.0)) { mut v =>
+            pin_choices(mut v,pins,p,size.w-40.0,.None)
+        }
+        if pins.page is .Source {
+            let who = "${pin.connection}  ·  ${pin.engine.label()}  ·  ${pin.database}  ·  Result ${pin.index+1}"
+            p.label(mut v,"who",short_text(who,positive((size.w-48.0)/(p.base_size*0.6))),p.text)
+            v.describe(0,who)
+            p.label(mut v,"when","Started ${pin.started}  ·  Captured ${pin.captured}",p.muted,12.0)
+            let warning = if d.status.starts_with("Copied") { d.status.clone() }
+                else if size.w < 710.0 { "Source may include sensitive values. Preview limited to 12,000 bytes." }
+                else { "Execution source may include parameter or filter values. Preview limited to 12,000 bytes." }
+            p.label(mut v,"warn",warning,p.amber,12.0)
+            let h = size.h-325.0-if prompt.is_empty() { 0.0 } else { 36.0 }
+            panel_editor(mut v,"source",pins.source,p,h) { move e,a,line => .Pins(.SourceInput(move e,a,line)) }
+            return
+        }
+        v.row("meta",ui.Box.row(6.0)) { mut v =>
+            if pins.renaming is .Some(name) {
+                light_field(mut v,"name","Snapshot name",name,p,.Fill) { move value => .Pins(.Name(move value)) }
+                v.on_key(.Enter,ui.Mods {},.Pins(.Save))
+                chip(mut v,"cancel","Cancel",.Pins(.Select(pin.id)),p)
+                action(mut v,"save","Save name",.Pins(.Save),p,true)
+            } else {
+                if size.w > 720.0 {
+                    let label = short_text(pin.name,positive((size.w-668.0)/8.0))
+                    p.label(mut v,"name",label,p.text,15.0,ui.FACE_SEMIBOLD)
+                }
+                chip(mut v,"rename","Rename",.Pins(.Rename),p)
+                chip(mut v,"source","Source…",.Pins(.Source),p)
+                let compact = size.w < 680.0 || p.base_size > 15.0 && size.w < 845.0
+                if !compact { v.space() }
+                light_field(mut v,"find",if compact { "Find…" } else { "Find in snapshot…" },pin.sheet.find,p,
+                    if compact { .Fill } else { .Fixed(if size.w < 780.0 { 144.0 } else { 190.0 }) }) { move text => .Pins(.Find(move text)) }
+                v.field_name("Find in snapshot")
+                v.on_key(.F(6),ui.Mods {},.Pins(.FocusGrid))
+                v.on_key(.Enter,ui.Mods {},.Pins(.FocusGrid))
+                if (try d.pin_origin()) is .Ok(origin) {
+                    chip(mut v,"inspect","Inspect",origin.control(.Show(!pin.sheet.inspect)),p,pin.sheet.inspect)
+                    v.describe(0,"Inspect pinned record")
+                }
+                chip(mut v,"copy","Copy",.Pins(.CopySelection(pin.sheet.pin_selection())),p)
+                v.describe(0,"Copy pinned selection")
+                chip(mut v,"close",if compact { "×" } else { "Close pin" },.Pins(.Close(pin.id)),p)
+                v.describe(0,"Close pin")
+            }
+        }
+        let stats = "${pin.sheet.visible.len()} of ${row_label(pin.sheet.source.rows.len())}  ·  ${pin.coverage}"
+        if size.w >= 740.0 && p.base_size <= 16.0 { stats.push("  ·  ${pin.captured}") }
+        v.row("stats",ui.Box.row(8.0)) { mut v =>
+            p.label(mut v,"counts",stats,if pin.partial { p.amber } else { p.muted },12.0)
+            if !d.problem && d.status.starts_with("Copied") {
+                v.space()
+                p.label(mut v,"copied",d.status,p.accent,12.0)
+                v.describe(ui.ALERT,d.status)
+            }
+        }
+        let inspecting = pin.sheet.inspect && pins.renaming.is_none()
+        let room = size.h-301.0-if prompt.is_empty() { 0.0 } else { 36.0 }
+        let dock: RecordDock = if room < RECORD_MIN+RECORD_GRIP+pin.sheet.grid_height(1.0) { .Short }
+            else if size.w < 930.0 { .Narrow } else if pin.sheet.bottom { .Below } else { .Right }
+        let layout = RecordLayout.new(pins.panes,pin.sheet,ui.Size { w: size.w-40.0,h: room },dock)
+        let key = d.readonly_index()
+        let group = if inspecting && layout.bottom { v.open_col_at("output",key,ui.Box.fill()) } else { v.open_row_at("output",key,ui.Box.fill()) }
+        defer v.end(move group)
+        sheet_surface(mut v,pin.sheet,Tab { id: pin.id,title: "" },p,clamp(prefs.grid_font_size,10.0,32.0),.Snapshot)
+        if inspecting && (try d.pin_origin()) is .Ok(origin) {
+            record_pane(mut v,pin.sheet,p,origin,layout)
+        }
+}
+
+fn pin_keys(mut v: ui.View<Msg>,pins: Snapshots) {
+    if pins.running != 0 { return }
+    if pins.page is .Mapping { v.key(.Enter,ui.Mods { cmd: true },.Pins(.Compare)) }
+    if pins.page is .Differences && pins.compared is .Some(diff) && !diff.rows.is_empty() {
+        for key in [ui.KeyIn.Up,.Down,.PageUp,.PageDown,.Home,.End,.Left,.Right] {
+            v.key(key,ui.Mods {},.Pins(.Move(key)))
+        }
+        v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.Pins(.CopyBefore))
+    }
+}
+
+fn pin_footer(mut v: ui.View<Msg>,pins: Snapshots,p: Palette,width: f32) {
+    let compact = width < 740.0 || width < 900.0 && p.base_size > 15.0
+    if pins.running != 0 {
+        v.space()
+        chip(mut v,"live","Return to live",.Dismiss,p)
+        action(mut v,"stop","Cancel comparison",.Pins(.Cancel),p,true)
+        return
+    }
+    if pins.page is .Source {
+        chip(mut v,"back","Back to snapshot",.Pins(.Select(pins.active)),p)
+        v.space()
+        action(mut v,"copy","Copy exact execution source",.Pins(.CopySource),p,true)
+        return
+    }
+    if !(pins.page is .Grid) { chip(mut v,"grid",if compact { "Pins" } else { "Pinned results" },.Pins(.Select(pins.active)),p) }
+    chip(mut v,"live",if compact { "Live" } else { "Return to live" },.Dismiss,p)
+    v.space()
+    if pins.page is .Grid { chip(mut v,"ask","Ask AI…",.Assistant(.Open(.Snapshot(pins.active))),p) }
+    if pins.page is .Differences {
+        if pins.compared is .Some(diff) && pins.row < diff.rows.len() {
+            let at = Point { row: pins.row,col: pins.field }
+            if delta_index(diff.rows[at.row],false).is_some() { chip(mut v,"before","Copy before",.Pins(.CopyCurrent(false,at)),p) }
+            if delta_index(diff.rows[at.row],true).is_some() { chip(mut v,"after","Copy after",.Pins(.CopyCurrent(true,at)),p) }
+        }
+        action(mut v,"map",if compact { "Map" } else { "Edit mapping" },.Pins(.Map),p,true)
+    } else if pins.page is .Mapping {
+        chip(mut v,"auto","Auto-map",.Pins(.Reset),p)
+        if pins.compared.is_some() { chip(mut v,"last",if compact { "Differences" } else { "View differences" },.Pins(.Differences),p) }
+        if pins.before != 0 && pins.after != 0 { action(mut v,"run",if compact { "Compare" } else { "Compare retained rows" },.Pins(.Compare),p,true) }
+    } else if pins.page is .Choose(_,_) {
+        chip(mut v,"skip","Remove pairing",.Pins(.Pair(.None)),p)
+        chip(mut v,"cancel","Back to mapping",.Pins(.Map),p)
+    } else {
+        if pins.compared.is_some() { chip(mut v,"last",if compact { "Differences" } else { "View differences" },.Pins(.Differences),p) }
+        if pins.items.len() > 1 { action(mut v,"compare",if compact { "Compare" } else { "Compare snapshots" },.Pins(.Map),p,true) }
+        else if !compact { p.label(mut v,"tip","Pin another result to compare",p.muted,12.0) }
+    }
+}
+
+fn pin_choices(mut v: ui.View<Msg>,pins: Snapshots,p: Palette,available: f32,side: Option<bool>) {
+    let count = pins.items.len()
+    if count == 0 { return }
+    let limit = (available+5.0)/count.to_f32()-5.0
+    let font = p.font(13.0,ui.FACE_MEDIUM)
+    let id = if side is .Some(right) { if right { pins.after } else { pins.before } } else { pins.active }
+    for i in 0..count {
+        let item = pins.items[i]
+        let cap = std.num.min(48u64,positive((limit-18.0)/6.0))
+        let name = short_text(item.name,cap)
+        let shortened = name != item.name || v.measure_text(name,font) > limit-18.0
+        if shortened {
+            let prefix = "${i+1} · "
+            while cap > 0 {
+                cap -= 1
+                name = "$prefix${short_text(item.name,cap)}"
+                if v.measure_text(name,font) <= limit-18.0 { break }
+            }
+            if cap < 2 { name = "${i+1}" }
+        }
+        let action: PinMsg = if side is .Some(right) { .Use(item.id,right) } else { .Select(item.id) }
+        chip(mut v,"pin${item.id}",name,.Pins(move action),p,item.id == id)
+        let label = if side is .Some(right) { if right { "After" } else { "Before" } } else { "Pin" }
+        v.describe(if item.id == id { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"$label ${i+1} · ${item.name}")
+    }
+}
+
+fn pin_side(mut v: ui.View<Msg>,pins: Snapshots,p: Palette,right: bool,width: f32) {
+    let name = if right { "After" } else { "Before" }
+    let style = p.ink(mut v,p.muted,13.0,ui.FACE_SEMIBOLD)
+    v.row(name,ui.Box.row(5.0)) { mut v =>
+        v.text_box("title",name,.Fixed(63.0),.Fixed(27.0),style)
+        pin_choices(mut v,pins,p,width-108.0,.Some(right))
+    }
+}
+
+fn pin_column(c: Column,i: u64,n: u64) -> str { short_text("${i+1}  ${c.name}  ·  ${c.data_type}",n) }
+
+fn mapping_button(mut v: ui.View<Msg>,pairs: Vec<ColumnPair>,cols: Vec<Column>,i: u64,key: bool,p: Palette,cap: u64) {
+    let target = mapped_to(pairs,i)
+    let title = if target is .Some(j) && j < cols.len() { pin_column(cols[j],j,cap) }
+        else if key { "Add key…" } else { "Skip" }
+    chip(mut v,if key { "key" } else { "value" },title,.Pins(.Choose(i,key)),p,target.is_some(),.Fill,30.0)
+}
+
+fn pin_mapping(mut v: ui.View<Msg>,pins: Snapshots,p: Palette,width: f32) {
+    let choose = pins.page is .Choose(_,_)
+    if !choose {
+        pin_side(mut v,pins,p,false,width)
+        pin_side(mut v,pins,p,true,width)
+    }
+    let (a,b) = pins.sides() ?? {
+        p.label(mut v,"pick","Return to live results and pin a second snapshot.",p.muted)
+        return
+    }
+    let left = pins.items[a]
+    let right = pins.items[b]
+    if pins.page is .Choose(c,key) {
+        if c >= left.sheet.source.columns.len() { return }
+        let role = if key { "Key" } else { "Compare" }
+        p.label(mut v,"which","$role  ·  ${pin_column(left.sheet.source.columns[c],c,64)}  →  ${short_text(right.name,24)}",p.text,15.0,ui.FACE_SEMIBOLD)
+    } else {
+        let partial = left.partial || right.partial
+        let summary = "${quantity(pins.mapping.keys.len(),"key")}  ·  ${quantity(pins.mapping.columns.len(),"column")}  ·  ${left.sheet.source.rows.len()} before / ${right.sheet.source.rows.len()} after"
+        summary.push(if partial { "  ·  Partial inputs" } else { "  ·  Retained rows only" })
+        p.label(mut v,"summary",summary,if partial { p.amber } else { p.muted })
+    }
+    let term = search_key(pins.query)
+    let indexes = Vec.new<u64>()
+    let cols = if choose { right.sheet.source.columns.view_of() } else { left.sheet.source.columns.view_of() }
+    for i in 0..cols.len() {
+        if term.is_empty() || search_key(cols[i].name).contains(term) || "${i+1}" == term { indexes.push(i) }
+    }
+    let start = std.num.min(pins.offset,std.u64.saturating_sub(indexes.len(),1)/PIN_PAGE*PIN_PAGE)
+    let end = std.num.min(start+PIN_PAGE,indexes.len())
+    v.row("search",ui.Box.row(6.0)) { mut v =>
+        light_field(mut v,"filter","Find column by name or number…",pins.query,p,.Fill) { move s => .Pins(.Search(move s)) }
+        if start > 0 { chip(mut v,"prev","Previous",.Pins(.Offset(start-PIN_PAGE)),p) }
+        if !indexes.is_empty() { p.label(mut v,"count","${start+1}–$end of ${indexes.len()}",p.muted,12.0) }
+        if end < indexes.len() { chip(mut v,"next","Next",.Pins(.Offset(end)),p) }
+    }
+    if !choose {
+        let style = p.ink(mut v,p.muted,12.0,ui.FACE_SEMIBOLD)
+        v.row("header",ui.Box.row(8.0)) { mut v =>
+            for title in ["Before","Match key with","Compare with"] { v.text_box(title,title,.Fill,.Fixed(20.0),style) }
+        }
+    }
+    let cap = positive((width-152.0)/23.0)
+    v.scroll("mapping$start",ui.Box { gap: 5.0,h: .Fill }) { mut v =>
+        if indexes.is_empty() { p.label(mut v,"empty","No matching columns",p.muted) }
+        for k in start..end {
+            let i = indexes[k]
+            let col = cols[i]
+            if pins.page is .Choose(c,_) {
+                let title = pin_column(col,i,cap*2)
+                if col.compatible(left.sheet.source.columns[c]) {
+                    chip(mut v,"c$i",title,.Pins(.Pair(.Some(i))),p,false,.Fill,31.0)
+                } else { p.label(mut v,"c$i","$title  ·  Incompatible type",p.muted) }
+            } else {
+                let style = p.ink(mut v,p.body,13.0)
+                v.row("c$i",ui.Box.row(8.0)) { mut v =>
+                    v.text_box("name",pin_column(col,i,cap),.Fill,.Fixed(30.0),style)
+                    mapping_button(mut v,pins.mapping.keys,right.sheet.source.columns,i,true,p,cap)
+                    mapping_button(mut v,pins.mapping.columns,right.sheet.source.columns,i,false,p,cap)
+                }
+            }
+        }
+    }
+    if !choose {
+        let note = if width < 720.0 { "Use unique, non-NULL keys. Values compare byte for byte." }
+            else { "Keys must be unique and non-NULL. Values compare byte for byte, including trailing spaces." }
+        p.label(mut v,"note",note,p.muted,12.0)
+    }
+}
+
+fn diff_label(v: Cell,cap: u64) -> str {
+    match v {
+        .Null => "SQL NULL"
+        .Text("") => "Empty text"
+        .Text("NULL") => "\"NULL\""
+        _ => cell_preview(v,cap)
+    }
+}
+
+fn delta_title(delta: RowDelta) -> str {
+    match delta { .Added(_) => "Added", .Removed(_) => "Removed", .Changed(_,_) => "Changed" }
+}
+
+fn delta_color(delta: RowDelta,p: Palette) -> u32 {
+    match delta { .Added(_) => p.green, .Removed(_) => p.error, .Changed(_,_) => p.amber }
+}
+
+fn delta_key(delta: RowDelta,left: Grid,right: Grid,keys: Vec<ColumnPair>,cap: u64) -> str {
+    let name = ""
+    for k in keys {
+        if !name.is_empty() { name.push(" · ") }
+        if delta_index(delta,false) is .Some(r) { name.push(diff_label(left.rows[r][k.left],cap)) }
+        else if delta_index(delta,true) is .Some(r) { name.push(diff_label(right.rows[r][k.right],cap)) }
+        if name.len() >= cap*4 { break }
+    }
+    short_text(name,cap)
+}
+
+fn pin_differences(mut v: ui.View<Msg>,pins: Snapshots,p: Palette,size: ui.Size,status: str) {
+    let .Some(diff) = pins.compared else { return }
+    let (a,b) = pins.sides() ?? return
+    let left = pins.items[a]
+    let right = pins.items[b]
+    let n = diff.rows.len()
+    let width = size.w
+    let compact = width < 760.0 || p.base_size > 15.0 && width < 900.0
+    let partial = if diff.partial { if compact { "Partial" } else { "Partial inputs · retained rows only" } }
+        else if compact { "Retained" } else { "Retained rows only" }
+    v.row("totals",ui.Box.row(14.0)) { mut v =>
+        p.label(mut v,"new","${diff.added} added",p.green,14.0,ui.FACE_SEMIBOLD)
+        p.label(mut v,"old","${diff.removed} removed",p.error,14.0,ui.FACE_SEMIBOLD)
+        p.label(mut v,"different","${diff.changed} changed",p.amber,14.0,ui.FACE_SEMIBOLD)
+        p.label(mut v,"same","${diff.unchanged} unchanged",p.muted,14.0)
+        v.space()
+        if size.h < 500.0 && status.starts_with("Copied") && !diff.partial {
+            p.label(mut v,"copied","Copied",p.accent,12.0)
+            v.describe(ui.ALERT,status)
+        } else { p.label(mut v,"coverage",partial,if diff.partial { p.amber } else { p.muted },12.0) }
+    }
+    rule(mut v,"top",p)
+    if n == 0 {
+        p.label(mut v,"empty","No differences in the retained rows for these mappings.",p.body,15.0)
+        return
+    }
+    let start = pins.row/PIN_ROWS*PIN_ROWS
+    let selected = diff.rows[pins.row]
+    let side = clamp(width*0.26,if compact { 148.0 } else { 194.0 },300.0)
+    let cap = positive((side-98.0)/7.3)
+    let value_width = positive((width-side-224.0)/15.0)
+    v.row("changes",ui.Box { h: .Fill,gap: 14.0 }) { mut v =>
+        v.col("rows",ui.Box { w: .Fixed(side),h: .Fill,gap: 8.0 }) { mut v =>
+            v.row("pages",ui.Box.row(4.0)) { mut v =>
+                chip(mut v,"prev","‹",.Pins(.Row(std.u64.saturating_sub(start,PIN_ROWS))),p)
+                v.describe(0,"Previous page of changes")
+                v.space()
+                p.label(mut v,"num","${pins.row+1} / $n",p.muted)
+                v.space()
+                chip(mut v,"next","›",.Pins(.Row(std.num.min(n-1,start+PIN_ROWS))),p)
+                v.describe(0,"Next page of changes")
+            }
+            v.scroll("list$start",ui.Box { h: .Fill,gap: 3.0 }) { mut v =>
+                for i in start..std.num.min(n,start+PIN_ROWS) {
+                    let delta = diff.rows[i]
+                    let key = delta_key(delta,left.sheet.source,right.sheet.source,pins.mapping.keys,cap)
+                    let bg = fill(mut v,if i == pins.row { p.active } else { p.panel })
+                    v.row("r$i",ui.Box { h: .Fixed(33.0),align: .Center,pad: ui.Insets.xy(8.0,0.0),gap: 10.0,style: bg }) { mut v =>
+                        v.on_click(.Pins(.Row(i)))
+                        v.describe(if i == pins.row { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },
+                            "Change ${i+1} of $n · ${delta_title(delta)} · $key")
+                        p.label(mut v,"status",delta_title(delta),delta_color(delta,p),12.0,ui.FACE_MEDIUM)
+                        p.label(mut v,"key",key,p.text,12.5,ui.FACE_MONO)
+                    }
+                }
+            }
+        }
+        rule(mut v,"divider",p,true)
+        v.col("fields",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+            let title = "${delta_title(selected)}  ·  ${delta_key(selected,left.sheet.source,right.sheet.source,pins.mapping.keys,value_width*2)}"
+            p.label(mut v,"title",title,p.text,17.0,ui.FACE_SEMIBOLD)
+            let style = p.ink(mut v,p.muted,12.0,ui.FACE_SEMIBOLD)
+            v.row("header",ui.Box.row(6.0)) { mut v =>
+                v.text_box("field","Column",.Fixed(124.0),.Fixed(24.0),style)
+                v.text_box("left",short_text("Before · ${left.name}",value_width),.Fill,.Fixed(24.0),style)
+                v.text_box("right",short_text("After · ${right.name}",value_width),.Fill,.Fixed(24.0),style)
+            }
+            let page = pins.field/PIN_PAGE*PIN_PAGE
+            let end = std.num.min(page+PIN_PAGE,pins.mapping.columns.len())
+            v.scroll("data$page",ui.Box { gap: 5.0,h: .Fill }) { mut v =>
+                for j in page..end {
+                    pin_difference(mut v,left.sheet.source,right.sheet.source,selected,pins.mapping.columns[j],Point { row: pins.row,col: j },pins.field,p,value_width)
+                }
+            }
+            if pins.mapping.columns.len() > PIN_PAGE {
+                v.row("scroll",ui.Box.row(4.0)) { mut v =>
+                    if page > 0 { chip(mut v,"prev","Previous fields",.Pins(.Field(page-1)),p) }
+                    v.space()
+                    if end < pins.mapping.columns.len() { chip(mut v,"next","More fields",.Pins(.Field(end)),p) }
+                }
+            }
+            if size.h >= 500.0 {
+                if status.starts_with("Copied") {
+                    p.label(mut v,"help",status,p.accent,12.0)
+                    v.describe(ui.ALERT,status)
+                } else {
+                    p.label(mut v,"help",if compact { "Click either value to copy it exactly." }
+                        else { "Select a field, or click either value to copy it exactly." },p.muted,12.0)
+                }
+            }
+        }
+    }
+}
+
+fn pin_difference(mut v: ui.View<Msg>,a: Grid,b: Grid,delta: RowDelta,pair: ColumnPair,at: Point,field: u64,p: Palette,cap: u64) {
+    let j = at.col
+    let before = delta_index(delta,false)
+    let after = delta_index(delta,true)
+    let changed = if before is .Some(l) && after is .Some(r) { a.rows[l][pair.left] != b.rows[r][pair.right] } else { true }
+    let name = if a.columns[pair.left].name == b.columns[pair.right].name { short_text(a.columns[pair.left].name,13) }
+        else { "${short_text(a.columns[pair.left].name,6)} → ${short_text(b.columns[pair.right].name,5)}" }
+    v.row("cell$j",ui.Box.row(6.0)) { mut v =>
+        chip(mut v,"column",name,.Pins(.Field(j)),p,j == field,.Fixed(124.0),32.0)
+        v.describe(if j == field { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"Field ${j+1} · $name")
+        if before is .Some(r) {
+            chip(mut v,"before",diff_label(a.rows[r][pair.left],cap),.Pins(.CopySide(false,at)),p,changed,.Fill,32.0)
+            v.describe(0,"Copy original · $name · ${diff_label(a.rows[r][pair.left],96)}")
+        } else { v.spacer("before",.Fill,.Fixed(32.0)) }
+        if after is .Some(r) {
+            chip(mut v,"after",diff_label(b.rows[r][pair.right],cap),.Pins(.CopySide(true,at)),p,changed,.Fill,32.0)
+            v.describe(0,"Copy replacement · $name · ${diff_label(b.rows[r][pair.right],96)}")
+        } else { v.spacer("after",.Fill,.Fixed(32.0)) }
+    }
+}

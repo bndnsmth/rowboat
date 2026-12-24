@@ -1,0 +1,314 @@
+namespace rowboat
+
+@derive(std.Json,Copy,Eq,Show)
+enum TriggerState { Enabled,Disabled,Replica,Always }
+
+@derive(std.Json,Eq,Show)
+@std.Json(deny_unknown_fields)
+struct SequencePatch {
+    increment: Option<i64> = .None
+    min_value: Option<i64> = .None
+    max_value: Option<i64> = .None
+    start: Option<i64> = .None
+    cache: Option<i64> = .None
+    cycle: Option<bool> = .None
+    restart: Option<i64> = .None
+}
+
+@derive(std.Json,Eq,Show)
+@std.Json(deny_unknown_fields)
+enum ObjectPatch {
+    ViewQuery { query: str }
+    RoutineBody { body: str }
+    RoutineComment { comment: str }
+    RoutineSecurity { definer: bool }
+    TriggerEnabled { state: TriggerState }
+    Sequence { patch: SequencePatch }
+    MaterializedRefresh { concurrently: bool,with_data: bool }
+    MaterializedIndex { index: IndexDesign }
+    MaterializedQuery { query: str }
+}
+
+@derive(std.Json)
+struct ObjectEdit {
+    original: ObjectSnapshot
+    plan: DdlPlan
+    recovery_plan: Option<DdlPlan> = .None
+    non_atomic: bool = false
+}
+
+priv fn view_query(text: str,engine: Engine) fails { Error } {
+    let _ = QueryGuard.View.check(text,engine)?
+}
+
+/// A tag can also start inside the body and end at the first byte of the
+/// closing delimiter. Find all collisions in one pass, including that case.
+priv fn body_tag(body: str) -> str {
+    let stem = r"$rowboat_body"
+    let used = Set.new<u64>()
+    let pos = 0u64
+    while pos < body.len() {
+        let start = body.find_from(stem,pos) ?? break
+        pos = start + stem.len()
+        while pos < body.len() && body.byte(pos) == '_' { pos += 1 }
+        if pos == body.len() || body.byte(pos) == '$' { let _ = used.insert(pos-start-stem.len()) }
+    }
+    let salt = 0u64
+    while used.contains(salt) { salt += 1 }
+    "$stem${"_".repeat(salt)}$$"
+}
+
+priv fn routine_body_span(original: ObjectSnapshot,engine: Engine) -> (u64,u64) fails { Error } {
+    let language = field_text(original.catalog,"language")
+    if !original.identity.kind.routine() || !(language == "plpgsql" || language == "sql") {
+        fail .Unsupported("Only SQL and PL/pgSQL quoted bodies support replacement")
+    }
+    let text = original.definition
+    let tokens = lex(text,engine)?
+    let found: Option<u64> = .None
+    for i in 1..tokens.len() {
+        if tokens[i-1].word("AS") && tokens[i].kind is .Literal && text.byte(tokens[i].start) == '$' {
+            if found.is_some() { fail .Unsupported("Ambiguous routine body") }
+            found = .Some(i)
+        }
+    }
+    let index = found ?? fail .Unsupported("Expected a native dollar-quoted AS body")
+    (tokens[index].start,tokens[index].stop)
+}
+
+priv fn replace_body(original: ObjectSnapshot,body: str,engine: Engine) -> str fails { Error } {
+    let (start,stop) = routine_body_span(original,engine)?
+    if body.contains("\0") { fail .Input("Routine body contains NUL") }
+    let text = original.definition
+    let tag = body_tag(body)
+    "${text[0..start]}$tag$body$tag${text[stop..text.len()]}"
+}
+
+priv fn sequence_plan(id: ObjectIdentity,patch: SequencePatch,mut plan: DdlPlan) -> str fails { Error } {
+    if !(id.kind is .Sequence) { fail .Input("Expected a sequence") }
+    let clauses: Vec<str> = []
+    if patch.increment is .Some(n) {
+        if n == 0 { fail .Input("Sequence increment cannot be zero") }
+        clauses.push("INCREMENT BY $n")
+    }
+    if patch.min_value is .Some(n) { clauses.push("MINVALUE $n") }
+    if patch.max_value is .Some(n) { clauses.push("MAXVALUE $n") }
+    if patch.start is .Some(n) { clauses.push("START WITH $n") }
+    if patch.cache is .Some(n) {
+        if n < 1 { fail .Input("Sequence cache must be positive") }
+        clauses.push("CACHE $n")
+    }
+    if patch.restart is .Some(n) {
+        clauses.push("RESTART WITH $n")
+        plan.warnings.push("RESTART changes generated values and may collide with existing rows; current counter changes are excluded from stale checks")
+    }
+    if patch.cycle is .Some(yes) { clauses.push(if yes { "CYCLE" } else { "NO CYCLE" }) }
+    if clauses.is_empty() { fail .Input("Empty sequence patch") }
+    "ALTER SEQUENCE ${id.quoted()} ${std.text.join(clauses," ")}"
+}
+
+priv fn preserve_comment(mut p: DdlPlan,object: str,entry: std.json.Value,kind: str) {
+    if item(entry,"comment").as_str() is .Some(comment) {
+        p.push("COMMENT ON $object IS ${pg_literal(comment)}",false,"Preserve $kind comment")
+    }
+}
+
+priv fn concurrent_index(indexes: Vec<std.json.Value>) -> bool {
+    for index in indexes {
+        let i = item(index,"record")
+        if field_bool(i,"indisunique") && field_bool(i,"indisvalid") && item(i,"indpred").is_null() &&
+            item(i,"indexprs").is_null() { return true }
+    }
+    false
+}
+
+priv fn check_materialized_replacement(data: std.json.Value,indexes: Vec<std.json.Value>,columns: Vec<std.json.Value>) fails { Error } {
+    let record = item(data,"record")
+    for key in ["dependencies","replacement_limits"] {
+        let list = item(data,key)
+        if !list.is_array() || list.len() != 0 { fail .Unsupported("Materialized view replacement blocked by $key: ${list.encode()}") }
+    }
+    if !field_bool(item(data,"owner"),"is_current") || !item(record,"relacl").is_null() {
+        fail .Unsupported("Replacement requires current ownership and a default ACL")
+    }
+    for index in indexes {
+        let i = item(index,"record")
+        if !field_bool(i,"indisvalid") || !field_bool(i,"indisready") || field_bool(i,"indisclustered",true) ||
+            field_bool(i,"indisreplident",true) { fail .Unsupported("Invalid, clustered or replica identity index requires explicit migration") }
+    }
+    for column in columns {
+        let c = item(column,"record")
+        let stats = item(c,"attstattarget")
+        if !item(c,"attacl").is_null() || !item(c,"attoptions").is_null() || (!stats.is_null() && stats.encode() != "-1") ||
+            !item(column,"default").is_null() { fail .Unsupported("Column attributes require explicit migration") }
+    }
+}
+
+priv fn materialized_plan(original: ObjectSnapshot,patch: ObjectPatch,engine: Engine) -> DdlPlan fails { Error } {
+    let id = original.identity
+    if !(id.kind is .MaterializedView) { fail .Input("Expected a PostgreSQL materialized view") }
+    let data = original.catalog
+    let record = item(data,"record")
+    let populated = field_bool(record,"relispopulated")
+    let indexes = decode_value<Vec<std.json.Value>>(item(data,"indexes"))?
+    let columns = decode_value<Vec<std.json.Value>>(item(data,"columns"))?
+    let name = id.quoted()
+    let p = DdlPlan {}
+    match patch {
+        .MaterializedRefresh { concurrently,with_data } => {
+            if concurrently {
+                if !populated || !with_data { fail .Input("CONCURRENTLY requires a populated view and WITH DATA") }
+                if !concurrent_index(indexes) { fail .Input("CONCURRENTLY requires a valid nonpartial unique index on ordinary columns") }
+            }
+            let prefix = if concurrently { "CONCURRENTLY " } else { "" }
+            let suffix = if with_data { "WITH DATA" } else { "WITH NO DATA" }
+            p.push("REFRESH MATERIALIZED VIEW $prefix$name $suffix",!with_data,"Refresh materialized results; query execution and locks occur only on explicit apply")
+        }
+        .MaterializedIndex { index } => {
+            let names: Vec<str> = [field_text(c,"name") for c in columns]
+            for col in index.columns { if !names.contains(col) { fail .Input("Unknown materialized view column: $col") } }
+            let t = Table { schema: id.schema.clone(),name: id.name.clone() }
+            p.push(index.sql(t,engine)?,false,"Create index")
+        }
+        .MaterializedQuery { query } => {
+            view_query(query,engine)?
+            check_materialized_replacement(data,indexes,columns)?
+            let state = if populated { "WITH DATA" } else { "WITH NO DATA" }
+            p.push("DROP MATERIALIZED VIEW $name",true,"Replace only after dependency inspection; never CASCADE; requires atomic PG transaction")
+            p.push("${view_prefix(id,data,false)?} AS (\n$query\n) $state",false,"Recreate query with native options, names and population state")
+            preserve_comment(mut p,"MATERIALIZED VIEW $name",data,"materialized-view")
+            for c in columns { preserve_comment(mut p,"COLUMN $name.${quoted_name(field_text(c,"name"))?}",c,"column") }
+            for i in indexes {
+                let sql_text = item(i,"definition").as_str() ?? fail .Query("Missing index definition")
+                p.push(sql_text,false,"Restore native materialized-view index")
+                preserve_comment(mut p,"INDEX ${quote(id.schema)}.${quoted_name(field_text(i,"name"))?}",i,"index")
+            }
+            p.warnings.push("Replacement must execute in one PostgreSQL transaction (use apply_object_edit). The object OID changes. Incompatible query columns/indexes roll back; untracked application/dynamic SQL dependencies cannot be inferred.")
+        }
+        _ => fail .Input("Expected a materialized view operation")
+    }
+    p
+}
+
+priv fn pg_object_plan(original: ObjectSnapshot,patch: ObjectPatch,engine: Engine) -> DdlPlan fails { Error } {
+    let id = original.identity
+    let plan = DdlPlan {}
+    let destructive = false
+    let command = match patch {
+        .MaterializedQuery { .. } | .MaterializedIndex { .. } | .MaterializedRefresh { .. } => return materialized_plan(original,patch,engine)?
+        .ViewQuery { query } => {
+            if !(id.kind is .View) { fail .Input("ViewQuery requires an ordinary view") }
+            view_query(query,engine)?
+            "${view_prefix(id,original.catalog,true)?} AS (\n$query\n)"
+        }
+        .RoutineBody { body } => replace_body(original,body,engine)?
+        .RoutineComment { .. } | .RoutineSecurity { .. } => {
+            if !id.kind.routine() { fail .Input("Expected a routine") }
+            let kind = if id.kind is .Function { "FUNCTION" } else { "PROCEDURE" }
+            let sig = id.signature ?? fail .Input("Missing catalog signature")
+            let target = "$kind ${id.quoted()}($sig)"
+            if patch is .RoutineComment { comment } {
+                "COMMENT ON $target IS ${pg_literal(comment)}"
+            } else {
+                let mode = if patch is .RoutineSecurity { definer: true } { "DEFINER" } else { "INVOKER" }
+                "ALTER $target SECURITY $mode"
+            }
+        }
+        .TriggerEnabled { state } => {
+            if !(id.kind is .Trigger) { fail .Input("Expected a trigger") }
+            let parent = id.parent ?? fail .Input("Missing trigger parent")
+            let action = match state {
+                .Enabled => "ENABLE", .Disabled => "DISABLE", .Replica => "ENABLE REPLICA", .Always => "ENABLE ALWAYS"
+            }
+            "ALTER TABLE ${quote(id.schema)}.${quote(parent)} $action TRIGGER ${quote(id.name)}"
+        }
+        .Sequence { patch: changes } => {
+            destructive = changes.restart.is_some()
+            sequence_plan(id,changes,mut plan)?
+        }
+    }
+    plan.push(command,destructive,"Modify only the selected object attributes, preserving identity and existing grants/dependents")
+    for w in original.warnings { plan.warnings.push(w.clone()) }
+    plan.warnings.push("Review explicitly; recheck the immutable original immediately before apply. Inspection/check do not lock concurrent DDL. Definition/body changes may affect application behavior.")
+    plan
+}
+
+@derive(Copy,Eq)
+enum ObjectField { Query,Body,Comment,Security,Mode,Options,Refresh,Index }
+
+struct RoutineAttributes {
+    comment: str = ""
+    definer: bool = false
+}
+
+struct ObjectEdits {
+    fields: Vec<ObjectField> = []
+    concurrent: bool = false
+    query: str = ""
+    body: str = ""
+    routine: RoutineAttributes = RoutineAttributes {}
+    mode: Option<TriggerState> = .None
+    modes: Vec<TriggerState> = []
+    index_name: str = ""
+}
+
+priv fn pg_routine_attributes(data: std.json.Value) -> RoutineAttributes {
+    RoutineAttributes { comment: field_text(data,"comment"),definer: field_bool(item(data,"record"),"prosecdef") }
+}
+
+priv fn pg_trigger_state(data: std.json.Value) -> TriggerState fails { Error } {
+    match field_text(item(data,"record"),"tgenabled") {
+        "O" => .Enabled, "D" => .Disabled, "R" => .Replica, "A" => .Always
+        _ => fail .Query("Unknown trigger state")
+    }
+}
+
+priv fn pg_edit_query(data: std.json.Value) -> str {
+    let query = field_text(data,"query").trim()
+    if query.ends_with(";") { query[0..query.len()-1].clone() } else { move query }
+}
+
+/// Project immutable catalog evidence once on inspection. Review still validates
+/// the submitted patch independently, including any user-supplied values.
+priv fn pg_object_edits(obj: ObjectSnapshot,engine: Engine) -> ObjectEdits fails { Error } {
+    let id = obj.identity
+    let data = obj.catalog
+    let edits = ObjectEdits {}
+    match id.kind {
+        .View => {
+            let _ = view_prefix(id,data,true)?
+            edits.fields = [.Query]
+            edits.query = pg_edit_query(data)
+        }
+        .MaterializedView => {
+            let indexes = decode_value<Vec<std.json.Value>>(item(data,"indexes"))?
+            let columns = decode_value<Vec<std.json.Value>>(item(data,"columns"))?
+            edits.fields = [.Refresh,.Index]
+            edits.index_name = "${id.name}_idx"
+            edits.concurrent = field_bool(item(data,"record"),"relispopulated") && concurrent_index(indexes)
+            if (try check_materialized_replacement(data,indexes,columns)).is_ok() && (try view_prefix(id,data,false)).is_ok() {
+                edits.fields.push(.Query)
+                edits.query = pg_edit_query(data)
+            }
+        }
+        .Function | .Procedure => {
+            if (try routine_body_span(obj,engine)).is_ok() {
+                edits.fields.push(.Body)
+                edits.body = field_text(item(data,"record"),"prosrc")
+            }
+            if id.signature.is_some() {
+                edits.fields.push(.Comment)
+                edits.fields.push(.Security)
+                edits.routine = pg_routine_attributes(data)
+            }
+        }
+        .Trigger => if id.parent.is_some() {
+            edits.mode = .Some(pg_trigger_state(data)?)
+            edits.modes = [.Enabled,.Disabled,.Replica,.Always]
+            edits.fields = [.Mode]
+        }
+        .Sequence => edits.fields = [.Options]
+        .Role => ()
+    }
+    edits
+}

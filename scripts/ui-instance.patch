@@ -1,0 +1,59 @@
+--- a/linux/wgpu_linux.c
++++ b/linux/wgpu_linux.c
+@@ -35,6 +35,7 @@
+ #include <time.h>
+ #include <webgpu/webgpu.h>
+ #include <webgpu/wgpu.h>
++#include <pthread.h>
+ 
+ // C23 embeds shaders.wgsl.inc as the NUL-terminated ui_shaders_wgsl array.
+ #include "shaders_wgsl.h"
+@@ -446,6 +447,30 @@
+     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
+ }
+ 
++// Only the Vulkan instance is common to live windows. Each surface still
++// requests its own compatible adapter, device, queue and rendering resources.
++// The last window releases the instance, including on partial open failures.
++static pthread_mutex_t instance_mu = PTHREAD_MUTEX_INITIALIZER;
++static WGPUInstance shared_instance;
++static size_t instance_users;
++
++static WGPUInstance acquire_instance(const WGPUInstanceDescriptor *desc) {
++    pthread_mutex_lock(&instance_mu);
++    if (!shared_instance) shared_instance = wgpuCreateInstance(desc);
++    WGPUInstance instance = shared_instance;
++    if (instance) ++instance_users;
++    pthread_mutex_unlock(&instance_mu);
++    return instance;
++}
++
++static void release_instance(WGPUInstance instance) {
++    pthread_mutex_lock(&instance_mu);
++    bool last = --instance_users == 0;
++    if (last) shared_instance = NULL;
++    pthread_mutex_unlock(&instance_mu);
++    if (last) wgpuInstanceRelease(instance);
++}
++
+ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
+     UiGpu *g = calloc(1, sizeof(UiGpu));
+     if (!g) return NULL;
+@@ -465,7 +490,7 @@
+         .flags = WGPUInstanceFlag_Default,
+     };
+     idesc.nextInChain = &extras.chain;
+-    g->instance = wgpuCreateInstance(&idesc);
++    g->instance = acquire_instance(&idesc);
+     if (!g->instance) { free(g); return NULL; }
+     if (!g->headless) {
+         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+@@ -1474,7 +1499,7 @@
+     if (g->device) wgpuDeviceRelease(g->device);
+     if (g->adapter) wgpuAdapterRelease(g->adapter);
+     if (g->surface) wgpuSurfaceRelease(g->surface);
+-    if (g->instance) wgpuInstanceRelease(g->instance);
++    if (g->instance) release_instance(g->instance);
+     free(g);
+ }
+ 

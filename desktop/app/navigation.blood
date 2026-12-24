@@ -1,0 +1,812 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show,ui.Choice)
+enum PickerMode { Quick, Commands, Tables, Columns, Workspaces, Themes, Results, Databases, Namespaces, Documents, Export }
+@derive(Copy,Eq,Show)
+enum CommandAction {
+    Key(Shortcut)
+    Pick(PickerMode)
+    RunAll
+    RunCurrent
+    RunSelection
+    RunForEditing
+    RerunForEditing
+    QueryDetails
+    GoError
+    EditRow(RowOp)
+    ReviewRows
+    RecoverRows
+    Fill
+    Paste
+    Clear
+    Lossless
+    Filters
+    Only(bool)
+    ClearFilter
+    SelectStatement
+    Parameters
+    Explain
+    Analyze
+    Split
+    Mirror
+    OpenFile
+    FileAs
+    Save
+    SaveNamed
+    SaveFile
+    SaveAs
+    Saved
+    History
+    Templates
+    Expand
+    RefreshSuggestions
+    Refresh
+    RefreshPage
+    Find
+    Grid
+    Inspect
+    InspectValue
+    Pin
+    Pins
+    Compare
+    Related
+    Diagram
+    Tools
+    Jobs
+    Metrics(bool)
+    Objects
+    Constraints
+    Schema(SchemaTool)
+    Role(RoleTool)
+    CompareLive
+    Assistant(AssistantEntry)
+    ConnectionInfo
+    Activity
+    Transfer(TransferMode)
+    Preset(TransferMode,Format)
+    Travel(bool)
+    Copy(CopyAs)
+    CopyRow
+    SelectRow
+    Reconnect
+    Disconnect
+    Connections
+    ConnectionSettings
+    ConnectionUrl
+    ImportProfiles
+    ExportProfiles
+    Drafts
+    Cancel
+    Move
+    Explorer
+    ShowEditor
+    ShowDatabase
+}
+@derive(Eq,Show)
+enum Destination {
+    Command(CommandAction)
+    Review(ReviewCommand)
+    Workspace(u64)
+    Tab(u64)
+    OpenDocument(TabTarget)
+    Saved(str)
+    Template(str)
+    Connection(str,bool)
+    Relation(Table)
+    Column(u64,bool)
+    Freeze
+    Fit(u64)
+    ResetColumns
+    ClearSort
+    Theme(str)
+    Result(u64)
+    Database(str)
+    Namespace(str)
+}
+
+@derive(Copy,Eq)
+struct PickRank { tier: u64 = 0, gap: u64 = 0 }
+
+struct Pick {
+    target: Destination
+    title: str
+    detail: str = ""
+    disabled: str = ""
+    keys: str = ""
+    aliases: str = ""
+    rank: PickRank = PickRank {}
+    ordinal: u64 = 0
+}
+
+struct Picker {
+    mode: PickerMode
+    parent: Option<PickerMode> = .None
+    parent_text: str = ""
+    text: str = ""
+    selected: Option<u64> = .None
+    items: Vec<Pick> = []
+    target: ResultTarget
+    revision: u64
+    selection: Span
+    caret: u64
+    input: Option<SqlInputs> = .None
+    grid: Option<GridOrigin> = .None
+    review: Option<ReviewReturn> = .None
+    host_epoch: u64
+    separate: bool
+    view: PickerView = PickerView {}
+}
+enum PickerMsg {
+    Show(PickerMode)
+    Switch
+    Text(str)
+    Step(MenuKey)
+    Page(bool,u64)
+    Choose(Option<Destination>,bool)
+    Confirm(Destination,bool)
+    Back
+}
+
+fn Picker.new(d: Desk,mode: PickerMode) -> Picker {
+    let tab = d.tabs[d.active]
+    let review = d.review_return()
+    let f = Picker { mode,target: d.result_target(),revision: tab.editor.document.rev(),selection: tab.editor.span(),caret: tab.editor.caret(),
+        input: if review.is_none() && (mode is .Quick || mode is .Commands || mode is .Export) { .Some(d.sql_inputs()) } else { .None },
+        review,
+        host_epoch: d.host_epoch,separate: d.separate }
+    if f.review.is_none() && tab.has_grid() && (try d.grid_origin()) is .Ok(grid) { f.grid = .Some(move grid) }
+    f
+}
+fn Picker.matches(f: Picker,d: Desk) -> bool {
+    let tab = d.tabs[d.active]
+    if f.host_epoch != d.host_epoch || f.separate != d.separate { return false }
+    if f.review is .Some(r) { return f.mode is .Commands && r.current(d) }
+    if !(f.mode is .Results) && f.input is .Some(input) { return input.unchanged(d) }
+    // The result picker may stay open as a stream selects its next grid.
+    let live = d.result_target()
+    if f.mode is .Results { live.index = f.target.index }
+    f.target == live && f.revision == tab.editor.document.rev() && f.selection == tab.editor.span() &&
+        f.caret == tab.editor.caret()
+}
+
+fn Picker.step(mut f: Picker, key: MenuKey) {
+    f.view.reveal = true
+    let count = f.items.len()
+    if count == 0 { f.selected = .None; return }
+    let next = key is .Next || key is .First
+    let edge = key is .First || key is .Last
+    if !edge && (f.mode is .Databases || f.mode is .Namespaces) && f.selected is .Some(i) &&
+        (next && i+1 == count || !next && i == 0) { return }
+    let at = if edge || f.selected.is_none() { if next { count-1 } else { 0u64 } } else { f.selected ?? 0 }
+    f.selected = .None
+    for _ in 0..count {
+        at = if next { (at+1)%count } else { (at+count-1)%count }
+        if f.items[at].disabled.is_empty() { f.selected = .Some(at); return }
+    }
+}
+
+/// Both strings already have locale-independent lowercase keys. Use
+/// Blood's subsequence test to discard misses, then measure the byte gaps
+/// from the first occurrence of each successive Unicode scalar.
+priv fn gap_score(word: str,text: str) -> Option<u64> {
+    if word.len() < 2 || std.text.decode_char(word,0).len == word.len() { return .None }
+    if !fuzzy.is_subseq(word,text,.Sensitive) { return .None }
+    let first = 0u64
+    let from = 0u64
+    let gap = 0u64
+    let max_gap: u64 = if word.len() <= 3 { 2 } else { word.len()*2 }
+    for (at,_) in word.char_indices() {
+        let size = std.text.scalar_len(word.byte(at))
+        let pos = text.find_from(word[at..at+size],from) ?? return .None
+        if at == 0 { first = pos } else { gap += pos-from }
+        if gap > max_gap { return .None }
+        from = pos+size
+    }
+    .Some(first+gap*2)
+}
+
+priv fn rank_match(item: Pick,query: str,words: Vec<str>,state: State,saved: Map<str,u64>) -> Option<PickRank> {
+    if query.is_empty() { return .Some(PickRank {}) }
+    let end = item.title.len()
+    while item.title[0..end].ends_with("…") { end -= "…".len() }
+    let title = if end == item.title.len() { search_key(item.title) } else { search_key(item.title[0..end].clone()) }
+    if title == query { return .Some(PickRank {}) }
+    for alias in std.text.split(item.aliases,"|") { if alias == query { return .Some(PickRank {}) } }
+    if item.target is .Relation(t) {
+        let bare = search_key(t.name)
+        if bare == query { return .Some(PickRank { tier: 1 }) }
+        if bare.starts_with(query) { return .Some(PickRank { tier: 2 }) }
+    }
+    if title.starts_with(query) { return .Some(PickRank { tier: 2 }) }
+    let detail = if item.target is .Command(_) { "" } else { search_key(item.detail) }
+    let tier: u64 = 3
+    let cost: u64 = 0
+    let sql: Option<str> = .None
+    for word in words {
+        if title.contains(word) { continue }
+        if item.aliases.contains(word) || detail.contains(word) { tier = std.num.max(tier,4u64); continue }
+        if item.target is .Saved(id) {
+            if sql.is_none() && saved.lookup(id) is .Some(i) { sql = .Some(search_key(state.snippets[i].sql)) }
+            if sql is .Some(body) && body.contains(word) { tier = std.num.max(tier,5u64); continue }
+        }
+        let gap = gap_score(word,title)
+        if gap.is_none() {
+            for alias in std.text.split(item.aliases,"|") {
+                if gap_score(word,alias) is .Some(g) && g < (gap ?? std.u64.MAX) { gap = .Some(g) }
+            }
+        }
+        cost += gap ?? return .None
+        tier = 6
+    }
+    .Some(PickRank { tier,gap: cost })
+}
+
+fn ranked(move items: Vec<Pick>,filter: str,state: State,limit: u64 = 80) -> Vec<Pick> {
+    let query = search_key(trim_space(filter))
+    let words = search_words(query)
+    let matches: Vec<Pick> = []
+    // Quick Open can mix saved queries with thousands of tables. Index the
+    // saved identities once and fold SQL only for a word missing in labels.
+    let saved = Map.new<str,u64>()
+    if !words.is_empty() {
+        for item in items {
+            if !(item.target is .Saved(_)) { continue }
+            for i in 0..state.snippets.len() {
+                let id = state.snippets[i].id
+                let _ = saved.put(id.clone(),i)
+            }
+            break
+        }
+    }
+    let ordinal: u64 = 0
+    for item in move items {
+        let row = move item
+        row.rank = rank_match(row,query,words,state,saved) ?? continue
+        row.ordinal = ordinal
+        ordinal += 1
+        matches.push(move row)
+        if query.is_empty() && matches.len() == limit { return matches }
+    }
+    matches.sort_by(|a: Pick,b: Pick| -> std.Ordering {
+        if a.rank.tier != b.rank.tier { a.rank.tier.cmp(b.rank.tier) }
+        else if a.rank.gap != b.rank.gap { a.rank.gap.cmp(b.rank.gap) }
+        else { a.ordinal.cmp(b.ordinal) }
+    })
+    matches.truncate(limit)
+    matches
+}
+
+fn Picker.query(f: Picker) -> (PickerMode,str) {
+    if f.mode is .Quick && f.text.starts_with(">") { return (.Commands,trim_space(f.text[1..f.text.len()])) }
+    (f.mode,trim_space(f.text))
+}
+
+/// A catalog name is a destination, not a command. Filter literal substrings
+/// across the bounded catalog so every choice is reachable, including names
+/// beyond the command palette's first 80. Prefer the current name on opening.
+priv fn Picker.collect_names(mut f: Picker,d: Desk,old: Option<Destination>) {
+    let server = f.mode is .Databases
+    let names = if server { d.databases } else { d.explorer.namespaces }
+    let current = if server { d.explorer.database } else { d.explorer.selected }
+    let scope = if server { ExplorerScope.Connection } else { ExplorerScope.for_adapter(d.engine.descriptor()) }
+    let choice = scope.choice(d.engine)
+    let disabled = d.picker_reason(f.mode)
+    let query = search_key(f.text)
+    f.items.clear()
+    f.selected = .None
+    let exact: Option<u64> = .None
+    for name in names {
+        let folded = search_key(name)
+        if !folded.contains(query) { continue }
+        let target = if server { Destination.Database(name.clone()) } else { Destination.Namespace(name.clone()) }
+        let i = f.items.len()
+        if disabled.is_empty() {
+            if old is .Some(saved) {
+                if target == saved { f.selected = .Some(i) }
+            } else if query.is_empty() && name == current || name == f.text { f.selected = .Some(i) }
+            else if exact.is_none() && folded == query { exact = .Some(i) }
+        }
+        let detail = if current == name { if server { "Current database" } else { "Current Explorer filter" } }
+            else { choice.clone() }
+        f.items.push(Pick { target: move target,title: name.clone(),detail,disabled: disabled.clone(),
+            keys: if server { host_hint("Alt Enter · new workspace") } else { "" } })
+    }
+    if old.is_none() && f.selected.is_none() && !f.items.is_empty() && disabled.is_empty() { f.selected = .Some(exact ?? 0) }
+}
+
+fn Picker.collect(mut f: Picker,s: Workbench,d: Desk,reset: bool) {
+    f.view.reveal = true
+    let old: Option<Destination> = if !reset && f.selected is .Some(i) && i < f.items.len() {
+        .Some(f.items[i].target.clone())
+    } else { .None }
+    let (mode,query) = f.query()
+    let rows: Vec<Pick> = []
+    let current = d.tabs[d.active]
+    match mode {
+        .Commands => rows = if f.review is .Some(r) { r.items(s,d,query.is_empty()) } else { command_items(s,d,query.is_empty()) }
+        .Export => rows = export_choices(d)
+        .Databases | .Namespaces => { f.collect_names(d,old); return }
+        .Documents => for t in d.tabs {
+            let title = if t.table is .Some(table) { picker_name(table) } else { t.title.clone() }
+            let detail = match t.mode { .SQL => "SQL",.Data => "Data",.Structure => "Structure" }
+            if d.preview_tab == .Some(t.id) { detail.push(" · Preview") }
+            if t.dirty() { detail.push(" · Unsaved") }
+            if d.staged is .Some(st) && st.target.tab == t.id { detail.push(" · Staged edits") }
+            if t.id == current.id { detail.push(" · Active") }
+            rows.push(Pick { title,detail,target: .OpenDocument(t.target()),disabled: d.tab_reason(t) })
+        }
+        .Quick | .Tables => {
+            if mode is .Quick {
+                let index: u64 = 0
+                for t in d.tabs {
+                    if t.mode is .SQL {
+                        index += 1
+                        let detail = if t.id == current.id { "SQL tab $index · Current" } else { "SQL tab $index" }
+                        rows.push(Pick { title: t.title.clone(),detail,target: .Tab(t.id) })
+                    }
+                }
+                for p in s.state.connections {
+                    let engine = p.kind() ?? continue
+                    let dest = if p.file is .Some(file) { std.path.file_name(file.path) ?? "" } else { p.database.clone() }
+                    let detail = "${engine.label()} connection · $dest"
+                    if !p.group.is_empty() { detail.push(" · ${p.group}") }
+                    rows.push(Pick { title: p.name.clone(),detail,target: .Connection(p.id.clone(),false) })
+                }
+                let unavailable = d.library_reason()
+                for q in s.state.snippets {
+                    let folder = s.state.query_metadata.get(q.id) ?? QueryMetadata {}
+                    rows.push(Pick { title: q.name.clone(),detail: if folder.folder.is_empty() { "Saved query" } else { "Saved query · ${folder.folder}" },
+                        target: .Saved(q.id.clone()),disabled: unavailable.clone() })
+                }
+            }
+            if d.online {
+                let reason = CommandAction.Pick(.Tables).reason(d)
+                let all = d.indexed && d.transaction is .Idle
+                if all { table_choices(mut rows,d.relations,d.recent_tables,reason,query.is_empty()) }
+                else { table_choices(mut rows,d.explorer.tables,d.recent_tables,reason,query.is_empty()) }
+            }
+            if mode is .Quick {
+                let blocked = CommandAction.Expand.reason(d)
+                for t in s.state.snippet_templates {
+                    rows.push(Pick { title: "${t.name} · ${t.trigger}",detail: "Snippet",target: .Template(t.id.clone()),
+                        disabled: blocked.clone() })
+                }
+                if !query.is_empty() {
+                    for p in s.state.connections {
+                        if (try p.kind()).is_ok() {
+                            rows.push(Pick { title: "Open window: ${p.name}",detail: "Focus or open workspace",target: .Connection(p.id.clone(),true) })
+                        }
+                    }
+                }
+            }
+        }
+        .Workspaces => for space in s.spaces {
+            rows.push(Pick { target: .Workspace(space.id),title: space.caption(),detail: space.workspace_status(),
+                disabled: if space.id == d.id { "Current workspace" } else { "" } })
+        }
+        .Columns => if current.has_grid() {
+            let sh = current.results[current.index]
+            let has_pk = for i in 0..sh.source.columns.len() { if sh.key_column(i) { break true } } else { false }
+            if has_pk { rows.push(Pick { title: if sh.freeze { "Unfreeze primary keys" } else { "Freeze primary keys" },
+                target: .Freeze,detail: "Keep keys visible" }) }
+            if !sh.hidden.is_empty() { rows.push(Pick { title: "Show all columns",target: .ResetColumns,detail: "${sh.hidden.len()} hidden" }) }
+            let table = current.mode is .Data
+            if table && !current.page.sort.is_empty() || !table && !sh.sort.is_empty() {
+                rows.push(Pick { title: "Clear sorting",target: .ClearSort,aliases: "clear sort",
+                    detail: if table { "Server · primary key order" } else { "Local · original result order" },
+                    disabled: if table { d.navigation_reason() } else { "" } })
+            }
+            for c in 0..sh.source.columns.len() {
+                let col = sh.source.columns[c]
+                let jump = if sh.hidden.contains(c) { "Show and jump" } else { "Go to column" }
+                rows.push(Pick { title: col.name.clone(),detail: "#${c+1} · $jump · ${col.data_type}",target: .Column(c,false) })
+                let hide = !sh.hidden.contains(c)
+                if hide { rows.push(Pick { title: "Hide ${col.name}",detail: "Column ${c+1}",target: .Column(c,true),
+                    disabled: if sh.columns.len() <= 1 { "Keep one visible column" } else { "" } }) }
+            }
+        }
+        .Themes => {
+            let current_theme = s.state.preferences.theme
+            for id in ["system","light","dark","omarchy"] {
+                let name = match id { "system" => "Follow system appearance","light" => "Rowboat Light","dark" => "Rowboat Dark",_ => "Follow Omarchy" }
+                rows.push(Pick { title: name,target: .Theme(id.clone()),aliases: id.clone(),
+                    detail: if id == current_theme { "Current theme" } else { "Preview in Preferences" } })
+            }
+            for c in s.appearance.choices {
+                rows.push(Pick { title: c.name.clone(),detail: if c.id == current_theme { "Current theme" } else { "Bundled palette" },
+                    target: .Theme(c.id.clone()) })
+            }
+        }
+        .Results => for i in 0..current.results.len() {
+            let g = current.results[i].source
+            let title = "Result ${i+1}"
+            if !g.columns.is_empty() { title.push(" · ${short_text(g.columns[0].name,24)}") }
+            let detail = if !g.complete {
+                let state = if current.streaming() { "Streaming" } else { "Incomplete" }
+                "$state · ${g.rows.len()} retained"
+            } else if g.truncated { "${g.rows.len()} retained · partial" }
+                else { result_count(g) }
+            rows.push(Pick { title,detail,target: .Result(i),aliases: "${i+1}|result ${i+1}",
+                disabled: if d.staged.is_some() { "Review staged edits" } else { "" } })
+        }
+    }
+    f.items = ranked(move rows,query,s.state,if mode is .Results { 256 } else if mode is .Documents { d.tabs.len() } else { 80 })
+    f.selected = .None
+    if old is .Some(previous) {
+        for i in 0..f.items.len() {
+            if f.items[i].target == previous && f.items[i].disabled.is_empty() { f.selected = .Some(i); return }
+        }
+        return
+    }
+    if mode is .Documents && query.is_empty() && d.active < f.items.len() && f.items[d.active].disabled.is_empty() {
+        f.selected = .Some(d.active)
+        return
+    }
+    // An exact but disabled hit must never fall through to a different action.
+    if !query.is_empty() && !f.items.is_empty() && !f.items[0].disabled.is_empty() { return }
+    if mode is .Results && query.is_empty() && current.index < f.items.len() && f.items[current.index].disabled.is_empty() {
+        f.selected = .Some(current.index)
+        return
+    }
+    f.step(.First)
+}
+
+priv fn table_choices(mut rows: Vec<Pick>,list: Vec<Relation>,recent: Vec<Table>,disabled: str,empty: bool) {
+    for t in recent {
+        for r in list { if r.table == t { rows.push(table_choice(r,disabled)); break } }
+    }
+    for r in list {
+        if empty && rows.len() >= 80 { break }
+        if !recent.contains(r.table) { rows.push(table_choice(r,disabled)) }
+    }
+}
+/// A dot inside either identifier must be distinguishable from the separator
+/// (for example "finance.eu"."orders" versus "finance"."eu.orders").
+fn picker_name(t: Table) -> str {
+    if t.schema.contains(".") || t.name.contains(".") || t.schema.contains("\"") || t.name.contains("\"") ||
+        trim_space(t.schema) != t.schema || trim_space(t.name) != t.name { return t.quoted() }
+    "${t.schema}.${t.name}"
+}
+
+priv fn table_choice(r: Relation,reason: str) -> Pick {
+    Pick { title: picker_name(r.table),target: .Relation(r.table.clone()),
+        detail: if r.kind.contains("VIEW") { "View" } else { "Table" },disabled: reason.clone(),keys: host_hint("Alt Enter · preview") }
+}
+
+fn Desk.index_relations(mut d: Desk,pool: Workers) {
+    if !d.indexed && d.indexing == 0 && d.session_reason().is_empty() {
+        d.indexing = pool.queue(d.id,d.tabs[d.active].id,.Relations) ?? 0
+        d.partial = d.indexing == 0
+    }
+}
+
+/// Retain the Explorer's ordering ahead of extra qualified names. A late
+/// index must not change the default meaning of an ambiguous bare name.
+fn Desk.accept_relations(mut d: Desk,move list: Vec<Relation>) {
+    d.indexed = false
+    d.partial = true
+    d.relations.clear()
+    // The active Explorer can include names without SELECT. Bound the two
+    // catalog reads separately; their union can legitimately exceed 10,000.
+    if list.len() > 10000 || d.explorer.tables.len() > 10000 { return }
+    let scope = Set.new<str>()
+    let all = d.explorer.tables.clone()
+    for r in all { let _ = scope.insert(r.table.quoted()) }
+    for r in move list {
+        if scope.contains(r.table.quoted()) { continue }
+        all.push(move r)
+    }
+    d.relations = move all
+    d.indexed = true
+    d.partial = false
+}
+fn Desk.clear_relations(mut d: Desk) {
+    if d.active < d.tabs.len() { d.dismiss_suggestions() }
+    d.sidebar = Sidebar {}
+    d.page = 0
+    d.indexing = 0
+    d.partial = false
+    d.indexed = false
+    d.relations.clear()
+}
+
+fn Desk.column_action(mut d: Desk,target: Destination,pool: Workers,preferred: u64) needs { std.sys.Clock } fails { Error } {
+    let i = d.active
+    let j = d.tabs[i].index
+    if !d.tabs[i].has_grid() { fail .Conflict("No visible grid") }
+    if d.running != 0 { fail .Conflict("Wait for the current operation") }
+    if target is .ClearSort && d.tabs[i].mode is .Data {
+        let reason = d.navigation_reason()
+        if !reason.is_empty() { fail .Conflict(move reason) }
+        if d.tabs[i].page.sort.is_empty() { return }
+        let page = d.tabs[i].page.clone()
+        page.sort.clear()
+        page.offset = 0
+        d.browse_page(pool,move page,preferred)?
+    } else { d.tabs[i].results[j].column_action(target)? }
+    d.request_grid_focus()
+}
+
+fn Sheet.column_action(mut sh: Sheet,target: Destination) fails { Error } {
+    match target {
+        .Fit(c) => { sh.fit(c); return }
+        .Freeze => { sh.freeze = !sh.freeze; sh.scroll_x = 0.0 }
+        .ResetColumns => sh.hidden.clear()
+        .ClearSort => { sh.sort.clear(); sh.rebuild(); return }
+        .Column(c,hide) => {
+            if c >= sh.source.columns.len() { fail .Conflict("Column changed") }
+            if !hide {
+                let row = if sh.selected { sh.focus.row } else { 0u64 }
+                if sh.hidden.contains(c) { let _ = sh.hidden.remove(c); sh.arrange() }
+                for k in 0..sh.columns.len() {
+                    if sh.columns[k] != c { continue }
+                    if sh.visible.is_empty() { sh.reveal_column(k) }
+                    else { sh.select(Point { row,col: k },false) }
+                    return
+                }
+                fail .Conflict("That column is hidden")
+            }
+            if sh.hidden.contains(c) { return }
+            if sh.columns.len() <= 1 { fail .Conflict("Keep one visible column") }
+            let _ = sh.hidden.insert(c)
+        }
+        _ => return
+    }
+    sh.arrange()
+}
+
+fn Workbench.recollect(mut s: Workbench,i: u64) {
+    if !(s.spaces[i].panel is .Picker(_)) { return }
+    let .Picker(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { return }
+    f.collect(s,s.spaces[i],false)
+    s.spaces[i].panel = .Picker(move f)
+}
+
+priv fn Picker.require_choice(f: Picker,chosen: Destination) fails { Error } {
+    for row in f.items {
+        if row.target != chosen { continue }
+        if !row.disabled.is_empty() { fail .Conflict(row.disabled.clone()) }
+        return
+    }
+    fail .Conflict("The selected item changed. Search again.")
+}
+
+/// Require the same enabled item in the displayed list and the current
+/// catalog. A refused choice leaves the prior filter and selection intact.
+priv fn Picker.validate_choice(mut f: Picker,chosen: Destination,s: Workbench) fails { Error } {
+    f.require_choice(chosen)?
+    if f.mode is .Columns || f.mode is .Export || chosen is .Command(a) && a.uses_grid() {
+        let current = s.spaces[s.active].grid_origin()?
+        if !(f.grid is .Some(origin) && origin == current) { fail .Conflict("The grid changed. Reopen the picker.") }
+    }
+    let previous = std.mem.take(mut f.items)
+    let selected = f.selected
+    errdefer { f.items = move previous; f.selected = selected }
+    f.collect(s,s.spaces[s.active],true)
+    f.require_choice(chosen)?
+}
+
+fn Workbench.picker(mut s: Workbench, move msg: PickerMsg,pool: Workers) -> Option<Msg>
+    needs { std.sys.Clock } fails { Error } {
+    let i = s.active
+    if i >= s.spaces.len() || s.browser || s.spaces[i].tab_close.is_some() || s.spaces[i].file.is_some() { return .None }
+    // Move the open picker through the update. Typing and arrow keys must
+    // not copy an entire SQL buffer or a 10,000-name list on every event.
+    let keep = s.spaces[i].panel is .Picker(_)
+    if keep && msg is .Show(_) { return .None }
+    let f = if msg is .Show(mode) && (s.spaces[i].panel is .None || mode is .Commands && s.spaces[i].review_return().is_some()) {
+            Picker.new(s.spaces[i],mode)
+        }
+        else if keep {
+            let .Picker(old) = std.mem.replace(mut s.spaces[i].panel,.None) else { return .None }
+            move old
+        }
+        else { return .None }
+    if !f.matches(s.spaces[i]) {
+        s.spaces[i].panel = .None
+        fail .Conflict("Workspace or SQL changed. Reopen the palette.")
+    }
+    defer { if keep { s.spaces[i].panel = .Picker(move f) } }
+    let reset = true
+    let before = f.mode
+    let back = msg is .Back
+    // A footer press belongs to the displayed selection. Enter follows
+    // earlier typing and movement, and a row names its own destination.
+    let choice: Option<(Option<Destination>,bool)> = .None
+    match move msg {
+        .Show(mode) => {
+            if mode is .Columns || mode is .Results || mode is .Tables || mode is .Export {
+                let reason = CommandAction.Pick(mode).reason(s.spaces[i])
+                if !reason.is_empty() { fail .Conflict(move reason) }
+            }
+            f.mode = mode
+            s.spaces[i].dismiss_suggestions()
+            s.spaces[i].actions = .None
+        }
+        .Switch => {
+            if f.review.is_some() || f.parent.is_some() || !(f.mode is .Commands || f.mode is .Quick) { return .None }
+            f.mode = if f.mode is .Commands { .Quick } else { .Commands }
+            f.text = ""
+        }
+        .Text(text) => {
+            if text.len() > 1024 { fail .Limit("Filter is limited to 1,024 bytes") }
+            if f.mode is .Quick && text.starts_with(">") {
+                f.mode = .Commands
+                let at = trim_space_span(text,1,text.len()).start
+                f.text = text[at..text.len()].clone()
+            } else { f.text = move text }
+        }
+        .Step(key) => { f.step(key); reset = false }
+        .Page(next,count) => {
+            for _ in 0..count { f.step(if next { .Next } else { .Previous }) }
+            reset = false
+        }
+        .Back => {
+            if f.review is .Some(r) {
+                keep = false
+                return s.spaces[i].return_to_review(r,.Resume)
+            } else if f.parent is .Some(mode) {
+                f.mode = mode
+                f.parent = .None
+                f.text = move f.parent_text
+                f.parent_text = ""
+            } else { keep = false; return .None }
+        }
+        .Confirm(target,preview) => {
+            let n = f.selected ?? return .None
+            if n >= f.items.len() || f.items[n].target != target { return .None }
+            choice = .Some((.None,preview))
+        }
+        .Choose(item,preview) => choice = .Some((move item,preview))
+    }
+    if move choice is .Some((clicked,preview)) {
+        if clicked.is_none() && !f.view.reveal && f.selected is .Some(n) && !f.view.contains(n) {
+            // Manual scrolling can hide the active command. Reveal it
+            // before accepting a keyboard action on a later press.
+            f.view.reveal = true
+            return .None
+        }
+        let chosen = if move clicked is .Some(item) { move item }
+            else if f.selected is .Some(at) && at < f.items.len() { f.items[at].target.clone() }
+            else { return .None }
+        if preview && !(chosen is .Relation(_) || chosen is .Database(_)) { return .None }
+        f.validate_choice(chosen,s)?
+        if f.review is .Some(r) {
+            let .Review(action) = chosen else { return .None }
+            keep = false
+            return s.spaces[i].return_to_review(r,action)
+        }
+        if chosen is .Command(.Pick(mode)) {
+            f.parent = .Some(f.mode)
+            f.parent_text = move f.text
+            f.mode = mode
+            f.text = ""
+        } else {
+            if f.parent.is_some() { s.remember(.Pick(f.mode)) }
+            else if chosen is .Command(a) { s.remember(a) }
+            keep = false
+            return s.navigate(move chosen,preview,pool)?
+        }
+    }
+    if (!keep || before != f.mode) && (f.mode is .Quick || f.mode is .Tables) { s.spaces[i].index_relations(pool) }
+    if (f.mode is .Databases || f.mode is .Namespaces) && (!keep || before != f.mode) {
+        let reason = s.spaces[i].picker_reason(f.mode)
+        if !reason.is_empty() { fail .Conflict(move reason) }
+        if f.mode is .Databases {
+            s.spaces[i].databases.clear()
+            s.spaces[i].queue(pool,.Databases,"Reading databases")?
+        }
+    }
+    if reset { f.collect(s,s.spaces[i],true) }
+    if back {
+        f.selected = .None
+        for n in 0..f.items.len() {
+            if f.items[n].target == Destination.Command(.Pick(before)) && f.items[n].disabled.is_empty() {
+                f.selected = .Some(n)
+                break
+            }
+        }
+    }
+    if !keep || before != f.mode {
+        s.spaces[i].picker_serial += 1
+        f.view = PickerView {}
+    }
+    if f.review.is_none() { s.spaces[i].problem = false }
+    keep = true
+    .None
+}
+
+fn Workbench.navigate(mut s: Workbench,move target: Destination,preview: bool,pool: Workers) -> Option<Msg>
+    needs { std.sys.Clock } fails { Error } {
+    let i = s.active
+    match target {
+        .Command(a) => {
+            let reason = s.command_reason(s.spaces[i],a)
+            if !reason.is_empty() { fail .Conflict(move reason) }
+            if a is .Drafts {
+                let slot = s.owner("") ?? fail .Conflict("No unassigned drafts")
+                return .Some(.Activate(s.spaces[slot].id))
+            }
+            if a.uses_editor() {
+                let tab = s.spaces[i].active
+                s.spaces[i].focus_sql(tab)
+                s.spaces[i].focus_request += 1
+            }
+            return .Some(a.action(s.spaces[i]))
+        }
+        .Tab(id) => {
+            let n = s.spaces[i].tab_for(id) ?? fail .Conflict("SQL tab was closed")
+            s.spaces[i].focus_sql(n)
+        }
+        .OpenDocument(ref) => s.spaces[i].select_tab(ref,pool,s.state)?
+        .Saved(id) => s.spaces[i].open_copy(s.state.saved_copy(id) ?? fail .Conflict("Saved query was removed"))
+        .Template(id) => {
+            let reason = CommandAction.Expand.reason(s.spaces[i])
+            if !reason.is_empty() { fail .Conflict(move reason) }
+            let tab = s.spaces[i].active
+            s.spaces[i].focus_sql(tab)
+            s.spaces[i].use_template(s.state,id)?
+        }
+        .Workspace(id) => {
+            if s.index(id).is_none() { fail .Conflict("Workspace was closed") }
+            return .Some(.Activate(id))
+        }
+        .Connection(id,separate) => return s.open_profile(id,separate)?
+        .Relation(t) => s.spaces[i].pick_table(pool,t,preview,s.state)?
+        .Theme(id) => {
+            let f = s.new_settings(.Appearance)
+            f.draft.theme = id.clone()
+            s.spaces[i].panel = .Settings(move f)
+            s.style_dirty = true
+        }
+        .Result(n) => return .Some(.Desk(.Result(s.spaces[i].result_target(),.Select(n))))
+        .Database(name) => return .Some(.Database(name.clone(),preview))
+        .Namespace(name) => s.spaces[i].select_namespace(pool,name)?
+        _ => s.spaces[i].column_action(target,pool,s.state.preferences.page_size)?
+    }
+    .None
+}
+
+fn Desk.pick_table(mut d: Desk,pool: Workers,t: Table,preview: bool,state: State)
+    needs { std.sys.Clock } fails { Error } {
+    if !d.can_navigate() { return }
+    if d.staged.is_some() || d.running != 0 { fail .Conflict("Finish the operation and resolve staged edits first") }
+    if !d.can_browse_session() {
+        fail .Conflict("Verify the session before browsing")
+    }
+    let existing: Option<u64> = for n in 0..d.tabs.len() {
+        if d.tabs[n].table is .Some(open) && open == t { break .Some(n) }
+    } else { .None }
+    if existing is .Some(n) {
+        // Returning to the displayed table is a focus change. Refresh is
+        // explicit, and choosing Preview again must not keep the slot.
+        if d.tabs[n].retained_data() {
+            let dest = d.tabs[n].target()
+            d.select_tab(dest,pool,state)?
+            if d.tabs[n].mode is .Structure { d.table_view_page(.Data,pool,state)? }
+        } else {
+            let describe = d.tabs[n].mode is .Structure && d.tabs[n].structure.is_none()
+            d.activate_table(n,describe,pool,state)?
+        }
+        if !preview && d.preview_tab == .Some(d.tabs[n].id) { d.preview_tab = .None }
+    } else if preview && d.preview_tab is .Some(id) && d.tab_for(id) is .Some(pos) {
+        let previous = d.active
+        d.last += 1
+        let replacement = Tab { id: d.last,title: t.name.clone(),table: .Some(t.clone()),mode: .Data,
+            page: Page { limit: page_limit(state.preferences.page_size) } }
+        let old = std.mem.replace(mut d.tabs[pos],move replacement)
+        d.active = pos
+        try { d.browse_page(pool,d.tabs[pos].page.clone(),state.preferences.page_size)? } catch { e => {
+            d.active = previous
+            d.tabs[pos] = move old
+            fail e
+        } }
+        d.park_others(state)
+        d.request_grid_focus()
+    } else { d.open_table(pool,t,false,state)? }
+    if preview && existing.is_none() { d.preview_tab = .Some(d.tabs[d.active].id) }
+    d.recent_tables.retain { old => old != t }
+    d.recent_tables.insert(0,t.clone()) ?? return
+    d.recent_tables.truncate(8)
+    d.follow_relation(t)
+}

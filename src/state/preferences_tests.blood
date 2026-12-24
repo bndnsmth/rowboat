@@ -1,0 +1,123 @@
+namespace rowboat
+
+test "built-in shortcuts form a complete, valid keymap without overrides" {
+    let defaults = effective_shortcuts(Preferences {})?
+    assert defaults.len() == bindings().len()
+}
+
+test "stored preferences and templates are checked on both sides of the private state file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-state")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let path = dir.join("state.json")?
+        let state = State { preferences: Preferences { theme: "future-palette" } }
+        let item = Snippet { id: "a",name: "Table",trigger: "get",body: r"SELECT * FROM ${1:people}${0}" }
+        state.snippet_templates.push(item.clone())
+        for i in 0..1003 { state.history.push(HistoryEntry { sql: "SELECT $i" }) }
+        store.save(state)?
+        let disk = read_text(path)?
+        let saved = std.json.decode<State>(disk)?
+        assert state.history.len() == 1003 && saved.history.len() == 1000 && saved.history[0].sql == "SELECT 3"
+        assert store.load()?.preferences.theme == "future-palette"
+        state.preferences.query_result_limit_mib = 0
+        assert (try store.save(state)).is_err() && read_text(path)? == disk
+        state.preferences = Preferences {}
+        state.snippet_templates.push(item.clone())
+        assert (try store.save(state)).is_err() && read_text(path)? == disk
+        state.snippet_templates[1].id = "b"
+        assert (try state.validate()).is_err()
+        state.snippet_templates[1].trigger = "next"
+        state.validate()?
+        for raw in [
+            r#"{"preferences":{"theme":"../theme"}}"#,
+            r#"{"preferences":{"future_option":true}}"#,
+            r#"{"preferences":{"interface_font_size":17}}"#,
+            r#"{"preferences":{"interface_font":"Arial\u3000"}}"#,
+            r#"{"preferences":{"mono_font":"\u2003Fixed"}}"#,
+            r#"{"preferences":{"query_row_limit":100001}}"#,
+            r#"{"preferences":{"ai":{"timeout_secs":14}}}"#,
+            r#"{"preferences":{"shortcuts":{"run_query":"ctrl-t"}}}"#,
+            r#"{"preferences":{"shortcuts":{"new_query":"ctrl-c"}}}"#,
+            r#"{"snippet_templates":[{"id":"s","name":"A","trigger":"a","body":"${never-closed"}]}"#
+        ] {
+            save_private(path,raw)?
+            assert (try store.load()).is_err() && read_text(path)? == raw
+        }
+    }
+}
+
+test "saved metadata checks ownership, exact filter budgets and cross-profile dashboard references" {
+    let s = State { connections: [Profile { id: "p",engine: .Postgres, ..Profile.offline() },Profile.offline("File","q")] }
+    let expr = Predicate.Leaf(Condition { column: "x",op: .Eq,value: .Text("sample") })
+    let f = SavedFilter { id: "f",name: "Saved",connection_id: "q",table: Table { schema: "main",name: "data" },
+        expression: move expr }
+    s.saved_filters.push(f.clone())
+    s.validate()?
+    s.connections[1].id = "p"
+    assert (try s.validate()).is_err()
+    s.connections[1].id = "z"
+    assert (try s.validate()).is_err()
+    s.connections[1].id = "q"
+    s.saved_filters.push(f.clone())
+    assert (try s.validate()).is_err()
+    s.saved_filters.truncate(1)
+    let invalid: Predicate = .Between { column: "x",low: .Null,high: .Text("b"),negated: false }
+    s.saved_filters[0].expression = move invalid
+    assert (try s.validate()).is_err()
+    for n in [MIB-1,MIB] {
+        let large = Predicate.Leaf(Condition { column: "x",op: .Eq,value: .Text("a".repeat(n)) })
+        s.saved_filters[0].expression = move large
+        assert (try s.validate()).is_ok() == (n < MIB)
+    }
+    s.saved_filters.clear()
+    let m = CustomMetric { id: "now",connection_id: "p",name: "Clock",sql: "SELECT 1" }
+    s.custom_metrics.push(move m)
+    let b = Dashboard { id: "summary",name: "Summary",connection_id: "p",columns: 2,refresh_interval_secs: 3,
+        cards: [DashboardCard { id: "rate",title: "Clock",metric: "custom:now",column: 0,row: 1,column_span: 1 }] }
+    s.dashboards.push(move b)
+    s.validate()?
+    s.dashboards[0].connection_id = "q"
+    assert (try s.validate()).is_err()
+    s.dashboards[0].cards[0].metric = "database_bytes"
+    assert (try s.validate()).is_err()
+    s.dashboards[0].connection_id = "p"
+    s.validate()?
+    s.custom_metrics[0].sql = "SELECT 1; SELECT 2"
+    assert (try s.validate()).is_err()
+}
+
+test "saved predicates canonicalize recognized fields, binary values, nulls and group tags" {
+    let input = r#"{"And":[{"Leaf":{"column":"k","op":"Eq","value":{"Null":null},"note":"ignored"}},{"Or":[{"In":{"column":"x","values":["Null",{"Binary":[0,255]}],"negated":true,"note":1}},{"Between":{"column":"日","low":{"Text":"a"},"high":{"Text":"雪"},"negated":false}}]}]}"#
+    let expr = std.json.decode<Predicate>(input)?
+    assert expr == filter_json(input)?
+    expr.validate()?
+    let output = std.json.encode(expr)
+    assert !output.contains("note") && output.contains(r#""value":"Null""#)
+    assert std.json.decode<Predicate>(output)? == expr && filter_json(output)? == expr
+    let deep = r#"{"Or":["#.repeat(16)
+    deep.push(output)
+    deep.push("]}".repeat(16))
+    assert (try std.json.decode<Predicate>(deep)).is_err()
+    assert (try std.json.decode<Predicate>(r#"{"In":{"column":"x","values":[],"negated":false,"\u006eegated":true}}"#)).is_err()
+}
+
+test "saving a custom metric checks a single definition independently of sampling authority" {
+    for engine in [Engine.PostgreSQL,Engine.SQLite] {
+        let m = CustomMetric { id: "m",name: "Sales",connection_id: "p",enabled: true,sql: "" }
+        for input in ["SELECT (","SELECT )","select1","SELECT_","SELECT$1","SELECTé","\u{2002}select 1","SELECT 1;; -- ok"] {
+            m.sql = input.clone()
+            m.validate(engine)?
+        }
+        assert (try read_statements("select1",engine,.Sample)).is_err()
+        for input in ["selectx","WITH x AS (SELECT 1) SELECT 1","-- title\nSELECT 1","SELECT 1; SELECT 2",
+            "SELECT 1; /* unfinished","SELECT 1; \u{3000}","SELECT 'bad","SELECT 1\0"] {
+            m.sql = input.clone()
+            assert (try m.validate(engine)).is_err()
+        }
+        for input in ["SELECT 1; --tail",r"SELECT $$;$$",r"SELECT $tag$;$tag$"] {
+            m.sql = input.clone()
+            assert (try m.validate(engine)).is_ok() == (engine is .PostgreSQL)
+        }
+    }
+}

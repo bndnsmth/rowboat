@@ -1,0 +1,125 @@
+namespace rowboat
+
+/// Blood's trim() and split_whitespace() use ASCII whitespace. These
+/// operations also accept the Unicode spaces in pasted text and names.
+fn trim_space_span(text: str,start: u64,end: u64) -> Span {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let c = std.text.decode_char_bounded(text,lo,hi)
+        if !std.text.is_whitespace(c.c) { break }
+        lo += c.len
+    }
+    while hi > lo {
+        let prev = text.floor_char_boundary(hi-1)
+        if !std.text.is_whitespace(std.text.decode_char_bounded(text,prev,hi).c) { break }
+        hi = prev
+    }
+    Span { start: lo,end: hi }
+}
+
+fn trim_space(text: str) -> str from {} {
+    let span = trim_space_span(text,0,text.len())
+    text[span.start..span.end].clone()
+}
+
+fn blank_text(text: str) -> bool {
+    for ch: u32 in text.chars() {
+        if !std.text.is_whitespace(std.text.Char(ch)) { return false }
+    }
+    true
+}
+
+fn search_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start = 0u64
+    for (at,c) in text.char_indices() {
+        if !std.text.is_whitespace(c) { continue }
+        if at > start { words.push(text[start..at].clone()) }
+        start = at+std.text.scalar_len(text.byte(at))
+    }
+    if start < text.len() { words.push(text[start..text.len()].clone()) }
+    words
+}
+
+/// Run starts encode a scalar and six properties from Unicode 17. Keep
+/// presentation rules separate from SQL identifier and connection identity.
+priv fn text_properties(cp: u32) -> u32 {
+    let lo = 0u64
+    let hi = TEXT_PROPERTIES.len()
+    while hi-lo > 1 {
+        let mid = (lo+hi)/2
+        if TEXT_PROPERTIES[mid] >> 6u32 <= cp { lo = mid } else { hi = mid }
+    }
+    TEXT_PROPERTIES[lo] & 63u32
+}
+
+/// Unicode Alphabetic or Number, pinned to the editor's word boundaries.
+/// An identifier in the database can contain other characters as well.
+fn word_alphanumeric(c: std.text.Char) -> bool {
+    if c < 128 { std.text.is_alphanumeric(c) } else { text_properties(c) & 32u32 != 0 }
+}
+
+/// Final_Sigma: inspect the nearest non-Case_Ignorable scalar on each
+/// side. A period and apostrophe can be ignorable, as can a combining mark.
+priv fn next_cased(text: str,from: u64,backwards: bool) -> bool {
+    let at = from
+    while if backwards { at > 0 } else { at < text.len() } {
+        if backwards { at = std.text.char_start_before(text,at) }
+        let ch = std.text.decode_char(text,at)
+        let flags = text_properties(ch.c)
+        if flags & 2u32 == 0 { return flags & 1u32 != 0 }
+        if !backwards { at += ch.len }
+    }
+    false
+}
+
+/// Locale-independent full lowercase for user-facing searches. Blood's
+/// simple mapping covers ordinary letters. Unicode adds a multi-scalar
+/// mapping for İ and a contextual one for Σ. These are search keys only;
+/// offsets and the returned identifier always refer to the original text.
+fn search_key(text: str) -> str {
+    if std.text.is_ascii(text) { return lower(text) }
+    let out = std.text.Builder.with_capacity(text.len())
+    let at = 0u64
+    while at < text.len() {
+        let ch = std.text.decode_char(text,at)
+        if ch.c == 0x130 { out.push_str("i\u{307}") }
+        else if ch.c == 0x3a3 && next_cased(text,at,true) && !next_cased(text,at+ch.len,false) {
+            out.push_str("ς")
+        } else {
+            let mapped = std.text.lower_char(ch.c)
+            // Blood 0.0.19 already has simple mappings for Unicode 18.
+            if ch.c >= 128 && mapped != ch.c && text_properties(ch.c) & 16u32 == 0 { out.push_char(ch.c) }
+            else { out.push_char(mapped) }
+        }
+        at += ch.len
+    }
+    out.finish()
+}
+
+/// The CLI tree escapes terminal controls, quotes, Unicode separators and
+/// leading grapheme extensions. Leave the original plan and JSON intact.
+fn plan_label(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len())
+    for c: u32 in text.chars() {
+        match c {
+            0 => out.push_str("\\0")
+            9 => out.push_str("\\t")
+            10 => out.push_str("\\n")
+            13 => out.push_str("\\r")
+            34 => out.push_str("\\\"")
+            39 => out.push_str("\\'")
+            92 => out.push_str("\\\\")
+            _ => {
+                let flags = if c >= 32 && c < 127 { 0u32 } else { text_properties(c) }
+                if flags & 8u32 != 0 || out.len() == 0 && flags & 4u32 != 0 {
+                    out.push_str("\\u{")
+                    out.push_hex(c.to_u64(),0,.Lower)
+                    out.push_str("}")
+                } else { out.push_char(std.text.Char(c)) }
+            }
+        }
+    }
+    out.finish()
+}

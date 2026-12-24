@@ -1,0 +1,213 @@
+namespace rowboat
+
+layer PgCatalog: Catalog needs { Database } {
+    fn version() -> str fails { Error } { scalar("SELECT version()")? }
+    fn current_schema() -> str fails { Error } { scalar("SELECT pg_catalog.current_schema()")? }
+    fn namespaces(_include_temp: bool,selected: str) -> Vec<str> fails { Error } {
+        let rows = metadata(sql"""
+            SELECT nspname FROM pg_catalog.pg_namespace
+            WHERE pg_catalog.has_schema_privilege(oid,'USAGE')
+              AND ((pg_catalog.left(nspname,3)<>'pg_' AND nspname<>'information_schema')
+                   OR nspname=$selected::pg_catalog.text OR nspname=pg_catalog.current_schema())
+            ORDER BY nspname LIMIT 10001
+        """)?
+        rows.strings()
+    }
+    fn databases() -> Vec<str> fails { Error } { pg_databases()? }
+    fn search_path() -> Vec<str> fails { Error } {
+        metadata(sql"SELECT pg_catalog.unnest(pg_catalog.current_schemas(false))")?.strings()
+    }
+    fn relations(schema: str,_include_temp: bool) -> Vec<Relation> fails { Error } { pg_catalog_relations(schema)? }
+    fn search() -> Vec<Relation> fails { Error } { pg_search_relations()? }
+    fn completion(extra: str,_purpose: IndexPurpose) -> NameIndex fails { Error } { pg_name_index(extra)? }
+    fn browse_source(t: Table) -> (Table,Vec<Column>) fails { Error } { (t.clone(),pg_columns(t)?) }
+    fn restore_kind(t: Table) -> str fails { Error } {
+        let g = metadata(sql"""
+            SELECT CASE c.relkind WHEN 'r' THEN 'TABLE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'
+                      WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'p' THEN 'PARTITIONED TABLE' END
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname=${t.schema} AND c.relname=${t.name}
+        """,2)?
+        if g.rows.len() == 1 { g.value(0,0) } else { "" }
+    }
+    fn columns(t: Table) -> Vec<Column> fails { Error } { pg_columns(t)? }
+    fn column_names(t: Table) -> Vec<str> fails { Error } {
+        let key = t.quoted()
+        metadata(sql"""
+            SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid=pg_catalog.to_regclass($key::text)
+              AND attnum>0 AND NOT attisdropped ORDER BY attnum LIMIT 2001
+        """,2000)?.strings()
+    }
+    fn details(t: Table,move projection: Option<Vec<Column>>) -> TableDetails fails { Error } {
+        let cols = move projection ?? pg_columns(t)?
+        pg_details(t,move cols)?
+    }
+    fn constraints(t: Table) -> Vec<Grid> fails { Error } { pg_constraints(t)? }
+    fn relationships(t: Table) -> Vec<Relationship> fails { Error } { pg_relationships(t)? }
+    fn outgoing(t: Table) -> Vec<str> fails { Error } {
+        metadata(sql"""
+            SELECT DISTINCT a.attname
+              FROM pg_catalog.pg_constraint f
+              JOIN pg_catalog.pg_class c ON c.oid=f.conrelid
+              JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+              JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=f.conkey[1]
+             WHERE f.contype='f' AND pg_catalog.cardinality(f.conkey)=1 AND NOT a.attisdropped
+               AND n.nspname=${t.schema} AND c.relname=${t.name}
+        """,2000)?.strings()
+    }
+    fn neighborhood(t: Table,_limited: bool) -> Neighborhood fails { Error } {
+        Neighborhood { table: t.clone(),columns: pg_columns(t)?,edges: pg_relationships(t)? }
+    }
+    fn context() -> Explorer fails { Error } { pg_context()? }
+    fn destination() -> CatalogDestination fails { Error } {
+        let epoch = Database.epoch()
+        let result = pg_context()?
+        result.epoch = epoch
+        result.selected = result.schema.clone()
+        .Server(move result)
+    }
+    fn refresh(selected: str) -> CatalogRefresh fails { Error } {
+        let before = Database.transaction()
+        let result = try { with_catalog_read(.Context) { pg_explorer(selected)? }? } catch { e => {
+            // A role can run SQL even when catalog access is denied. Verify
+            // identity independently, but never disguise an interrupt, a
+            // lost transaction or conflicting evidence as a successful read.
+            if !(e is .Query(_) || e is .Limit(_)) || Database.transaction() != before { fail e }
+            return .RetryIdentity(move e)
+        } }
+        .Snapshot(.Server(move result))
+    }
+}
+
+priv fn pg_context() -> Explorer needs { Database } fails { Error } {
+    let g = metadata(sql"SELECT pg_catalog.current_database(),pg_catalog.current_schema()",1)?
+    Explorer { database: g.value(0,0),schema: g.value(0,1) }
+}
+
+/// A desktop refresh reads the session and its Explorer from one PostgreSQL
+/// snapshot. The chosen namespace and the actual search path are independent.
+/// Bound each list before unioning them so neither can crowd out the other.
+fn pg_explorer(selected: str) -> Explorer needs { Database } fails { Error } {
+    let g = metadata(sql"""
+        WITH visible_names AS (
+            SELECT oid,nspname FROM pg_catalog.pg_namespace
+            WHERE pg_catalog.has_schema_privilege(oid,'USAGE')
+              AND ((pg_catalog.left(nspname,3)<>'pg_' AND nspname<>'information_schema')
+                   OR nspname=$selected::pg_catalog.text OR nspname=pg_catalog.current_schema())
+            ORDER BY nspname LIMIT 10001
+        ), chosen AS (
+            SELECT oid,nspname FROM visible_names
+            WHERE nspname=$selected::pg_catalog.text OR nspname=pg_catalog.current_schema()
+            ORDER BY (nspname=$selected::pg_catalog.text) DESC LIMIT 1
+        ), relations AS (
+            SELECT n.nspname,c.relname,CASE c.relkind
+              WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'
+              WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'p' THEN 'PARTITIONED TABLE' ELSE 'TABLE' END AS kind
+            FROM chosen n JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid
+            WHERE c.relkind IN ('r','p','v','m','f')
+            ORDER BY c.relname LIMIT 10001
+        )
+        SELECT 0 AS section,pg_catalog.current_database() AS nspname,
+               pg_catalog.current_schema() AS relname,NULL::pg_catalog.text AS kind
+        UNION ALL SELECT 1,nspname,NULL,NULL FROM visible_names
+        UNION ALL SELECT 2,nspname,NULL,NULL FROM chosen
+        UNION ALL SELECT 3,nspname,relname,kind FROM relations
+        ORDER BY 1,2,3
+    """,20004)?
+    pg_explorer_rows(g,selected)?
+}
+
+fn pg_explorer_rows(g: Grid,selected: str) -> Explorer fails { Error } {
+    if g.truncated { fail .Limit("Incomplete PostgreSQL catalog") }
+    if g.value(0,0) != "0" || g.rows[0].len() != 4 || g.value(0,1).is_empty() || !(g.rows[0][3] is .Null) {
+        fail .Conflict("Missing PostgreSQL session identity")
+    }
+    let result = Explorer { database: g.value(0,1),schema: g.value(0,2) }
+    for i in 1..g.rows.len() {
+        if g.rows[i].len() != 4 { fail .Conflict("Incomplete PostgreSQL catalog row") }
+        let name = g.value(i,1)
+        match g.value(i,0) {
+            "1" => {
+                if result.namespaces.len() >= 10000 { fail .Limit("Catalog exceeds 10000 namespaces; narrow the scope") }
+                if !result.selected.is_empty() || name.is_empty() { fail .Conflict("Unexpected Explorer namespace") }
+                result.namespaces.push(move name)
+            }
+            "2" => {
+                if !result.selected.is_empty() || !result.namespaces.contains(name) { fail .Conflict("Unexpected Explorer namespace") }
+                result.selected = move name
+            }
+            "3" => {
+                if result.tables.len() >= 10000 { fail .Limit("Catalog exceeds 10000 relations; narrow the scope") }
+                let table = Table { schema: move name,name: g.value(i,2) }
+                let kind = g.value(i,3)
+                if table.schema != result.selected || table.schema.is_empty() || table.name.is_empty() || kind.is_empty() {
+                    fail .Conflict("Unexpected Explorer relation")
+                }
+                result.tables.push(Relation { table,kind })
+            }
+            _ => fail .Conflict("Unexpected PostgreSQL catalog row")
+        }
+    }
+    let expected = if result.namespaces.contains(selected) { selected } else { result.schema }
+    if expected != result.selected { fail .Conflict("The Explorer namespace is no longer accessible") }
+    result
+}
+
+priv fn pg_databases() -> Vec<str> needs { Database } fails { Error } {
+    let rows = metadata(sql"""
+        SELECT datname FROM pg_catalog.pg_database
+        WHERE datallowconn AND NOT datistemplate AND pg_catalog.has_database_privilege(oid, 'CONNECT')
+        ORDER BY datname
+    """)?
+    rows.strings()
+}
+
+priv fn pg_relations(g: Grid) -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    for i in 0..g.rows.len() {
+        out.push(Relation { table: Table { schema: g.value(i,0),name: g.value(i,1) },kind: g.value(i,2) })
+    }
+    out
+}
+
+/// Quick Open augments the active Explorer with browsable objects. Apply
+/// privileges before LIMIT so inaccessible schemas and tables never crowd
+/// out a readable name. The CLI catalog and SQL completion have other scopes.
+priv fn pg_search_relations() -> Vec<Relation> needs { Database } fails { Error } {
+    pg_relations(metadata(sql"""
+        SELECT n.nspname,c.relname,CASE c.relkind
+          WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'TABLE' END
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE c.relkind IN ('r','p','v','m','f') AND pg_catalog.left(n.nspname,3)<>'pg_'
+          AND n.nspname<>'information_schema' AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+          AND pg_catalog.has_table_privilege(c.oid,'SELECT')
+        ORDER BY n.nspname,c.relname LIMIT 10001
+    """)?)
+}
+
+priv fn pg_catalog_relations(schema: str) -> Vec<Relation> needs { Database } fails { Error } {
+    let g = metadata(sql"""
+        SELECT n.nspname,c.relname,CASE c.relkind
+          WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'
+          WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'p' THEN 'PARTITIONED TABLE' ELSE 'TABLE' END
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE c.relkind IN ('r','p','v','m','f')
+          AND (($schema::pg_catalog.text='' AND n.nspname NOT IN ('pg_catalog','information_schema')
+                AND pg_catalog.left(n.nspname,8)<>'pg_toast') OR n.nspname=$schema::pg_catalog.text)
+          AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+        ORDER BY n.nspname,c.relname LIMIT 10001
+    """)?
+    pg_relations(g)
+}
+
+priv fn pg_constraints(t: Table) -> Vec<Grid> needs { Database } fails { Error } {
+    let g = metadata(sql"""
+        SELECT c.conname AS name, CASE c.contype WHEN 'p' THEN 'PRIMARY KEY' WHEN 'u' THEN 'UNIQUE'
+          WHEN 'f' THEN 'FOREIGN KEY' WHEN 'c' THEN 'CHECK' END AS kind,
+          pg_get_constraintdef(c.oid,true) AS definition
+        FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid JOIN pg_namespace n ON n.oid=t.relnamespace
+        WHERE n.nspname=${t.schema} AND t.relname=${t.name} AND c.contype IN ('p','u','f','c')
+        ORDER BY c.conname
+    """)?
+    [move g]
+}

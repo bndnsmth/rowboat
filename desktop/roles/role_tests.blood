@@ -1,0 +1,97 @@
+namespace rowboat
+
+test "role editors keep server policy and password fields out of unrelated plans" {
+    let d = designer_desk(.PostgreSQL)
+    let f = RolePanel.new(d,.Create)?
+    f.name = "operator"
+    f.attributes.set(.Login,.Some(true))
+    f.password.fill(.Some("credential"))
+    assert !f.password.mask.value.contains("credential")
+    assert f.request()?.preview(d.engine.role_provider()?)?.sql().contains("WITH LOGIN NOSUPERUSER")
+    f.op = .Limits
+    assert (try f.request()).is_err()
+    f.password = PrivateField {}
+    f.limit = "2147483648"
+    assert (try f.request()).is_err()
+    f.limit = "5"
+    f.expiry = "infinity"
+    assert f.request()?.preview(d.engine.role_provider()?)?.sql() == "ALTER ROLE \"operator\" WITH CONNECTION LIMIT 5 VALID UNTIL E'infinity';"
+    f.op = .Grant
+    f.toggle(.All)?
+    f.toggle(.Select)?
+    assert f.privileges == [Privilege.Select]
+    f.toggle(.Insert)?
+    assert f.request()?.preview(d.engine.role_provider()?)?.sql() == "GRANT SELECT, INSERT ON TABLE \"public\".\"items\" TO \"operator\";"
+    f.toggle(.All)?
+    assert f.privileges == [Privilege.All]
+    f.toggle(.All)?
+    assert f.privileges.is_empty()
+    assert (try f.request()).is_err()
+    d.profile.read_only = true
+    for op in role_tools() {
+        assert (try RolePanel.new(d,op)).is_err() == op.write()
+        assert !(designer_desk(.SQLite).role_reason(op).is_empty())
+    }
+}
+
+test "principal page routing rejects changed targets and access arguments preserve exact names" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = designer_desk(.PostgreSQL)
+        d.roles_page(pool,100)?
+        let work = pool.inputs[1].try_recv()?
+        assert work.work is .Principals(100,100)
+        let state = State {}
+        d.generation += 1
+        let _ = d.finish(Finished { key: work.key,transaction: .Unknown,
+            context: .Unverified("stale"),answer: .Principals(100,PrincipalPage {}) },mut state)
+        assert d.panel is .None && d.problem && d.transaction is .Idle && d.unverified.is_empty()
+        assert d.jobs.recent[0].generation == 0
+        let f = RolePanel.new(d,.Matrix," quoted ")?
+        f.column = "cost"
+        let args = f.selection()?
+        assert args.account == " quoted " && args.objects(d.engine)?.len() == 3 && args.table == .Some("items")
+        f.field(.Relation,"")
+        assert (try f.selection()).is_err()
+        f.field(.Column,"")
+        assert f.selection()?.objects(d.engine)?.len() == 1
+    }
+}
+
+test "only displayed role choices and complete writable access evidence can start a review" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = designer_desk(.PostgreSQL)
+        let directory = RolePanel.new(d,.Directory)?
+        directory.names = PrincipalPage { principals: [Principal { role: "reader" }],next_offset: .Some(100) }
+        directory.name = "reader"
+        d.open_tool(.Role(move directory))
+        assert !d.document_input(.Role(.Page(99))) && d.document_input(.Role(.Page(100)))
+        d.role_action(.Open(.Drop,"different"),pool,0)?
+        assert d.panel is .Role(page) && page.op is .Directory && page.name == "reader"
+        d.profile.read_only = true
+        assert !d.document_input(.Role(.Open(.Drop,"reader")))
+        d.role_action(.Open(.Matrix,"reader"),pool,0)?
+        d.role_action(.Submit,pool,0)?
+        let read = pool.inputs[1].try_recv()?
+        let .InspectAccess(args) = read.work else { fail Error.Input("Expected an access inspection") }
+        let report = AccessReport { principal: Principal { role: "reader" },context: args.context,
+            rows: [AccessRow { object: .Namespace("public"),privilege: "USAGE" }] }
+        let state = State {}
+        let _ = d.finish(Finished { key: read.key,answer: .InspectedAccess(AccessSnapshot.unverified(move args,move report)) },mut state)
+        assert !d.document_input(.Role(.Option)) && !d.document_input(.Role(.Change(0,false)))
+        assert d.document_input(.Role(.View(.Evidence(0)))) && !d.document_input(.Role(.View(.Evidence(1))))
+        d.profile.read_only = false
+        assert !d.document_input(.Role(.Change(0,true))) && !d.document_input(.Role(.Option))
+        d.role_action(.View(.Warnings),pool,0)?
+        assert !d.document_input(.Role(.View(.Evidence(0))))
+        d.role_action(.Change(0,false),pool,0)?
+        assert d.running == 0 && d.approval.is_none() && pool.inputs[1].try_recv().is_err()
+        d.open_tool(.Role(RolePanel.new(d,.Grant,"reader")?))
+        d.role_action(.Scope(.Database),pool,0)?
+        assert !d.document_input(.Role(.Toggle(.Select))) && d.document_input(.Role(.Toggle(.All)))
+        assert !d.document_input(.Role(.Field(.Relation,"other")))
+    }
+}

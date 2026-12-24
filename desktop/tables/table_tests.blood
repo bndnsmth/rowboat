@@ -1,0 +1,615 @@
+namespace rowboat
+
+test "the two table views retain one execution, independent searches and the exact staged target" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-table-views")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            let state = State {}
+            let table = Table { schema: "main",name: "items" }
+            let _ = select_sql("CREATE UNIQUE INDEX prices ON items(price,name)")?
+            d.act(.RefreshPage,pool,state,0)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].structure is .Some(info) && info.indexes.len() == 1 && info.indexes[0].name == "prices"
+            let target = d.result_target()
+            d.result_action(target,.Find("green"))
+            d.tabs[1].results[0].select(Point { col: 1 },false)
+            d.tabs[1].results[0].widths[1] = 207.0
+            d.tabs[1].results[0].inspect = true
+            let origin = d.grid_origin()?
+            let _ = select_sql("UPDATE items SET name='invisible' WHERE id=2")?
+            for _ in 0..3 {
+                d.act(.Structure,pool,state,0)?
+                assert !d.tabs[1].has_grid() && d.tabs[1].retained_data() && (try d.grid_origin()).is_err()
+                d.act(.DefinitionSearch("prices"),pool,state,0)?
+                let archive = d.capture(state)
+                assert archive.layout.view.tables[0].structure && !std.json.encode(archive.layout).contains("green")
+                d.act(.Data,pool,state,0)?
+                assert d.tabs[1].results[0].widths[1] == 207.0 && d.tabs[1].results[0].inspect
+                assert d.grid_origin()? == origin && d.tabs[1].results[0].find == "green"
+                assert d.tabs[1].results[0].source.value(1,1) == "green" && d.tabs[1].structure_search == "prices"
+            }
+            d.open_table(pool,table,true,state)?
+            d.focus_sql(0)
+            d.pick_table(pool,table,true,state)?
+            assert d.grid_origin()? == origin && d.running == 0 && pool.inputs[1].len() == 0
+            d.act(.RefreshPage,pool,state,0)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.result_target() != target && d.status.contains("changed") && !d.tabs[1].results[0].selected
+            assert d.tabs[1].results[0].visible.is_empty() && d.tabs[1].results[0].source.value(1,1) == "invisible"
+            d.tabs[1].results[0].search("")
+            d.tabs[1].results[0].select(Point { col: 1 },false)
+            d.paste_text("orange")?
+            let staged = d.review_target(0) ?? fail Error.Input("Missing staged edit")
+            d.act(.Structure,pool,state,0)?
+            assert d.review_target(0).is_none() && !d.dock_action(staged,.Apply,0)?
+            assert (try d.act(.RefreshPage,pool,state,0)).is_err()
+            d.review(0)?
+            assert d.panel is .Review(_) && d.tabs[1].mode is .Data && d.review_target(0) == .Some(staged)
+            assert d.tabs[1].results[0].display_cell(0,1) == .Text("orange") && scalar("SELECT name FROM items WHERE id=1")? == "red"
+            assert state.history.is_empty() && pool.inputs[1].len() == 0 && Database.transaction() is .Idle
+        }
+    }
+}
+
+test "only new reads consume a changed page limit; metadata refresh parks rows until Data is requested" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-table-refresh")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(7)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            let state = State {}
+            state.preferences.page_size = 1
+            let page = Page { limit: 1,offset: 1,sort: [Ordering { column: "id",ascending: false }],
+                filter: .Some(.Leaf(Condition { column: "price",op: .GreaterEq,value: .Text("3") })) }
+            d.browse_page(pool,page.clone(),1)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].results[0].source.value(0,0) == "2" && d.tabs[1].more_rows()
+            state.preferences.page_size = 2
+            d.act(.Structure,pool,state,0)?
+            d.act(.Data,pool,state,0)?
+            assert d.tabs[1].page == page && d.running == 0
+            d.act(.Page(d.result_target(),.Next),pool,state,0)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].page == Page.for_browse(page.clone(),2)
+            assert d.tabs[1].page.offset == 0 && d.tabs[1].page.limit == 2 && d.tabs[1].results[0].source.value(0,0) == "3"
+            d.tabs[1].results[0].select(Point { col: 1 },false)
+            d.act(.Structure,pool,state,0)?
+            let _ = select_sql("ALTER TABLE items ADD COLUMN more TEXT")?
+            d.act(.Structure,pool,state,0)?
+            assert d.tabs[1].structure is .Some(info) && info.columns.len() == 4 && d.running == 0
+            d.act(.RefreshPage,pool,state,0)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].structure is .Some(info) && info.columns.len() == 5
+            assert d.tabs[1].results.is_empty() && d.tabs[1].parked.is_none() && d.status.contains("Columns changed")
+            d.act(.Data,pool,state,0)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].results[0].source.columns.len() == 5 && d.tabs[1].page.filter == page.filter
+            assert d.tabs[1].page.sort == page.sort && !d.tabs[1].results[0].selected
+            let before = d.result_target()
+            d.act(.RefreshPage,pool,state,0)?
+            d.act(.Stop,pool,state,0)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.result_target() == before && d.problem && !d.tabs[1].fresh
+            assert d.jobs.recent[0].outcome is .Cancelled && !d.row_reason(.Insert).is_empty()
+            assert state.history.is_empty() && pool.inputs[1].len() == 0
+        }
+    }
+}
+
+test "a table read is bound to its tab, exact filter and execution even while SQL is in front" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        for which in 0..6 {
+            let d = snapshot_fixture()
+            d.profile.id = "shop"
+            let original = d.result_target()
+            let prior = d.tabs[1].results[0].source.clone()
+            let filter = Predicate.Leaf(Condition { column: "text",op: .Eq,value: .Text("private") })
+            d.browse_page(pool,Page { filter: .Some(move filter) },20)?
+            let job = pool.inputs[d.id%pool.inputs.len()].try_recv()?
+            let .Browse { table,page } = job.work else { fail Error.Input("Missing read") }
+            d.tabs[1].pending_filter = .Some(.Some("saved"))
+            d.focus_sql(0)
+            let wrong = TaskKey { workspace: d.id,document: d.tabs[0].id,serial: job.key.serial }
+            let _ = d.finish(Finished { key: wrong,answer: .Failed(.Cancelled(2)) },mut state)
+            assert d.running == job.key.serial && d.jobs.table.is_some()
+            let requested = page.clone()
+            let data = TableData { grid: prior.clone() }
+            match which {
+                0 => requested.filter = .None
+                1 => requested.offset = 20
+                2 => d.tabs[1].execution += 1
+                3 => { let _ = data.grid.rows[0].pop()? }
+                _ => ()
+            }
+            let answer: Answer = if which == 4 { .Described(table.clone(),Structure { columns: prior.columns.clone() }) }
+                else { .Browsed(table.clone(),move requested,move data) }
+            let _ = d.finish(Finished { key: job.key,answer: move answer },mut state)
+            retire(job.key.serial,pool.gate)
+            assert d.active == 0 && d.running == 0 && d.jobs.table.is_none() && d.tabs[1].pending_filter.is_none()
+            let tab = d.tabs[1]
+            if which == 5 {
+                assert !d.problem && tab.fresh && tab.filter_id == .Some("saved") && tab.page == page
+            } else {
+                assert d.problem && !tab.fresh && tab.page.filter.is_none() && tab.filter_id.is_none()
+                assert tab.results[0].source.rows == prior.rows && tab.execution == original.execution+if which == 2 { 1 } else { 0 }
+            }
+            assert state.history.is_empty() && !std.json.encode(d.capture(state).layout).contains("private")
+        }
+    }
+}
+
+test "table controls and overflow actions cannot cross from Data to Structure or outlive a refresh" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        d.tabs[1].structure = .Some(Structure { columns: d.tabs[1].results[0].source.columns.clone() })
+        let s = Workbench { browser: false,spaces: [move d] }
+        let target = s.spaces[0].result_target()
+        let events = [s.message(0,4,.Desk(.RefreshPage)),s.message(0,4,.Desk(.Data)),s.message(0,4,.Desk(.Page(target,.Next))),
+            s.message(0,4,.Actions(.Show(.Table))),s.message(0,4,.Desk(.Result(target,.Find("old"))))]
+        s.spaces[0].act(.Structure,pool,s.state,0)?
+        for m in events { assert !s.current_message(m) }
+        for a in [CommandAction.Pick(.Results),.Pick(.Columns),.Pin,.Inspect,.CopyRow,.Transfer(.Selection)] {
+            assert !a.reason(s.spaces[0]).is_empty()
+        }
+        assert (try s.picker(.Show(.Results),pool)).is_err() && s.spaces[0].panel is .None
+        let menu = s.action_list(s.spaces[0],.Table)?
+        assert menu.targets.contains(.Data) && !menu.targets.contains(.Command(.Pin))
+        let serial = menu.serial
+        let pick = menu.position(.Data)
+        let ddl = s.message(0,4,.Desk(.CopyDefinition))
+        s.spaces[0].act(.Data,pool,s.state,0)?
+        assert !s.current_message(ddl)
+        s.spaces[0].actions = .Some(move menu)
+        assert (try s.menu_input(0,.Choose(serial,.Some(pick)))).is_err()
+        let _ = s.menu_input(0,.Show(.Table))?
+        let .Some(open) = s.spaces[0].actions else { fail Error.Input("Missing menu") }
+        let choice = ActionMsg.Choose(open.serial,.Some(open.position(.Structure)))
+        s.spaces[0].activity += 1
+        assert (try s.menu_input(0,choice)).is_err()
+        assert s.spaces[0].result_target() == target && s.spaces[0].running == 0 && pool.inputs[0].len() == 0
+    }
+}
+
+test "oversized structure metadata cannot evict a retained table page or escape its budget" {
+    let d = snapshot_fixture()
+    let data = TableData { grid: d.tabs[1].results[0].source.clone(),
+        info: .Some(Structure { columns: d.tabs[1].results[0].source.columns.clone(),definition: "X".repeat(8192) }) }
+    let prefs = Preferences {}
+    let before = d.available(prefs)
+    let used = data.grid.retained()
+    d.tabs[1].structure = data.info.clone()
+    let .Some(info) = data.info else { fail Error.Input("Missing metadata") }
+    assert d.available(prefs)+info.retained() == before
+    assert d.available(prefs,.Some(2)) == prefs.result_budget()
+    assert data.fit(used+info.retained()) && data.info.is_some()
+    data.grid.complete = false
+    assert (try check_table_page(mut data,used)) is .Err(.Conflict(_)) && data.info.is_some()
+    data.grid.complete = true
+    data.grid.columns[1].name = "renamed"
+    assert (try check_table_page(mut data,used)) is .Err(.Conflict(_)) && data.info.is_some()
+    data.grid.columns[1].name = "text"
+    assert data.fit(used+100) && data.info.is_none() && !data.fit(used-1)
+}
+
+test "Data and Structure keep page and search controls on screen with 16 px text, preview and history" {
+    let d = snapshot_fixture()
+    d.profile.id = "shop"
+    d.preview_tab = .Some(2)
+    d.tabs[1].title = "Montréal · WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
+    d.tabs[1].structure = .Some(Structure { columns: d.tabs[1].results[0].source.columns.clone(),
+        definition: "CREATE TABLE items (id INTEGER PRIMARY KEY, text TEXT)" })
+    d.tabs[1].page.limit = 2
+    d.tabs[1].page.offset = 1234567890000
+    d.tabs[1].results[0].source.truncated = true
+    d.tabs[1].results[0].source.seen = 3
+    let here = d.location(State {})?
+    d.tabs[1].trail.back.push(here.clone())
+    d.tabs[1].trail.forward.push(move here)
+    let app = Workbench { browser: false,palette: Palette { base_size: 16.0 },spaces: [move d] }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let root = workspace_id(4)
+    let target = app.spaces[0].result_target()
+    for width in [760.0f32,800.0,870.0,930.0,995.0,1120.0,1190.0,1280.0,1440.0] {
+        for style in 0..3 {
+            app.spaces[0].show_find = style == 1
+            app.spaces[0].tabs[1].mode = if style == 2 { .Structure } else { .Data }
+            let scene = ui.Scene.open<WindowMessage>(512,width,540.0)
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            let bar = root.child(if style == 2 { "tablebar" } else { "resultbar" })
+            let bounds = scene.rect_of(bar) ?? fail Error.Input("Missing table bar")
+            let previous = bounds.x
+            for key in ["back","forward","data","structure","refresh","filter","diagram","related","constraints","edit",
+                "keep","insert","name","prev","count","next","pin","find",target.field(),"closeFind","inspect","columns","copy","export","options"] {
+                let .Some(r) = scene.rect_of(bar.child(key)) else {
+                    if key == "data" || key == "options" || key == "structure" ||
+                        style == 2 && key == "refresh" || style != 2 && (key == "prev" || key == "next" || key == "count") ||
+                        style == 1 && (key == target.field() || key == "closeFind") {
+                        std.test.fail_msg("Missing $key at $width, mode $style")
+                    }
+                    continue
+                }
+                if r.x < previous || r.x+r.w > bounds.x+bounds.w || r.w < 21.0 || r.y+r.h > bounds.y+bounds.h {
+                    std.test.fail_msg("Control $key at $width, mode $style: ${r.x}+${r.w}, after $previous in ${bounds.w}")
+                }
+                if key == target.field() { assert r.w >= 96.0 }
+                previous = r.x+r.w
+            }
+            if style == 0 { assert scene.rect_of(bar.child("find")).is_some() || scene.rect_of(bar.child(target.field())).is_some() }
+            if style == 2 {
+                let copy = scene.rect_of(root.child("structurebar").child("copy")) ?? fail Error.Input("Missing DDL")
+                assert copy.x+copy.w <= width && copy.w >= 83.0 && copy.h >= 28.0
+            }
+        }
+    }
+}
+
+test "page arrows require a complete prefix, fresh result, correct offset and one extra row" {
+    let tab = Tab { id: 1,title: "items",mode: .Data }
+    tab.page.filter = .Some(.Leaf(Condition { column: "status",op: .Eq,value: .Text("open") }))
+    for count in [0u64,99,100,101,200] {
+        for offset in [0u64,100] {
+            tab.page.offset = offset
+            let remaining = std.u64.saturating_sub(count,offset)
+            let g = Grid { columns: [Column { name: "id" }],complete: true,seen: std.num.min(remaining,101u64),
+                emitted: std.num.min(remaining,100u64),truncated: remaining > 100 }
+            for n in 0..g.emitted { g.rows.push([.Text("${offset+n+1}")]) }
+            tab.store(Report { results: [move g] })
+            assert tab.more_rows() == (remaining > 100)
+            if offset == 0 { assert (try tab.turn_page(.Previous)).is_err() }
+            else { assert tab.turn_page(.Previous)?.offset == 0 }
+            if remaining <= 100 { assert (try tab.turn_page(.Next)).is_err(); continue }
+            let next = tab.turn_page(.Next)?
+            assert next.offset == 100 && next.filter == tab.page.filter
+            tab.fresh = false
+            assert !tab.more_rows() && (try tab.turn_page(.Next)).is_err()
+            tab.fresh = true
+            tab.results[0].source.complete = false
+            assert !tab.more_rows()
+            tab.results[0].source.complete = true
+            let _ = tab.results[0].source.rows.pop()?
+            assert !tab.more_rows() && (try tab.turn_page(.Next)).is_err()
+        }
+    }
+}
+
+test "transaction end invalidates a suspended table and retains the original failure through refresh" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-rollback")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            let _ = select_sql("BEGIN")?
+            let _ = select_sql("UPDATE items SET name='temporary' WHERE id = 1")?
+            d.transaction = .Active
+            let state = State {}
+            d.browse_page(pool,Page {},state.preferences.page_size)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[1].results[0].source.value(0,1) == "temporary"
+            d.focus_sql(0)
+            d.queue(pool,.Finish(false),"Rolling back")?
+            let s = Workbench { browser: false,spaces: [move d] }
+            let op = pool.inputs[1].try_recv()?
+            let result = session_work(op.work,p)?
+            assert result is .Changed(.RolledBack)
+            s.finish(Finished { key: op.key,answer: move result,transaction: Database.transaction() },pool)?
+            assert s.spaces[0].tabs[1].results.is_empty() && s.spaces[0].active == 0 && s.spaces[0].running != 0
+            assert s.spaces[0].status.starts_with("Transaction rolled back") && s.spaces[0].jobs.recent[0].outcome is .RolledBack
+            complete_fixture(mut s.spaces[0],pool,mut s.state)?
+            assert s.spaces[0].tabs[1].results[0].source.value(0,1) == "red"
+            assert s.spaces[0].status.starts_with("Transaction rolled back") && s.spaces[0].jobs.follow_up.is_none()
+            assert (try session_work(.Finish(false),p)) is .Err(.Conflict(_))
+            assert s.spaces[0].active == 0 && s.state.history.is_empty()
+            s.spaces[0].transaction = .Active
+            s.spaces[0].queue(pool,.Finish(true),"Committing")?
+            let commit = pool.inputs[1].try_recv()?
+            s.finish(Finished { key: commit.key,answer: .Failed(.Query("commit refused")) },pool)?
+            assert s.spaces[0].tabs[1].results.is_empty() && s.spaces[0].problem
+            complete_fixture(mut s.spaces[0],pool,mut s.state)?
+            assert s.spaces[0].problem && s.spaces[0].status == "commit refused"
+            s.spaces[0].transaction = .Failed
+            assert (try s.spaces[0].queue(pool,.Begin,"Beginning")).is_err()
+            assert (try s.spaces[0].queue(pool,.Finish(true),"Committing")).is_err()
+            s.spaces[0].queue(pool,.Finish(false),"Rolling back")?
+            let lost = pool.inputs[1].try_recv()?
+            s.finish(Finished { key: lost.key,transaction: .Unknown,answer: .Failed(.Query("connection lost")) },pool)?
+            assert s.spaces[0].tabs[1].results.is_empty() && pool.inputs[1].try_recv() is .Err(_)
+            assert s.spaces[0].problem && s.spaces[0].status.contains("connection lost")
+        }
+    }
+}
+
+test "an automatic refresh cannot hide a write receipt or turn Stop into an apparent rollback" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        for variant in 0..5 {
+            let pool = Workers.new()
+            defer pool.close()
+            let d = snapshot_fixture()
+            let state = State {}
+            let primary = if variant == 2 { "Applied in the open transaction" } else { "Committed 2 imported rows" }
+            d.transaction = if variant == 2 { .Active } else { .Idle }
+            d.tabs[1].fresh = false
+            d.notice(primary.clone())
+            if variant == 3 { pool.inputs[1].close() }
+            if variant == 4 { d.unverified = "Catalog unavailable" }
+            d.after_write(pool,state)
+            assert d.status.starts_with(primary) && !d.tabs[1].fresh
+            if variant < 3 {
+                let job = pool.inputs[1].try_recv()?
+                let .Browse { table,page } = job.work else { fail Error.Input("Expected page reload") }
+                if variant == 2 { d.act(.Stop,pool,state,0)? }
+                let answer: Answer = if variant == 1 { .Failed(.Query("permission denied")) }
+                    else { .Browsed(table.clone(),page.clone(),TableData { grid: d.tabs[1].results[0].source.clone() }) }
+                let _ = d.finish(Finished { key: job.key,transaction: d.transaction,answer: move answer },mut state)
+                retire(job.key.serial,pool.gate)
+            }
+            assert d.running == 0 && d.jobs.follow_up.is_none() && d.status.starts_with(primary)
+            assert d.problem == (variant != 0) && d.tabs[1].fresh == (variant == 0)
+            if variant == 1 { assert d.status.contains("permission denied") }
+            if variant == 2 { assert d.status.contains("refresh cancelled") && d.transaction is .Active }
+            if variant == 3 { assert d.status.contains("Refresh:") }
+            if variant == 4 { assert d.status.contains("Catalog unavailable") }
+            assert state.history.is_empty()
+        }
+    }
+}
+
+test "switching tables evicts other pages and proofs, keeps private recipes and rechecks the original row" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-park")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE other(id INTEGER PRIMARY KEY, data BLOB)")?
+            let d = row_fixture(p)?
+            let tab = Table { schema: "main",name: "other" }
+            d.tabs[1].results[0].widths[1] = 226.0
+            d.tabs[1].results[0].inspect = true
+            d.tabs[1].results[0].bottom = true
+            d.tabs[1].page.filter = .Some(.Leaf(Condition { column: "name",op: .Eq,value: .Text("red") }))
+            d.open_table(pool,tab,false,state)?
+            assert d.active == 2 && d.tabs[1].results.is_empty() && d.tabs[1].parked.is_some() && d.tabs[1].structure.is_none()
+            complete_fixture(mut d,pool,mut state)?
+            let captured = d.capture(state)
+            assert captured.layout.view.tables.len() == 2 && !std.json.encode(captured.layout).contains("red")
+            assert captured.layout.view.tables[0].filter is .Omitted
+            let target = d.tabs[1].target()
+            d.act(.Tab(move target),pool,state,0)?
+            assert d.tabs[2].results.is_empty() && d.tabs[1].results.is_empty()
+            complete_fixture(mut d,pool,mut state)?
+            let sh = d.tabs[1].results[0]
+            assert sh.selected && sh.focus.col == 1 && sh.widths[1] == 226.0 && sh.inspect && sh.bottom
+            assert sh.source.rows.len() == 1 && sh.source.edits.is_some()
+            d.open_table(pool,tab,true,state)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.tabs[2].structure.is_some() && d.tabs[1].results.is_empty()
+            let _ = select_sql("UPDATE items SET price=102 WHERE id=1")?
+            d.act(.Close,pool,state,0)?
+            assert d.active == 1 && d.running != 0
+            complete_fixture(mut d,pool,mut state)?
+            assert d.status.contains("changed") && !d.tabs[1].results[0].selected
+            assert d.tabs[1].results[0].source.value(0,2) == "102"
+            d.tabs[1].results[0].select(Point {},false)
+            assert d.row_reason(.Update).is_empty()
+            d.explorer.tables.clear()
+            assert !d.row_reason(.Update).is_empty() && !d.transfer_reason(.Import).is_empty()
+            pool.inputs[1].close()
+            assert (try d.open_table(pool,tab,false,state)).is_err()
+            assert d.active == 1 && d.tabs.len() == 2 && d.tabs[1].has_grid()
+        }
+    }
+}
+
+test "an Explorer namespace change clears only table documents and keeps the previous SQL workspace" {
+    provide { std.sys.Host,Native } {
+        let d = snapshot_fixture()
+        let state = State {}
+        d.tabs[0].editor = Editor.new("SELECT 4",d.engine)
+        d.tabs[0].parameters = "{\"v\":4}"
+        d.explorer.selected = "main"
+        d.search = "item"
+        d.preview_tab = .Some(2)
+        let pool = Workers.new()
+        defer pool.close()
+        d.queue(pool,.Refresh("aux"),"Refreshing catalog")?
+        let job = pool.inputs[1].recv() ?? fail Error.Input("Missing refresh")
+        let _ = d.finish(Finished { key: job.key,answer: .Refreshed(Explorer { selected: "aux" }) },mut state)
+        assert d.active == 0 && d.tabs.len() == 1 && d.preview_tab.is_none() && d.search.is_empty()
+        assert d.tabs[0].editor.text == "SELECT 4" && d.tabs[0].parameters == "{\"v\":4}"
+    }
+}
+
+test "terminal namespace checks remove vanished tables only on full evidence and keep SQL output" {
+    provide { std.sys.Host,Native } {
+        for n in 0..4 {
+            let pool = Workers.new()
+            defer pool.close()
+            let state = State {}
+            let d = snapshot_fixture()
+            d.explorer.selected = "aux"
+            d.explorer.schema = "main"
+            d.tabs[1].table = .Some(Table { schema: "aux",name: "items" })
+            d.preview_tab = .Some(2)
+            d.new_tab("SELECT 4")
+            d.run(pool,state.preferences,Intent { scope: .Current })?
+            let job = pool.inputs[1].try_recv()?
+            let cols: Vec<Column> = [Column { name: "x" }]
+            d.frame(job.key,.Schema(0,cols.clone()),0,state.preferences,pool)
+            d.frame(job.key,.Rows(0,[[.Text("4")]]),1,state.preferences,pool)
+            d.frame(job.key,.End(0,1,0,false,2),2,state.preferences,pool)
+            d.grid_focus = true
+            d.show_find = true
+            let check: ContextCheck = match n {
+                0 => .Verified(Explorer { selected: "main",schema: "main",database: "sample",target: "one" })
+                1 => .Identity("main",3)
+                2 => .Verified(Explorer { selected: "aux",schema: "main",database: "sample",target: "one",warning: "limited" })
+                _ => .Unverified("Retry")
+            }
+            let r = Report { results: [Grid { columns: move cols,emitted: 1,complete: true }] }
+            assert d.finish(Finished { key: job.key,context: move check,answer: .Executed(move r) },mut state)
+            assert d.tabs[d.active].id == 3 && d.tabs[d.active].results[0].source.value(0,0) == "4"
+            assert d.grid_focus && d.show_find && state.history.len() == 1 && pool.inputs[1].try_recv().is_err()
+            if n == 0 {
+                assert d.tabs.len() == 2 && d.preview_tab.is_none() && d.explorer.selected == "main"
+            } else {
+                assert d.tabs.len() == 3 && d.preview_tab == .Some(2) && d.explorer.selected == "aux"
+            }
+        }
+    }
+}
+
+test "only an accepted catalog can restore automatic Explorer reads after overflow" {
+    provide { std.sys.Host,Native } {
+        let state = State {}
+        let pool = Workers.new()
+        defer pool.close()
+        let d = snapshot_fixture()
+        d.focus_sql(0)
+        let partial = Explorer { database: "sample",target: "one",schema: "main",selected: "main",
+            namespaces: ["main"],tables: [Relation { table: Table { schema: "main",name: "wrong" },kind: "TABLE" }] }
+        partial.unavailable("archive",.Limit("Too many names"))
+        assert partial.tables.is_empty() && partial.namespaces.is_empty() && partial.selected == "archive"
+        d.accept_context(.Verified(move partial))
+        d.tabs[0].editor.replace("SELECT 1",d.engine)
+        for n in 0..3 {
+            d.run(pool,state.preferences,Intent { scope: .All })?
+            let run = pool.inputs[1].try_recv()?
+            retire(run.key.serial,pool.gate)
+            if n < 2 { assert run.context is .Identity }
+            else { assert run.context is .Catalog(name) && name == "archive" }
+            let _ = d.finish(Finished { key: run.key,answer: .Executed(Report {}),context: .Identity("main",n) },mut state)
+            if n == 2 { break }
+            assert !d.explorer.warning.is_empty() && d.explorer.selected == "archive"
+            d.queue(pool,.Refresh("archive"),"Retry")?
+            let refresh = pool.inputs[1].try_recv()?
+            retire(refresh.key.serial,pool.gate)
+            d.jobs.cancelling = n == 0
+            let info = Explorer { target: "one",database: "sample",schema: "main",selected: "archive" }
+            let _ = d.finish(Finished { key: refresh.key,answer: .Refreshed(move info) },mut state)
+            assert d.explorer.warning.is_empty() == (n == 1)
+        }
+        assert state.history.len() == 3 && d.tabs.len() == 2 && pool.inputs[1].try_recv().is_err()
+    }
+}
+
+test "editor continuity discards SQLite pages across transaction boundaries and savepoint rollback" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-continuity")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("db")?,.CreateIfMissing)?
+        let t = Ticket.new(10000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            for (sql,expected,failed) in [
+                ("SELECT 'COMMIT; BEGIN'; /* ROLLBACK */ SELECT 1","temporary",false),
+                ("SAVEPOINT nested; RELEASE nested; EXPLAIN ROLLBACK TO keep","temporary",false),
+                ("ROLLBACK TO missing; COMMIT; BEGIN","temporary",true),
+                ("SELECT 1; ROLLBACK TRANSACTION TO SAVEPOINT keep; SELECT 2","red",false),
+                ("ROLLBACK TO keep; SELECT * FROM missing","red",true),
+                ("ROLLBACK; BEGIN; SELECT 1","red",false),
+                ("COMMIT; BEGIN","temporary",false)
+            ] {
+                let setup = execute("BEGIN; SAVEPOINT keep; UPDATE items SET name='temporary' WHERE id=1")
+                assert setup.error.is_none() && !setup.invalidate_page
+                d.transaction = Database.transaction()
+                d.browse_page(pool,Page {},state.preferences.page_size)?
+                complete_fixture(mut d,pool,mut state)?
+                assert d.tabs[1].results[0].source.value(0,1) == "temporary"
+                d.focus_sql(0)
+                d.tabs[0].editor = Editor.new(sql.clone(),d.engine)
+                d.run(pool,state.preferences,Intent { scope: .All })?
+                let job = pool.inputs[1].try_recv()?
+                let .Run { text,.. } = job.work else { fail Error.Input("Missing editor run") }
+                assert text == sql
+                let report = execute(text)
+                let invalidate = expected == "red" || sql == "COMMIT; BEGIN"
+                assert report.error.is_some() == failed && report.invalidate_page == invalidate
+                let _ = d.finish(Finished { key: job.key,answer: .Executed(move report),transaction: Database.transaction() },mut state)
+                assert d.transaction is .Active && d.tabs[1].results.is_empty() == invalidate
+                assert pool.inputs[1].try_recv().is_err()
+                let target = d.tabs[1].target()
+                d.select_tab(target,pool,state)?
+                assert (d.running != 0) == invalidate
+                if invalidate { complete_fixture(mut d,pool,mut state)? }
+                assert d.tabs[1].results[0].source.value(0,1) == expected
+                if sql.starts_with("ROLLBACK TO keep") { let _ = select_sql("RELEASE keep")? }
+                let _ = select_sql("ROLLBACK")?
+            }
+            let outer = execute("SAVEPOINT outermost; RELEASE outermost; BEGIN")
+            assert outer.error.is_none() && outer.invalidate_page && Database.transaction() is .Active
+            let _ = select_sql("ROLLBACK")?
+        }
+    }
+}
+
+test "an editor transaction end parks the last page without reissuing SQL or reusing private rows" {
+    provide { std.sys.Host,Native } {
+        let state = State {}
+        for tx in [Transaction.Idle,.Active,.Unknown] {
+            let d = snapshot_fixture()
+            let pool = Workers.new()
+            defer pool.close()
+            d.transaction = .Active
+            d.profile.id = "saved"
+            d.tabs[1].results[0].widths[0] = 217.0
+            d.focus_sql(0)
+            d.tabs[0].editor.replace(if tx is .Active { "SELECT 1" } else { "ROLLBACK" },d.engine)
+            d.run(pool,state.preferences,Intent { scope: .All })?
+            let job = pool.inputs[1].try_recv()?
+            let _ = d.finish(Finished { key: job.key,transaction: tx,answer: .Executed(Report {}) },mut state)
+            assert pool.inputs[1].try_recv().is_err() && d.running == 0 && d.active == 0 && d.tabs.len() == 2
+            if tx is .Active { assert d.tabs[1].retained_data() }
+            else {
+                assert !d.tabs[1].fresh && d.tabs[1].results.is_empty()
+                assert d.tabs[1].layout is .Some(v) && v.widths[0] == 217
+            }
+        }
+    }
+}

@@ -1,0 +1,157 @@
+namespace rowboat
+
+@derive(Copy)
+priv enum HintCase { Limited, Aborted, Denied, CancelDetails, CancelHints, Lost, Cleanup }
+
+priv struct HintProbe {
+    tx: Transaction
+    scenario: HintCase
+    log: Vec<str> = []
+}
+
+priv layer HintWire(state: std.sync.Mutex<HintProbe>): Database {
+    fn engine() -> Engine { .PostgreSQL }
+    fn session_id() -> u64 { 1 }
+    fn epoch() -> u64 { 1 }
+    fn transaction() -> Transaction { state.with { mut s => s.tx } }
+    fn read_only() -> bool { true }
+    fn verify_file(_schema: str,_check: FileCheck) fails { Error } { fail .Conflict("Unexpected verification") }
+    fn verifier(_role: str,_password: str) -> str fails { Error } { fail .Conflict("Unexpected verifier") }
+    fn collect(_text: str,_options: Options) -> Report { Report { error: .Some(.Conflict("Unexpected collection")) } }
+    fn sample(_text: str) -> Grid fails { Error } { fail .Conflict("Unexpected sample") }
+    fn execute(text: str,_params: [sql.Val],options: Options) -> Report {
+        state.with { mut s =>
+            let g = Grid { complete: true }
+            if !(s.tx is .Active) {
+                s.log.push("unhealthy")
+                return Report { error: .Some(.Conflict("Invalid transaction")) }
+            }
+            if text.contains("WITH subject AS") {
+                s.log.push("details")
+                if s.scenario is .Aborted || s.scenario is .Lost {
+                    s.tx = if s.scenario is .Lost { .Unknown } else { .Failed }
+                    return Report { error: .Some(.Query("details failed")) }
+                }
+                if s.scenario is .CancelDetails {
+                    s.tx = .Failed
+                    return Report { error: .Some(.Cancelled(1)) }
+                }
+                g.truncated = true
+            } else if text.contains("pg_catalog.format_type") {
+                s.log.push("columns")
+                g.rows = [[.Text("id"),.Text("integer"),.Text("f"),.Text("t"),.Null]]
+            } else if text.contains("__rowboat_source") {
+                s.log.push("page")
+                g.columns = [Column { name: "id" }]
+                g.rows = [[.Text("42")]]
+            } else if text.contains("pg_catalog.cardinality(f.conkey)") && options.limit == 2000 {
+                s.log.push("hints")
+                if s.scenario is .Denied || s.scenario is .CancelHints || s.scenario is .Cleanup {
+                    s.tx = .Failed
+                    if !(s.scenario is .CancelHints) { return Report { error: .Some(.Query("denied")) } }
+                    return Report { error: .Some(.Cancelled(1)) }
+                }
+                g.rows = [[.Text("id")]]
+            } else { return Report { error: .Some(.Conflict("Unexpected query")) } }
+            Report { results: [move g] }
+        }
+    }
+    fn begin(mode: TransactionMode) fails { Error } {
+        if !(mode is .Snapshot) { fail .Conflict("Expected snapshot") }
+        state.with { mut s => s.log.push("begin"); s.tx = .Active }
+    }
+    fn finish(commit: bool) fails { Error } {
+        if commit { fail .Conflict("Unexpected commit") }
+        state.with { mut s => s.log.push("rollback"); if !(s.tx is .Unknown) { s.tx = .Idle } }
+    }
+    fn savepoint(name: str) { state.with { mut s => s.log.push("save $name") } }
+    fn finish_savepoint(name: str,commit: bool) fails { Error } {
+        if commit { fail .Conflict("Unexpected release") }
+        let failed = state.with { mut s =>
+            s.log.push("rollback $name")
+            if s.scenario is .Cleanup && name == "rowboat_link_hints" { s.tx = .Unknown; return true }
+            s.tx = .Active
+            false
+        }
+        if failed { fail .Query("hint rollback failed") }
+    }
+}
+
+priv fn check_hints(scenario: HintCase,tx: Transaction) needs { std.test.Asserts } fails { Error } {
+    let state = std.sync.Mutex.new(HintProbe { scenario,tx })
+    defer { let _ = state.into_inner() }
+    run_hint_case(state,scenario,tx)?
+}
+
+priv fn run_hint_case(state: std.sync.Mutex<HintProbe>,scenario: HintCase,tx: Transaction)
+    needs { std.test.Asserts } fails { Error } {
+    provide { HintWire(state) } {
+        let result = try browse_table(Table { schema: "public",name: "child" },Page {})
+        if scenario is .CancelDetails || scenario is .CancelHints {
+            assert result is .Err(.Cancelled(_))
+        } else if scenario is .Lost {
+            assert result is .Err(.Query(_))
+        } else {
+            let data = match move result { .Ok(d) => d, .Err(e) => fail e }
+            assert data.info.is_none() && data.grid.value(0,0) == "42"
+            if scenario is .Limited { assert data.grid.references == [true] }
+            else { assert data.grid.references.is_empty() }
+        }
+        let expected: Vec<str> = [if tx is .Idle { "begin" } else { "save rowboat_page" },"columns","page","details"]
+        if scenario is .Limited || scenario is .Denied || scenario is .CancelHints {
+            expected.push("save rowboat_link_hints")
+            expected.push("hints")
+            expected.push("rollback rowboat_link_hints")
+        }
+        expected.push(if tx is .Idle { "rollback" } else { "rollback rowboat_page" })
+        assert state.with { mut s => s.log.clone() } == expected
+        if scenario is .Lost { assert Database.transaction() is .Unknown }
+        else { assert Database.transaction() == tx }
+    }
+}
+
+test "page hints use a healthy snapshot after structure truncation without replay" {
+    check_hints(.Limited,.Idle)?
+    check_hints(.Limited,.Active)?
+    check_hints(.Denied,.Active)?
+}
+
+test "page hints skip aborted or lost transactions and propagate cancellation" {
+    check_hints(.Aborted,.Active)?
+    check_hints(.Aborted,.Idle)?
+    check_hints(.Lost,.Idle)?
+    check_hints(.CancelDetails,.Idle)?
+    check_hints(.CancelHints,.Active)?
+}
+
+test "page hints never swallow cleanup failure after an optional query error" {
+    let state = std.sync.Mutex.new(HintProbe { tx: .Active,scenario: .Cleanup })
+    defer { let _ = state.into_inner() }
+    check_hint_cleanup(state)
+}
+
+priv fn check_hint_cleanup(state: std.sync.Mutex<HintProbe>) needs { std.test.Asserts } {
+    provide { HintWire(state) } {
+        let grid = Grid {}
+        let result = try grid.mark_references(Table { schema: "public",name: "child" })
+        assert result is .Err(.Query(message)) && message == "hint rollback failed"
+        assert Database.transaction() is .Unknown && grid.references.is_empty()
+        assert state.with { mut s => s.log.clone() } == ["save rowboat_link_hints","hints","rollback rowboat_link_hints"]
+    }
+}
+
+test "page hints skip an unisolatable lookup without disturbing the active transaction" {
+    let state = std.sync.Mutex.new(HintProbe { tx: .Active,scenario: .Denied })
+    defer { let _ = state.into_inner() }
+    check_skipped_hints(state)?
+}
+
+priv fn check_skipped_hints(state: std.sync.Mutex<HintProbe>) needs { std.test.Asserts } fails { Error } {
+    provide { HintWire(state) } {
+        let grid = Grid {}
+        let policy = TransactionPolicy { failure: .Transaction,savepoints: .Unsupported }
+        read_references(mut grid,Table { schema: "public",name: "child" },policy)?
+        assert Database.transaction() is .Active && grid.references.is_empty()
+        assert state.with { mut s => s.log.is_empty() }
+    }
+}

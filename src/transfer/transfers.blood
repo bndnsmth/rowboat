@@ -1,0 +1,168 @@
+namespace rowboat
+
+/// Progress is a latest value, not a second queue of work. No amount of file
+/// IO can fill the result channel or delay another session's terminal reply.
+layer JobProgress(gate: std.sync.Mutex<Interrupts>,serial: u64): Progress {
+    fn update(info: ProgressInfo) {
+        gate.with { mut g =>
+            if g.current.lookup(serial).is_some() { let _ = g.progress.put(serial,info) }
+        }
+    }
+}
+
+struct RestoreInput {
+    path: str
+    engine: Engine
+    stamp: ImageStamp
+    preview: str
+}
+
+/// Include up to three lookahead bytes solely to distinguish a split scalar
+/// from an invalid byte at the end of the UTF-8 preview.
+fn sql_preview(bytes: [u8]) -> str fails { Error } {
+    let end = std.num.min(65536u64,bytes.len)
+    if end < bytes.len && (bytes[end] & 192) == 128 {
+        let start = end
+        while start > 0 && end-start < 3 && (bytes[start] & 192) == 128 { start -= 1 }
+        let next = end+1
+        while next < bytes.len && next-start < 4 && (bytes[next] & 192) == 128 { next += 1 }
+        if !std.bytes.is_valid_utf8(bytes[start..next]) { fail .Input("Expected a UTF-8 plain SQL backup") }
+        end = start
+    }
+    let text = std.text.from_utf8_slice(bytes[0..end]) ?? fail .Input("Expected a UTF-8 plain SQL backup")
+    if text.contains("\0") { fail .Input("Expected plain SQL, not a binary backup") }
+    text
+}
+
+fn review_restore(path: str,engine: Engine,t: Ticket) -> RestoreInput needs { Native,std.sys.Fs } fails { Error } {
+    t.check()?
+    let file = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail .Input("Cannot open the backup file")
+    defer std.sys.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file) ?? fail .Input("Cannot inspect the backup file")
+    if !(stat.kind is .File) || stat.len == 0 { fail .Input("Choose a nonempty regular backup file") }
+    let provider = engine.descriptor().backup
+    let stamp = provider.stamp(path,.Some(stat))?
+    let size = std.num.min(stat.len,provider.preview_limit())
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < size {
+        t.check()?
+        let n = std.sys.Fs.read_some_max(file,mut bytes,size-bytes.len()) ?? fail .Input("Cannot read backup preview")
+        if n == 0 { fail .Conflict("Backup changed during review") }
+    }
+    if stamp.image != stat || (std.sys.Fs.lstat(path) ?? fail .Conflict("Backup removed")) != stat {
+        fail .Conflict("Backup changed during review")
+    }
+    let preview = provider.preview(stamp,bytes.view_of())?
+    RestoreInput { path: path.clone(),engine,stamp,preview }
+}
+
+fn RestoreInput.check(input: RestoreInput,engine: Engine,path: str) needs { Native,std.sys.Fs } fails { Error } {
+    if engine != input.engine || input.path != path { fail .Conflict("Choose and review this backup again") }
+    let current = engine.descriptor().backup.stamp(path)?
+    if current != input.stamp { fail .Conflict("Backup changed after review. Check it again.") }
+}
+
+enum TransferTask {
+    Matching(Table,Page,str,Format,str)
+    Entire(Table,Format,str)
+    Select(str,Format,str)
+    Preview(str,Format)
+    Import(Table,str,ImportPreview)
+    Review(str)
+    Backup(str,ClientRuntime,str)
+    Restore(RestoreInput,ClientRuntime,str,str)
+}
+
+enum TransferResult {
+    Exported(TransferStats)
+    Preview(ImportPreview)
+    Imported(TransferStats)
+    Reviewed(RestoreInput)
+    Saved
+    Restored(Result<(),Error>)
+}
+
+fn transfer_columns(table: Table) -> Vec<Column> needs { Database } fails { Error } {
+    // Compare against the same projection that supplied the loaded page.
+    let (_,columns) = browse_source(table)?
+    move columns
+}
+
+fn TransferTask.check_after(task: TransferTask) -> bool {
+    match task {
+        .Select(_,_,_) | .Matching(_,_,_,_,_) | .Entire(_,_,_) | .Import(_,_,_) | .Restore(_,_,_,_) => true
+        _ => false
+    }
+}
+
+fn run_transfer(task: TransferTask,s: Session,p: Profile,expected: str,t: Ticket)
+    -> TransferResult needs { Drivers,std.sys.Clock,std.sys.Process,std.sys.Net,std.sys.Env,std.sys.Random,std.sys.Fs,Progress } fails { Error } {
+    let engine = p.kind()?
+    let provider = engine.descriptor().backup
+    match task {
+        .Review(path) => {
+            provider.admit(p,!provider.uses_client())?
+            return .Reviewed(review_restore(path,engine,t)?)
+        }
+        .Backup(_,runtime,_) | .Restore(_,runtime,_,_) => provider.admit(p,runtime is .Native)?
+        _ => ()
+    }
+    if task is .Preview(path,format) { return .Preview(preview_import(path,format,t)?) }
+    let streaming = task is .Matching(_,_,_,_,_) || task is .Entire(_,_,_) || task is .Select(_,_,_)
+    if !engine.permits_transfer(s.transaction(),streaming) {
+        fail .Conflict("The session is not idle. End the transaction and try again.")
+    }
+    let verified = provide { Buffered,Connected(s,t) } { verify_target(p)? }
+    if verified.target != expected { fail .Conflict("The database changed. Reconnect and review the destination.") }
+    match task {
+        .Entire(table,format,path) => .Exported(stream_table(s,t,table,format,std.path.OsPath.from_str(path))?)
+        .Select(text,format,path) => {
+            if format is .Sql { fail .Input("INSERT SQL requires a table") }
+            .Exported(stream_select(s,t,Table { schema: "",name: "" },text,[],format,std.path.OsPath.from_str(path))?)
+        }
+        .Matching(table,page,shape,format,path) => {
+            let columns = provide { Buffered,Connected(s,t) } { transfer_columns(table)? }
+            if column_digest(columns) != shape { fail .Conflict("Columns changed. Refresh the table before exporting.") }
+            let query = page_sql(engine,table,columns,page,true)?
+            .Exported(stream_export(s,t,table,query,format,std.path.OsPath.from_str(path))?)
+        }
+        .Import(table,shape,preview) => {
+            provide { Buffered,Connected(s,t) } { apply_import(table,preview,t,shape)? }
+            .Imported(TransferStats { rows: preview.rows,bytes: preview.stamp.len })
+        }
+        .Backup(path,runtime,password) => {
+            let request = Request { profile: p.clone() }
+            request.run_backup(std.path.OsPath.from_str(path),.Save,runtime,password,t,verified.file)?
+            .Saved
+        }
+        .Restore(input,runtime,password,confirmation) => {
+            if p.read_only || confirmation.is_empty() || confirmation != verified.database {
+                fail .Conflict("Restore requires the exact writable destination")
+            }
+            input.check(engine,input.path)?
+            t.check()?
+            // A rejection above preserves existing evidence. From this point
+            // on even provider errors revoke live results in every alias.
+            let request = Request { profile: p.clone() }
+            let outcome = try request.run_backup(std.path.OsPath.from_str(input.path),.Restore(.Some(input.stamp.clone())),
+                runtime,password,t,verified.file)
+            .Restored(move outcome)
+        }
+        _ => fail .Input("Unsupported transfer operation")
+    }
+}
+
+/// This path must return ownership of the rows even if a ticket allocation
+/// fails or cancellation was requested before the worker picked up the job.
+fn loaded_job(key: TaskKey,move data: LoadedExport,gate: std.sync.Mutex<Interrupts>) -> Finished
+    needs { Native,std.sys.Clock,std.sys.Fs } {
+    let start = std.sys.Clock.now()
+    let result = try {
+        let t = try { Ticket.new(0)? } catch { e => { retire(key.serial,gate); fail e } }
+        defer t.close()
+        t.register(key.serial,gate)
+        defer retire(key.serial,gate)
+        provide { JobProgress(gate,key.serial) } { data.write(t)? }
+    }
+    Finished { key,elapsed_ms: elapsed(start),answer: .Published(move data,move result) }
+}

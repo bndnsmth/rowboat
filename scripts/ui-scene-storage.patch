@@ -1,0 +1,375 @@
+--- a/authority/authority.blood
++++ b/authority/authority.blood
+@@ -374,11 +374,11 @@
+     false
+ }
+ 
+-fn empty_frame(window: u64, routes: u64, stops: u64) -> RouteTable {
++fn empty_frame(window: u64, routes: u64, fields: u64, stops: u64) -> RouteTable {
+     RouteTable {
+         stamp: Stamp { window, rev: 0u64 }
+         rows: Vec.with_capacity(routes)
+-        fields: Vec.with_capacity(routes)
++        fields: Vec.with_capacity(fields)
+         stops: Vec.with_capacity(stops)
+     }
+ }
+@@ -461,26 +461,26 @@
+     if cap > used { v.reserve(cap - used) }
+ }
+ 
+-fn grow_route_table(mut f: RouteTable, routes: u64, stops: u64) {
++fn grow_route_table(mut f: RouteTable, routes: u64, fields: u64, stops: u64) {
+     grow_vec(mut f.rows, routes)
+-    grow_vec(mut f.fields, routes)
++    grow_vec(mut f.fields, fields)
+     grow_vec(mut f.stops, stops)
+ }
+ 
+-fn reserve_frames(window: u64, routes: u64, stops: u64) -> DisplayedLatch {
++fn reserve_frames(window: u64, routes: u64, fields: u64, stops: u64) -> DisplayedLatch {
+     DisplayedLatch {
+-        visible: empty_frame(window, routes, stops)
++        visible: empty_frame(window, routes, fields, stops)
+         queue: Pipeline {
+-            prepared: empty_frame(window, routes, stops)
+-            submitted: empty_frame(window, routes, stops)
+-        }
+-    }
+-}
+-
+-fn grow_frames(mut l: DisplayedLatch, routes: u64, stops: u64) {
+-    grow_route_table(mut l.visible, routes, stops)
+-    grow_route_table(mut l.queue.prepared, routes, stops)
+-    grow_route_table(mut l.queue.submitted, routes, stops)
++            prepared: empty_frame(window, routes, fields, stops)
++            submitted: empty_frame(window, routes, fields, stops)
++        }
++    }
++}
++
++fn grow_frames(mut l: DisplayedLatch, routes: u64, fields: u64, stops: u64) {
++    grow_route_table(mut l.visible, routes, fields, stops)
++    grow_route_table(mut l.queue.prepared, routes, fields, stops)
++    grow_route_table(mut l.queue.submitted, routes, fields, stops)
+ }
+ 
+ /// Stage a strictly newer revision of this window by swapping owners.
+--- a/authority/contract.blood
++++ b/authority/contract.blood
+@@ -147,13 +147,13 @@
+ pub struct DisplayedLatch { priv visible: RouteTable, priv queue: Pipeline }
+ 
+ pub fn DisplayedLatch.new(window: u64, routes: u64, stops: u64) -> DisplayedLatch {
+-    reserve_frames(window, routes, stops)
++    reserve_frames(window, routes, routes, stops)
+ }
+ 
+ /// Grow reserved route and glyph-stop storage in place without dropping the
+ /// confirmed projection or any prepared or submitted frame in flight.
+ pub fn DisplayedLatch.reserve(mut l: DisplayedLatch, routes: u64, stops: u64) {
+-    grow_frames(mut l, routes, stops)
++    grow_frames(mut l, routes, routes, stops)
+ }
+ 
+ /// Swap an owned projection for cleared, reserved storage. A newer preparation
+--- a/routing/routes.blood
++++ b/routing/routes.blood
+@@ -133,8 +133,8 @@
+     FrameData {
+         tabs: Vec.with_capacity(cap)
+         scrolls: Vec.with_capacity(cap)
+-        editors: Vec.with_capacity(cap)
+-        fields: Vec.with_capacity(cap)
++        editors: []
++        fields: []
+         drags: []
+         keys: Vec.with_capacity(frame_keys_cap(cap))
+         occluded: Vec.with_capacity(cap)
+@@ -176,8 +176,8 @@
+         scratch: ui.authority.RouteTable {
+             stamp: ui.authority.Stamp { window, rev: 0 }
+             rows: Vec.with_capacity(cap * 2)
+-            fields: Vec.with_capacity(cap)
+-            stops: Vec.with_capacity(cap * 8)
++            fields: []
++            stops: []
+         }
+         pointer_routes: ui.authority.RouteTable {
+             stamp: ui.authority.Stamp { window, rev: 0 }
+--- a/slab/slab.blood
++++ b/slab/slab.blood
+@@ -920,7 +920,8 @@
+ }
+ 
+ pub fn Decl.new(cap: u64) -> ui.engine.Decl {
+-    let styles_cap: u64 = if cap == 0u64 { 1u64 } else { std.num.max<u64>(64u64, cap + 1u64) }
++    // The palette interns distinct styles, growing with misses rather than nodes.
++    let styles_cap: u64 = if cap == 0u64 { 1u64 } else { 32u64 }
+     let styles = Vec.with_capacity<ui.Style>(styles_cap)
+     styles.push(ui.Style.plain())
+     ui.engine.Decl {
+@@ -1265,7 +1266,10 @@
+ }
+ 
+ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
+-    let rows_cap: u64 = cap * 2u64
++    shown_with_rows(cap, cap * 2u64, cap)
++}
++
++fn shown_with_rows(cap: u64, rows_cap: u64, field_cap: u64) -> ui.engine.Shown {
+     ui.engine.Shown {
+         id: Vec.with_capacity<ui.Id>(rows_cap)
+         kind: Vec.with_capacity<ui.engine.Kind>(rows_cap)
+@@ -1284,8 +1288,8 @@
+         surfaces: Vec.with_capacity<ui.engine.SurfacePlacement>(sub_cap(cap, 8u64, cap / 8u64))
+         tris: Vec.new<ui.engine.TriInst>()
+         tri_nodes: Vec.new<u32>()
+-        field_slides: Vec.with_capacity<ui.engine.TextSlide>(sub_cap(cap, 8u64, cap))
+-        field_paints: Vec.with_capacity<ui.engine.PaintAt>(sub_cap(cap, 16u64, cap * 2u64))
++        field_slides: Vec.with_capacity<ui.engine.TextSlide>(sub_cap(field_cap, 8u64, field_cap))
++        field_paints: Vec.with_capacity<ui.engine.PaintAt>(sub_cap(field_cap, 16u64, field_cap * 2u64))
+         field_text: Vec.with_capacity<u8>(sub_cap(cap, 512u64, cap * 16u64))
+         exiting_from: 0u32
+         ghost_cap: cap
+@@ -1469,12 +1473,16 @@
+ 
+ /// A slab with room for `cap` live nodes (and `cap` simultaneous exiting ghosts), reserved at open.
+ pub fn Frame.new<Msg>(cap: u64, vw: f32, vh: f32) -> ui.engine.Frame<Msg> {
++    frame_with_rows<Msg>(cap, vw, vh, cap * 2u64, cap)
++}
++
++fn frame_with_rows<Msg>(cap: u64, vw: f32, vh: f32, rows: u64, field_cap: u64) -> ui.engine.Frame<Msg> {
+     ui.engine.Frame<Msg> {
+         v: ui.View.new<Msg>(cap, vw, vh)
+         laid: ui.engine.Laid.new(cap)
+         sizes: SizeInputs.new(cap)
+-        shown: ui.engine.Shown.new(cap)
+-        prev: ui.engine.Shown.new(cap)
++        shown: shown_with_rows(cap, rows, field_cap)
++        prev: shown_with_rows(cap, rows, field_cap)
+         out: ui.engine.Projected.new(cap)
+         ran: Vec.with_capacity<ui.engine.Phase>(if cap == 0u64 { 0u64 } else { 4u64 })
+     }
+--- a/step.blood
++++ b/step.blood
+@@ -234,12 +234,12 @@
+ pub fn Scene.open_in<Msg>(window: u64, cap: u64, vw: f32, vh: f32) -> Scene<Msg> {
+     let later_cap: u64 = if cap == 0u64 { 0u64 } else { std.num.max<u64>(ui.engine.LATER_RESERVE, cap / 2u64) }
+     ui.Scene<Msg> {
+-        slab: ui.engine.Frame.new<Msg>(cap, vw, vh)
++        slab: ui.engine.frame_with_rows<Msg>(cap, vw, vh, cap, 0)
+         eph: ui.engine.Ephemera.with_capacity(cap)
+         motion: ui.engine.Tracks.new(cap)
+         a11y: ui.engine.Access.new(cap)
+         authority: ui.authority.ControlRegistry.new(cap + std.num.max<u64>(32, cap), later_cap)
+-        latch: ui.authority.DisplayedLatch.new(window, cap * 2, cap * 8)
++        latch: ui.authority.reserve_frames(window, cap * 2, 0, 0)
+         routing: ui.engine.Routing.new(window, cap)
+         members: ui.engine.Membership.new(cap)
+         bindings: ui.engine.Bindings.reserve<Msg>(cap)
+@@ -608,6 +608,7 @@
+         w.staged = false
+         let need = w.slab.v.decl.len()
+         if need > w.slab.shown.ghost_cap { w.ensure_capacity(need) }
++        w.reserve_fields()
+         ui.engine.ensure_sidecars(mut w.slab.v.decl, mut w.draft.decl, mut w.slab.shown, mut w.slab.prev, mut w.sidecars)
+         w.members.apply_blocks(mut w.slab.v.decl)
+         w.bind_messages()
+@@ -641,6 +642,7 @@
+     w.slab.v.springs.commit(w.slab.v.now_ns)
+     let need = w.slab.v.decl.len()
+     if need > w.slab.shown.ghost_cap { w.ensure_capacity(need) }
++    w.reserve_fields()
+     ui.engine.ensure_sidecars(mut w.slab.v.decl, mut w.draft.decl, mut w.slab.shown, mut w.slab.prev, mut w.sidecars)
+     w.members.sync(mut w.authority, w.routing.window, w.slab.v.decl, w.slab.v.fields)
+     w.slab.v.sync_simple_field_owners(w.authority, w.routing.window)
+--- a/view.blood
++++ b/view.blood
+@@ -121,8 +121,8 @@
+     ui.View<Msg> {
+         decl: ui.engine.Decl.new(cap)
+         msgs: Vec.with_capacity<Msg>(cap)
+-        fields: Vec.with_capacity<ui.engine.FieldBinding>(ui.engine.sub_cap(cap, 8u64, cap))
+-        field_stops: Vec.with_capacity(cap * 8)
++        fields: Vec.with_capacity<ui.engine.FieldBinding>(ui.engine.sub_cap(cap, 8u64, 8u64))
++        field_stops: []
+         open: Vec.with_capacity<u32>(open_cap)
+         next_ord
+         hover_trail: Vec.with_capacity<ui.Id>(open_cap)
+--- a/window/reserve.blood
++++ b/window/reserve.blood
+@@ -30,6 +30,8 @@
+ /// frames skip redundant reserves and `Scene.trim` knows when to release spare backing storage.
+ @derive(Eq, Show, Copy)
+ pub struct SidecarCaps {
++    /// Both poses have spare rows for a full exit wave, including payload-less boxes.
++    ghost_rows: bool = false
+     /// Reserved count for `Decl.{strokes, canvas_clip, drift}` and `Shown.live` (both buffers).
+     strokes: u64 = 0u64
+     /// Reserved count for `Decl.canvases` and `Shown.lives` (both buffers).
+@@ -71,7 +73,8 @@
+ }
+ 
+ pub fn reserve_decl(mut d: ui.engine.Decl, cap: u64) {
+-    let styles_cap: u64 = if cap == 0u64 { 1u64 } else { std.num.max<u64>(64u64, cap + 1u64) }
++    // The palette interns distinct styles, growing with misses rather than nodes.
++    let styles_cap: u64 = if cap == 0u64 { 1u64 } else { 32u64 }
+     let quarter: u64 = if cap == 0u64 { 0u64 } else { std.num.max<u64>(16u64, cap / 4u64) }
+     grow_vec(mut d.id, cap)
+     grow_vec(mut d.kind, cap)
+@@ -118,8 +121,6 @@
+ fn reserve_view<Msg>(mut v: View<Msg>, cap: u64) {
+     ui.engine.reserve_decl(mut v.decl, cap)
+     ui.engine.grow_vec(mut v.msgs, cap)
+-    ui.engine.grow_vec(mut v.fields, ui.engine.reserve_floor(cap, 8u64, cap))
+-    ui.engine.grow_vec(mut v.field_stops, cap * 8u64)
+     let open_cap = ui.engine.reserve_floor(cap, 64u64, cap)
+     let ord_cap = if open_cap == std.u64.MAX { open_cap } else { open_cap + 1u64 }
+     ui.engine.grow_vec(mut v.open, open_cap)
+@@ -154,7 +155,12 @@
+ }
+ 
+ pub fn reserve_shown(mut s: ui.engine.Shown, cap: u64) {
+-    let rows = cap * 2u64
++    reserve_scene_shown(mut s, cap, cap * 2u64)
++    grow_vec(mut s.field_slides, reserve_floor(cap, 8u64, cap))
++    grow_vec(mut s.field_paints, reserve_floor(cap, 16u64, cap * 2u64))
++}
++
++fn reserve_rows(mut s: ui.engine.Shown, rows: u64) {
+     grow_vec(mut s.id, rows)
+     grow_vec(mut s.kind, rows)
+     grow_vec(mut s.laid, rows)
+@@ -164,14 +170,16 @@
+     grow_vec(mut s.alpha, rows)
+     grow_vec(mut s.state, rows)
+     grow_vec(mut s.style, rows)
++}
++
++fn reserve_scene_shown(mut s: ui.engine.Shown, cap: u64, rows: u64) {
++    reserve_rows(mut s, rows)
+     grow_vec(mut s.tags, reserve_floor(cap, TAG_FLOOR, cap))
+     grow_vec(mut s.clips, reserve_floor(cap, CLIP_FLOOR, cap))
+     grow_vec(mut s.clip_slot_radii, reserve_floor(cap, CLIP_FLOOR, cap))
+     grow_vec(mut s.surfaces, reserve_floor(cap, SURFACE_FLOOR, cap / 8u64))
+     // `live`, `lives`, `tris`, and `fade_*`/`ghost_payload` are lazy and reserved geometrically on
+     // both rotating `Shown` buffers by `ensure_sidecars` before `@budget(max_heap_allocs: 0)` `commit`.
+-    grow_vec(mut s.field_slides, reserve_floor(cap, 8u64, cap))
+-    grow_vec(mut s.field_paints, reserve_floor(cap, 16u64, cap * 2u64))
+     grow_vec(mut s.field_text, reserve_floor(cap, 512u64, cap * 16u64))
+     s.ghost_cap = cap
+ }
+@@ -209,10 +217,10 @@
+     n
+ }
+ 
+-/// Conservative upper bound on `(fade_texts, fade_icons, fade_bytes)` emitted from live rows of `d`.
+-/// Returns `(0, 0, 0)` in `O(d.styles.len())` when no style sets `fade_exit`.
++/// Conservative upper bound on `(any_fade, fade_texts, fade_icons, fade_bytes)` emitted from live rows of `d`.
++/// Returns `(false, 0, 0, 0)` in `O(d.styles.len())` when no style sets `fade_exit`.
+ @budget(max_heap_allocs: 0)
+-priv fn decl_fade_need(d: ui.engine.Decl) -> (u64, u64, u64) {
++priv fn decl_fade_need(d: ui.engine.Decl) -> (bool, u64, u64, u64) {
+     let any_fade = false
+     for si in 0u64..d.styles.len() {
+         if d.styles[si].fade_exit {
+@@ -220,7 +228,7 @@
+             break
+         }
+     }
+-    if !any_fade { return (0u64, 0u64, 0u64) }
++    if !any_fade { return (false, 0u64, 0u64, 0u64) }
+     let texts: u64 = 0u64
+     let icons: u64 = 0u64
+     let bytes: u64 = 0u64
+@@ -246,7 +254,7 @@
+             }
+         }
+     }
+-    (texts, icons, bytes)
++    (true, texts, icons, bytes)
+ }
+ 
+ /// Reserves both `Decl` buffers (`primary` and `other`) and both rotating `Shown` buffers
+@@ -335,7 +343,15 @@
+             }
+         }
+     }
+-    let (live_ft, live_fi, live_fb) = decl_fade_need(primary)
++    let (any_fade, live_ft, live_fi, live_fb) = decl_fade_need(primary)
++    // Reserve before the first fading frame and retain through rotation and resize.
++    // An aborted draw can reset SidecarCaps while the previous pose still has ghosts.
++    if !caps.ghost_rows && (any_fade || shown.fade_exit_count > 0 || prev.fade_exit_count > 0
++        || shown.id.len() > shown.exiting_from.to_u64() || prev.id.len() > prev.exiting_from.to_u64()) {
++        reserve_rows(mut shown, shown.ghost_cap * 2u64)
++        reserve_rows(mut prev, prev.ghost_cap * 2u64)
++        caps.ghost_rows = true
++    }
+     let prev_ft = std.num.max<u64>(shown.fade_texts.len(), prev.fade_texts.len())
+     let prev_fi = std.num.max<u64>(shown.fade_icons.len(), prev.fade_icons.len())
+     let prev_fb = std.num.max<u64>(shown.fade_bytes.len(), prev.fade_bytes.len())
+@@ -739,13 +755,35 @@
+ pub fn reserve_frame_data(mut f: FrameData, cap: u64) {
+     grow_vec(mut f.tabs, cap)
+     grow_vec(mut f.scrolls, cap)
+-    grow_vec(mut f.editors, cap)
+-    grow_vec(mut f.fields, cap)
+     grow_vec(mut f.keys, frame_keys_cap(cap))
+     grow_vec(mut f.occluded, cap)
+ }
+ 
+ namespace ui
++
++/// Field counts and measured glyph stops vary independently of the node count.
++/// Warm every owner before projection: latch.prepare swaps scratch with a queued table.
++fn Scene.reserve_fields<Msg>(mut w: Scene<Msg>) {
++    let fields = w.slab.v.fields.len()
++    if fields == 0 { return }
++    let stops = w.slab.v.field_stops.len()
++    ui.engine.grow_vec(mut w.draft.fields, fields)
++    ui.engine.grow_vec(mut w.draft.field_stops, stops)
++    ui.engine.grow_vec(mut w.routing.scratch.fields, fields)
++    ui.engine.grow_vec(mut w.routing.scratch.stops, stops)
++    ui.authority.grow_frames(mut w.latch, 0, fields, stops)
++    ui.engine.grow_vec(mut w.routing.staged.fields, fields)
++    ui.engine.grow_vec(mut w.routing.submitted.fields, fields)
++    ui.engine.grow_vec(mut w.routing.displayed.fields, fields)
++    ui.engine.grow_vec(mut w.routing.staged.editors, fields)
++    ui.engine.grow_vec(mut w.routing.submitted.editors, fields)
++    ui.engine.grow_vec(mut w.routing.displayed.editors, fields)
++    // One slide and at most selection + caret (or clause + underline) per field.
++    ui.engine.grow_vec(mut w.slab.shown.field_slides, fields)
++    ui.engine.grow_vec(mut w.slab.prev.field_slides, fields)
++    ui.engine.grow_vec(mut w.slab.shown.field_paints, fields * 2)
++    ui.engine.grow_vec(mut w.slab.prev.field_paints, fields * 2)
++}
+ 
+ /// Reserve room for at least `new_cap` live nodes while keeping springs, timers,
+ /// authority rights, focus and accessibility state intact.
+@@ -757,8 +795,9 @@
+     reserve_view(mut w.draft, new_cap)
+     ui.engine.reserve_laid(mut w.slab.laid, new_cap)
+     ui.engine.reserve_sizes(mut w.slab.sizes, new_cap)
+-    ui.engine.reserve_shown(mut w.slab.shown, new_cap)
+-    ui.engine.reserve_shown(mut w.slab.prev, new_cap)
++    let rows = if w.sidecars.ghost_rows { new_cap * 2u64 } else { new_cap }
++    ui.engine.reserve_scene_shown(mut w.slab.shown, new_cap, rows)
++    ui.engine.reserve_scene_shown(mut w.slab.prev, new_cap, rows)
+     ui.engine.grow_vec(mut w.slab.out.hits, new_cap)
+     ui.engine.grow_vec(mut w.slab.out.quads, new_cap * 2u64)
+     ui.engine.grow_vec(mut w.slab.out.runs, new_cap)
+@@ -776,12 +815,10 @@
+     ui.engine.grow_vec(mut w.routing.overlays, new_cap * 2u64)
+     ui.engine.grow_vec(mut w.routing.backdrops, ui.engine.routing_backdrops_cap(new_cap))
+     ui.engine.grow_vec(mut w.routing.scratch.rows, new_cap * 2u64)
+-    ui.engine.grow_vec(mut w.routing.scratch.fields, new_cap)
+-    ui.engine.grow_vec(mut w.routing.scratch.stops, new_cap * 8u64)
+     ui.engine.reserve_frame_data(mut w.routing.staged, new_cap)
+     ui.engine.reserve_frame_data(mut w.routing.submitted, new_cap)
+     ui.engine.reserve_frame_data(mut w.routing.displayed, new_cap)
+-    w.latch.reserve(new_cap * 2u64, new_cap * 8u64)
++    ui.authority.grow_frames(mut w.latch, new_cap * 2u64, 0, 0)
+     w.sidecars.record_shown_reserve(new_cap)
+ }
+ 

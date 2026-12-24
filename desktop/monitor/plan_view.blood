@@ -1,0 +1,128 @@
+namespace rowboat
+
+fn plan_panel(mut v: ui.View<Msg>,d: Desk,f: PlanPanel,p: Palette,frame: DialogFrame) {
+    let tab = d.tabs[d.active]
+    let target = if d.engine.shared_database(d.explorer.database) is .Some(name) { "${d.engine.label()} / $name" } else { d.engine.label() }
+    let subtitle = "${d.profile.name}   ·   $target   ·   ${tab.title}"
+    let hint = match f.page {
+        .SQL => "SQL captured for this report with parameters expanded. Values may be sensitive."
+        .Analyze => "Executes this statement once. Functions may have side effects. Cancellation cannot guarantee rollback."
+        .Raw => "Native report. Plan predicates may include expanded parameter values."
+        .Node(_) => "Native values for this operation and its children, including predicates when available."
+    }
+    let h = frame.content.h-222.0-if d.problem { 36.0 } else { 0.0 }
+    let width = frame.content.w
+    let lines = wrap_source(hint,positive((width-48.0)/7.4),3)
+    let height = std.num.max(42.0,h-std.u64.saturating_sub(lines.len(),1).to_f32()*20.0)
+    panel(mut v,frame,f.title,subtitle,p,panel_problem(d)) { mut v,footer =>
+        plan_section(mut v,f,p,footer,lines,height)
+    }
+}
+
+fn plan_section(mut v: ui.View<Msg>,f: PlanPanel,p: Palette,footer: bool,lines: Vec<str>,height: f32) {
+    let serial = f.serial
+    let confirm = f.page is .Analyze
+    if footer {
+        chip(mut v,"back",if confirm { "Cancel" } else { "Back to plan" },.Dismiss,p)
+        chip(mut v,"copy",if f.page is .Raw || f.page is .Node(_) { "Copy JSON" } else { "Copy SQL" },.Explain(serial,.Copy(.None)),p)
+        v.space()
+        if confirm { action(mut v,"execute","Execute ANALYZE",.Explain(serial,.Execute),p,true) }
+        else { p.label(mut v,"size","${quantity(f.body.text.len(),"byte")}  ·  Read only",p.muted,12.0) }
+    } else {
+        v.col("note",ui.Box { gap: 2.0 }) { mut v =>
+            for i in 0..lines.len() { p.label(mut v,"l$i",lines[i],if confirm { p.amber } else { p.body },13.0) }
+        }
+        panel_editor(mut v,"body",f.body,p,height) { move e,w,h => .Explain(serial,.Input(move e,w,h)) }
+    }
+}
+
+fn plan_line(mut v: ui.View<Msg>,out: PlanOutline,index: u64,p: Palette,width: f32) {
+    let row = out.entries[index]
+    let leaf = row.end == index+1
+    let collapsed = out.folded.contains(index)
+    let shift = std.num.min(row.depth,if width < 745.0 { 3u64 } else { 8u64 }).to_f32()*17.0
+    let w = width-shift-30.0
+    let inspect = row.reference.is_some() && w > 610.0
+    let copy = w > 530.0
+    let reserve = 144.0+if inspect { 87.0 } else { 0.0 }+if copy { 97.0 } else { 0.0 }
+    let title = short_text(row.label,positive(std.num.max(14.0,(w-reserve)/7.8)))
+    let serial = out.serial
+    let style = box_style(mut v,p.panel,p.line,7.0)
+    v.row("op$index",ui.Box.row(0.0)) { mut v =>
+        if shift > 0.0 {
+            let tree = fill(mut v,p.line)
+            v.rect("branch",ui.Box { w: .Fixed(shift),h: .Fixed(1.0),style: tree })
+        }
+        v.col("node",ui.Box { pad: ui.Insets.xy(9.0,6.0),gap: 6.0,style }) { mut v =>
+            v.row("top",ui.Box.row(4.0)) { mut v =>
+                if leaf {
+                    let dot = v.style(ui.Style { bg: .Some(rgb(p.accent)),radius: 3.0 })
+                    v.rect("dot",ui.Box { w: .Fixed(6.0),h: .Fixed(6.0),style: dot })
+                    p.label(mut v,"operation",title,p.text,13.0,ui.FACE_SEMIBOLD)
+                } else {
+                    let arrow = if collapsed { "›" } else { "⌄" }
+                    chip(mut v,"fold","$arrow   $title",.Explain(serial,.Toggle(index)),p,true)
+                }
+                v.describe(0,row.label)
+                v.space()
+                if inspect { chip(mut v,"structure","Structure",.Explain(serial,.Inspect(index)),p) }
+                chip(mut v,"details","Details",.Explain(serial,.Show(.Node(index))),p)
+                if copy { chip(mut v,"copy","Copy JSON",.Explain(serial,.Copy(.Some(index))),p) }
+            }
+            if !row.estimates.is_empty() { plan_numbers(mut v,"estimate","Estimated",row.estimates,p,p.muted,w) }
+            if !row.actual.is_empty() { plan_numbers(mut v,"actual","Observed",row.actual,p,p.green,w) }
+        }
+    }
+}
+
+fn plan_numbers(mut v: ui.View<Msg>,key: str,name: str,text: str,p: Palette,color: u32,w: f32) {
+    let lines = wrap_source(text,positive(std.num.max(22.0,(w-118.0)/7.7)),5)
+    v.row(key,ui.Box.row(10.0)) { mut v =>
+        let style = p.ink(mut v,color,12.0,ui.FACE_MEDIUM)
+        v.text_box("label",name,.Fixed(76.0),.Fixed(20.0),style)
+        v.col("fields",ui.Box { gap: 3.0 }) { mut v =>
+            for i in 0..lines.len() { p.label(mut v,"l$i",lines[i],p.body,12.0,ui.FACE_MONO) }
+        }
+    }
+}
+
+fn draw_plan(mut v: ui.View<Msg>,d: Desk,tab: Tab,plan: Plan,p: Palette) {
+    let out = tab.outline
+    let serial = out.serial
+    let w = d.work_width(v.width())
+    let full = w >= 780.0
+    let strategy = strategy_plan(d.engine)
+    let measured = plan.mode == "analyze"
+    let title = if strategy { "Query strategy" } else if measured { "Actual execution" } else { "Estimated plan" }
+    let count = out.entries.len()
+    let tools = bar(mut v,p.panel,40.0,5.0)
+    v.row("plan-actions",tools) { mut v =>
+        p.label(mut v,"kind",title,p.text,14.0,ui.FACE_SEMIBOLD)
+        if full { p.label(mut v,"count",if count == 1 { "1 operation" } else { "$count operations" },p.muted,12.0) }
+        v.space()
+        chip(mut v,"statement",if full { "Captured SQL" } else { "SQL" },.Explain(serial,.Show(.SQL)),p)
+        chip(mut v,"raw",if full { "Native report" } else { "Raw" },.Explain(serial,.Show(.Raw)),p)
+        if full { chip(mut v,"copy","Copy raw plan",.Explain(serial,.Copy(.None)),p) }
+        if d.engine.supports(.Analyze) && d.running == 0 { chip(mut v,"analyze",if full { "Execute ANALYZE…" } else { "Analyze…" },.Explain(serial,.Show(.Analyze)),p,true) }
+    }
+    if out.visible.len() > PLAN_PAGE {
+        let pages = bar(mut v,p.side,34.0)
+        v.row("pages",pages) { mut v =>
+            if out.offset > 0 { chip(mut v,"prev","‹  Previous",.Explain(serial,.Page(false)),p) }
+            let end = std.num.min(out.visible.len(),out.offset+PLAN_PAGE)
+            p.label(mut v,"page","${out.offset+1}–$end of ${out.visible.len()} visible operations",p.body,12.0)
+            if end < out.visible.len() { chip(mut v,"next","Next  ›",.Explain(serial,.Page(true)),p) }
+        }
+    }
+    let note = if strategy { "${d.engine.label()} reports how it plans to read the data. Runtime and row estimates are unavailable." }
+        else if measured { "Times are in milliseconds and may be per-loop averages. Parent and child times overlap." }
+        else { "Optimizer costs are estimates. ANALYZE runs the captured SQL and can have side effects." }
+    let hint = wrap_source(note,positive((w-44.0)/7.3),3)
+    v.scroll("tree$serial-${out.offset}",ui.Box { h: .Fill,pad: ui.Insets.xy(13.0,10.0),gap: 8.0 }) { mut v =>
+        for i in 0..hint.len() { p.label(mut v,"hint$i",hint[i],p.muted,12.0) }
+        if !plan.timing.is_empty() { plan_numbers(mut v,"timing","Timing",plan_metrics(plan.timing,true),p,p.accent,w-27.0) }
+        for i in 0..std.num.min(plan.warnings.len(),8u64) { p.label(mut v,"w$i",short_text(plan.warnings[i],78),p.amber,12.0) }
+        if count == 0 { p.label(mut v,"empty","No recognized plan operations. Inspect the native report.",p.body) }
+        for j in out.offset..std.num.min(out.visible.len(),out.offset+PLAN_PAGE) { plan_line(mut v,out,out.visible[j],p,w) }
+    }
+}

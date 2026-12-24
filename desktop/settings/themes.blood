@@ -1,0 +1,495 @@
+namespace rowboat
+
+const SYSTEM_INTERFACE: str = ".SystemUIFont"
+
+struct ThemeChoice { id: str,name: str,palette: Palette }
+struct Appearance {
+    choices: Vec<ThemeChoice> = []
+    bundled: str = ""
+    emoji: Option<str> = .None
+    desktop: Palette = Palette {}
+    reduced: bool = true
+    omarchy: Option<Palette> = .None
+    name: str = "Omarchy"
+    fonts: Vec<str> = []
+    fonts_loaded: bool = false
+    bound: Option<FontSources> = .None
+    loaded: bool = false
+    reading: bool = false
+    checked: u64 = 0
+    portal: bool = false
+    mac_checked: Option<u64> = .None
+}
+
+fn light_theme() -> Palette {
+    Palette { light: true,bg: 0xffffff,side: 0xf7f8fb,panel: 0xf0f2f6,field: 0xfcfcfd,line: 0xd9dfe7,hover: 0xeaeef5,
+        active: 0xdeebff,text: 0x1a2432,body: 0x35445a,muted: 0x586982,accent: 0x1a56bc,primary: 0x225fc7,
+        green: 0x177145,amber: 0x9b4706,purple: 0x6c3eab,error: 0xb32926 }
+}
+
+fn blend(a: u32, b: u32, percent: u32) -> u32 {
+    let result: u32 = 0
+    for channel in 0..3 {
+        let shift = channel.to_u32()*8
+        let x = (a >> shift) & 255
+        let y = (b >> shift) & 255
+        result |= ((x*(100-percent)+y*percent)/100) << shift
+    }
+    result
+}
+
+fn brightness(rgb: u32) -> u32 { ((rgb >> 16)*299 + ((rgb >> 8) & 255)*587 + (rgb & 255)*114)/1000 }
+
+fn theme_color(doc: toml.Value, name: str) -> u32 fails { Error } {
+    let s = doc.get_str(name) ?? fail .Input("Palette is missing $name")
+    if s.len() != 7 || !s.starts_with("#") { fail .Input("Invalid palette color $name") }
+    let rgb = std.enc.hex_decode_vec(s[1..7]) ?? fail .Input("Invalid palette color $name")
+    (rgb[0].to_u32() << 16) | (rgb[1].to_u32() << 8) | rgb[2].to_u32()
+}
+
+fn parse_theme(colors: str) -> Palette fails { Error } {
+    let doc = toml.parse(colors) ?? fail .Input("Invalid palette TOML")
+    let bg = theme_color(doc,"background")?
+    let text = theme_color(doc,"foreground")?
+    let accent = theme_color(doc,"accent")?
+    let light = (doc.get_str("mode") ?? if brightness(bg) > 155 { "light" } else { "dark" }) == "light"
+    let selected = theme_color(doc,"selection") ?? blend(bg,accent,22)
+    let side = theme_color(doc,"dark_background") ?? blend(bg,text,4)
+    let field = theme_color(doc,"darker_background") ?? blend(side,bg,50)
+    let line = theme_color(doc,"muted") ?? blend(bg,text,20)
+    theme_palette(Palette { bg,text,accent,light,side,field,line,active: selected,
+        green: theme_color(doc,"green") ?? accent,amber: theme_color(doc,"yellow") ?? accent,
+        purple: theme_color(doc,"magenta") ?? accent,error: theme_color(doc,"red") ?? accent })
+}
+
+fn theme_palette(move p: Palette) -> Palette {
+    p.primary = if p.light { blend(p.accent,0,12) } else { p.accent }
+    p.on_primary = if brightness(p.primary) > 145 { 0x101318 } else { 0xffffff }
+    p.panel = blend(p.side,p.text,6)
+    p.hover = blend(p.side,p.text,12)
+    p.body = blend(p.bg,p.text,88)
+    p.muted = blend(p.bg,p.text,68)
+    p
+}
+
+fn Appearance.new() -> Appearance {
+    Appearance { choices: stock_themes() }
+}
+
+/// Private static faces reside beside the installation. Never look in
+/// the working directory or install fonts into the user's desktop.
+fn private_fonts() -> str needs { std.sys.Process,std.sys.Fs } {
+    let exe = std.sys.Process.self_path() ?? return ""
+    let dir = std.path.parent(exe) ?? return ""
+    let prefix = std.path.parent(dir) ?? return ""
+    // An installation beneath ~/.local must not create share/rowboat:
+    // its presence changes which profile store the app opens.
+    for base in [std.path.join(prefix,"lib/rowboat/fonts"),std.path.join(prefix,"Resources/fonts"),
+        std.path.join(prefix,"share/rowboat/fonts")] {
+        if (present(std.path.join(base,"RowboatMono-Regular.ttf")) ?? false) &&
+           (present(std.path.join(base,"RowboatSans-Regular.ttf")) ?? false) { return base.clone() }
+    }
+    ""
+}
+
+fn Appearance.interface_source(a: Appearance,family: str,weight: u8) -> Option<str> {
+    if family == SYSTEM_INTERFACE { return .None }
+    if a.fonts.contains(family) { return .Some(family.clone()) }
+    if a.bundled.is_empty() { return .None }
+    let name = if weight == 0 { "Regular" } else if weight == 1 { "Medium" } else { "SemiBold" }
+    .Some(std.path.join(a.bundled,"RowboatSans-$name.ttf"))
+}
+
+fn Appearance.mono_source(a: Appearance,family: str) -> Option<str> {
+    if a.fonts.contains(family) { return .Some(family.clone()) }
+    if a.bundled.is_empty() { return .None }
+    .Some(std.path.join(a.bundled,"RowboatMono-Regular.ttf"))
+}
+
+/// Opening settings also marks the style dirty for a window-local preview.
+/// Only replace the runner's saved faces when their actual sources change.
+@derive(Eq)
+struct FontSources { sans: Option<str>,mono: Option<str> }
+
+fn Appearance.rebind(mut a: Appearance,p: Preferences) -> bool {
+    let next: Option<FontSources> = .Some(FontSources { sans: a.interface_source(p.interface_font,0),mono: a.mono_source(p.mono_font) })
+    if a.bound == next { return false }
+    a.bound = move next
+    true
+}
+
+fn Appearance.faces(a: Appearance,mut fonts: ui.app.FontSet,preferred: Preferences) -> (u8,u8) {
+    let sans = ui.FACE_REGULAR
+    let mono = ui.FACE_MONO
+    for i in 0..4 {
+        let face = i.to_u8()
+        if a.interface_source(preferred.interface_font,face) is .Some(spec) {
+            sans = ui.FACE_USER
+            fonts.add(sans+face,spec,face)
+        }
+    }
+    if a.mono_source(preferred.mono_font) is .Some(spec) { mono = ui.FACE_USER+4; fonts.add(mono,spec) }
+    (sans,mono)
+}
+
+@derive(Copy)
+struct PreviewFaces {
+    sans: u8 = ui.FACE_REGULAR
+    mono: u8 = ui.FACE_MONO
+    fixed: bool = true
+}
+
+/// Use the advances of the actual registered face. Family names and the
+/// presence of tabular digits alone cannot establish fixed-width text.
+priv fn fixed_pitch(sh: ui.Window,face: u8) -> bool needs { ui.WindowHost } {
+    let zero = sh.measure_text("00000000",16.0,face,"")
+    if zero <= 0.0 { return false }
+    for sample in ["iiiiiiii","WWWWWWWW","0      0"] {
+        let w = sh.measure_text(sample,16.0,face,"")
+        if w < zero-0.25 || w > zero+0.25 { return false }
+    }
+    true
+}
+
+/// Each window can be previewing a different draft. Register just its two
+/// example faces on that host; saved faces remain shared by the Runner.
+fn Appearance.preview(a: Appearance,p: Preferences,win: u64,mut runner: ui.app.Runner<u64,WindowMessage>) -> PreviewFaces
+    needs { ui.WindowHost } {
+    let result = PreviewFaces {}
+    let _ = runner.with_slot(win) { mut slots,slot =>
+        let sans = ui.FACE_USER+5
+        let mono = ui.FACE_USER+9
+        if a.interface_source(p.interface_font,ui.FACE_SEMIBOLD) is .Some(spec) &&
+            slots[slot].sh.font(sans+ui.FACE_SEMIBOLD,spec,ui.FACE_SEMIBOLD) { result.sans = sans }
+        if a.mono_source(p.mono_font) is .Some(spec) {
+            if slots[slot].sh.font(mono,spec,0) {
+                result.mono = mono
+                if a.fonts.contains(p.mono_font) { result.fixed = fixed_pitch(slots[slot].sh,mono) }
+            } else if a.fonts.contains(p.mono_font) { result.fixed = false }
+        }
+        slots[slot].session.invalidate()
+        true
+    }
+    result
+}
+
+@derive(Copy)
+enum ThemeSource { Light, Dark, Omarchy, Stock(u64), System }
+
+/// Unknown portable choices follow the system until the theme is available.
+priv fn Appearance.theme_source(a: Appearance,id: str) -> ThemeSource {
+    if id == "light" { return .Light }
+    if id == "dark" { return .Dark }
+    if id == "omarchy" && a.omarchy.is_some() { return .Omarchy }
+    for i in 0..a.choices.len() { if id == a.choices[i].id { return .Stock(i) } }
+    .System
+}
+
+fn Appearance.resolve(a: Appearance, id: str) -> ThemeChoice {
+    match a.theme_source(id) {
+        .Light => ThemeChoice { id: "light",name: "Rowboat Light",palette: light_theme() }
+        .Dark => ThemeChoice { id: "dark",name: "Rowboat Dark",palette: Palette {} }
+        .Omarchy => ThemeChoice { id: "omarchy",name: "Omarchy · ${a.name}",palette: a.omarchy.clone() ?? a.desktop.clone() }
+        .Stock(i) => a.choices[i].clone()
+        .System => {
+            let name = if a.desktop.light { "System · Light" } else { "System · Dark" }
+            ThemeChoice { id: "system",name,palette: a.desktop.clone() }
+        }
+    }
+}
+
+/// Recheck motion for fixed palettes less often. In the common case this
+/// returns before looking up a palette or constructing its display name.
+@budget(max_heap_allocs: 0)
+fn Appearance.poll_due(a: Appearance,id: str,omarchy: bool,age_ms: u64) -> bool {
+    if !a.portal && !omarchy { return false }
+    if a.checked == 0 || age_ms >= 5000 { return true }
+    age_ms >= 1000 && (omarchy || a.theme_source(id) is .System)
+}
+
+/// Observations are inputs. A delayed desktop update always resolves against
+/// the current choice and never replaces a saved portable theme identifier.
+@derive(Copy)
+struct ThemeRequest { fonts: bool, omarchy: bool }
+struct ObservedTheme {
+    light: Option<bool> = .None
+    reduced: Option<bool> = .None
+    omarchy: Option<Palette> = .None
+    name: str = "Omarchy"
+    fonts: Option<Vec<str>> = .None
+    portal: bool = false
+}
+service DesktopSettings {
+    fn read(request: ThemeRequest) -> ObservedTheme
+}
+
+shareable extern service CoreText {
+    fn families(mut data: [u8]) -> u64 = "rb_font_families"
+}
+
+/// Unlike font enumeration, reading AppKit state belongs to the UI thread.
+extern service AppKitAppearance {
+    fn current() -> u64 = "rb_system_appearance"
+}
+
+fn Appearance.accept_mac(mut a: Appearance,bits: u64) -> bool {
+    if bits & 1 == 0 { return false }
+    let light = bits & 2 != 0
+    let reduced = bits & 4 != 0
+    let changed = a.desktop.light != light || a.reduced != reduced
+    a.reduced = reduced
+    if a.desktop.light != light { a.desktop = if light { light_theme() } else { Palette {} } }
+    changed
+}
+
+fn Workbench.observe_mac(mut s: Workbench) -> bool needs { std.sys.Clock,AppKitAppearance } {
+    if !std.os.macos() || s.headless { return false }
+    if s.appearance.mac_checked is .Some(at) {
+        if elapsed(at) < 1000 { return false }
+    }
+    s.appearance.mac_checked = .Some(std.sys.Clock.now())
+    s.appearance.accept_mac(AppKitAppearance.current())
+}
+
+/// The bridge stops before the first name that won't fit (256 bytes plus
+/// newline). Retry ambiguous tails, up to the entire 8192-family UI budget.
+priv fn font_capacity(size: u64,used: u64) -> u64 {
+    if size-used >= 257 { size } else { std.num.min(size*2,8192*257) }
+}
+
+priv fn coretext_fonts() -> Vec<str> needs { CoreText } {
+    let bytes: Vec<u8> = []
+    let size = 16384u64
+    loop {
+        bytes.resize_u8(size,0)
+        let n = CoreText.families(mut bytes.slice_mut(0,size))
+        if n > size { return [] }
+        let next = font_capacity(size,n)
+        if next == size {
+            bytes.truncate(n)
+            return font_names(std.text.from_utf8(bytes) ?? return [])
+        }
+        size = next
+    }
+}
+
+fn system_fonts(t: Ticket) -> Vec<str> needs { Native,std.sys.Process,std.sys.Env,std.sys.Clock } {
+    let cmd = std.sys.command("fc-list")
+    cmd.args = ["--format=%{family[0]}\n"]
+    let result = helper(cmd,.None,t,2097152) ?? return []
+    if !(result.status is .Code { code: 0 }) { return [] }
+    font_names(result.stdout)
+}
+
+fn font_names(families: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw in std.text.split_views(families,"\n") {
+        let name = trim_space(raw)
+        if name.len() > 256 || (try check_text(name,"Font family")).is_err() || name.contains("/") || !seen.insert(name.clone()) { continue }
+        names.push(move name)
+        if names.len() >= 8192 { break }
+    }
+    names.sort_by(|a: str,b: str| -> std.Ordering { a.cmp(b) })
+    names
+}
+
+/// Read both values from the same portal observation. Values are GVariant
+/// uint32s; a 1 in color-scheme must not be mistaken for reduced motion.
+fn portal_appearance(mut result: ObservedTheme,text: str) {
+    result.light = .Some(text.contains("'color-scheme': <uint32 2>"))
+    if text.contains("'reduced-motion': <uint32 ") {
+        result.reduced = .Some(text.contains("'reduced-motion': <uint32 1>"))
+    }
+}
+
+fn native_appearance(mut result: ObservedTheme,t: Ticket) needs { Native,std.sys.Env,std.sys.Process,std.sys.Clock } {
+    if std.os.macos() { return }
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS").is_some() {
+        result.portal = true
+        portal_settings(mut result,t)
+    }
+    let gtk = lower(std.sys.Env.var("GTK_THEME") ?? "")
+    if gtk.contains("dark") { result.light = .Some(false) }
+    else if gtk.contains("light") { result.light = .Some(true) }
+}
+
+fn portal_settings(mut result: ObservedTheme,t: Ticket) needs { Native,std.sys.Process,std.sys.Env,std.sys.Clock } {
+    let cmd = std.sys.command("gdbus")
+    cmd.args = ["call","--session","--dest","org.freedesktop.portal.Desktop","--object-path",
+        "/org/freedesktop/portal/desktop","--method","org.freedesktop.portal.Settings.ReadAll","['org.freedesktop.appearance']"]
+    if (try helper(cmd,.None,t,8192)) is .Ok(data) && data.status is .Code { code } && code == 0 {
+        portal_appearance(mut result,data.stdout)
+    }
+    if result.reduced.is_some() { return }
+    // Older portals do not expose the reduced-motion key.
+    let settings = std.sys.command("gsettings")
+    settings.args = ["get","org.gnome.desktop.interface","enable-animations"]
+    t.restart(700)
+    let fallback = helper(settings,.None,t,256) ?? return
+    if fallback.stdout.trim() == "false" { result.reduced = .Some(true) }
+    else if fallback.stdout.trim() == "true" { result.reduced = .Some(false) }
+}
+
+fn current_omarchy(mut result: ObservedTheme) needs { std.sys.Env,std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? return
+    let current = std.path.join(home,".local/state/omarchy/current")
+    if !(present(current) ?? true) { current = std.path.join(home,".config/omarchy/current") }
+    let colors = read_text(std.path.join(current,"theme/colors.toml"),65536) ?? return
+    let palette = parse_theme(colors) ?? return
+    result.omarchy = .Some(palette)
+    let name = trim_space(read_text(std.path.join(current,"theme.name"),256) ?? "Omarchy")
+    if (try check_text(name,"Theme")).is_ok() { result.name = name.clone() }
+}
+
+layer HostSettings: DesktopSettings needs { Native,CoreText,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock } {
+    fn read(request: ThemeRequest) -> ObservedTheme {
+        let result = ObservedTheme {}
+        if request.omarchy { current_omarchy(mut result) }
+        if std.os.macos() {
+            if request.fonts { result.fonts = .Some(coretext_fonts()) }
+            return result
+        }
+        let t = Ticket.new(700) ?? {
+            if request.fonts { result.fonts = .Some([]) }
+            return result
+        }
+        defer t.close()
+        if request.fonts { result.fonts = .Some(system_fonts(t)); t.restart(700) }
+        native_appearance(mut result,t)
+        result
+    }
+}
+
+struct ThemeWatch {
+    requests: std.sync.Channel<ThemeRequest>
+    answers: std.sync.Channel<ObservedTheme>
+}
+fn ThemeWatch.new() -> ThemeWatch {
+    ThemeWatch { requests: std.sync.Channel.new<ThemeRequest>(1),answers: std.sync.Channel.new<ObservedTheme>(1) }
+}
+fn ThemeWatch.close(move w: ThemeWatch) {
+    let ThemeWatch { requests,answers } = move w
+    requests.release()
+    answers.release()
+}
+fn ThemeWatch.start(w: ThemeWatch) needs { DesktopSettings } {
+    loop {
+        let request = w.requests.recv() ?? break
+        if w.answers.send(DesktopSettings.read(request)) is .Err(_) { break }
+    }
+}
+
+priv fn Preferences.custom_fonts(p: Preferences) -> bool {
+    !p.mono_font.is_empty() || !p.interface_font.is_empty() && p.interface_font != SYSTEM_INTERFACE
+}
+
+priv fn Appearance.uses_family(a: Appearance,p: Preferences) -> bool {
+    p.interface_font != SYSTEM_INTERFACE && a.fonts.contains(p.interface_font) || a.fonts.contains(p.mono_font)
+}
+
+/// Start discovery on the Appearance page. Once it finishes, only an open
+/// picker or a newly resolvable preview needs a redraw.
+priv fn Settings.needs_fonts(f: Settings,a: Appearance) -> bool {
+    if !a.fonts_loaded { return f.page is .Appearance || f.draft.custom_fonts() }
+    f.list is .Sans || f.list is .Mono || a.uses_family(f.draft)
+}
+
+priv fn Workbench.font_settings(s: Workbench) -> bool {
+    if s.options is .Some(f) && f.needs_fonts(s.appearance) { return true }
+    for d in s.spaces {
+        if d.panel is .Settings(f) && f.needs_fonts(s.appearance) { return true }
+    }
+    false
+}
+
+fn Workbench.poll_theme(mut s: Workbench,w: ThemeWatch) -> bool needs { std.sys.Clock } {
+    s.poll_desktop(w,std.os.macos())
+}
+
+fn Workbench.poll_desktop(mut s: Workbench,w: ThemeWatch,mac: bool) -> bool needs { std.sys.Clock } {
+    if s.headless { return false }
+    let changed = false
+    if w.answers.try_recv() is .Ok(observation) {
+        let a = observation
+        s.appearance.reading = false
+        let next = if a.light ?? s.appearance.desktop.light { light_theme() } else { Palette {} }
+        let reduced = a.reduced ?? ((s.appearance.loaded || s.appearance.mac_checked.is_some()) && s.appearance.reduced)
+        changed = !s.appearance.loaded || reduced != s.appearance.reduced || next != s.appearance.desktop ||
+            a.omarchy != s.appearance.omarchy || a.name != s.appearance.name
+        s.appearance.desktop = next
+        s.appearance.reduced = reduced
+        s.appearance.portal = a.portal
+        s.appearance.omarchy = move a.omarchy
+        s.appearance.name = move a.name
+        if move a.fonts is .Some(names) {
+            s.appearance.fonts_loaded = true
+            s.appearance.fonts = move names
+            if s.appearance.uses_family(s.state.preferences) {
+                s.style_dirty = true
+                changed = true
+            }
+            if !s.appearance.fonts.is_empty() && s.font_settings() {
+                s.fonts_ready()
+                changed = true
+            }
+        }
+        s.appearance.loaded = true
+    }
+    if s.appearance.reading { return changed }
+    let id = s.state.preferences.theme
+    let omarchy = id == "omarchy" || s.preview_theme()
+    let fonts = !s.appearance.fonts_loaded && (!mac || s.state.preferences.custom_fonts() || s.font_settings())
+    // AppKit observes colors and motion directly. There is no initial
+    // worker observation to wait for on a Mac using the default faces.
+    if mac { s.appearance.loaded = true }
+    // GTK_THEME comes from the process environment snapshot. Without a
+    // portal or a live theme file, only the initial font discovery needs work.
+    if !fonts {
+        if !s.appearance.portal && !omarchy { return changed }
+        if !s.appearance.poll_due(id,omarchy,elapsed(s.appearance.checked)) { return changed }
+    }
+    let request = ThemeRequest { fonts,omarchy }
+    if w.requests.try_send(move request) is .Ok(_) { s.appearance.reading = true; s.appearance.checked = std.sys.Clock.now() }
+    changed
+}
+
+fn Workbench.resolve_style(mut s: Workbench, mut runner: ui.app.Runner<u64,WindowMessage>) needs { ui.WindowHost } {
+    let prefs = s.state.preferences
+    let install = (runner.open_count() == 0 || s.style_dirty) && (!std.os.macos() || s.appearance.rebind(prefs))
+    let a = s.appearance
+    let p = a.resolve(prefs.theme).palette
+    p.reduced = a.reduced
+    p.base_size = clamp(prefs.interface_font_size,11.0,16.0)
+    let fonts = ui.app.FontSet.new()
+    let (sans,mono) = if install { a.faces(mut fonts,prefs) } else { (s.palette.sans,s.palette.mono) }
+    if std.os.target() is .Linux && !a.bundled.is_empty() {
+        fonts.add(ui.FACE_SYMBOL_FALLBACK,std.path.join(a.bundled,"RowboatSans-Regular.ttf"))
+        // The Linux host has an R8 glyph atlas. Give HarfBuzz a scalable
+        // outline face for the entire emoji cluster, including any joiners.
+        if a.emoji is .Some(path) {
+            p.emoji = .Some(ui.FACE_USER+10)
+            fonts.add(ui.FACE_USER+10,path.clone())
+        }
+    }
+    p.sans = sans
+    p.mono = mono
+    s.palette = p
+    // Re-registering the same faces discards the host's shaped text and
+    // glyph atlas. A desktop palette or motion update needs only a redraw.
+    if install { runner.set_fonts(move fonts) }
+    if std.mem.replace(mut s.options,.None) is .Some(f) {
+        f.preview = a.preview(f.draft,0,mut runner)
+        s.options = .Some(move f)
+    }
+    for i in 0..s.spaces.len() {
+        let d = s.spaces[i]
+        if !(d.panel is .Settings(_)) || !d.separate && (i != s.active || s.browser) { continue }
+        let win = if d.separate { d.id } else { 0u64 }
+        let .Settings(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { continue }
+        f.preview = a.preview(f.draft,win,mut runner)
+        s.spaces[i].panel = .Settings(move f)
+    }
+    s.keys = shortcuts(prefs) ?? (shortcuts(Preferences {}) ?? [])
+    s.style_dirty = false
+}

@@ -1,0 +1,60 @@
+namespace rowboat
+
+test "dialect coverage is explicit and positional parameters agree with pkg/sql" {
+    assert Engine.SQLite.dialect() is .Sqlite && Engine.PostgreSQL.dialect() is .Postgres
+    assert Engine.SQLite.descriptor().identifiers is .Insensitive
+    assert Engine.PostgreSQL.descriptor().identifiers is .FoldLower
+    for engine in engines() {
+        let syntax = engine.syntax()?
+        assert syntax.layout.dollar_params == engine.dialect().caps().dollar_params
+        assert (try QueryGuard.Plan(.Analyze).check("SELECT 1",engine)).is_ok() == engine.supports(.Analyze)
+    }
+    assert (try sql_syntax(.Mysql)) is .Err(.Unsupported(_))
+    assert (try sql_syntax(.Duckdb)) is .Err(.Unsupported(_))
+}
+
+test "dialect opacity agrees across Current, guards, formatting and parameters" {
+    for engine in engines() {
+        let opaque = if engine.dialect() is .Sqlite { "[; :hidden], `:hidden`" }
+            else { r"$tag$; :hidden$tag$, /* outer /* inner */ :hidden ; */ 1" }
+        let sql = "SELECT $opaque, :real, :real;"
+        assert statement_ranges(sql,engine)?.len() == 1
+        let _ = QueryGuard.Tool.check(sql,engine)?
+        for text in [sql.clone(),format_edit(sql,engine)?] {
+            let template = parameters(text,engine)?
+            assert template.names == ["real"] && template.positions.len() == 2
+        }
+    }
+    let ambiguous = r"SELECT 'ends\', :x"
+    assert (try parameters(ambiguous,.PostgreSQL)).is_err()
+    assert (try QueryGuard.Tool.check(ambiguous,.PostgreSQL)).is_err()
+    assert parameters(ambiguous,.SQLite)?.names == ["x"]
+    let trigger = "CREATE TEMP TRIGGER t AFTER INSERT ON x BEGIN SELECT CASE WHEN 1 THEN ';' END; SELECT :p; END;"
+    assert statement_ranges("$trigger SELECT 2;",.SQLite)?.len() == 2
+    assert (try statement_ranges("$trigger CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1;",.SQLite)).is_err()
+}
+
+test "dialect line comments and editor lines share bare CR boundaries" {
+    let sql = "SELECT 1; -- comment\rSELECT :second;"
+    for engine in engines() {
+        let lines = Editor.new(sql,engine).lines.len()
+        assert lines == statement_ranges(sql,engine)?.len()
+        assert lines == 1 + parameters(sql,engine)?.names.len()
+        assert lines == (if engine.dialect() is .Sqlite { 1u64 } else { 2u64 })
+    }
+    assert Editor.plain(sql,1024).lines.len() == 1
+}
+
+test "identifier comparison agrees with catalog keys and respects quoted spelling" {
+    for engine in engines() {
+        for a in ["AbC","abc","Ω","ω"] {
+            for b in ["AbC","abc","Ω","ω"] {
+                assert same_identifier(engine,a,b) == (catalog_name(a,engine) == catalog_name(b,engine))
+            }
+        }
+        let edit = edit_select("SELECT Foo, \"Bar\" FROM t",engine)?
+        assert edit.projections[0].column == (if engine.descriptor().identifiers is .FoldLower { "foo" } else { "Foo" })
+        assert edit.projections[1].column == "Bar"
+        assert !same_identifier(engine,"Ω","ω")
+    }
+}

@@ -1,0 +1,159 @@
+namespace rowboat
+
+@derive(std.Json, Eq, Show, Copy)
+struct Span { start: u64 = 0, end: u64 = 0 }
+
+@derive(std.Json, Eq, Show)
+struct Tabstop { name: str, ranges: Vec<Span> = [] }
+
+@derive(std.Json, Eq, Show)
+struct Expansion { text: str = "", final_caret: u64 = 0, tabstops: Vec<Tabstop> = [] }
+
+priv enum Piece { Text(str), Stop(str), Final }
+
+fn State.save_template(mut state: State, t: Snippet, expected: Option<Snippet>) fails { Error } {
+    let _ = expand_snippet(t,Map.new<str,str>())?
+    let found: Option<Snippet> = .None
+    for s in state.snippet_templates {
+        if s.id == t.id { found = .Some(s.clone()) }
+        else if s.trigger == t.trigger { fail .Conflict("Another template uses this trigger") }
+    }
+    if found != expected { fail .Conflict("The saved template has changed. Reopen it before saving.") }
+    if found.is_none() && state.snippet_templates.len() >= 256 { fail .Limit("At most 256 templates") }
+    state.snippet_templates.retain { s => s.id != t.id }
+    state.snippet_templates.push(t.clone())
+}
+
+fn valid_placeholder(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    if digit(name.byte(0)) {
+        let n = std.num.parse_u64(name) ?? return false
+        return n < 100 && "$n" == name
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 128 || !(digit(b) || letter(b)) { return false }
+    }
+    true
+}
+
+priv fn snippet_parts(body: str, mut defaults: Map<str,str>) -> Vec<Piece> fails { Error } {
+    if body.len() > 65536 || body.contains("\0") { fail .Limit("Snippet body exceeds 64 KiB or contains NUL") }
+    let pieces: Vec<Piece> = []
+    let final_seen = false
+    let explicit = Set.new<str>()
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < body.len() {
+        let pos = body.find_from("$", at) ?? body.len()
+        if pos > at { pieces.push(.Text(body[at..pos].clone())) }
+        if pos == body.len() { break }
+        at = pos + 1
+        if at == body.len() || body.byte(at) != '{' {
+            if at < body.len() && body.byte(at) == '$' { at += 1 }
+            pieces.push(.Text("$"))
+            continue
+        }
+        count += 1
+        if count > 128 { fail .Limit("Snippet exceeds 128 placeholder occurrences") }
+        let end = body.find_from("}", at+1) ?? fail .Input("Unclosed snippet placeholder")
+        let field = body[at+1..end]
+        let k = field.find(":") ?? field.len()
+        let name = field[0..k].clone()
+        if !valid_placeholder(name) { fail .Input("Invalid snippet placeholder name") }
+        if name == "0" {
+            if final_seen || k < field.len() { fail .Input("Use one final caret without a default") }
+            pieces.push(.Final)
+            final_seen = true
+        } else {
+            if k < field.len() {
+                let v = field[k+1..field.len()].clone()
+                if v.contains(r"${") { fail .Input("Nested snippet placeholders are unsupported") }
+                if !explicit.insert(name.clone()) && defaults.lookup(name) != Option.Some(v.clone()) {
+                    fail .Input("Repeated placeholder has conflicting defaults")
+                }
+                let _ = defaults.put(name.clone(), move v)
+            } else { let _ = defaults.ensure(name.clone(), "") }
+            pieces.push(.Stop(move name))
+        }
+        at = end + 1
+    }
+    pieces
+}
+
+priv fn Snippet.parse(snippet: Snippet,mut defaults: Map<str,str>) -> Vec<Piece> fails { Error } {
+    if snippet.id.len() > 256 || snippet.name.len() > 256 {
+        fail .Input("Invalid snippet ID or name")
+    }
+    check_text(snippet.id, "Snippet ID")?
+    check_text(snippet.name, "Snippet name")?
+    if snippet.trigger.is_empty() || snippet.trigger.len() > 64 { fail .Input("Invalid snippet trigger length") }
+    for i in 0..snippet.trigger.len() {
+        let c = snippet.trigger.byte(i)
+        if c >= 128 || !(letter(c) || digit(c) || c == '-' || c == '.') { fail .Input("Invalid snippet trigger") }
+    }
+    snippet_parts(snippet.body,mut defaults)?
+}
+
+fn validate_templates(templates: Vec<Snippet>) fails { Error } {
+    if templates.len() > 256 { fail .Limit("At most 256 templates") }
+    let ids = Set.new<str>()
+    let triggers = Set.new<str>()
+    for t in templates {
+        if !ids.insert(t.id.clone()) { fail .Conflict("Duplicate snippet template ID") }
+        if !triggers.insert(t.trigger.clone()) { fail .Conflict("Duplicate snippet template trigger") }
+        let defaults = Map.new<str,str>()
+        let _ = t.parse(mut defaults)?
+    }
+}
+
+fn expand_snippet(snippet: Snippet, values: Map<str,str>) -> Expansion fails { Error } {
+    let defaults = Map.new<str,str>()
+    let parts = snippet.parse(mut defaults)?
+    for name in values.keys_view() {
+        if !defaults.contains(name) { fail .Input("Unknown snippet value name") }
+        let value = values.get(name) ?? ""
+        if value.len() > 65536 || value.contains("\0") { fail .Limit("Snippet value exceeds 64 KiB or contains NUL") }
+        let _ = defaults.put(name.clone(), move value)
+    }
+    let final_pos: Option<u64> = .None
+    let out = Expansion {}
+    for part in parts {
+        match part {
+            .Text(s) => out.text.push(s)
+            .Final => final_pos = .Some(out.text.len())
+            .Stop(key) => {
+                let start = out.text.len()
+                out.text.push(defaults.get(key) ?? "")
+                let range = Span { start, end: out.text.len() }
+                let i: u64 = 0
+                while i < out.tabstops.len() && out.tabstops[i].name != key { i += 1 }
+                if i == out.tabstops.len() { out.tabstops.push(Tabstop { name: key.clone() }) }
+                out.tabstops[i].ranges.push(range)
+            }
+        }
+        if out.text.len() > 262144 { fail .Limit("Expanded snippet exceeds 256 KiB") }
+    }
+    out.final_caret = final_pos ?? out.text.len()
+    out.tabstops.sort_by(|a: Tabstop, b: Tabstop| -> std.Ordering {
+        (std.num.parse_u64(a.name) ?? 100).cmp(std.num.parse_u64(b.name) ?? 100)
+    })
+    out
+}
+
+fn snippet_by_name(templates: Vec<Snippet>, name: str, fields: Vec<SnippetValue>) -> Expansion fails { Error } {
+    let selected: Option<Snippet> = .None
+    for s in templates {
+        if s.id == name || s.name == name || s.trigger == name {
+            if selected.is_some() { fail .Input("Ambiguous snippet; select by ID") }
+            selected = .Some(s.clone())
+        }
+    }
+    let snippet = selected ?? fail .Input("No matching snippet id, name or trigger")
+    let values = Map.new<str,str>()
+    for field in fields {
+        if values.contains(field.name) { fail .Input("Duplicate placeholder name") }
+        let _ = values.put(field.name.clone(),field.value.clone())
+    }
+    expand_snippet(snippet, values)?
+}

@@ -1,0 +1,433 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum LiveMode { Tables,Function,Procedure,Trigger,Sequence,ViewQuery,FunctionBody,ProcedureBody }
+
+fn LiveMode.label(mode: LiveMode) -> str {
+    match mode {
+        .Tables => "Tables", .Function => "Function", .Procedure => "Procedure", .Trigger => "Trigger",
+        .Sequence => "Sequence", .ViewQuery => "View query", .FunctionBody => "Function body", .ProcedureBody => "Procedure body"
+    }
+}
+
+fn LiveMode.kind(mode: LiveMode) -> Option<ObjectKind> {
+    match mode {
+        .Tables => .None, .Function | .FunctionBody => .Some(.Function), .Procedure | .ProcedureBody => .Some(.Procedure),
+        .Trigger => .Some(.Trigger), .Sequence => .Some(.Sequence), .ViewQuery => .Some(.View)
+    }
+}
+
+fn LiveMode.scope(mode: LiveMode) -> Option<DefinitionScope> {
+    match mode {
+        .ViewQuery => .Some(.ViewQuery)
+        .FunctionBody | .ProcedureBody => .Some(.RoutineBody)
+        .Tables | .Function | .Procedure | .Trigger | .Sequence => .None
+    }
+}
+
+fn LiveMode.available(mode: LiveMode,d: EngineDescriptor) -> bool {
+    d.comparison_support(mode.kind(),mode.scope()) is .Plan
+}
+
+@derive(Copy,Eq)
+enum LivePage { Inputs,SQL,Details,Source,Destination,Report,Outcome }
+
+@derive(Copy,Eq)
+enum LiveField { Source,Destination,Name,Signature,Parent,Confirm }
+
+@derive(Eq)
+struct LiveEndpoint {
+    target: ManagementTarget
+    activity: u64
+    read_only: bool
+}
+
+fn Desk.live_endpoint(d: Desk) -> LiveEndpoint {
+    LiveEndpoint { target: d.management_target(),activity: d.activity,read_only: d.profile.read_only }
+}
+
+fn LiveEndpoint.id(e: LiveEndpoint) -> u64 { e.target.owner.id }
+
+@derive(Eq)
+struct LiveBinding { source: LiveEndpoint,destination: LiveEndpoint,spec: ComparisonRequest }
+
+fn LiveBinding.contains(b: LiveBinding,id: u64) -> bool { b.source.id() == id || b.destination.id() == id }
+
+struct LiveForm {
+    source: Option<SessionOwner> = .None
+    from: str = ""
+    into: str
+    mode: LiveMode = .Tables
+    name: str = ""
+    signature: str = ""
+    parent: str = ""
+    drop: bool = false
+    confirmation: str = ""
+    page: LivePage = .Inputs
+    bound: Option<LiveBinding> = .None
+    review: Option<LiveReview> = .None
+    serial: u64 = 0
+    editor: Editor = Editor {}
+    outcome: str = ""
+    reload: bool = false
+}
+
+fn LiveForm.request(f: LiveForm,engine: Engine) -> ComparisonRequest fails { Error } {
+    if !f.mode.available(engine.descriptor()) { fail .Unsupported("Choose a supported comparison scope") }
+    let spec = ComparisonRequest { mapping: NamespaceMapping { source: trim_space(f.from),destination: trim_space(f.into) },
+        kind: f.mode.kind(),scope: f.mode.scope(),drop_extras: f.drop }
+    if spec.kind is .Some(kind) {
+        spec.name = .Some(f.name.clone())
+        if kind.routine() && !f.signature.is_empty() {
+            spec.signature = .Some(if f.signature == "()" { "" } else { f.signature.clone() })
+        }
+        if kind is .Trigger && !f.parent.is_empty() { spec.parent = .Some(f.parent.clone()) }
+    }
+    let _ = spec.provider(engine)?
+    spec
+}
+
+fn LiveForm.reset(mut f: LiveForm) {
+    f.confirmation = ""
+    f.bound = .None
+    f.review = .None
+    f.serial = 0
+    f.editor = Editor {}
+    f.outcome = ""
+    f.page = .Inputs
+}
+
+fn LiveForm.field(mut f: LiveForm,key: LiveField,move value: str) {
+    if key is .Confirm { if f.review.is_some() { f.confirmation = move value }; return }
+    f.reset()
+    match key {
+        .Source => f.from = move value
+        .Destination => f.into = move value
+        .Name => f.name = move value
+        .Signature => f.signature = move value
+        .Parent => f.parent = move value
+        .Confirm => ()
+    }
+}
+
+priv fn live_report_preview(r: LiveReview) -> str {
+    let heading = if r.report.is_empty() { "Report exceeds the 16 MiB clipboard limit. Use rowboatctl for full JSON." }
+        else { "Copy report JSON includes the full comparison. Review sensitive definitions before sharing." }
+    if !r.evidence.is_empty() {
+        return "$heading\n\n${r.evidence}"
+    }
+    if r.report.len() > 32768 { return "$heading\n\n${text_prefix(r.report,32768)}\n… preview truncated" }
+    r.report.clone()
+}
+
+fn LiveForm.view(mut f: LiveForm,page: LivePage) {
+    if page is .Inputs { f.reset(); return }
+    let .Some(r) = f.review else { return }
+    let text = match page {
+        .SQL => if !r.sql.is_empty() { r.sql.clone() } else if r.blocked > 0 { "Blocked. Inspect the differences before proceeding." }
+            else { "No SQL changes are required." }
+        .Details => r.details.clone()
+        .Report => live_report_preview(r)
+        .Source => r.source.clone()
+        .Destination => r.destination.clone()
+        _ => return
+    }
+    let .Some(binding) = f.bound else { return }
+    let engine = if page is .Source { binding.source.target.engine } else { binding.destination.target.engine }
+    f.editor = if page is .Details || page is .Report { readonly_text(move text) } else { approval_text(move text,engine) }
+    f.page = page
+}
+
+fn LiveForm.check_binding(f: LiveForm,b: LiveBinding,serial: u64) fails { Error } {
+    if serial == 0 || serial != f.serial || !(f.bound is .Some(original) && original == b) {
+        fail .Conflict("One of the workspaces or comparison inputs changed. Compare again.")
+    }
+}
+
+fn LiveForm.authorize(f: LiveForm,b: LiveBinding,serial: u64) -> LivePermit fails { Error } {
+    let .Some(r) = f.review else { fail .Conflict("Compare the schemas first") }
+    f.check_binding(b,serial)?
+    if b.destination.read_only { fail .Conflict("Destination is read-only") }
+    r.confirm(b.spec,f.confirmation)?
+}
+
+enum LiveMsg {
+    Open
+    Select(SessionOwner)
+    Mode(LiveMode)
+    Field(LiveField,str)
+    ToggleDrop
+    Compare
+    View(LivePage)
+    Copy
+    Apply(u64)
+    Text(ui.InputEvent,f32,f32)
+}
+
+/// Both desks are reserved until the final reply. Posting the next stage to
+/// its owner avoids a worker-to-worker wait when two sessions share a queue.
+struct LiveLease {
+    binding: LiveBinding
+    form: u64
+    serial: u64
+    started: u64
+    applying: bool
+    source_stage: bool = true
+}
+
+fn Desk.comparison_source(d: Desk) -> bool {
+    d.engine.supports(.Compare) && d.session_status() is .Connected
+}
+
+fn Desk.can_compare_to(d: Desk,destination: Desk) -> bool {
+    d.id != destination.id && d.comparison_source() && d.engine.comparable(destination.engine)
+}
+
+/// A separate window can reconnect, switch database or move while these
+/// inputs are on screen. Its workspace number alone cannot identify a source.
+fn Workbench.live_source(s: Workbench,f: LiveForm) -> Option<u64> {
+    let owner = f.source ?? return .None
+    let i = s.index(owner.id) ?? return .None
+    let d = s.spaces[i]
+    if d.comparison_source() && owner == d.session_owner() { .Some(i) } else { .None }
+}
+
+fn Workbench.live_binding(s: Workbench,destination: u64,f: LiveForm) -> LiveBinding fails { Error } {
+    if s.pending != 0 || s.manager.job != 0 || s.syncing.is_some() || s.closing.is_some() || s.restoring.is_some() {
+        fail .Conflict("Finish other connection or comparison operations first")
+    }
+    let owner = f.source ?? fail .Conflict("Choose another workspace that supports schema comparison")
+    if owner.id == destination { fail .Input("Choose a different source workspace") }
+    let src = s.live_source(f) ?? fail .Conflict("The source session changed. Choose the source again.")
+    let dst = s.index(destination) ?? fail .Conflict("Destination workspace closed")
+    for i in [src,dst] {
+        let d = s.spaces[i]
+        let label = if i == src { "Source" } else { "Destination" }
+        let reason = d.database_reason(.Compare)
+        if !reason.is_empty() { fail .Conflict("$label: $reason") }
+        if d.suggesting != 0 || d.indexing != 0 || d.approval.is_some() || d.popup.is_some() ||
+            d.tab_close.is_some() || i == src && !(d.panel is .None) {
+            fail .Conflict("$label: finish any open tools, drafts or catalog operations first")
+        }
+    }
+    let spec = f.request(s.spaces[dst].engine)?
+    spec.admit_pair(s.spaces[src].engine,s.spaces[dst].engine)?
+    if !f.mode.available(s.spaces[src].engine.descriptor()) { fail .Unsupported("Unsupported source comparison scope") }
+    LiveBinding { source: s.spaces[src].live_endpoint(),destination: s.spaces[dst].live_endpoint(),spec }
+}
+
+fn Workbench.submit_live(mut s: Workbench,mut f: LiveForm,pool: Workers,apply: Option<u64>)
+    needs { std.sys.Clock } fails { Error } {
+    let dst = s.active
+    let binding = s.live_binding(s.spaces[dst].id,f)?
+    let src = s.index(binding.source.id()) ?? fail .Conflict("Source workspace closed")
+    let work: Work = if apply is .Some(serial) { .RecheckSource(f.authorize(binding,serial)?) }
+        else { .LiveSource(binding.spec.clone()) }
+    let serial = pool.queue(binding.source.id(),binding.source.target.document,move work)?
+    let applying = apply.is_some()
+    let label = if applying { "Rechecking source" } else { "Inspecting source" }
+    s.spaces[src].begin_job(serial,.CompareLive,label)
+    s.spaces[dst].begin_job(serial,if applying { .ApplyLive } else { .CompareLive },label)
+    f.reset()
+    s.syncing = .Some(LiveLease { binding,form: s.spaces[dst].tool_serial,serial,started: std.sys.Clock.now(),applying })
+}
+
+fn Workbench.live_action(mut s: Workbench,move msg: LiveMsg,pool: Workers,host: u64)
+    needs { std.sys.Clock,ui.WindowHost } fails { Error } {
+    let i = s.active
+    if s.spaces[i].running != 0 { return }
+    if msg is .Open {
+        let reason = s.spaces[i].database_reason(.Compare)
+        if !reason.is_empty() { fail .Conflict(move reason) }
+        let f = LiveForm { into: s.spaces[i].explorer.selected.clone() }
+        for d in s.spaces {
+            if !d.can_compare_to(s.spaces[i]) { continue }
+            f.source = .Some(d.session_owner())
+            f.from = d.explorer.selected.clone()
+            break
+        }
+        s.spaces[i].open_tool(.Live(move f))
+        s.spaces[i].notice("")
+        return
+    }
+    if !(s.spaces[i].panel is .Live(current) && current.accepts(msg)) { return }
+    if msg is .Mode(mode) && !mode.available(s.spaces[i].engine.descriptor()) { return }
+    if !(msg is .Field(_,_) || msg is .Text(_,_,_) || msg is .Copy) { s.spaces[i].tool_serial += 1 }
+    let .Live(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { return }
+    defer s.spaces[i].panel = .Live(move f)
+    s.spaces[i].notice("")
+    match move msg {
+        .Open => ()
+        .Select(owner) => {
+            let idx = s.index(owner.id) ?? fail .Conflict("Source workspace closed")
+            if !s.spaces[idx].can_compare_to(s.spaces[i]) { fail .Conflict("Choose a verified source that supports schema comparison") }
+            if s.spaces[idx].session_owner() != owner { fail .Conflict("The source session changed. Choose the source again.") }
+            f.reset()
+            f.from = s.spaces[idx].explorer.selected.clone()
+            f.source = .Some(owner)
+        }
+        .Mode(mode) => if f.mode != mode {
+            f.reset()
+            f.mode = mode
+            f.drop = false
+            s.spaces[i].focus_request += 1
+        }
+        .Field(k,v) => f.field(k,move v)
+        .ToggleDrop => if f.mode is .Tables { f.reset(); f.drop = !f.drop }
+        .Compare => s.submit_live(mut f,pool,.None)?
+        .Apply(serial) => s.submit_live(mut f,pool,.Some(serial))?
+        .View(page) => { f.view(page); s.spaces[i].focus_request += 1 }
+        .Text(e,width,h) => if !(f.page is .Inputs) { f.editor.read_input(e,width,h,host)? }
+        .Copy => if f.page is .Report {
+            if f.review is .Some(r) && !r.report.is_empty() { clip_write(host,r.report)? }
+        } else if f.page is .SQL {
+            let binding = s.live_binding(s.spaces[i].id,f)?
+            f.check_binding(binding,f.serial)?
+            if f.review is .Some(r) && r.can_apply() { clip_write(host,r.sql)? }
+        } else if !(f.page is .Inputs) { clip_write(host,f.editor.text)? }
+    }
+}
+
+fn LiveLease.next(mut gate: LiveLease,move answer: Answer,pool: Workers) fails { Error } {
+    let work: Work = match move answer {
+        .ReadSource(src) => if !gate.applying { .LiveDestination(move src) } else { fail .Conflict("Missing source recheck") }
+        .PreparedChange(review) => if gate.applying { .ApplyChange(move review) } else { fail .Conflict("Unexpected source recheck") }
+        .Failed(e) => fail e
+        _ => fail .Conflict("Source inspection was interrupted")
+    }
+    let dst = gate.binding.destination
+    gate.serial = pool.queue(dst.id(),dst.target.document,move work,0,.Catalog(dst.target.schema.clone()))?
+    gate.source_stage = false
+}
+
+fn Workbench.live_reply(mut s: Workbench,move done: Finished,pool: Workers) needs { std.sys.Clock } {
+    let .Some(pending) = s.syncing else { return }
+    if pending.serial != done.key.serial { return }
+    let target = if pending.source_stage { pending.binding.source.target } else { pending.binding.destination.target }
+    let expected = target.owner
+    if expected.id != done.key.workspace || target.document != done.key.document { return }
+    let gate = std.mem.replace(mut s.syncing,.None) ?? return
+    let a = s.index(gate.binding.source.id())
+    let b = s.index(gate.binding.destination.id())
+    let elapsed_ms = elapsed(gate.started)
+    // A host move can invalidate the review without changing the connection.
+    // Its transaction and any completed write still belong to that connection.
+    let owner = if gate.source_stage { a } else { b }
+    let current = owner is .Some(i) && gate.serial == s.spaces[i].running && expected.same_connection(s.spaces[i])
+    if current && owner is .Some(i) {
+        s.spaces[i].transaction = done.transaction
+        s.spaces[i].accept_context(move done.context)
+    }
+    if a.is_none() || b.is_none() {
+        for i in [a,b] {
+            if i is .Some(n) && s.spaces[n].running == gate.serial {
+                s.spaces[n].running = 0
+                if !gate.source_stage && b == .Some(n) && done.answer is .AppliedChange(_) {
+                    s.spaces[n].record_job(job_result(done.answer),elapsed_ms)
+                    s.spaces[n].live_result(move gate,move done.answer,s.state)
+                    return
+                }
+                s.spaces[n].record_job(.Stopped,elapsed_ms)
+                s.spaces[n].notice("Comparison endpoint closed. Verify the outcome.",true)
+            }
+        }
+        return
+    }
+    let src = a ?? return
+    let dst = b ?? return
+    let worker = owner ?? return
+    // The worker may have just reported losing its connection. Preserve its
+    // failure, and recheck the other reserved session before continuing.
+    let peer = s.spaces[if gate.source_stage { dst } else { src }]
+    let matches = current && done.key.document == s.spaces[worker].tabs[s.spaces[worker].active].id &&
+        gate.serial == s.spaces[src].running &&
+        gate.serial == s.spaces[dst].running && gate.binding.source == s.spaces[src].live_endpoint() &&
+        gate.binding.destination == s.spaces[dst].live_endpoint() && s.spaces[dst].panel is .Live(form) &&
+        gate.form == s.spaces[dst].tool_serial && form.source == .Some(s.spaces[src].session_owner()) &&
+        s.spaces[src].engine.comparable(s.spaces[dst].engine) && peer.session_status() is .Connected &&
+        peer.transaction is .Idle && peer.staged.is_none() &&
+        (try form.request(s.spaces[dst].engine)) is .Ok(spec) && spec == gate.binding.spec
+    let stopping = s.spaces[src].jobs.cancelling || s.spaces[dst].jobs.cancelling
+    // Never replace a server outcome with a local cancellation or stale preview.
+    if !matches && !(done.answer is .AppliedChange(_)) { done.answer = .Failed(.Conflict("Comparison ownership changed. Check the destination and compare again.")) }
+    else if stopping && !(done.answer is .AppliedChange(_)) { done.answer = .Failed(.Cancelled(2)) }
+    else if !(done.answer is .AppliedChange(_) || done.answer is .Failed(_)) &&
+        (!(done.transaction is .Idle) || !s.spaces[worker].unverified.is_empty()) {
+        done.answer = .Failed(.Conflict("Verify this session and end any transaction before comparing again."))
+    }
+    if gate.source_stage && !(done.answer is .Failed(_)) {
+        let reply = std.mem.replace(mut done.answer,.Closed)
+        let result = try { gate.next(move reply,pool)? }
+        if move result is .Err(e) { done.answer = .Failed(move e) }
+        else {
+            for i in [src,dst] {
+                s.spaces[i].running = gate.serial
+                s.spaces[i].notice(if gate.applying { "Rechecking and applying to the destination…" } else { "Comparing destination…" })
+            }
+            s.syncing = .Some(move gate)
+            return
+        }
+    }
+    let status = job_result(done.answer)
+    if s.spaces[src].running == gate.serial {
+        s.spaces[src].running = 0
+        let source_result = if gate.source_stage { status } else { JobOutcome.Completed }
+        s.spaces[src].record_job(source_result,elapsed_ms)
+        s.spaces[src].notice("Comparison source  ·  ${source_result.label()}",!(source_result is .Completed))
+    }
+    if s.spaces[dst].running != gate.serial { return }
+    s.spaces[dst].running = 0
+    s.spaces[dst].record_job(status,elapsed_ms)
+    s.spaces[dst].live_result(move gate,move done.answer,s.state)
+}
+
+fn Desk.live_result(mut d: Desk,move gate: LiveLease,move answer: Answer,state: State) {
+    let owner = gate.binding.destination.target.owner
+    if !(d.panel is .Live(_)) || gate.form != d.tool_serial || owner != d.session_owner() {
+        if answer is .AppliedChange(out) {
+            let physical = owner.same_connection(d)
+            if physical { d.activity = gate.serial }
+            d.detached_outcome(out,physical,state)
+        } else { d.notice("The comparison owner changed. Verify the destination.",true) }
+        return
+    }
+    let .Live(f) = std.mem.replace(mut d.panel,.None) else { return }
+    d.tool_serial += 1
+    defer d.panel = .Live(move f)
+    d.focus_request += 1
+    d.notice("")
+    f.reset()
+    match move answer {
+        .ComparedLive(r) => {
+            let show = if r.blocked == 0 && r.steps > 0 { LivePage.SQL } else { LivePage.Details }
+            // Display and confirm the exact names inspected by the workers,
+            // including when pasted schema fields had surrounding whitespace.
+            f.from = gate.binding.spec.mapping.source.clone()
+            f.into = gate.binding.spec.mapping.destination.clone()
+            f.serial = gate.serial
+            f.bound = .Some(move gate.binding)
+            f.review = .Some(move r)
+            f.view(show)
+        }
+        .AppliedChange(out) => {
+            d.activity = gate.serial
+            d.invalidate_changes(state)
+            d.databases.clear()
+            f.reload = true
+            f.outcome = outcome_summary(out)
+            let text = f.outcome.clone()
+            if out.error is .Some(e) { text.push("\n\n${operation_error(e)}") }
+            if !d.unverified.is_empty() { text.push("\n\nVerification incomplete: ${d.unverified}") }
+            else if !d.explorer.warning.is_empty() { text.push("\n\nCatalog refresh incomplete: ${d.explorer.warning}") }
+            else { text.push("\n\nDestination catalog refreshed.") }
+            text.push("\nCompare again to review any remaining differences.")
+            f.editor = readonly_text(move text)
+            f.page = .Outcome
+        }
+        .Failed(e) => {
+            let label = if gate.source_stage { "Source" } else { "Destination" }
+            d.notice("$label: ${operation_error(e)}",true)
+        }
+        _ => d.notice("No comparison result. Verify both connections.",true)
+    }
+}

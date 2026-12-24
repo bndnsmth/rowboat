@@ -1,0 +1,548 @@
+namespace rowboat
+
+struct StagedEdits {
+    target: ResultTarget
+    batch: EditBatch
+    marker: Checkpoint
+    preview: str
+    submitting: bool = false
+}
+
+/// Session loss invalidates even an unsubmitted table batch. Keep keys,
+/// values and the old profile for comparison. Never downgrade ApplyStarted.
+fn StagedEdits.recovery(st: StagedEdits,tx: Transaction) -> Checkpoint {
+    let saved = st.marker.clone()
+    if tx is .Unknown && saved.phase is .Staged { saved.phase = .Stale }
+    saved
+}
+
+/// Omit the assignment. That keeps the fetched original on update and
+/// lets the database supply the default on insert.
+@derive(Copy,Eq,ui.Choice)
+enum ValueKind { Omit, Text, Null, Hex }
+
+struct DraftCell {
+    name: str
+    kind: ValueKind = .Omit
+    text: str = ""
+}
+
+struct RowForm {
+    target: ResultTarget
+    op: RowOp
+    index: Option<u64>
+    fields: Vec<DraftCell> = []
+    focus: u64 = 0
+    first: u64 = 0
+    multiline: Option<Editor> = .None
+    replaces_update: bool = false
+}
+
+@derive(Copy)
+struct ReviewForm { index: u64 = 0,discard: bool = false,sql: bool = true }
+
+@derive(Copy,Eq)
+enum CheckAction { Compare, Jump, Edit }
+
+struct RecoveryForm {
+    // Discard, Copy and validation refer to exactly the evidence displayed.
+    // An accepted archive can contain an empty ID or reuse an old one.
+    selected: Option<Checkpoint> = .None
+    changes: Vec<RowChange> = []
+    index: u64 = 0
+    validating: Option<ResultTarget> = .None
+    checked: Option<CheckedRow> = .None
+    action: CheckAction = .Compare
+    discard: bool = false
+}
+
+enum RowMsg {
+    Open(RowOp)
+    Kind(u64,ValueKind)
+    Input(u64,str)
+    Multiline(u64)
+    Write(ui.InputEvent,f32,f32)
+    Back
+    Page(bool)
+    Stage
+    Review(u64)
+    ShowDock
+    Undo
+    Discard(bool)
+    ToggleSql
+    CopySql
+    CopyChange
+    Jump
+    Apply(ReviewTarget)
+    Dock(ReviewTarget,DockAction)
+    Recovery
+    Select(str,u64)
+    Compare(CheckAction)
+    Validate
+    Forget(bool)
+}
+
+fn DraftCell.new(name: str,value: Cell) -> DraftCell {
+    let f = DraftCell { name: name.clone() }
+    match value {
+        .Null => f.kind = .Null
+        .Text(text) => { f.kind = .Text; f.text = text.clone() }
+        .Binary(bytes) => { f.kind = .Hex; f.text = std.enc.hex_str(bytes) }
+    }
+    f
+}
+
+fn ValueKind.parse(kind: ValueKind,text: str,name: str) -> Option<Cell> fails { Error } {
+    .Some(match kind {
+        .Omit => return .None
+        .Null => .Null
+        .Text => .Text(text.clone())
+        .Hex => {
+            let hex = trim_space(text)
+            let at = if hex.starts_with("0x") || hex.starts_with("\\x") { 2u64 } else { 0u64 }
+            .Binary(std.enc.hex_decode_vec(hex[at..hex.len()]) ?? fail .Input("Enter pairs of hexadecimal digits in $name"))
+        }
+    })
+}
+
+fn DraftCell.assignment(f: DraftCell) -> Option<NamedCell> fails { Error } {
+    let value = f.kind.parse(f.text,f.name)? ?? return .None
+    .Some(NamedCell { name: f.name.clone(),value })
+}
+
+/// Explicit Text or Hex wins over the column's affinity. The first edit of
+/// a previously blank binary field accepts the same hex as an existing BLOB.
+fn ValueKind.typing(kind: ValueKind,column: Column) -> ValueKind {
+    if kind is .Text || kind is .Hex { return kind }
+    let ty = std.text.lower(column.data_type)
+    if ty == "bytea" || ty.contains("blob") || ty.contains("binary") { .Hex } else { .Text }
+}
+
+/// A rerun reads the live editor. An update instead owns the original
+/// execution, even if the user moves the caret or types the next query.
+fn Desk.current_edit_source(d: Desk) -> bool {
+    let tab = d.tabs[d.active]
+    d.online && tab.mode is .SQL && tab.fresh && tab.results.len() == 1 && tab.index == 0 &&
+        tab.results[0].source.edits is .Some(c) && c.spec.query && tab.source is .Some(src) &&
+        src.intent.kind is .Editing && src.belongs_to(d)
+}
+
+fn Desk.row_reason(d: Desk,op: RowOp) -> str {
+    if d.panel is .Snapshots { return "Return to the live result to edit rows" }
+    if !d.online { return "Connect this workspace" }
+    if d.profile.read_only { return "Read-only connection" }
+    if d.running != 0 { return "Operation in progress" }
+    if !d.unverified.is_empty() { return "Verify the session first" }
+    let tab = d.tabs[d.active]
+    let reason = edit_scope_reason(d.engine.descriptor(),d.transaction,tab.mode is .SQL)
+    if !reason.is_empty() { return reason }
+    if !tab.has_grid() || !tab.fresh { return "Load a fresh result" }
+    if tab.table is .Some(t) && !d.base_table(t) { return "Select a base table in the active catalog" }
+    if d.staged is .Some(st) && st.target != d.result_target() { return "Review the existing batch first" }
+    let sh = tab.results[tab.index]
+    if sh.source.edits.is_none() {
+        return if !sh.source.edit_reason.is_empty() { sh.source.edit_reason.clone() } else { "Use Run for editing on a single SELECT" }
+    }
+    if !(op is .Insert) && sh.source.edits is .Some(c) && c.spec.insert_only() {
+        return "Updates and deletes require a non-nullable primary key"
+    }
+    if tab.mode is .SQL {
+        if !(op is .Update) { return "Query results support updates only" }
+        if !d.current_edit_source() { return "The original query session is no longer available" }
+    }
+    if !(op is .Insert) && (!sh.selected || sh.focus.row >= sh.visible.len()) { return "Select a row" }
+    ""
+}
+
+fn Desk.row_form(mut d: Desk,op: RowOp) fails { Error } {
+    let reason = d.row_reason(op)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let tab = d.tabs[d.active]
+    let sh = tab.results[tab.index]
+    let .Some(capture) = sh.source.edits else { fail .Conflict("Reload the original row") }
+    let index: Option<u64> = if op is .Insert { .None } else { .Some(sh.visible.at(sh.focus.row)) }
+    let f = RowForm { target: d.result_target(),op,index }
+    if index is .Some(r) {
+        if sh.deleting.contains(r) { fail .Conflict("This row is already marked for deletion") }
+        if row_cost(sh.source.rows[r]) > MIB { fail .Limit("This row exceeds the 1 MiB recovery limit") }
+        if op is .Delete && d.staged is .Some(st) { f.replaces_update = st.batch.locate(r).is_some() }
+    }
+    if sh.selected && sh.focus.col < sh.columns.len() { f.focus = sh.columns[sh.focus.col] }
+    for j in 0..capture.spec.columns.len() {
+        let name = capture.spec.columns[j].name
+        if index is .Some(r) {
+            if op is .Delete { f.fields.push(DraftCell.new(name,capture.rows[r][j])) }
+            else { f.fields.push(DraftCell.new(name,sh.display_cell(r,j))) }
+        }
+        else { f.fields.push(DraftCell { name: name.clone() }) }
+    }
+    f.first = f.focus/8*8
+    f.focus_field(capture.spec)
+    d.row_serial += 1
+    d.panel = .Row(move f)
+    d.notice("")
+}
+
+fn Desk.candidate(d: Desk) -> EditBatch fails { Error } {
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() || !tab.fresh || d.running != 0 { fail .Conflict("Refresh the original result") }
+    let .Some(c) = tab.results[tab.index].source.edits else { fail .Conflict("No fresh editing capture") }
+    if d.staged is .Some(st) {
+        if st.target != d.result_target() || st.submitting || st.batch.spec != c.spec {
+            fail .Conflict("Return to the original batch in Review")
+        }
+        return st.batch.clone()
+    }
+    c.batch()
+}
+
+fn Desk.clear_edits(mut d: Desk) {
+    if d.staged is .Some(st) && d.tab_for(st.target.tab) is .Some(i) &&
+        st.target.execution == d.tabs[i].execution && st.target.index < d.tabs[i].results.len() {
+        d.tabs[i].results[st.target.index].clear_drafts()
+    }
+    d.staged = .None
+    d.dock = ReviewDock {}
+}
+
+fn Desk.stage_batch(mut d: Desk,move batch: EditBatch) needs { std.sys.Random } fails { Error } {
+    if d.staged is .Some(old) && old.target != d.result_target() { fail .Conflict("The original result changed") }
+    if batch.rows.is_empty() {
+        d.clear_edits()
+        d.notice("No staged changes")
+        d.panel = .None
+        return
+    }
+    if d.detached.len() >= 16 { fail .Limit("Resolve a saved batch before staging more edits (16-batch limit)") }
+    let i = d.active
+    let j = d.tabs[i].index
+    let id = if d.staged is .Some(st) { st.marker.id.clone() } else { fresh_id()? }
+    let marker = batch.checkpoint(d.profile,id)?
+    let preview = batch.preview()?
+    let count = batch.rows.len()
+    let sh = d.tabs[i].results[j]
+    let selected = if d.panel is .Row(f) && f.op is .Insert { count-1 }
+        else if sh.selected && sh.focus.row < sh.visible.len() { batch.locate(sh.visible.at(sh.focus.row)) ?? count-1 }
+        else { count-1 }
+    d.dock = ReviewDock { index: selected }
+    d.tabs[i].results[j].overlay(batch)
+    d.staged = .Some(StagedEdits { target: d.result_target(),batch: move batch,marker,preview })
+    if d.preview_tab == .Some(d.tabs[i].id) { d.preview_tab = .None }
+    d.panel = .None
+    d.grid_focus = true
+    d.notice(if count == 1 { "1 staged change · Review to apply" } else { "$count staged changes · Review to apply" })
+}
+
+fn RowForm.assignments(mut f: RowForm,spec: EditSpec) -> Vec<NamedCell> fails { Error } {
+    let values = Vec.new<NamedCell>()
+    if f.op is .Delete { return values }
+    if f.fields.len() != spec.writable.len() { fail .Conflict("The edited columns changed") }
+    for j in 0..f.fields.len() {
+        if !spec.writable[j] { continue }
+        errdefer { f.first = j/8*8; f.focus = j }
+        if f.fields[j].assignment()? is .Some(value) {
+            spec.validate_value(j,value)?
+            values.push(move value)
+        }
+    }
+    values
+}
+
+fn Desk.stage_form(mut d: Desk) needs { std.sys.Random } fails { Error } {
+    let .Row(f) = d.panel else { fail .Input("No row draft") }
+    let reason = d.row_reason(f.op)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let tab = d.tabs[d.active]
+    if f.target != d.result_target() || f.multiline.is_some() {
+        fail .Conflict("The row editor changed")
+    }
+    let b = d.candidate()?
+    let .Some(c) = tab.results[tab.index].source.edits else { fail .Conflict("No execution evidence") }
+    let .Row(form) = std.mem.replace(mut d.panel,.None) else { return }
+    d.row_serial += 1
+    let values = try { form.assignments(c.spec)? } catch { e => {
+        d.focus_request += 1
+        d.panel = .Row(move form)
+        fail move e
+    } }
+    let op = form.op
+    let index = form.index
+    d.panel = .Row(move form)
+    b.stage(c,op,index,values,true)?
+    d.stage_batch(move b)?
+}
+
+fn Desk.review(mut d: Desk,index: u64) fails { Error } {
+    let .Some(st) = d.staged else { fail .Input("No staged changes") }
+    if d.running != 0 || st.submitting { fail .Conflict("Wait for the active operation") }
+    let i = d.tab_for(st.target.tab) ?? fail .Conflict("The original result was closed")
+    let j = st.target.index
+    let selected = std.num.min(index,st.batch.rows.len()-1)
+    if d.tabs[i].mode is .SQL { d.focus_sql(i) } else {
+        d.active = i
+        if d.tabs[i].mode is .Structure && d.tabs[i].retained_data() && st.target == d.result_target() {
+            d.tabs[i].mode = .Data
+            d.show_find = false
+            d.grid_focus = true
+        }
+    }
+    if j < d.tabs[i].results.len() { d.tabs[i].index = j }
+    d.tabs[i].display_plan = false
+    d.dock.index = selected
+    d.row_serial += 1
+    d.panel = .Review(ReviewForm { index: selected })
+    d.actions = .None
+    d.notice("")
+}
+
+fn Desk.apply_blocked(d: Desk) -> str {
+    if d.transaction is .Unknown { return "Session lost · Apply unavailable" }
+    if d.transaction is .Failed { return "Roll back the failed transaction" }
+    if !d.online || d.profile.read_only || !d.unverified.is_empty() { return "Verify the writable connection first" }
+    if d.staged is .Some(st) {
+        if !st.batch.spec.query && !d.base_table(st.marker.table) { return "Refresh the catalog to verify the base table" }
+        return edit_scope_reason(d.engine.descriptor(),d.transaction,st.batch.spec.query)
+    }
+    ""
+}
+
+fn Desk.prepare_batch(mut d: Desk) fails { Error } {
+    if !(d.panel is .Review(f)) || f.discard || d.running != 0 { fail .Conflict("Review this batch first") }
+    let blocked = d.apply_blocked()
+    if !blocked.is_empty() { fail .Conflict(blocked) }
+    let .Some(st) = d.staged else { fail .Conflict("The staged batch is no longer available") }
+    let tab = d.tabs[d.active]
+    if tab.table is .Some(t) && t != st.marker.table { fail .Conflict("The reviewed table changed") }
+    if !tab.fresh || !tab.has_grid() || st.target != d.result_target() || st.submitting ||
+        !(tab.results[tab.index].source.edits is .Some(c) && c.spec == st.batch.spec) ||
+        st.marker != st.batch.checkpoint(d.profile,st.marker.id)? || st.preview != st.batch.preview()? {
+        fail .Conflict("The review changed. Reload the source and check your edits.")
+    }
+    if st.batch.spec.query && !d.current_edit_source() {
+        fail .Conflict("The original query session is no longer available")
+    }
+    let marker = st.batch.checkpoint(d.profile,st.marker.id,.ApplyStarted)?
+    let .Some(active) = std.mem.replace(mut d.staged,.None) else { return }
+    active.marker = move marker
+    active.submitting = true
+    d.staged = .Some(move active)
+}
+
+/// The durable ApplyStarted marker must precede publication on the worker
+/// queue. A queue or storage failure restores the original staged intent.
+fn Workbench.submit_rows(mut s: Workbench,pool: Workers,store: Store,w: ArchiveWriter)
+    needs { std.sys.Clock,std.sys.Fs } fails { Error } {
+    if s.headless || !s.writable { fail .Storage("No edits submitted · Apply requires private, writable recovery storage") }
+    let i = s.active
+    s.spaces[i].prepare_batch()?
+    try {
+        s.persist(w,store)?
+        let .Some(st) = s.spaces[i].staged else { fail Error.Conflict("Apply marker disappeared") }
+        let batch = st.batch.clone()
+        s.spaces[i].queue(pool,.ApplyRows(move batch),"Applying reviewed edits")?
+        s.spaces[i].panel = .None
+    } catch { e => {
+        s.spaces[i].complete_edits(ApplyReport { error: .Some(e.clone()) })
+        let reason = s.spaces[i].status.clone()
+        if e is .Storage(_) { fail .Storage(move reason) }
+        if e is .Limit(_) { fail .Limit(move reason) }
+        fail .Conflict(move reason)
+    } }
+}
+
+fn Desk.complete_edits(mut d: Desk,move report: ApplyReport) {
+    let .Some(st) = std.mem.replace(mut d.staged,.None) else { return }
+    let reason = if report.error is .Some(e) { e.message() } else { "" }
+    if report.state is .NotSubmitted {
+        // A second click from the original frame cannot retry the write.
+        d.row_serial += 1
+        st.submitting = false
+        st.marker = st.batch.checkpoint(d.profile,st.marker.id) ?? st.marker.clone()
+        d.staged = .Some(move st)
+        d.notice("No edits submitted · $reason",true)
+        return
+    }
+    if d.tab_for(st.target.tab) is .Some(i) && st.target.execution == d.tabs[i].execution &&
+        st.target.index < d.tabs[i].results.len() {
+        let j = st.target.index
+        d.tabs[i].results[j].clear_drafts()
+        d.tabs[i].results[j].source.edits = .None
+        d.tabs[i].results[j].retained = d.tabs[i].results[j].source.retained()
+        d.tabs[i].fresh = false
+    }
+    if report.state is .Committed {
+        d.notice(if st.batch.spec.query { "Committed · Result is stale. Rerun explicitly to see changes." }
+            else { "Committed ${quantity(report.affected,"change")}" })
+        return
+    }
+    st.marker.phase = match report.state {
+        .RolledBack => .RolledBack
+        .InTransaction => .InTransaction
+        _ => .ApplyStarted
+    }
+    let id = st.marker.id.clone()
+    d.detached.push(move st.marker)
+    match report.state {
+        .InTransaction => d.notice("Applied in the open transaction · Commit or roll back, then verify saved evidence")
+        .RolledBack => {
+            if report.conflict is .Some(index) {
+                try { d.recovery_form(.Some(id),index)? } catch { e => {
+                    d.notice("Rollback confirmed · $reason · Cannot open saved comparison: ${e.message()}",true)
+                    return
+                } }
+            }
+            d.notice("Rollback confirmed · $reason",true)
+        }
+        _ => d.notice("Apply outcome unknown · Compare current rows before taking further action",true)
+    }
+}
+
+fn Desk.form_input(mut d: Desk,move msg: RowMsg,host: u64) needs { ui.WindowHost } fails { Error } {
+    let .Row(draft) = d.panel else { return }
+    let tab = d.tabs[d.active]
+    if draft.target != d.result_target() || !tab.has_grid() { return }
+    let .Some(capture) = tab.results[tab.index].source.edits else { return }
+    let .Row(f) = std.mem.replace(mut d.panel,.None) else { return }
+    defer d.panel = .Row(move f)
+    match move msg {
+        .Kind(i,kind) => if f.editable(capture.spec,i) {
+            f.fields[i].kind = kind
+            f.focus = i
+            d.row_serial += 1
+            d.focus_request += 1
+            d.notice("")
+        }
+        .Input(i,value) => if f.editable(capture.spec,i) && f.fields[i].single_line() {
+            let kind = f.fields[i].kind.typing(capture.spec.columns[i])
+            if value.len() > kind.text_limit() { fail .Limit("Cell exceeds 1 MiB") }
+            f.fields[i].text = move value
+            f.fields[i].kind = kind
+            f.focus = i
+            d.notice("")
+        }
+        .Multiline(i) => if f.editable(capture.spec,i) {
+            f.focus = i
+            let field = f.fields[i]
+            let kind = field.kind.typing(capture.spec.columns[i])
+            let blank = field.kind is .Null || field.kind is .Omit
+            f.multiline = .Some(Editor.plain(if blank { "" } else { field.text.clone() },kind.text_limit()))
+            d.row_serial += 1
+            d.focus_request += 1
+        }
+        .Write(e,w,h) => if f.multiline.is_some() {
+            let .Some(next) = std.mem.replace(mut f.multiline,.None) else { return }
+            defer f.multiline = .Some(move next)
+            next.handle(false,e,w,h,d.engine,host)?
+        }
+        .Back => if f.multiline is .Some(ed) {
+            if ed.composing() { fail .Conflict("Finish composing the value first") }
+            let kind = f.fields[f.focus].kind
+            if !ed.text.is_empty() || kind is .Hex || kind is .Text {
+                f.fields[f.focus].text = ed.text.clone()
+                f.fields[f.focus].kind = kind.typing(capture.spec.columns[f.focus])
+            }
+            f.multiline = .None
+            d.row_serial += 1
+            d.focus_request += 1
+            d.notice("")
+        }
+        .Page(next) => {
+            if next && f.first+8 < f.fields.len() { f.first += 8 }
+            else if !next && f.first != 0 { f.first = std.u64.saturating_sub(f.first,8) }
+            else { return }
+            f.focus = f.first
+            f.focus_field(capture.spec)
+            d.row_serial += 1
+            d.focus_request += 1
+        }
+        _ => return
+    }
+}
+
+fn RowForm.editable(f: RowForm,spec: EditSpec,index: u64) -> bool {
+    !(f.op is .Delete) && f.multiline.is_none() && index >= f.first && index < f.first+8 &&
+        index < f.fields.len() && index < spec.writable.len() && spec.writable[index]
+}
+
+fn RowForm.focus_field(mut f: RowForm,spec: EditSpec) {
+    if f.editable(spec,f.focus) { return }
+    for i in f.first..std.num.min(f.first+8,f.fields.len()) {
+        if f.editable(spec,i) { f.focus = i; return }
+    }
+    f.focus = f.fields.len()
+}
+
+fn ValueKind.text_limit(kind: ValueKind) -> u64 { if kind is .Hex { 2*MIB+2 } else { MIB } }
+
+fn DraftCell.single_line(f: DraftCell) -> bool {
+    f.kind is .Null || f.kind is .Omit || f.text.len() <= 4096 && !f.text.contains("\n") && !f.text.contains("\r")
+}
+
+fn Desk.review_input(mut d: Desk,msg: RowMsg,host: u64) needs { ui.WindowHost,std.sys.Random } fails { Error } {
+    let .Review(review) = d.panel else { return }
+    let .Some(st) = d.staged else { fail .Conflict("The batch has changed") }
+    let n = review.index
+    if n >= st.batch.rows.len() || st.submitting || d.running != 0 { fail .Conflict("Review the latest batch") }
+    let form = review
+    match msg {
+        .Undo => {
+            let b = st.batch.clone()
+            let _ = b.rows.remove(n) ?? return
+            d.stage_batch(move b)?
+            if d.staged.is_some() { d.review(n)? }
+            return
+        }
+        .Discard(confirm) => {
+            if confirm && !form.discard { return }
+            if confirm && form.discard { d.clear_edits(); d.panel = .None; d.notice("Staged edits reverted"); return }
+            form.discard = !form.discard
+            d.row_serial += 1
+            d.focus_request += 1
+        }
+        .ToggleSql => form.sql = !form.sql
+        .CopySql => clip_write(host,st.preview)?
+        .CopyChange => clip_write(host,st.batch.rows[n].intent.json())?
+        .Jump => {
+            if st.target != d.result_target() || !d.tabs[d.active].has_grid() { fail .Conflict("The original result changed") }
+            let row = st.batch.rows[n].index ?? fail .Input("An insert has no original row")
+            let i = d.active
+            let j = st.target.index
+            let visible = d.tabs[i].results[j].visible
+            let pos = visible.len()
+            for r in 0..visible.len() { if visible.at(r) == row { pos = r; break } }
+            if pos == visible.len() { fail .Conflict("This original is hidden by Find") }
+            d.tabs[i].results[j].select(Point { row: pos },false,.Row)
+            d.grid_focus = true
+            d.panel = .None
+            return
+        }
+        _ => return
+    }
+    d.panel = .Review(move form)
+}
+
+fn Workbench.row_action(mut s: Workbench,move msg: RowMsg,pool: Workers,host: u64,store: Store,w: ArchiveWriter)
+    needs { std.sys.Random,std.sys.Clock,std.sys.Fs,ui.WindowHost } fails { Error } {
+    let i = s.active
+    if msg is .Dock(target,choice) {
+        if s.spaces[i].dock_action(target,choice,host)? { s.submit_rows(pool,store,w)? }
+        return
+    }
+    if msg is .Apply(target) {
+        if !(s.spaces[i].panel is .Review(f)) || s.spaces[i].review_target(f.index) != .Some(target) { return }
+        s.submit_rows(pool,store,w)?
+        return
+    }
+    if msg is .Open(op) { s.spaces[i].row_form(op)?; return }
+    if msg is .Stage { s.spaces[i].stage_form()?; return }
+    if msg is .Review(n) { s.spaces[i].review(n)?; return }
+    if msg is .ShowDock && s.spaces[i].panel is .None {
+        s.spaces[i].dock.shown = true
+        s.spaces[i].focus_request += 1
+        return
+    }
+    if msg is .Recovery { s.spaces[i].recovery_form()?; return }
+    if s.spaces[i].panel is .Row(_) { s.spaces[i].form_input(move msg,host)? }
+    else if s.spaces[i].panel is .Review(_) { s.spaces[i].review_input(msg,host)? }
+    else if s.spaces[i].panel is .Recovery(_) { s.spaces[i].recovery_input(msg,pool,host)? }
+}

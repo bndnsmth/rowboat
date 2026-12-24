@@ -1,0 +1,224 @@
+namespace rowboat
+
+test "inspection-only role provider rejects mutations before rendering even with valid inputs" {
+    let d = Engine.PostgreSQL.descriptor()
+    let provider = RoleProvider.PgCatalog(RoleFeatures { directory: true,inspect: true,matrix: true })
+    d.tools.roles = .Some(provider)
+    assert d.supports(.Roles)
+    for op in role_tools() {
+        assert d.has_role(op) == !op.write()
+        assert (try provider.require(op)).is_err() == op.write()
+        assert Engine.PostgreSQL.descriptor().has_role(op)
+        assert !Engine.SQLite.descriptor().has_role(op)
+    }
+    d.origin = .None
+    for op in role_tools() { assert !d.has_role(op) }
+    let actions: Vec<RoleOp> = [.Create(RoleAttributes {}),.Patch(RoleAttributes { login: .Some(true) }),
+        .Patch(RoleAttributes { limit: .Some(1) }),.SetPassword,.ClearPassword,.Rename("new"),.Drop,
+        .Membership { member: "other",revoke: false,admin: true },.Membership { member: "other",revoke: true,admin: false },
+        .Privileges(PrivilegeGrant { target: .Database("db"),privileges: [.Connect] }),
+        .Privileges(PrivilegeGrant { target: .Database("db"),privileges: [.Connect],revoke: true })]
+    for action in move actions {
+        let password: Option<str> = if action is .SetPassword { .Some("fixture") } else { .None }
+        let req = RoleRequest { change: RoleChange { name: "reader",action },password }
+        assert (try req.preview(provider)) is .Err(.Unsupported(_))
+    }
+}
+
+test "role admission checks embedded credentials mixed patches and direction independently" {
+    let p = RoleProvider.PgCatalog(RoleFeatures { create: true,limits: true,grant: true,revoke_membership: true })
+    let req = RoleRequest { change: RoleChange { name: "reader",action: .Create(RoleAttributes {}) } }
+    assert req.preview(p)?.sql() == "CREATE ROLE \"reader\";"
+    req.password = .Some("fixture")
+    assert (try req.preview(p)) is .Err(.Unsupported(_))
+    req.password = .None
+    req.change.action = .Patch(RoleAttributes { limit: .Some(10) })
+    assert req.preview(p)?.sql().contains("CONNECTION LIMIT 10")
+    req.change.action = .Patch(RoleAttributes { limit: .Some(10),superuser: .Some(true) })
+    assert (try req.preview(p)) is .Err(.Unsupported(_))
+    for revoke in [true,false] {
+        req.change.action = .Privileges(PrivilegeGrant { target: .Database("db"),privileges: [.Connect],revoke })
+        assert (try req.preview(p)).is_err() == revoke
+        req.change.action = .Membership { member: "guest",revoke,admin: false }
+        assert (try req.preview(p)).is_err() == !revoke
+    }
+}
+
+test "create-only role providers omit disabled defaults from both preview and execution" {
+    let features = RoleFeatures { create: true,set_password: true,limits: true }
+    let provider = RoleProvider.PgCatalog(features)
+    let req = RoleRequest { change: RoleChange { name: "demo",action: .Create(RoleAttributes {}) },password: .Some("private") }
+    for limited in [false,true] {
+        let attrs = RoleAttributes { limit: if limited { .Some(5) } else { .None } }
+        req.change.action = .Create(attrs)
+        let clause = if limited { " WITH CONNECTION LIMIT 5" } else { "" }
+        assert req.preview(provider)?.sql() == "CREATE ROLE \"demo\"$clause PASSWORD <redacted>;"
+        assert pg_password_statement(req.change,features,"test'only")? == "CREATE ROLE \"demo\"$clause PASSWORD E'test''only'"
+    }
+    req.change.action = .Create(RoleAttributes { superuser: .Some(false) })
+    assert (try req.preview(provider)) is .Err(.Unsupported(_))
+}
+
+test "role provider validates exact UTF-8 names across access requests and role reviews" {
+    let engine = Engine.PostgreSQL
+    let provider = engine.role_provider()?
+    assert provider is .PgCatalog(_)
+    assert (try Engine.SQLite.role_provider()) is .Err(.Unsupported(_))
+    let name = "雪".repeat(21)
+    let args = AccessArgs { account: name.clone(),context: .Principal,schema: .None,table: .None,column: .None }
+    let change = AccessChange { object: .Namespace(engine.schema()),privileges: [.Usage],revoke: false,grant_option: false }
+    assert access_plan(engine,args,change)?.sql() == "GRANT USAGE ON SCHEMA \"public\" TO \"$name\";"
+    assert (try access_plan(.SQLite,args,change)) is .Err(.Unsupported(_))
+    let req = RoleRequest { change: RoleChange { name: name.clone(),action: .Drop } }
+    assert req.preview(provider)?.sql() == "DROP ROLE \"$name\";"
+    for bad in ["${name}x","", "reader\0"] {
+        req.change.name = bad.clone()
+        assert (try req.preview(provider)) is .Err(.Input(_))
+        args.account = bad.clone()
+        assert (try access_plan(engine,args,change)) is .Err(.Input(_))
+        args.account = name.clone()
+        args.schema = .Some(bad.clone())
+        assert (try args.objects(engine)) is .Err(.Input(_))
+        args.schema = .None
+        args.table = .Some(bad.clone())
+        assert (try args.objects(engine)) is .Err(.Input(_))
+        args.table = .Some(name.clone())
+        args.column = .Some(bad.clone())
+        assert (try args.objects(engine)) is .Err(.Input(_))
+        args.table = .None
+        args.column = .None
+    }
+}
+
+test "SQLite role reads and reviews reject unsupported operations before catalog SQL" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-roles")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("roles.db")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let s = Session.open(p,"",t)?
+        defer s.close()
+        s.identify(17)?
+        provide { Connected(s,t) } {
+            let args = AccessArgs { account: "reader",context: .Principal,schema: .None,table: .None,column: .None }
+            assert (try principals(0,10)) is .Err(.Unsupported(_))
+            assert (try account_info(args.account)) is .Err(.Unsupported(_))
+            assert (try grants(args.account)) is .Err(.Unsupported(_))
+            assert (try inspect_access(args)) is .Err(.Unsupported(_))
+            assert (try read_access(args)) is .Err(.Unsupported(_))
+            let req = RoleRequest { change: RoleChange { name: "reader",action: .SetPassword },password: .Some("fixture") }
+            assert (try prepare_change(.Role(move req))) is .Err(.Unsupported(_))
+            assert Database.transaction() is .Idle
+        }
+    }
+}
+
+test "access identities have single-value JSON tags and round-trip quoted targets" {
+    let table = Table { schema: "app",name: "books" }
+    for (target,wire) in [
+        (AccessObject.Namespace("app"),"{\"Namespace\":\"app\"}"),
+        (.Relation(table.clone()),"{\"Table\":{\"schema\":\"app\",\"name\":\"books\"}}"),
+        (.Column { table: table.clone(),column: "t\"雪" },"{\"Column\":{\"table\":{\"schema\":\"app\",\"name\":\"books\"},\"column\":\"t\\\"雪\"}}")
+    ] {
+        assert std.json.encode(target) == wire
+        assert std.json.decode<AccessObject>(wire)? == target
+    }
+    for bad in ["{\"Namespace\":{\"0\":\"app\"}}","{\"Relation\":{}}","{\"Table\":\"books\"}",
+        "{\"Namespace\":\"app\",\"Table\":{}}","{\"Column\":{\"column\":\"title\"}}"] {
+        assert (try std.json.decode<AccessObject>(bad)).is_err()
+    }
+}
+
+test "role policy patches preserve omitted settings and redact all credential paths" {
+    let provider = Engine.PostgreSQL.role_provider()?
+    let user = RoleChange { name: "demo\"operator",action: .Create(RoleAttributes {}) }
+    let req = RoleRequest { change: user,password: .Some("invisible Ω ' / \\") }
+    let plan = req.preview(provider)?
+    assert plan.sql() == "CREATE ROLE \"demo\"\"operator\" WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS PASSWORD <redacted>;"
+    assert !std.json.encode(plan).contains("invisible")
+    req.change.action = .SetPassword
+    assert req.preview(provider)?.sql() == "ALTER ROLE \"demo\"\"operator\" PASSWORD <redacted>;"
+    req.password = .None
+    assert (try req.preview(provider)).is_err()
+    for bad in ["","a\0", "x".repeat(8192)] { req.password = .Some(bad.clone()); assert (try req.preview(provider)).is_err() }
+    req.change.action = .ClearPassword
+    assert (try req.preview(provider)).is_err()
+    req.password = .None
+    assert req.preview(provider)?.sql().ends_with(" PASSWORD NULL;")
+    let a = RoleAttributes {}
+    assert (try a.sql(.Patch)).is_err()
+    for flag in role_flags() {
+        a.set(flag,.Some(false))
+        assert a.sql(.Patch)? == "NO${flag.word()}"
+        a.set(flag,.Some(true))
+        assert a.sql(.Patch)? == flag.word()
+        a.set(flag,.None)
+    }
+    a.limit = .Some(-2)
+    assert (try a.sql(.Patch)).is_err()
+    a.limit = .Some(-1)
+    a.until = .Some("infinity'; select 1; --")
+    assert a.sql(.Patch)? == "CONNECTION LIMIT -1 VALID UNTIL E'infinity''; select 1; --'"
+    req.change.action = .Membership { member: "guest",revoke: false,admin: true }
+    assert req.preview(provider)?.sql() == "GRANT \"demo\"\"operator\" TO \"guest\" WITH ADMIN OPTION;"
+    req.change.action = .Membership { member: "guest",revoke: true,admin: true }
+    assert (try req.preview(provider)).is_err()
+    req.change.action = .Rename("a".repeat(64))
+    assert (try req.preview(provider)).is_err()
+}
+
+test "privilege grant scopes have independent allowed lists and exact quoted column targets" {
+    let t = Table { schema: "biz",name: "fees" }
+    let g = PrivilegeGrant { target: .Database("app"),privileges: [.Connect,.Temporary] }
+    assert pg_grant_plan(g,"guest")?.sql() == "GRANT CONNECT, TEMPORARY ON DATABASE \"app\" TO \"guest\";"
+    g.target = .Sequence(t.clone())
+    assert (try pg_grant_plan(g,"guest")).is_err()
+    g.privileges = [.Usage,.Update]
+    assert pg_grant_plan(g,"guest")?.sql() == "GRANT USAGE, UPDATE ON SEQUENCE \"biz\".\"fees\" TO \"guest\";"
+    g.target = .Access(.Namespace("biz"))
+    assert (try pg_grant_plan(g,"guest")).is_err()
+    g.target = .Access(.Column { table: t.clone(),column: "cost\"USD" })
+    g.privileges = [.Select,.Update]
+    g.grant_option = true
+    assert pg_grant_plan(g,"guest")?.sql() == "GRANT SELECT (\"cost\"\"USD\"), UPDATE (\"cost\"\"USD\") ON TABLE \"biz\".\"fees\" TO \"guest\" WITH GRANT OPTION;"
+    g.revoke = true
+    assert (try pg_grant_plan(g,"guest")).is_err()
+    g.grant_option = false
+    g.privileges = [.All]
+    assert (try pg_grant_plan(g,"guest")).is_err()
+    g.target = .Access(.Relation(t))
+    assert pg_grant_plan(g,"guest")?.sql().starts_with("REVOKE ALL PRIVILEGES")
+    g.privileges.push(.Select)
+    assert (try pg_grant_plan(g,"guest")).is_err()
+    g.privileges = [.Select,.Select]
+    assert (try pg_grant_plan(g,"guest")).is_err()
+    assert Privilege.parse(" maintain ")? == .Maintain
+    assert (try Privilege.parse("SELECT;")).is_err()
+}
+
+test "only an inspected privilege with matching provenance can enter a matrix review" {
+    let args = AccessArgs { account: "reader",context: .Principal,schema: .Some("public"),table: .None,column: .None }
+    let report = AccessReport { principal: Principal { role: "reader" },context: .Principal,
+        rows: [AccessRow { object: .Namespace("public"),privilege: "USAGE" }] }
+    let s = AccessSnapshot { args,report }
+    assert !s.reviewable() && (try s.choose(0,.Grant)).is_err()
+    s.report.rows[0].effective = .Denied
+    assert (try s.choose(0,.Grant)).is_err()
+    s.proof = .Some(AccessProof { session: 10,digest: digest_text(std.json.encode(s.report)),
+        catalog: PgEvidence { origin: json_string("server"),records: [[.Text("123")]] } })
+    assert (try s.choose(0,.GrantWithOption)).is_err()
+    assert (try s.choose(1,.Revoke)).is_err()
+    let change = s.choose(0,.Grant)?
+    assert access_review_plan(.PostgreSQL,change,s)?.sql() == "GRANT USAGE ON SCHEMA \"public\" TO \"reader\";"
+    let other = s.clone()
+    other.args.account = "different"
+    assert (try access_review_plan(.PostgreSQL,change,other)).is_err()
+    other = s.clone()
+    other.report.rows[0].provenance.push(GrantEvidence { kind: .Public,scope: "SCHEMA",grantable: false,active: true })
+    assert (try access_review_plan(.PostgreSQL,change,other)).is_err()
+    let .Some(proof) = move s.proof else { fail Error.Input("Missing proof") }
+    proof.session = 11
+    other = AccessSnapshot { args: s.args.clone(),report: s.report.clone(),proof: .Some(move proof) }
+    assert (try access_review_plan(.PostgreSQL,change,other)).is_err()
+}

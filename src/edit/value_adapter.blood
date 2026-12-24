@@ -1,0 +1,198 @@
+namespace rowboat
+
+/// Review and export use the same spelling. Executable changes always
+/// bind values, including binary data and text that contains NUL.
+fn LiteralSyntax.text(syntax: LiteralSyntax,value: str) -> str {
+    let quoted = value.replace("'","''")
+    match syntax {
+        .EscapeString => {
+            let escaped = quoted.replace("\\","\\\\")
+            "E'$escaped'"
+        }
+        .HexBlob => if value.contains("\0") { "CAST(X'${std.enc.hex_str(value)}' AS TEXT)" } else { "'$quoted'" }
+    }
+}
+
+fn LiteralSyntax.literal(syntax: LiteralSyntax,cell: Cell) -> str {
+    match cell {
+        .Null => "NULL"
+        .Binary(bytes) => match syntax {
+            .EscapeString => "decode('${std.enc.hex_str(bytes)}', 'hex')"
+            .HexBlob => "X'${std.enc.hex_str(bytes)}'"
+        }
+        .Text(value) => syntax.text(value)
+    }
+}
+
+fn Cell.literal(cell: Cell,engine: Engine) -> str { engine.descriptor().literals.literal(cell) }
+
+fn LiteralSyntax.append(syntax: LiteralSyntax,mut b: std.bytes.Bytes,cell: Cell) {
+    // A common unescaped field can be copied directly into the batch.
+    let escape = syntax is .EscapeString
+    if cell is .Text(value) && std.bytes.find_any2(value,'\'',if escape { '\\' } else { 0 }).is_none() {
+        b.push_str(if escape { "E'" } else { "'" })
+        b.push_str(value)
+        b.push_byte('\'')
+    } else { b.push_str(syntax.literal(cell)) }
+}
+
+fn Cell.bound(cell: Cell) -> sql.Val {
+    match cell { .Null => .Null, .Text(s) => .Text(s.clone()), .Binary(data) => .Bytes(data.clone()) }
+}
+
+/// PostgreSQL infers parameter types, but does not apply length, precision
+/// or scale in a comparison. Only emit a cast for a recognized built-in
+/// type modifier. User-defined types always use server inference.
+priv fn pg_modifier(name: str) -> bool {
+    let open = name.find("(") ?? return false
+    let close = name.find(")") ?? return false
+    if close <= open+1 || close-open > 14 { return false }
+    let kind = name[0..open]
+    let end = if name.ends_with("[]") { name.len()-2 } else { name.len() }
+    let suffix = name[close+1..end]
+    match kind {
+        "numeric" | "bit" | "bit varying" | "character" | "character varying" | "interval" =>
+            if !suffix.is_empty() { return false }
+        "time" | "timestamp" => if suffix != " with time zone" && suffix != " without time zone" { return false }
+        _ => return false
+    }
+    let i = open+1
+    while i < close && digit(name.byte(i)) { i += 1 }
+    if i == open+1 { return false }
+    if i < close && kind == "numeric" && name.byte(i) == ',' {
+        i += 1
+        if i < close && name.byte(i) == '-' { i += 1 }
+        if i == close { return false }
+        while i < close && digit(name.byte(i)) { i += 1 }
+    }
+    i == close
+}
+
+/// Compile once per import column. Only recognized modifiers can contribute
+/// SQL text; all other types rely on parameter inference.
+struct ValueBinding { priv model: ValueModel, priv cast: str = "" }
+
+fn ValueModel.binding(model: ValueModel,data_type: str = "") -> ValueBinding {
+    if model is .DeclaredTypes && pg_modifier(data_type) {
+        return ValueBinding { model,cast: "::pg_catalog.text AS $data_type)" }
+    }
+    ValueBinding { model }
+}
+
+fn ValueBinding.push(binding: ValueBinding,mut b: sql.QueryBuilder,value: Cell) {
+    let cast = !binding.cast.is_empty() && !(value is .Binary(_))
+    if cast { b.lit("CAST(") }
+    b.push_val(value.bound())
+    if cast { b.lit(binding.cast) }
+    else if binding.model is .DeclaredTypes && value is .Binary(_) { b.lit("::bytea") }
+}
+
+fn bind_value(mut b: sql.QueryBuilder,value: Cell,engine: Engine,data_type: str = "") {
+    engine.descriptor().values.binding(data_type).push(mut b,value)
+}
+
+fn Engine.project_column(engine: Engine,mut b: sql.QueryBuilder,column: Column) {
+    let model = engine.descriptor().values
+    let name = engine.quote(column.name)
+    b.lit(name)
+    if model is .DeclaredTypes && column.data_type != "bytea" { b.lit("::text AS $name") }
+}
+
+@inline
+fn ValueModel.needs_storage(model: ValueModel) -> bool {
+    match model { .StorageClasses => true, .DeclaredTypes => false }
+}
+
+fn StorageClass.label(s: StorageClass) -> str {
+    match s { .Null => "null",.Integer(_) => "integer",.Real(_) => "real",.Text => "text",.Blob => "blob" }
+}
+
+/// Both renderings traverse the same validated change. Only the bound
+/// rendering can be submitted. Neither SQL text nor type names from a saved
+/// batch are ever interpolated into an executable statement.
+@derive(Copy)
+enum Rendering { Review, Bound }
+
+fn Rendering.cell(mode: Rendering,mut b: sql.QueryBuilder,engine: Engine,cell: Cell) {
+    if mode is .Review { b.lit(cell.literal(engine)) }
+    else { bind_value(mut b,cell,engine) }
+}
+
+priv fn Rendering.file_value(mode: Rendering,mut b: sql.QueryBuilder,engine: Engine,storage: StorageClass,cell: Cell) {
+    match storage {
+        .Integer(n) => if mode is .Review { b.lit("$n") } else { b.push_val(.Int(n)) }
+        .Real(bits) => {
+            let x = std.f64.from_bits(bits)
+            if mode is .Bound { b.push_val(.Real(x)) }
+            else if !std.f64.is_finite(x) { b.lit(if x < 0.0 { "-9e999" } else { "9e999" }) }
+            else { b.lit("CAST('${plain_f64(x)}' AS REAL)") }
+        }
+        .Text => {
+            // SQLite permits arbitrary bytes with TEXT storage. A malformed
+            // UTF-8 value is displayed as binary and rebound as its exact bytes.
+            if cell is .Binary(_) { b.lit("CAST(") }
+            mode.cell(mut b,engine,cell)
+            if cell is .Binary(_) { b.lit(" AS TEXT)") }
+        }
+        .Blob | .Null => mode.cell(mut b,engine,cell)
+    }
+}
+
+fn Rendering.predicate(mode: Rendering,mut b: sql.QueryBuilder,spec: EditSpec,r: StagedRow) fails { Error } {
+    let engine = spec.target.engine
+    let fields = r.intent.original
+    let comparison = engine.descriptor().comparison
+    if fields.is_empty() || fields.len() != spec.columns.len() ||
+        comparison is .SqliteExact && r.native.len() != fields.len() {
+        fail .Conflict("Every original value must belong to the verified source")
+    }
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.name != spec.columns[i].name { fail .Conflict("Original projection changed") }
+        let name = engine.quote(f.name)
+        if i > 0 { b.lit(" AND ") }
+        match comparison {
+            .SqliteExact => {
+                let storage = r.native[i]
+                b.lit("typeof($name) = ")
+                mode.cell(mut b,engine,.Text(storage.label()))
+                b.lit(" AND $name COLLATE BINARY IS ")
+                mode.file_value(mut b,engine,storage,f.value)
+            }
+            .PgProjection => mode.pg_original(mut b,engine,name,f.value,spec.columns[i].primary_key,spec.query)
+        }
+    }
+}
+
+priv fn Rendering.pg_original(mode: Rendering,mut b: sql.QueryBuilder,engine: Engine,name: str,value: Cell,key: bool,query: bool) {
+    if value is .Null {
+        b.lit("$name IS NULL")
+    } else if value is .Binary(_) {
+        b.lit("$name IS NOT DISTINCT FROM ")
+        mode.cell(mut b,engine,value)
+    } else {
+        // Direct SELECTs use the type's wire output (bool 't', padded
+        // bpchar, etc.). A cast to text may produce different bytes.
+        // Browse explicitly selects ::text, so compare like with like.
+        if key {
+            b.lit("$name = ")
+            mode.cell(mut b,engine,value)
+            b.lit(" AND ")
+        }
+        if query {
+            b.lit("$name IS DISTINCT FROM NULL AND pg_catalog.format('%s', $name)")
+        } else { b.lit("$name::pg_catalog.text") }
+        b.lit(" COLLATE pg_catalog.\"C\" IS NOT DISTINCT FROM ")
+        mode.cell(mut b,engine,value)
+        b.lit("::pg_catalog.text COLLATE pg_catalog.\"C\"")
+    }
+}
+
+fn ValueModel.validate_edit(model: ValueModel,value: Cell,data_type: str) fails { Error } {
+    if model is .DeclaredTypes {
+        if value is .Text(t) && t.contains("\0") { fail .Input("PostgreSQL text cannot contain NUL") }
+        if value is .Binary(_) && data_type != "bytea" {
+            fail .Input("Binary input requires a bytea column")
+        }
+    }
+}

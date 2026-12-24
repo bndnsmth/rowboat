@@ -1,0 +1,387 @@
+namespace rowboat
+
+/// A draft is a bounded preorder list. Editing a group never changes the
+/// immutable predicate attached to a loaded page or to an in-flight request.
+@derive(Copy,Eq,ui.Choice)
+enum RuleOp { Equal, Different, Less, Greater, AtMost, AtLeast, Contains, Starts, Null, NotNull, In, NotIn, Between, Outside }
+
+fn rule_labels() -> Vec<str> {
+    ["=","≠","<",">","≤","≥","contains","starts with","IS NULL","IS NOT NULL","IN","NOT IN","BETWEEN","NOT BETWEEN"]
+}
+
+fn RuleOp.leaf(op: RuleOp) -> FilterOp {
+    match op {
+        .Equal => .Eq, .Different => .NotEq, .Less => .Less, .Greater => .Greater, .AtMost => .LessEq, .AtLeast => .GreaterEq,
+        .Contains => .Contains, .Starts => .StartsWith, .Null => .IsNull, .NotNull => .IsNotNull, _ => .Eq
+    }
+}
+
+fn rule_op(op: FilterOp) -> RuleOp {
+    match op {
+        .Eq => .Equal, .NotEq => .Different, .Less => .Less, .Greater => .Greater, .LessEq => .AtMost, .GreaterEq => .AtLeast,
+        .Contains => .Contains, .StartsWith => .Starts, .IsNull => .Null, .IsNotNull => .NotNull
+    }
+}
+
+fn RuleOp.list(op: RuleOp) -> bool { op is .In || op is .NotIn }
+fn RuleOp.arity(op: RuleOp) -> u64 {
+    if op is .Between || op is .Outside { 2 }
+    else if op is .Null || op is .NotNull { 0 }
+    else { 1 }
+}
+
+struct FilterRule {
+    depth: u64
+    group: bool = false
+    all: bool = true
+    column: str = ""
+    op: RuleOp = .Equal
+    values: Vec<DraftCell> = []
+}
+
+struct FilterForm {
+    tab: u64
+    generation: u64
+    execution: u64
+    owner: str
+    table: Table
+    rules: Vec<FilterRule> = []
+    selected: u64 = 0
+    picking: bool = false
+    search: str = ""
+    saved: Option<SavedFilter> = .None
+    name: str = ""
+    library: bool = false
+    deleting: bool = false
+    status: str = ""
+    first: u64 = 0
+}
+
+enum FilterMsg {
+    Open
+    Cell(bool)
+    Clear
+    Select(u64)
+    Remove
+    Add(bool)
+    Group(bool)
+    Pick
+    Search(str)
+    Column(str)
+    Op(RuleOp)
+    Kind(u64,ValueKind)
+    Value(u64,str)
+    Append
+    Drop(u64)
+    Page(bool)
+    Name(str)
+    Saved
+    Load(str)
+    Save(bool)
+    Delete(bool)
+    CancelDelete
+    Apply
+}
+
+fn FilterForm.push(mut f: FilterForm,expr: Predicate,depth: u64) fails { Error } {
+    if depth >= 16 || f.rules.len() >= 256 { fail .Limit("Filters support up to 256 conditions and groups, 16 levels deep") }
+    let node = FilterRule { depth }
+    match expr {
+        .Group { all,children } => {
+            node.group = true
+            node.all = all
+            f.rules.push(move node)
+            for child in children { f.push(child,depth+1)? }
+            return
+        }
+        .Leaf(c) => {
+            node.column = c.column.clone()
+            node.op = rule_op(c.op)
+            if node.op.arity() == 1 { node.values.push(DraftCell.new(c.column,c.value)) }
+        }
+        .Between { column,low,high,negated } => {
+            node.column = column.clone()
+            node.op = if negated { .Outside } else { .Between }
+            node.values = [DraftCell.new(column,low),DraftCell.new(column,high)]
+        }
+        .In { column,values,negated } => {
+            node.column = column.clone()
+            node.op = if negated { .NotIn } else { .In }
+            for v in values { node.values.push(DraftCell.new(column,v)) }
+        }
+    }
+    f.rules.push(move node)
+}
+
+fn FilterForm.load(mut f: FilterForm,expr: Predicate,move saved: Option<SavedFilter>) fails { Error } {
+    f.rules.clear()
+    f.name = if saved is .Some(item) { item.name.clone() } else { "" }
+    f.saved = move saved
+    f.library = false
+    f.deleting = false
+    f.picking = false
+    f.first = 0
+    f.search = ""
+    if expr is .Group { .. } { f.push(expr,0)? }
+    else { f.rules.push(FilterRule { group: true,depth: 0 }); f.push(expr,1)? }
+    f.selected = if f.rules.len() == 2 { 1u64 } else { 0u64 }
+}
+
+fn FilterRule.predicate(r: FilterRule) -> Predicate fails { Error } {
+    let values = Vec.new<Cell>()
+    for v in r.values {
+        let pair = v.assignment()? ?? fail .Input("Select text, hex or SQL NULL")
+        values.push(move pair.value)
+    }
+    if r.op.list() { return .In { column: r.column.clone(),values,negated: r.op is .NotIn } }
+    if values.len() != r.op.arity() { fail .Input("Missing filter value") }
+    if values.len() == 2 {
+        return .Between { column: r.column.clone(),low: values[0].clone(),high: values[1].clone(),negated: r.op is .Outside }
+    }
+    .Leaf(Condition { column: r.column.clone(),op: r.op.leaf(),value: values.pop() ?? .Null })
+}
+
+fn FilterForm.read_group(f: FilterForm,mut at: u64,depth: u64) -> Predicate fails { Error } {
+    if at >= f.rules.len() || f.rules[at].depth != depth || depth >= 16 { fail .Input("Invalid nested filter") }
+    let node = f.rules[at]
+    at += 1
+    if !node.group { return node.predicate()? }
+    let children = Vec.new<Predicate>()
+    while at < f.rules.len() && f.rules[at].depth > depth {
+        children.push(f.read_group(mut at,depth+1)?)
+    }
+    .Group { all: node.all,children }
+}
+
+fn FilterForm.expression(f: FilterForm,engine: Engine,columns: Vec<Column>) -> Predicate fails { Error } {
+    let n = 0u64
+    let expr = f.read_group(mut n,0)?
+    if n != f.rules.len() { fail .Input("Invalid filter group") }
+    let _ = page_sql(engine,f.table,columns,Page { filter: .Some(expr.clone()) })?
+    if f.saved is .Some(saved) && expr is .Group { all: true,children } && children.len() == 1 &&
+        saved.expression == children[0] { return children[0].clone() }
+    expr
+}
+
+fn FilterForm.after(f: FilterForm,i: u64) -> u64 {
+    let end = i+1
+    while end < f.rules.len() && f.rules[end].depth > f.rules[i].depth { end += 1 }
+    end
+}
+
+fn FilterForm.edit(mut f: FilterForm,move msg: FilterMsg,columns: Vec<Column>) fails { Error } {
+    let i = f.selected
+    if i >= f.rules.len() { fail .Conflict("Filter selection changed") }
+    f.deleting = false
+    f.status = ""
+    match move msg {
+        .Name(text) => f.name = move text
+        .Saved => f.library = !f.library
+        .Select(n) => {
+            if n >= f.rules.len() { fail .Input("Unknown condition") }
+            f.selected = n
+            f.first = 0
+            f.picking = false
+            f.search = ""
+        }
+        .Group(all) => f.rules[i].all = all
+        .Add(group) => {
+            if f.rules.len() >= 256 || f.rules[i].depth >= 15 { fail .Limit("At most 256 nodes and 16 levels") }
+            if !f.rules[i].group { fail .Input("Select a parent group") }
+            let node = FilterRule { depth: f.rules[i].depth+1,group }
+            if !group {
+                node.column = columns[0].name.clone()
+                node.values.push(DraftCell.new(node.column,.Text("")))
+            }
+            let pos = f.after(i)
+            f.rules.insert(pos,move node) ?? fail .Conflict("Filter draft changed")
+            f.selected = pos
+            f.first = 0
+        }
+        .Remove => {
+            if i == 0 { fail .Input("Keep the root group") }
+            let parent = i-1
+            while parent > 0 && f.rules[parent].depth >= f.rules[i].depth { parent -= 1 }
+            let count = f.after(i)-i
+            for _ in 0..count { let _ = f.rules.remove(i) ?? fail .Conflict("Filter draft changed") }
+            f.selected = parent
+            f.first = 0
+            f.picking = false
+        }
+        .Pick => { f.search = ""; f.picking = !f.picking }
+        .Search(text) => f.search = move text
+        .Column(name) => {
+            let _ = column_position(columns,name)?
+            f.rules[i].column = move name
+            f.picking = false
+        }
+        .Op(op) => {
+            f.rules[i].op = op
+            f.first = 0
+            if !op.list() { while f.rules[i].values.len() > op.arity() { let _ = f.rules[i].values.pop() ?? break } }
+            let name = f.rules[i].column.clone()
+            while f.rules[i].values.len() < op.arity() { f.rules[i].values.push(DraftCell.new(name,.Text(""))) }
+        }
+        .Kind(j,kind) => if j < f.rules[i].values.len() && !(kind is .Omit) { f.rules[i].values[j].kind = kind }
+        .Value(j,text) => if j < f.rules[i].values.len() {
+            if text.len() > 2*MIB { fail .Limit("Filter input too large") }
+            f.rules[i].values[j].text = move text
+        }
+        .Append => if f.rules[i].op.list() {
+            if f.rules[i].values.len() >= 256 { fail .Limit("IN accepts at most 256 values") }
+            let name = f.rules[i].column.clone()
+            f.first = f.rules[i].values.len()/8*8
+            f.rules[i].values.push(DraftCell.new(name,.Text("")))
+        }
+        .Drop(j) => if f.rules[i].op.list() {
+            let _ = f.rules[i].values.remove(j) ?? fail .Conflict("Unknown list entry")
+            if f.first >= f.rules[i].values.len() { f.first = std.u64.saturating_sub(f.first,8) }
+        }
+        .Page(next) => {
+            let size = f.rules[i].values.len()
+            if next && f.first+8 < size { f.first += 8 }
+            if !next { f.first = std.u64.saturating_sub(f.first,8) }
+        }
+        _ => fail .Conflict("This action is unavailable")
+    }
+    let bytes = 0u64
+    let count = 0u64
+    for r in f.rules {
+        bytes += r.column.len()
+        for v in r.values { bytes += v.text.len(); count += 1 }
+    }
+    if bytes > 2*MIB || count > 4096 { fail .Limit("Filters support 1 MiB of bound values and at most 4,096 values") }
+}
+
+fn Desk.filter_reason(d: Desk,single: bool) -> str {
+    let tab = d.tabs[d.active]
+    if !d.online || !tab.has_grid() || !(tab.mode is .Data) { return "Open a table's Data tab" }
+    if d.running != 0 { return "Wait for the current operation" }
+    if d.staged.is_some() { return "Resolve staged edits first" }
+    if d.transaction is .Failed || d.transaction is .Unknown || !d.unverified.is_empty() { return "Verify the connection" }
+    if single {
+        if !tab.fresh { return "Refresh the table" }
+        let r = tab.results[tab.index].region() ?? return "Select one cell"
+        if r.first != r.last { return "Select one cell" }
+    }
+    ""
+}
+
+fn Desk.selected_filter(d: Desk,exclude: bool) -> Predicate fails { Error } {
+    let reason = d.filter_reason(true)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let tab = d.tabs[d.active]
+    let sh = tab.results[tab.index]
+    let c = sh.columns[sh.focus.col]
+    let column = sh.source.columns[c].name
+    let value = sh.source.rows[sh.visible.at(sh.focus.row)][c]
+    if value.bytes() > MIB { fail .Limit("Value exceeds the filter size limit") }
+    let op: FilterOp = if value is .Null { if exclude { .IsNotNull } else { .IsNull } } else if exclude { .NotEq } else { .Eq }
+    let test_value = Predicate.Leaf(Condition { column: column.clone(),op,value: value.clone() })
+    if exclude && !(value is .Null) {
+        let null = Predicate.Leaf(Condition { column: column.clone(),op: .IsNull,value: .Null })
+        test_value = .Group { all: false,children: [move test_value,move null] }
+    }
+    if tab.page.filter is .Some(.Group { all: true,children }) {
+        let items = children.clone()
+        items.push(move test_value)
+        return .Group { all: true,children: move items }
+    }
+    if tab.page.filter is .Some(expr) { return .Group { all: true,children: [expr.clone(),move test_value] } }
+    test_value
+}
+
+fn Desk.filter_page(mut d: Desk,pool: Workers,move expr: Option<Predicate>,move id: Option<str>,preferred: u64) needs { std.sys.Clock } fails { Error } {
+    let reason = d.filter_reason(false)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let i = d.active
+    let tab = d.tabs[i]
+    let .Some(t) = tab.table else { fail .Input("Open a table first") }
+    let page = tab.page.clone()
+    page.offset = 0
+    page.filter = move expr
+    let _ = page_sql(d.engine,t,tab.results[tab.index].source.columns,page)?
+    d.browse_page(pool,move page,preferred)?
+    d.tabs[i].pending_filter = .Some(move id)
+    d.panel = .None
+    d.grid_focus = true
+    d.show_find = false
+}
+
+fn Workbench.filter_action(mut s: Workbench,move msg: FilterMsg,pool: Workers,store: Store)
+    needs { std.sys.Clock,std.sys.Random,StatePublication } fails { Error } {
+    let i = s.active
+    if s.spaces[i].panel is .Filters(form) && !form.accepts(msg) { return }
+    if !(msg is .Name(_) || msg is .Search(_) || msg is .Value(_,_)) { s.spaces[i].tool_serial += 1 }
+    let d = s.spaces[i]
+    let reason = d.filter_reason(false)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let tab = d.tabs[d.active]
+    let .Some(table) = tab.table else { fail .Input("No table selected") }
+    let columns = tab.results[tab.index].source.columns
+    if msg is .Clear { s.spaces[i].filter_page(pool,.None,.None,s.state.preferences.page_size)?; return }
+    if msg is .Cell(exclude) {
+        let expr = d.selected_filter(exclude)?
+        s.spaces[i].filter_page(pool,.Some(move expr),.None,s.state.preferences.page_size)?
+        return
+    }
+    let f = if msg is .Open {
+        FilterForm { generation: d.generation,tab: tab.id,execution: tab.execution,table: table.clone(),owner: d.profile.id.clone() }
+    } else if d.panel is .Filters(form) { form.clone() } else { return }
+    if f.generation != d.generation || f.tab != tab.id || f.execution != tab.execution || f.table != table || f.owner != d.profile.id {
+        fail .Conflict("This filter belongs to a previous result")
+    }
+    let remove = msg is .Delete(true)
+    let duplicate = msg is .Save(true)
+    match move msg {
+        .Open => {
+            let saved: Option<SavedFilter> = .None
+            if tab.filter_id is .Some(id) && tab.page.filter.is_some() && s.state.table_filter(f.owner,table,id) == tab.page.filter {
+                saved = .Some(s.state.exact_filter(f.owner,table,id)?)
+            }
+            f.load(tab.page.filter.clone() ?? .Group { all: true,children: [] },move saved)?
+        }
+        .Apply => {
+            let expr = f.expression(d.engine,columns)?
+            let id: Option<str> = .None
+            if f.saved is .Some(old) && s.state.table_filter(f.owner,table,old.id) == .Some(expr.clone()) { id = .Some(old.id.clone()) }
+            s.spaces[i].filter_page(pool,.Some(move expr),move id,s.state.preferences.page_size)?
+            return
+        }
+        .Load(id) => {
+            let item = s.state.exact_filter(f.owner,table,id)?
+            let expr = item.expression.clone()
+            let _ = page_sql(d.engine,table,columns,Page { filter: .Some(expr.clone()) })?
+            f.load(expr,.Some(move item))?
+            f.status = "Loaded into the draft"
+        }
+        .Delete(false) => if f.saved.is_some() { f.deleting = true; s.spaces[i].focus_request += 1 }
+        .CancelDelete => { f.deleting = false; s.spaces[i].focus_request += 1 }
+        .Delete(true) | .Save(_) => {
+            if remove && (!f.deleting || f.saved.is_none()) { fail .Conflict("Confirm deletion first") }
+            let next = s.state.clone()
+            let id = fresh_id()?
+            if f.saved is .Some(old) && !duplicate {
+                if s.state.exact_filter(f.owner,table,old.id)? != old { fail .Conflict("Saved filter changed. Load it again.") }
+                id = old.id.clone()
+                next.saved_filters.retain { row => row.id != id }
+            }
+            if remove {
+                f.saved = .None
+                f.status = "Deleted · the draft is still available"
+            } else {
+                let item = SavedFilter { id,name: trim_space(f.name),table: table.clone(),connection_id: f.owner.clone(),
+                    expression: f.expression(d.engine,columns)? }
+                next.add_filter(item,columns)?
+                f.name = item.name.clone()
+                f.saved = .Some(move item)
+                f.status = "Saved · apply to browse"
+            }
+            f.deleting = false
+            s.publish(store,move next)?
+        }
+        other => f.edit(move other,columns)?
+    }
+    s.spaces[i].notice("")
+    s.spaces[i].panel = .Filters(move f)
+}

@@ -1,0 +1,285 @@
+namespace rowboat
+
+/// Each button carries its actual meaning. A queued Keep action must never
+/// turn into consent to close without saving after a write failure.
+@derive(Copy,Eq)
+enum CloseChoice { Cancel, KeepDrafts, DiscardEdits, WithoutSaving }
+
+@derive(Eq)
+struct CloseEdits {
+    workspace: u64
+    drafts: Vec<Checkpoint>
+    current: Option<Checkpoint> = .None
+    uncaptured: Option<str> = .None
+}
+
+@derive(Eq)
+struct CloseReview {
+    busy: bool = false
+    transaction: bool = false
+    unknown: bool = false
+    input: bool = false
+    problem: bool = false
+    storage: bool = false
+    available: bool = true
+    captured: bool = true
+    uncertain: bool = false
+    rows: u64 = 0
+    restored: u64 = 0
+    edits: Vec<CloseEdits> = []
+}
+
+struct CloseRequest {
+    workspace: u64
+    window: u64
+    review: CloseReview
+    choice: Option<CloseChoice> = .None
+    serial: u64 = 0
+    silent: bool = false
+    failure: str = ""
+}
+
+fn Panel.unstaged(panel: Panel) -> bool {
+    match panel {
+        .Parameters(_) | .Row(_) | .Fill(_) | .Paste(_) | .Filters(_) | .Settings(_) | .Links(_) |
+        .Diagram(_) | .Live(_) | .Plan(_) | .Transfer(_) | .Object(_) | .Role(_) | .Design(_) => true
+        .Picker(f) => f.mode is .Namespaces
+        .Login(f) => f.edited
+        .Metrics(f) => f.page is .Edit || f.page is .Define
+        .Library(f) => !(f.page is .Queries || f.page is .History || f.page is .Templates)
+        _ => false
+    }
+}
+
+fn CloseReview.include(mut r: CloseReview,d: Desk) {
+    if d.running != 0 || d.assistant.pending != 0 || d.file.is_some() { r.busy = true }
+    if d.approval.is_some() || d.panel.unstaged() { r.input = true }
+    if d.transaction is .Unknown { r.unknown = true }
+    else if !(d.transaction is .Idle) { r.transaction = true }
+    if d.problem || !d.unverified.is_empty() { r.problem = true }
+    for t in d.tabs { if !t.problem.is_empty() { r.problem = true; break } }
+    if d.staged.is_none() && d.detached.is_empty() { return }
+    let evidence = CloseEdits { workspace: d.id,drafts: d.detached.clone() }
+    r.restored += d.detached.len()
+    for saved in d.detached {
+        if saved.phase is .ApplyStarted || saved.phase is .InTransaction { r.uncertain = true }
+    }
+    if d.staged is .Some(st) {
+        r.rows += st.batch.rows.len()
+        evidence.current = .Some(st.marker.clone())
+        if st.submitting { r.busy = true }
+        else if !((try st.batch.checkpoint(d.profile,st.marker.id)) is .Ok(fresh) && fresh == st.marker) {
+            // Even if a capture is invalid, bind Discard to the exact live
+            // intent. An older, same-size marker is insufficient.
+            r.captured = false
+            evidence.uncaptured = .Some(st.batch.json())
+        }
+    }
+    r.edits.push(move evidence)
+}
+
+fn Workbench.close_review(s: Workbench,id: u64,w: ArchiveWriter) -> CloseReview {
+    let r = CloseReview { available: s.writable && w.ready(),storage: s.has_storage_error(),problem: s.browser && s.problem,
+        input: id == 0 && s.options.is_some(),busy: s.probing != 0 || s.syncing.is_some() }
+    for d in s.spaces { if id == 0 || d.id == id { r.include(d) } }
+    r
+}
+
+/// A successful checkpoint may clear an earlier storage warning, including
+/// the checkpoint this decision requested. All other evidence must still
+/// match, so a new foreground error cannot hide behind an old write failure.
+fn CloseReview.covers(r: CloseReview,move latest: CloseReview) -> bool {
+    if r.storage { latest.storage = true }
+    r == latest
+}
+
+fn CloseRequest.offers(req: CloseRequest,choice: CloseChoice) -> bool {
+    if choice is .Cancel { return true }
+    let r = req.review
+    if req.choice.is_some() || r.busy { return false }
+    let loss = !r.available || !req.failure.is_empty()
+    match choice {
+        .Cancel => true
+        .KeepDrafts => !loss && r.captured && (!r.input || !r.edits.is_empty())
+        .DiscardEdits => !loss && (r.input || !r.edits.is_empty())
+        .WithoutSaving => loss
+    }
+}
+
+fn Workbench.request_close(mut s: Workbench,id: u64,pool: Workers,w: ArchiveWriter) needs { Native } fails { Error } {
+    if s.closing.is_some() || s.restoring.is_some() || s.quit { return }
+    let window = 0u64
+    if id != 0 {
+        let i = s.index(id) ?? return
+        if s.spaces[i].separate { window = id }
+    }
+    if s.manager.task is .Export { fail .Conflict("Wait for the connections export to finish before closing.") }
+    if s.manager.writing() { fail .Conflict("Finish the keyring operation before closing.") }
+    if s.pending != 0 { fail .Conflict("Finish or cancel the connection first.") }
+    if id == 0 && s.browser && s.options.is_none() && (s.manager.page is .Edit || s.manager.page is .Remove ||
+        s.manager.page is .Import || s.manager.page is .Export) {
+        s.reset_form(pool)
+        return
+    }
+    let review = s.close_review(id,w)
+    let silent = review == CloseReview {}
+    s.close_epoch += 1
+    s.closing = .Some(CloseRequest { workspace: id,window,review: move review,silent,
+        choice: if silent { .Some(.KeepDrafts) } else { .None } })
+}
+
+fn Workbench.close_snapshot(s: Workbench,id: u64,choice: CloseChoice) -> SessionArchive {
+    let latest = s.snapshot()
+    for i in 0..s.spaces.len() {
+        if id != 0 && s.spaces[i].id != id { continue }
+        if choice is .DiscardEdits { latest.workspaces[i].staged.clear() }
+        if id != 0 { latest.workspaces[i].open = false }
+    }
+    latest
+}
+
+/// A filtered write may already have reached disk. If its permission is
+/// withdrawn, queue the live state immediately, even before a late receipt.
+fn Workbench.undo_close_write(mut s: Workbench,req: CloseRequest,w: ArchiveWriter) {
+    if req.serial == 0 || (req.workspace == 0 && req.choice != .Some(.DiscardEdits)) { return }
+    let original = s.snapshot()
+    try { let _ = s.queue_archive(w,move original)? } catch { e => s.storage_failure(e) }
+}
+
+fn Workbench.pause_close(mut s: Workbench,w: ArchiveWriter,move failure: str = "") {
+    let req = std.mem.replace(mut s.closing,.None) ?? return
+    s.undo_close_write(req,w)
+    req.review = s.close_review(req.workspace,w)
+    req.serial = 0
+    req.silent = false
+    req.choice = .None
+    if !failure.is_empty() { req.failure = move failure }
+    s.close_epoch += 1
+    s.closing = .Some(move req)
+}
+
+fn Workbench.answer_close(mut s: Workbench,window: u64,choice: CloseChoice,w: ArchiveWriter) {
+    if !(s.closing is .Some(current) && current.window == window && current.offers(choice)) { return }
+    let req = std.mem.replace(mut s.closing,.None) ?? return
+    s.close_epoch += 1
+    if choice is .Cancel { s.undo_close_write(req,w); return }
+    if req.review.covers(s.close_review(req.workspace,w)) { req.choice = .Some(choice) }
+    else { req.review = s.close_review(req.workspace,w) }
+    s.closing = .Some(move req)
+}
+
+/// The UI remains responsive while the writer validates, serializes and
+/// synchronizes the archive. Resume only from the matching FIFO receipt, and
+/// check both the unfiltered intent and the exact published session again.
+fn Workbench.advance_close(mut s: Workbench,w: ArchiveWriter,store: Store,pool: Workers,move saved: Option<SessionArchive>)
+    -> bool needs { Native } {
+    let .Some(req) = s.closing else { return false }
+    let id = req.workspace
+    if !req.review.covers(s.close_review(id,w)) { s.pause_close(w); return true }
+    let .Some(choice) = req.choice else { return false }
+    if s.writing != 0 || s.saving != 0 { return false }
+    if !(choice is .WithoutSaving) {
+        if s.dirty {
+            try { s.queue_state(w.states,store)? } catch { e => {
+                s.state_error = e.message()
+                s.pause_close(w,e.message())
+            } }
+            return true
+        }
+        let expected = s.close_snapshot(id,choice)
+        if saved is .Some(receipt) {
+            if receipt != expected { s.pause_close(w); return true }
+        } else {
+            let serial = try { s.queue_archive(w,move expected,.Close)? } catch { e => {
+                s.storage_failure(e)
+                s.pause_close(w,e.message())
+                return true
+            } }
+            let active = std.mem.replace(mut s.closing,.None) ?? return true
+            active.serial = serial
+            s.closing = .Some(move active)
+            return true
+        }
+    }
+    try { s.finish_close(id,choice,pool)? } catch { e => {
+        s.error(e)
+        s.pause_close(w)
+    } }
+    true
+}
+
+fn Workbench.finish_close(mut s: Workbench,id: u64,choice: CloseChoice,pool: Workers) fails { Error } {
+    if id != 0 {
+        let i = s.index(id) ?? fail .Conflict("Workspace already closed.")
+        if s.spaces[i].online { let _ = pool.queue(id,0,.Close)? }
+    }
+    if choice is .DiscardEdits {
+        for i in 0..s.spaces.len() {
+            if id != 0 && s.spaces[i].id != id { continue }
+            s.spaces[i].clear_edits()
+            s.spaces[i].detached.clear()
+        }
+    }
+    s.close_epoch += 1
+    s.closing = .None
+    if id == 0 { s.quit = true; return }
+    let i = s.index(id) ?? return
+    let space = s.spaces.remove(i) ?? return
+    let keep = space.capture(s.state)
+    keep.layout.open = false
+    s.archived.push(move keep)
+    if i == s.active { s.home() }
+    else if s.active > i { s.active -= 1 }
+}
+
+fn CloseRequest.reason(req: CloseRequest) -> str {
+    let r = req.review
+    let lines = Vec.new<str>()
+    if r.busy { lines.push("An operation is running. Wait for it to finish or cancel this close.") }
+    if !r.available || !req.failure.is_empty() {
+        lines.push("Closing without saving may lose recent SQL and edits. Older recovery records may remain.")
+        if !req.failure.is_empty() { lines.push(diagnostic_line(req.failure,160)) }
+    } else if !r.captured { lines.push("Could not capture the latest edits. Cancel to inspect them or discard them to close.") }
+    if r.rows > 0 { lines.push(if r.rows == 1 { "1 pending row edit." } else { "${r.rows} pending row edits." }) }
+    if r.restored > 0 { lines.push(if r.restored == 1 { "1 saved edit draft." } else { "${r.restored} saved edit drafts." }) }
+    if r.uncertain { lines.push("Some edits may already have been applied. Closing will not undo them.") }
+    if r.transaction { lines.push("Closing rolls back any open transactions, even if you keep drafts.") }
+    if r.unknown { lines.push("Session lost. Check whether changes committed before retrying them.") }
+    if !r.edits.is_empty() && r.available && req.failure.is_empty() && r.captured {
+        lines.push("Keep drafts saves these edits locally without applying them.")
+    }
+    if r.input { lines.push("Unstaged input and parameter values will be discarded.") }
+    if r.storage && r.available && req.failure.is_empty() { lines.push("A previous save failed. Rowboat will retry before closing.") }
+    if r.problem && r.available && req.failure.is_empty() { lines.push("An error needs attention. Cancel to inspect it.") }
+    if lines.is_empty() { lines.push("Ready to close. Your SQL tabs will reopen automatically.") }
+    std.text.join(lines,"\n")
+}
+
+fn close_dialog(mut v: ui.View<Msg>,req: CloseRequest,p: Palette,frame: DialogFrame) {
+    let title = if req.workspace == 0 { "Close Rowboat?" } else { "Close workspace?" }
+    panel(mut v,frame,title,"",p,"") { mut v,footer =>
+        if footer {
+            chip(mut v,"cancel","Cancel",.CloseAnswer(.Cancel),p)
+            v.space()
+            let small = frame.size.w < 530.0
+            if req.offers(.DiscardEdits) {
+                let label = if req.review.edits.is_empty() { "Discard input & close" } else if small { "Discard & close" } else { "Discard edits & close" }
+                chip(mut v,"discard",label,.CloseAnswer(.DiscardEdits),p)
+            }
+            if req.offers(.WithoutSaving) {
+                action(mut v,"loss","Close without saving",.CloseAnswer(.WithoutSaving),p,true)
+            } else if req.offers(.KeepDrafts) {
+                let label = if !req.review.edits.is_empty() { if small { "Keep & close" } else { "Keep drafts & close" } }
+                    else if req.review.transaction { "Roll back & close" } else { "Confirm close" }
+                action(mut v,"keep",label,.CloseAnswer(.KeepDrafts),p,true)
+            } else if req.choice.is_some() { p.label(mut v,"saving","Closing…",p.muted) }
+        } else { close_reason(mut v,req.reason(),frame.content.w,p) }
+    }
+}
+
+fn close_reason(mut v: ui.View<Msg>,reason: str,width: f32,p: Palette) {
+    let lines = wrap_source(reason,positive((width-45.0)/8.1),32)
+    v.scroll("reason",ui.Box { h: .Fill,gap: 4.0 }) { mut v =>
+        for i in 0..lines.len() { p.label(mut v,"warning$i",lines[i],p.amber,14.0) }
+    }
+}

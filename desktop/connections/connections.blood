@@ -1,0 +1,756 @@
+namespace rowboat
+
+@derive(Eq,Copy)
+enum ManagerPage { List, Details, Edit, Remove, Import, Export }
+
+/// A separate workspace can change sessions while its connection form is
+/// open in the main window. A request can replace only the reviewed session.
+@derive(Copy,Eq)
+struct SessionOwner { id: u64, generation: u64, host_epoch: u64 }
+
+fn Desk.session_owner(d: Desk) -> SessionOwner {
+    SessionOwner { id: d.id,generation: d.generation,host_epoch: d.host_epoch }
+}
+
+/// Reattaching the window expires its controls. Transaction state still
+/// belongs to the same physical connection across that move.
+fn SessionOwner.same_connection(owner: SessionOwner,d: Desk) -> bool {
+    owner.id == d.id && owner.generation == d.generation
+}
+
+fn Workbench.check_owner(s: Workbench) fails { Error } {
+    let owner = s.reconnect ?? s.assign ?? return
+    let i = s.index(owner.id) ?? fail .Conflict("The reviewed workspace was closed.")
+    if s.spaces[i].session_owner() != owner {
+        fail .Conflict("The workspace or session changed. Reopen connection settings.")
+    }
+}
+
+/// A satellite may have started a transaction while its form was open.
+/// Check before publication as well as after each keyring round trip.
+fn Workbench.check_form_owner(s: Workbench) fails { Error } {
+    s.check_owner()?
+    let owner = s.reconnect ?? return
+    let i = s.index(owner.id) ?? fail .Conflict("The reviewed workspace was closed.")
+    let d = s.spaces[i]
+    let reason = CommandAction.Reconnect.reason(d)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    if !d.can_navigate() { fail .Conflict("Finish the workspace dialog before reconnecting.") }
+    if !(s.draft.original is .Some(p) && d.profile.id == p.id) {
+        fail .Conflict("The reviewed connection changed. Reopen connection settings.")
+    }
+}
+
+/// Independent of the field revision: consecutive keystrokes from one
+/// frame may all apply, but no action can cross a form replacement.
+@derive(Copy,Eq)
+struct ManagerView { serial: u64, page: ManagerPage, engine: Engine, section: ConnectionSection, url_binding: UrlBinding, settings: Option<u64> }
+
+fn Workbench.manager_view(s: Workbench,workspace: u64) -> Option<ManagerView> {
+    if workspace != 0 || !s.browser { return .None }
+    .Some(ManagerView { serial: s.form_serial,page: s.manager.page,engine: s.draft.engine,
+        section: s.draft.section,url_binding: s.draft.url_binding,settings: if s.options is .Some(f) { .Some(f.serial) } else { .None } })
+}
+
+enum ManagerJob {
+    None
+    File(Entry)
+    Preview(str)
+    Export
+    Load(Profile,u64)
+    ClearPrevious(Request,bool,bool)
+    Save(Request,bool)
+    Remove(Profile)
+}
+
+/// A profile owns these definitions. Removing the profile alone would make
+/// the shared state unreadable. Bind the additional confirmation to the exact
+/// definitions displayed for that profile, including changes while forgetting
+/// a password asynchronously.
+@derive(Eq)
+struct ProfileDefinitions {
+    filters: Vec<str> = []
+    dashboards: Vec<str> = []
+    metrics: Vec<str> = []
+}
+
+fn ProfileDefinitions.for_owner(state: State,id: str) -> ProfileDefinitions {
+    let result = ProfileDefinitions {}
+    for f in state.saved_filters {
+        if f.connection_id == id { result.filters.push(digest_text(std.json.encode(f))) }
+    }
+    for b in state.dashboards {
+        if b.connection_id == id { result.dashboards.push(digest_text(std.json.encode(b))) }
+    }
+    for m in state.custom_metrics {
+        if m.connection_id == id { result.metrics.push(digest_text(std.json.encode(m))) }
+    }
+    result
+}
+
+fn ProfileDefinitions.any(d: ProfileDefinitions) -> bool {
+    !d.filters.is_empty() || !d.dashboards.is_empty() || !d.metrics.is_empty()
+}
+
+struct Manager {
+    page: ManagerPage = .List
+    issue: Option<ManagerIssue> = .None
+    search: str = ""
+    path: str = ""
+    path_revision: u64 = 0
+    incoming: Option<ProfileReview> = .None
+    single: bool = false
+    forget: bool = false
+    definitions: ProfileDefinitions = ProfileDefinitions {}
+    remove_definitions: bool = false
+    session_only: bool = false
+    session_fields: bool = false
+    locating: bool = false
+    remember_touched: bool = false
+    job: u64 = 0
+    task: ManagerJob = .None
+    focus: u64 = 0
+}
+
+fn Manager.writing(m: Manager) -> bool {
+    m.task is .Export || m.task is .Save(_,_) || m.task is .ClearPrevious(_,_,_) || m.task is .Remove(_)
+}
+fn Manager.compact_session(m: Manager) -> bool { m.session_only && !m.session_fields }
+fn Manager.browsing(m: Manager) -> bool { m.page is .List || m.page is .Details }
+
+/// A profile form can contain a session password, a changed destination
+/// or reviewed file input. Switching profiles must not dismiss it.
+fn Workbench.browser_reason(s: Workbench) -> str {
+    if s.pending != 0 && s.testing.is_none() || s.manager.writing() { return "Operation in progress" }
+    if !s.manager.browsing() { return "Finish or cancel the current dialog" }
+    ""
+}
+
+fn Workbench.profile_reason(s: Workbench,export: bool = false) -> str {
+    if !s.writable { return "Profile storage is read-only or unavailable" }
+    if export {
+        for p in s.state.connections { if (try p.kind()).is_ok() { return "" } }
+        return "No saved connections to export"
+    }
+    ""
+}
+
+enum ManageMsg {
+    Back
+    Recover
+    Search(str)
+    Browse(u64,ProfileMove)
+    Select(u64,Option<u64>)
+    Start(Engine,ConnectionSection)
+    StartUrl
+    Edit
+    EditSession
+    CopyUrl
+    Settings
+    Open
+    Remove
+    RemoveDefinitions
+    ConfirmRemove
+    Forget
+    Choice(Entry)
+    Type(Entry,str)
+    Private(Entry,ui.FieldChange)
+    Engine(Engine)
+    Section(ConnectionSection)
+    Fill(bool)
+    Tls(str)
+    Ssh
+    Remember
+    Acknowledge(ReplacementReview)
+    ReadOnly
+    Create
+    Test
+    Save(bool)
+    Import
+    Export(bool)
+    Transfer(ProfileAction)
+    PreviewPage(MenuKey)
+}
+
+fn Manager.accepts_field(m: Manager,d: EngineDescriptor,e: Entry) -> bool {
+    if e is .Portable { return m.page is .Import || m.page is .Export }
+    if !(m.page is .Edit) || !e.enabled(d) { return false }
+    !m.compact_session() || e is .Password || m.locating && e is .Path
+}
+
+/// ManagerView already binds the callback to its rendered form and section.
+/// Reject unavailable controls before interrupting work or expiring consent.
+fn Manager.accepts(m: Manager,d: EngineDescriptor,saved: bool,action: ManageMsg) -> bool {
+    let full = m.page is .Edit && !m.compact_session()
+    let credentials = Entry.Password.enabled(d) && !m.session_only
+    match action {
+        .Start(engine,section) => section.enabled(engine.descriptor())
+        .StartUrl => url_example_engine().is_some()
+        .Type(e,_) => !(e.kind() is .Private) && m.accepts_field(d,e)
+        .Choice(e) => e.kind() is .Path && m.accepts_field(d,e)
+        .Private(e,_) => e.kind() is .Private && m.accepts_field(d,e)
+        .Engine(_) => full && !saved && !m.session_only
+        .Section(section) => full && section.enabled(d)
+        .Fill(_) => full && Entry.Url.enabled(d)
+        .CopyUrl => full && !m.session_only && Entry.Url.enabled(d)
+        .Tls(mode) => full && ConnectionSection.Tls.enabled(d) && d.permits_tls(mode)
+        .Ssh => full && ConnectionSection.Ssh.enabled(d)
+        .Remember => full && credentials
+        .Forget => saved && credentials && (full || m.page is .Remove)
+        .Create => full && Entry.Path.enabled(d)
+        .ReadOnly => full
+        .EditSession => m.page is .Edit && m.compact_session()
+        .Save(connect) => m.page is .Edit && (connect || !m.session_only)
+        .Test => m.page is .Edit
+        _ => true
+    }
+}
+
+fn Workbench.accepts_connection(s: Workbench,action: ManageMsg) -> bool {
+    if !s.manager.accepts(s.draft.engine.descriptor(),s.draft.original.is_some(),action) { return false }
+    match action {
+        .Type(e,_) | .Choice(e) => !(e.section() is .Ssh) || s.draft.net.ssh
+        _ => true
+    }
+}
+
+fn matching_profiles(s: State, query: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let words = search_words(search_key(query))
+    for i in 0..s.connections.len() {
+        let p = s.connections[i]
+        let kind = p.kind() ?? continue
+        if words.is_empty() { ids.push(i); continue }
+        let text = search_key("${p.group} ${p.name} ${kind.label()} ${p.endpoint()} ${p.username}")
+        let include = for word in words { if !text.contains(word) { break false } } else { true }
+        if include { ids.push(i) }
+    }
+    ids.sort_by(|a: u64,b: u64| -> std.Ordering {
+        let x = s.connections[a]
+        let y = s.connections[b]
+        if x.group != y.group { x.group.cmp(y.group) }
+        else if x.name != y.name { x.name.cmp(y.name) }
+        else { x.id.cmp(y.id) }
+    })
+    ids
+}
+
+fn Workbench.owner(s: Workbench, id: str) -> Option<u64> {
+    for i in 0..s.spaces.len() { if s.spaces[i].profile.id == id { return .Some(i) } }
+    .None
+}
+
+/// A separate window keeps its own document on screen when the main
+/// window switches workspaces or returns to the connection browser.
+fn Workbench.workspace_visible(s: Workbench,i: u64) -> bool {
+    i < s.spaces.len() && (s.spaces[i].separate || !s.browser && i == s.active)
+}
+
+fn Workbench.activate_space(mut s: Workbench, i: u64) {
+    if i >= s.spaces.len() { return }
+    s.assign = .None
+    s.reconnect = .None
+    s.spaces[i].actions = .None
+    s.spaces[i].focus_request += 1
+    if s.spaces[i].separate {
+        s.activation = .Some(s.spaces[i].id)
+        return
+    }
+    s.activation = .Some(0)
+    s.active = i
+    s.browser = false
+}
+
+fn Workbench.cancel_probe(mut s: Workbench, pool: Workers) needs { Native } {
+    if s.testing.is_some() {
+        interrupt(pool.gate,s.pending)
+        s.pending = 0
+        s.testing = .None
+    }
+    s.draft.invalid = .None
+    s.draft.verified = false
+    s.manager.issue = .None
+    s.revision += 1
+    s.notice("")
+}
+
+fn Workbench.reset_form(mut s: Workbench, pool: Workers) needs { Native } {
+    s.form_serial += 1
+    s.cancel_probe(pool)
+    if s.manager.job != 0 { interrupt(pool.gate,s.manager.job) }
+    s.manager = Manager { search: s.manager.search.clone(),focus: s.manager.focus+1 }
+    s.draft = ConnectForm {}
+    s.reconnect = .None
+}
+
+fn Workbench.begin_manager(mut s: Workbench, pool: Workers) needs { Native } {
+    s.reset_form(pool)
+    s.assign = .None
+    s.browser = true
+}
+
+fn Workbench.new_form(mut s: Workbench, engine: Engine, section: ConnectionSection) {
+    s.manager.page = .Edit
+    s.draft = ConnectForm { engine,net: NetworkForm.new(engine.descriptor()) }
+    s.draft.show(section)
+    s.draft.suggest_name(s.state)
+}
+
+fn Workbench.choose_existing(mut s: Workbench,pool: Workers) fails { Error } {
+    if !s.manager.accepts_field(s.draft.engine.descriptor(),.Path) { fail .Unsupported("Database files unavailable") }
+    let label = s.draft.engine.label()
+    s.manage_job(pool,.File(.Path),.ChooseFile(false),"Choose an existing $label database…")?
+}
+
+fn Workbench.unknown_owner(s: Workbench) -> bool { s.replacement().is_some() }
+
+fn Workbench.current_profile(s: Workbench) -> Profile fails { Error } {
+    let .Some(original) = s.draft.original else { fail .Input("Select a saved connection.") }
+    let current = select_profile(s.state.connections,original.id,true)?
+    if current != original { fail .Conflict("Saved profile changed. Review its current settings first.") }
+    current
+}
+
+fn Workbench.manage_job(mut s: Workbench, pool: Workers, move job: ManagerJob, move work: Work, label: str) fails { Error } {
+    if s.manager.job != 0 { fail .Conflict("Wait for the previous operation.") }
+    s.manager.job = pool.queue(0,0,move work)?
+    s.manager.task = move job
+    s.notice(label)
+}
+
+fn Workbench.open_saved(mut s: Workbench, pool: Workers, move request: Request) fails { Error } {
+    if s.assign.is_none() && s.reconnect.is_none() && s.owner(request.profile.id) is .Some(i) {
+        s.draft = ConnectForm {}
+        s.manager = Manager {}
+        s.activate_space(i)
+        return
+    }
+    s.connect(pool,move request)?
+}
+
+fn Workbench.removable(s: Workbench, p: Profile) fails { Error } {
+    if !s.writable { fail .Storage("Profile storage is unavailable.") }
+    if s.owner(p.id).is_some() { fail .Conflict("Close this connection's workspace before removing the profile.") }
+    if s.current_profile()? != p { fail .Conflict("Saved connection changed during removal.") }
+}
+
+fn Workbench.reviewed_removal(s: Workbench,p: Profile) fails { Error } {
+    s.removable(p)?
+    let defs = ProfileDefinitions.for_owner(s.state,p.id)
+    if defs != s.manager.definitions { fail .Conflict("Saved definitions changed. Review removal again.") }
+    if defs.any() && (!(s.manager.page is .Remove) || !s.manager.remove_definitions) {
+        fail .Conflict("Confirm removal of the linked definitions or keep this connection.")
+    }
+}
+
+fn Workbench.remove_profile(mut s: Workbench, p: Profile, store: Store) needs { StatePublication } fails { Error } {
+    s.reviewed_removal(p)?
+    let next = s.state.clone()
+    for i in 0..next.connections.len() {
+        if next.connections[i].id == p.id { let _ = next.connections.remove(i) ?? fail .Conflict("Missing profile."); break }
+    }
+    if next.last_connection_id == .Some(p.id.clone()) { next.last_connection_id = .None }
+    next.saved_filters.retain { f => f.connection_id != p.id }
+    next.dashboards.retain { b => b.connection_id != p.id }
+    next.custom_metrics.retain { m => m.connection_id != p.id }
+    next.preferences.ai.investigation_connections.remove(p.id)
+    next.preferences.ai.disabled_connections.remove(p.id)
+    s.publish(store,move next)?
+    s.manager = Manager {}
+    s.draft = ConnectForm {}
+    s.notice("Connection removed. Database files, drafts and history were kept.")
+}
+
+fn Workbench.save_profile(mut s: Workbench, p: Profile, store: Store) needs { StatePublication } fails { Error } {
+    let next = s.state.clone()
+    let changed = false
+    if s.draft.original.is_some() {
+        let old = s.current_profile()?
+        if old.id != p.id { fail .Conflict("Profile identity changed.") }
+        changed = old != p
+        if !same_agent_target(old,p) {
+            next.preferences.ai.investigation_connections.remove(p.id)
+        }
+        for i in 0..next.connections.len() {
+            if next.connections[i].id == p.id { next.connections[i] = p.clone(); break }
+        }
+    } else { next.merge([p.clone()])? }
+    s.publish(store,move next)?
+    if changed && s.owner(p.id) is .Some(i) && s.spaces[i].assistant.open {
+        s.spaces[i].assistant.surface += 1
+        if s.spaces[i].assistant.confirm {
+            s.spaces[i].assistant.confirm = false
+            s.spaces[i].assistant.policy = .None
+            s.spaces[i].assistant.focus = true
+            s.spaces[i].assistant.status = "Saved connection changed. Review investigation permission again."
+            s.spaces[i].focus_request += 1
+        }
+    }
+    s.draft.original = .Some(p.clone())
+}
+
+fn Workbench.after_save(mut s: Workbench, pool: Workers, move r: Request, connect: bool, writer: ArchiveWriter, store: Store)
+    needs { std.sys.Fs } fails { Error } {
+    s.check_form_owner()?
+    if connect {
+        if s.unknown_owner() {
+            r.profile.validate()?
+            s.preserve_replacement(r.profile.id,writer,store)?
+            s.connect(pool,move r,.ReplaceUnknown)?
+        } else { s.open_saved(pool,move r)? }
+    } else {
+        s.manager = Manager {}
+        s.draft = ConnectForm {}
+        s.reconnect = .None
+        s.notice("Connection saved. No password is stored in the profile.")
+    }
+}
+
+fn Workbench.before_profile_save(mut s: Workbench,id: str,connect: bool,writer: ArchiveWriter,store: Store)
+    needs { std.sys.Fs } fails { Error } {
+    s.check_form_owner()?
+    if connect && s.unknown_owner() {
+        // The old session's staged intent must be durable before either
+        // changing the keyring or publishing a different destination.
+        let _ = s.confirmed_replacement(id)?
+        s.persist(writer,store)?
+    }
+}
+
+@derive(Copy)
+enum FormAction { Test, Save, Connect }
+
+/// The short recovery form can supply a password or locate an existing
+/// database file. Changing any other setting requires opening Edit session.
+/// A session may already differ from the saved default after a database
+/// switch. Never look up a saved credential for a different destination.
+fn Workbench.session_request(mut s: Workbench,probe: bool) -> Request
+    needs { std.sys.Random } fails { Error } {
+    let .Some(original) = s.draft.original else { fail .Conflict("Missing original session.") }
+    if original.kind()? != s.draft.engine { fail .Conflict("The session engine changed.") }
+    let r = if s.manager.session_fields { s.draft.request(s.state,probe)? } else {
+        let profile = existing_profile(original)
+        if s.manager.locating && s.draft.engine.supports(.DatabaseFile) {
+            profile.file = s.draft.file_profile(profile.id.clone(),true)?.file
+        }
+        let password: Option<str> = if profile_accepts_password(original) { s.draft.net.password.read() } else { .None }
+        Request { profile,password }
+    }
+    if profile_accepts_password(r.profile) && r.password.is_none() {
+        let saved = try select_profile(s.state.connections,r.profile.id,true)
+        if !(saved is .Ok(p) && p.same_login(r.profile)) { r.password = .Some("") }
+    }
+    r
+}
+
+fn Workbench.submit_form(mut s: Workbench, pool: Workers, store: Store, writer: ArchiveWriter, action: FormAction)
+    needs { StatePublication,std.sys.Fs,std.sys.Random } fails { Error } {
+    let connect = action is .Connect
+    let probe = action is .Test
+    if !(s.manager.page is .Edit) { fail .Input("Open connection settings first.") }
+    if s.manager.job != 0 { fail .Conflict("Wait for the file chooser or keyring.") }
+    s.check_owner()?
+    s.manager.focus += 1
+    if s.manager.session_only {
+        if !connect && !probe { fail .Conflict("Reconnect does not save profile changes.") }
+        let r = s.session_request(probe)?
+        if probe { s.connect(pool,move r,.Probe)?; return }
+        s.after_save(pool,move r,true,writer,store)?
+        return
+    }
+    if s.draft.original.is_some() { let _ = s.current_profile()? }
+    let r = s.draft.request(s.state,probe)?
+    if probe { s.connect(pool,move r,.Probe)?; return }
+    let credentials = profile_accepts_password(r.profile)
+    let changed_login = credentials && s.draft.original is .Some(p) && !p.same_login(r.profile)
+    if changed_login && !s.draft.net.remember && !s.manager.forget {
+        fail .Conflict("Login or transport changed. Choose Remember or Forget to update the saved credential.")
+    }
+    s.before_profile_save(r.profile.id,connect,writer,store)?
+    // The keyring is keyed by profile ID. Clear the old login before publishing
+    // a different destination, so a failed keyring write cannot expose the old
+    // password to the new server. A new password is stored only after publish.
+    if changed_login {
+        if !s.writable || s.headless { fail .Storage("App data is not writable. No changes were saved.") }
+        let original = s.current_profile()?
+        let work = Work.Credential(original.id.clone(),.Forget)
+        s.manage_job(pool,.ClearPrevious(move r,connect,s.draft.net.remember),move work,"Removing the previous login from the keyring…")?
+        return
+    }
+    let update = credentials && (s.draft.net.remember || s.manager.forget && s.draft.original.is_some())
+    s.save_profile(r.profile,store)?
+    if update {
+        let op = if s.draft.net.remember { CredentialOp.Remember(r.password.clone() ?? "") } else { CredentialOp.Forget }
+        let work = Work.Credential(r.profile.id.clone(),move op)
+        s.manage_job(pool,.Save(move r,connect),move work,"Updating system keyring…")?
+        return
+    }
+    s.after_save(pool,move r,connect,writer,store)?
+}
+
+fn Workbench.finish_manager(mut s: Workbench, move done: Finished, pool: Workers, store: Store, writer: ArchiveWriter)
+    needs { StatePublication,std.sys.Fs } fails { Error } {
+    if done.key.serial != s.manager.job || done.key.workspace != 0 { return }
+    let task = move s.manager.task
+    s.manager.task = .None
+    s.manager.job = 0
+    s.notice("")
+    match move task {
+        .None => ()
+        .File(e) => {
+            if !s.accepts_connection(.Choice(e)) { return }
+            if done.answer is .Failed(err) { fail err.clone() }
+            if move done.answer is .Chosen(.Some(path)) {
+                if e is .Portable { s.manager.document(move path) }
+                else {
+                    s.edit_connection(e,move path)?
+                }
+            }
+        }
+        .Preview(path) => {
+            if !(s.manager.page is .Import) || path != s.manager.path { return }
+            match move done.answer {
+                .Failed(e) => fail e.clone()
+                .Profiles(.Preview(items)) => {
+                    s.manager.incoming = .Some(ProfileReview { serial: done.key.serial,items: move items })
+                    s.notice("Each connection will receive a new ID.")
+                }
+                _ => fail .Conflict("Missing connection preview.")
+            }
+        }
+        .Export => match move done.answer {
+            .Failed(e) => fail e.clone()
+            .Profiles(.Exported(count)) => {
+                s.manager = Manager {}
+                s.draft = ConnectForm {}
+                s.notice("Exported ${quantity(count,"connection")} without passwords or local key paths.")
+            }
+            _ => fail .Conflict("Unable to verify the export. Check the destination.")
+        }
+        .Remove(p) => {
+            if !(done.answer is .Credential(_)) { fail .Storage("Could not forget the password. The saved profile was kept.") }
+            s.remove_profile(p,store)?
+        }
+        .ClearPrevious(r,connect,remember) => {
+            if !profile_accepts_password(r.profile) { fail .Conflict("The credential destination changed.") }
+            if !(done.answer is .Credential(_)) { fail .Storage("Could not clear the previous password. The saved destination was kept.") }
+            try {
+                s.before_profile_save(r.profile.id,connect,writer,store)?
+                s.save_profile(r.profile,store)?
+            } catch {
+                _ => fail .Storage("Previous password cleared. The new destination could not be saved. Review settings and retry.")
+            }
+            if remember {
+                let work = Work.Credential(r.profile.id.clone(),.Remember(r.password.clone() ?? ""))
+                s.manage_job(pool,.Save(move r,connect),move work,"Saving the new login to the keyring…")?
+            } else { s.after_save(pool,move r,connect,writer,store)? }
+        }
+        .Save(r,connect) => {
+            if !(done.answer is .Credential(_)) { fail .Storage("Profile saved. Keyring update failed. Check your keyring and retry.") }
+            if s.current_profile()? != r.profile { fail .Conflict("The saved connection changed while updating the keyring.") }
+            s.after_save(pool,move r,connect,writer,store)?
+        }
+        .Load(original,revision) => {
+            if revision != s.revision || s.manager.session_only || !s.manager.accepts_field(s.draft.engine.descriptor(),.Password) ||
+                !((try s.draft.net.profile(s.draft.engine.descriptor(),original.id)) is .Ok(candidate) && candidate.same_login(original)) ||
+                !((try s.current_profile()) is .Ok(current) && current == original) { return }
+            if done.answer is .Failed(_) {
+                s.manager.issue = .Some(.Connect(.Keyring))
+                s.notice("Unlock your keyring or enter a session password.",true)
+                return
+            }
+            if move done.answer is .Credential(.Some(pw)) && !s.draft.net.password.supplied {
+                s.draft.net.password.fill(.Some(move pw))
+                if !s.manager.remember_touched { s.draft.net.remember = true }
+            }
+        }
+    }
+}
+
+fn Workbench.edit_connection(mut s: Workbench,e: Entry,move value: str) fails { Error } {
+    let warn = e.destination() && !s.draft.net.password.mask.value.is_empty()
+    s.draft.input(e,move value,s.state)?
+    if warn { s.notice("Destination changed. Enter the password for this login.") }
+}
+
+fn Workbench.invalidate_login(mut s: Workbench) {
+    if !s.draft.net.password.mask.value.is_empty() { s.notice("Destination changed. Enter the password for this login.") }
+    s.draft.net.clear_login()
+}
+
+fn Workbench.manage(mut s: Workbench, move action: ManageMsg, pool: Workers, host: u64, store: Store, writer: ArchiveWriter)
+    needs { StatePublication,std.sys.Fs,std.sys.Random,Native,ui.WindowHost } fails { Error } {
+    if !s.accepts_connection(action) { return }
+    if s.manager.writing() || s.pending != 0 && s.testing.is_none() { fail .Conflict("Wait for the current connection operation.") }
+    if action is .Start(_,_) || action is .StartUrl || action is .Edit || action is .Import || action is .Export(_) || action is .Settings {
+        let why = s.profile_reason(action is .Export(_))
+        if !why.is_empty() { fail .Storage(move why) }
+        if s.browser && !s.manager.browsing() { return }
+    }
+    if action is .Recover { s.recover_connection(pool,store,writer)?; return }
+    if action is .Search(text) { s.manager.search = text.clone(); s.profiles = .None; return }
+    if action is .Browse(serial,step) { s.browse_profiles(serial,step); return }
+    if s.manager.task is .File(_) && !(action is .Back) { return }
+    if s.manager.task is .Preview(_) && action is .Transfer(_) { return }
+    if action is .PreviewPage(key) { s.manager.preview_page(key); return }
+    if action is .CopyUrl {
+        if s.manager.job != 0 || s.pending != 0 { return }
+        clip_write(host,s.draft.share_url()?)?
+        s.notice(if s.draft.engine.supports(.Tls) { "Password-free connection URL copied. Configured TLS paths are included." } else { "Password-free connection URL copied." })
+        return
+    }
+    if action is .Section(section) { s.draft.show(section); return }
+    if action is .Engine(e) && e == s.draft.engine {
+        s.draft.url_binding = .Selected
+        return
+    }
+    if action is .Select(serial,clicked) {
+        let n = s.profile_choice(serial,clicked) ?? return
+        let form = ConnectForm.from(s.state.connections[n])?
+        s.reset_form(pool)
+        s.draft = move form
+        s.manager.page = .Details
+        return
+    }
+    if action is .Private(e,edit) {
+        if edit.operation is .Select {
+            if e is .Password { let _ = s.draft.net.password.change(edit.clone(),8191)? }
+            else { let _ = s.draft.net.url.change(edit.clone(),65536)? }
+            return
+        }
+    }
+    if s.manager.task is .Load(_,_) || s.manager.task is .Preview(_) {
+        interrupt(pool.gate,s.manager.job)
+        s.manager.job = 0
+        s.manager.task = .None
+    }
+    s.cancel_probe(pool)
+    if !(action is .Acknowledge(_) || action is .Save(_) || action is .Test) { s.draft.expire_replacement() }
+    match move action {
+        .Section(_) | .Search(_) | .Browse(_,_) | .Select(_,_) | .Recover | .CopyUrl | .PreviewPage(_) => ()
+        .Back => {
+            if s.manager.page is .List && s.active < s.spaces.len() && !s.spaces[s.active].separate { s.browser = false; s.assign = .None }
+            s.reset_form(pool)
+        }
+        .Start(engine,section) => {
+            if s.browser { s.reset_form(pool) } else { s.begin_manager(pool) }
+            s.new_form(engine,section)
+            if engine.supports(.DatabaseFile) { s.choose_existing(pool)? }
+        }
+        .StartUrl => {
+            let engine = url_example_engine() ?? return
+            if s.browser { s.reset_form(pool) } else { s.begin_manager(pool) }
+            s.new_form(engine,.Url)
+            s.draft.url_binding = .Scheme
+        }
+        .Engine(engine) => s.draft.switch_engine(engine,s.state)?
+        .EditSession => {
+            s.check_owner()?
+            s.form_serial += 1
+            s.manager.session_fields = true
+            s.manager.locating = false
+            s.manager.focus += 1
+            s.draft.show(.General)
+        }
+        .Open => {
+            let p = existing_profile(s.current_profile()?)
+            s.open_saved(pool,Request { profile: p })?
+        }
+        .Settings => {
+            if s.active >= s.spaces.len() { return }
+            let reason = CommandAction.ConnectionSettings.reason(s.spaces[s.active])
+            if !reason.is_empty() { fail .Conflict(move reason) }
+            let id = s.spaces[s.active].profile.id.clone()
+            let p = select_profile(s.state.connections,id,true)?
+            s.begin_manager(pool)
+            s.reconnect = .Some(s.spaces[s.active].session_owner())
+            s.draft = ConnectForm.from(p)?
+            s.manager.page = .Edit
+            if profile_accepts_password(p) && p.same_login(s.spaces[s.active].profile) {
+                s.draft.net.password.fill(s.spaces[s.active].session_secret.clone())
+            }
+        }
+        .Edit => {
+            let p = s.current_profile()?
+            s.manager.page = .Edit
+            if profile_accepts_password(p) {
+                s.manage_job(pool,.Load(p.clone(),s.revision),.Credential(p.id.clone(),.Load),"Checking system keyring…")?
+            }
+        }
+        .Remove => {
+            let p = s.current_profile()?
+            s.removable(p)?
+            s.manager.page = .Remove
+            s.manager.forget = profile_accepts_password(p)
+            s.manager.definitions = ProfileDefinitions.for_owner(s.state,p.id)
+            s.manager.remove_definitions = false
+        }
+        .RemoveDefinitions => {
+            if s.manager.page is .Remove { s.manager.remove_definitions = !s.manager.remove_definitions }
+        }
+        .ConfirmRemove => {
+            if !(s.manager.page is .Remove) { fail .Conflict("Review removal first.") }
+            let p = s.current_profile()?
+            s.reviewed_removal(p)?
+            if s.manager.forget && profile_accepts_password(p) {
+                let op = Work.Credential(p.id.clone(),.Forget)
+                s.manage_job(pool,.Remove(move p),move op,"Forgetting the stored password…")?
+            } else { s.remove_profile(p,store)? }
+        }
+        .Forget => { s.manager.forget = !s.manager.forget; s.draft.net.remember = false; s.manager.remember_touched = true }
+        .Choice(e) => {
+            let save = s.manager.page is .Export || e is .Path && s.draft.create && !s.manager.compact_session()
+            s.manage_job(pool,.File(e),.ChooseFile(save),"Choosing a file…")?
+        }
+        .Type(e,value) => {
+            if e is .Portable { s.manager.document(move value) }
+            else { s.edit_connection(e,move value)? }
+        }
+        .Private(e,edit) => {
+            if e is .Url { let _ = s.draft.net.url.change(move edit,65536)? }
+            else if e is .Password { let _ = s.draft.net.password.change(move edit,8191)? }
+        }
+        .Fill(paste) => {
+            let url = if paste { ui.engine.host_clipboard_read(host) ?? fail .Input("No clipboard text available.") }
+                else { s.draft.net.url.editor.value.clone() }
+            if blank_text(url) { return }
+            s.draft.fill_url(s.state,url)?
+            s.notice("URL parsed. Review the connection before continuing.")
+        }
+        .Tls(mode) => if mode != s.draft.net.mode {
+            s.invalidate_login()
+            s.draft.net.mode = move mode
+        }
+        .Ssh => { s.invalidate_login(); s.draft.net.ssh = !s.draft.net.ssh }
+        .Remember => {
+            s.manager.remember_touched = true
+            s.draft.net.remember = !s.draft.net.remember
+            s.manager.forget = !s.draft.net.remember && s.draft.original.is_some()
+        }
+        .Acknowledge(review) => {
+            if !(s.replacement() is .Some(current) && current == review) {
+                fail .Conflict("The session or staged edits changed. Review recovery again.")
+            }
+            let checked = s.draft.acknowledged is .Some(previous) && previous == review
+            s.draft.acknowledged = if checked { .None } else { .Some(move review) }
+        }
+        .ReadOnly => {
+            s.draft.read_only = !s.draft.read_only
+            if s.draft.engine.supports(.DatabaseFile) { s.draft.create = false }
+        }
+        .Create => {
+            s.draft.create = !s.draft.create
+            s.draft.read_only = false
+        }
+        .Test => s.submit_form(pool,store,writer,.Test)?
+        .Save(connect) => s.submit_form(pool,store,writer,if connect { .Connect } else { .Save })?
+        .Import => { if s.browser { s.reset_form(pool) } else { s.begin_manager(pool) }; s.manager.page = .Import }
+        .Export(single) => {
+            if single { let _ = s.current_profile()? }
+            else if s.browser { s.reset_form(pool) } else { s.begin_manager(pool) }
+            s.manager.page = .Export
+            s.manager.single = single
+        }
+        .Transfer(file_action) => s.portable(file_action,pool,store)?
+    }
+}

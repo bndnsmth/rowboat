@@ -1,0 +1,301 @@
+namespace rowboat
+
+trait SchemaPresentation {
+    fn label(op: Self) -> str
+    fn bound(op: Self) -> bool
+    fn reason(op: Self,d: Desk) -> str
+}
+
+impl SchemaPresentation for SchemaTool {
+    fn label(op: Self) -> str {
+        match op {
+            .Menu => "Schema tools"
+            .CreateTable => "Create table", .RenameTable => "Rename table", .DropTable => "Drop table"
+            .AddColumn => "Add column", .RenameColumn => "Rename column", .DropColumn => "Drop column"
+            .AlterColumn => "Alter column", .SetType => "Set column type", .SetNullable => "Set column nullability"
+            .SetDefault => "Set column default"
+            .CreateIndex => "Create index", .CreateUniqueIndex => "Create unique index"
+            .RenameIndex => "Rename index", .DropIndex => "Drop index"
+            .AddPrimary => "Add primary key", .DropPrimary => "Drop primary key"
+            .AddForeign => "Add foreign key", .DropForeign => "Drop foreign key"
+            .AddUnique => "Add unique constraint", .DropUnique => "Drop unique constraint"
+            .AddCheck => "Add check constraint", .DropCheck => "Drop check constraint"
+            .CreateSchema => "Create schema", .RenameSchema => "Rename schema", .DropSchema => "Drop schema"
+            .CreateDatabase => "Create database", .RenameDatabase => "Rename database", .DropDatabase => "Drop database"
+        }
+    }
+
+    fn bound(op: Self) -> bool {
+        match op {
+            .Menu | .CreateTable | .CreateSchema | .RenameSchema | .DropSchema |
+            .CreateDatabase | .RenameDatabase | .DropDatabase => false
+            _ => true
+        }
+    }
+
+    fn reason(op: Self,d: Desk) -> str {
+        if !op.supported(d.engine) { return "Unsupported by ${d.engine.label()}" }
+        d.management_reason(if op is .Menu { .Inspect } else if op.bound() { .ChangeTable } else { .Change })
+    }
+}
+
+fn schema_sections() -> Vec<(str,Vec<SchemaTool>)> {
+    [
+        ("Tables",[.CreateTable,.RenameTable,.DropTable]),
+        ("Columns",[.AddColumn,.RenameColumn,.DropColumn]),
+        ("Column properties",[.SetType,.SetNullable,.SetDefault,.AlterColumn]),
+        ("Indexes",[.CreateIndex,.CreateUniqueIndex,.RenameIndex,.DropIndex]),
+        ("Keys",[.AddPrimary,.DropPrimary,.AddForeign,.DropForeign]),
+        ("Constraints",[.AddCheck,.DropCheck,.AddUnique,.DropUnique]),
+        ("Schemas",[.CreateSchema,.RenameSchema,.DropSchema]),
+        ("Databases",[.CreateDatabase,.RenameDatabase,.DropDatabase])
+    ]
+}
+
+fn schema_groups(engine: Engine) -> Vec<(str,Vec<SchemaTool>)> {
+    let sections: Vec<(str,Vec<SchemaTool>)> = []
+    for (label,items) in schema_sections() {
+        let visible: Vec<SchemaTool> = []
+        for op in items { if op.supported(engine) { visible.push(op) } }
+        if !visible.is_empty() { sections.push((label.clone(),move visible)) }
+    }
+    sections
+}
+
+@derive(Copy,Eq,ui.Choice)
+enum DefaultKind { None, Literal, Null, Expression }
+@derive(Copy,Eq,ui.Choice)
+enum DesignField { Name, NewName, Type, Default, Expression, Columns, RefSchema, RefTable, RefColumns, Schema }
+
+struct DesignColumn {
+    name: str = ""
+    declaration: str = "text"
+    nullable: bool = true
+    primary: bool = false
+}
+
+struct SchemaForm {
+    target: ManagementTarget
+    op: SchemaTool
+    name: str = ""
+    next: str = ""
+    schema: str = ""
+    declaration: str = ""
+    nullable: bool = true
+    kind: DefaultKind = .None
+    value: str = ""
+    expression: str = ""
+    columns: str = ""
+    remote: Table = Table { schema: "",name: "" }
+    referenced: str = ""
+    on_update: ReferentialAction = .NoAction
+    on_delete: ReferentialAction = .NoAction
+    cascade: bool = false
+    design: Vec<DesignColumn> = []
+    first: u64 = 0
+    focus: Option<u64> = .None
+}
+
+fn SchemaForm.new(d: Desk,op: SchemaTool,name: str) -> SchemaForm fails { Error } {
+    let reason = op.reason(d)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    let f = SchemaForm { target: d.management_target(),op,schema: d.explorer.selected.clone(),name: name.clone() }
+    f.remote.schema = f.schema.clone()
+    if op is .CreateTable {
+        f.design.push(DesignColumn { name: "id",declaration: d.engine.descriptor().ddl.id_type(),
+            primary: true,nullable: false })
+    }
+    f
+}
+
+fn SchemaForm.create(f: SchemaForm) -> DdlOperation fails { Error } {
+    let name = trim_space(f.name)
+    validate_name(name)?
+    validate_name(f.schema)?
+    let design = TableDesign.empty(Table { name: name.clone(),schema: f.schema.clone() })
+    let keys: Vec<str> = []
+    for i in 0..f.design.len() {
+        let c = f.design[i]
+        let col = trim_space(c.name)
+        if col.is_empty() { fail .Input("Enter a name for column ${i+1}") }
+        if c.primary { keys.push(col.clone()) }
+        let ty = try { parse_type(c.declaration,f.target.engine)? } catch { e => fail .Input("Column ${i+1}: ${e.message()}") }
+        design.columns.push(ColumnDesign { name: col,data_type: ty,nullable: c.nullable && !c.primary })
+    }
+    if !keys.is_empty() {
+        design.primary_key = .Some(KeyDesign { name: f.target.engine.descriptor().ddl.primary_name(name),columns: move keys })
+    }
+    design.validate(f.target.engine)?
+    design.create()
+}
+
+fn SchemaForm.default_value(f: SchemaForm) -> Option<DefaultExpr> {
+    match f.kind {
+        .None => .None
+        .Literal => .Some(.Literal(.Text(f.value.clone())))
+        .Null => .Some(.Literal(.Null))
+        .Expression => .Some(.RawExpression(f.value.clone()))
+    }
+}
+
+fn design_list(text: str) -> Vec<str> fails { Error } {
+    let names = decode_document<Vec<str>>(text) ?? fail .Input("Enter column names as a JSON array, for example [\"id\", \"tenant\"]")
+    validate_column_names(names)?
+    names
+}
+
+fn SchemaForm.table_change(f: SchemaForm) -> DdlOperation fails { Error } {
+    if f.op is .CreateTable { return f.create()? }
+    let table = f.target.table.clone() ?? fail .Input("Open the table first")
+    let name = f.name.clone()
+    let new_name = f.next.clone()
+    match f.op {
+        .RenameTable => .RenameTable { table,new_name }
+        .DropTable => .DropTable { table,cascade: f.cascade }
+        .AddColumn | .AlterColumn => {
+            let column = ColumnDesign { name,data_type: parse_type(f.declaration,f.target.engine)?,
+                nullable: f.nullable,default: f.default_value() }
+            if f.op is .AddColumn { .AddColumn { table,column } } else { .AlterColumn { table,column } }
+        }
+        .RenameColumn => .RenameColumn { table,name,new_name }
+        .DropColumn => .DropColumn { table,name }
+        .SetType => .SetColumnType { table,name,data_type: parse_type(f.declaration,f.target.engine)?,
+            using: if blank_text(f.expression) { .None } else { .Some(f.expression.clone()) } }
+        .SetNullable => .SetColumnNullable { table,name,nullable: f.nullable }
+        .SetDefault => .SetColumnDefault { table,name,default: f.default_value() }
+        .CreateIndex | .CreateUniqueIndex => .CreateIndex { table,index: IndexDesign {
+            name,columns: design_list(f.columns)?,unique: f.op is .CreateUniqueIndex } }
+        .RenameIndex => .RenameIndex { table,name,new_name }
+        .DropIndex => .DropIndex { table,name }
+        .AddPrimary => .AddPrimaryKey { table,primary_key: KeyDesign { name,columns: design_list(f.columns)? } }
+        .DropPrimary => .DropPrimaryKey { table,name }
+        .AddUnique => .AddUnique { table,unique: KeyDesign { name,columns: design_list(f.columns)? } }
+        .DropUnique => .DropUnique { table,name }
+        .AddForeign => .AddForeignKey { table,foreign_key: ForeignKeyDesign { name,columns: design_list(f.columns)?,
+            referenced_table: f.remote.clone(),referenced_columns: design_list(f.referenced)?,
+            on_update: f.on_update,on_delete: f.on_delete } }
+        .DropForeign => .DropForeignKey { table,name }
+        .AddCheck => .AddCheck { table,check: CheckDesign { name,expression: f.expression.clone() } }
+        .DropCheck => .DropCheck { table,name }
+        _ => fail .Input("Choose a table operation")
+    }
+}
+
+fn SchemaForm.request(f: SchemaForm,d: Desk) -> ChangeRequest fails { Error } {
+    if f.target != d.management_target() { fail .Conflict("The workspace changed. Reopen the schema tools.") }
+    let reason = f.op.reason(d)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    if f.op is .CreateTable && !d.explorer.namespaces.contains(f.schema) && f.schema != d.explorer.selected &&
+        !d.engine.descriptor().ddl.implicit_namespace(f.schema) { fail .Conflict("Choose an available namespace from Explorer") }
+    let op: NamespaceChange = match f.op {
+        .CreateSchema => NamespaceChange.CreateSchema(f.name.clone())
+        .DropSchema => .DropSchema(f.name.clone(),f.cascade)
+        .RenameSchema => .RenameSchema(f.name.clone(),f.next.clone())
+        .CreateDatabase => .CreateDatabase(f.name.clone())
+        .DropDatabase => .DropDatabase(f.name.clone())
+        .RenameDatabase => .RenameDatabase(f.name.clone(),f.next.clone())
+        _ => {
+            let ops: Vec<DdlOperation> = [f.table_change()?]
+            let _ = preview_ddl(f.target.engine,ops)?
+            return .Tables(move ops)
+        }
+    }
+    op.admit(d.engine)?
+    let _ = op.plan()?
+    .Namespace(move op)
+}
+
+enum SchemaMsg {
+    Open(SchemaTool,str)
+    Field(DesignField,str)
+    Kind(DefaultKind)
+    Nullable
+    Cascade
+    Reference(bool,ReferentialAction)
+    Add
+    Remove(u64)
+    Column(u64,bool,str)
+    Flag(u64,bool)
+    Page(bool)
+    Review
+}
+
+fn SchemaForm.set(mut f: SchemaForm,field: DesignField,move value: str) {
+    match field {
+        .Name => f.name = move value
+        .NewName => f.next = move value
+        .Schema => f.schema = move value
+        .Type => f.declaration = move value
+        .Default => f.value = move value
+        .Expression => f.expression = move value
+        .Columns => f.columns = move value
+        .RefSchema => f.remote.schema = move value
+        .RefTable => f.remote.name = move value
+        .RefColumns => f.referenced = move value
+    }
+}
+
+const DESIGN_PAGE: u64 = 6
+
+fn Desk.schema_action(mut d: Desk,move msg: SchemaMsg,pool: Workers) needs { std.sys.Clock } fails { Error } {
+    if d.running != 0 || d.approval.is_some() { return }
+    if msg is .Open(op,name) {
+        let form = SchemaForm.new(d,op,name)?
+        d.open_tool(.Design(move form))
+        d.notice("")
+        d.focus_request += 1
+        return
+    }
+    if !(d.panel is .Design(current) && current.accepts(msg)) { return }
+    if msg is .Kind(_) || msg is .Add || msg is .Remove(_) || msg is .Page(_) || msg is .Review { d.tool_serial += 1 }
+    let .Design(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if f.target != d.management_target() { fail .Conflict("Reopen the schema tools in this workspace") }
+    errdefer d.panel = .Design(move f)
+    d.notice("")
+    match move msg {
+        .Open(_,_) => ()
+        .Field(field,text) => f.set(field,move text)
+        .Kind(k) => f.kind = k
+        .Nullable => f.nullable = !f.nullable
+        .Cascade => f.cascade = !f.cascade
+        .Reference(update,action) => if update { f.on_update = action } else { f.on_delete = action }
+        .Add => {
+            if f.design.len() >= 2000 { fail .Limit("At most 2,000 columns") }
+            f.first = f.design.len()/DESIGN_PAGE*DESIGN_PAGE
+            f.focus = .Some(f.design.len())
+            f.design.push(DesignColumn {})
+            d.focus_request += 1
+        }
+        .Remove(i) => if i < f.design.len() {
+            if f.design.len() == 1 { fail .Input("A table needs at least one column") }
+            let _ = f.design.remove(i) ?? fail .Conflict("Column was removed")
+            if f.first >= f.design.len() { f.first = (f.design.len()-1)/DESIGN_PAGE*DESIGN_PAGE }
+            f.focus = .Some(std.num.min(i,f.design.len()-1))
+            d.focus_request += 1
+        }
+        .Column(i,ty,text) => if i < f.design.len() {
+            if ty { f.design[i].declaration = move text } else { f.design[i].name = move text }
+        }
+        .Flag(i,primary) => if i < f.design.len() {
+            if primary {
+                f.design[i].primary = !f.design[i].primary
+                if f.design[i].primary { f.design[i].nullable = false }
+            } else if !f.design[i].primary { f.design[i].nullable = !f.design[i].nullable }
+        }
+        .Page(next) => {
+            if !next { f.first = std.u64.saturating_sub(f.first,DESIGN_PAGE) }
+            else if f.first+DESIGN_PAGE < f.design.len() { f.first += DESIGN_PAGE }
+            f.focus = .Some(f.first)
+        }
+        .Review => {
+            let request = f.request(d)?
+            let label = match request {
+                .Tables(ops) => ops[0].table().quoted()
+                .Namespace(op) => quote(op.name())
+                _ => fail .Input("Choose a schema change")
+            }
+            d.review_change(move request,"${f.op.label()}  ·  $label",pool)?
+        }
+    }
+    d.panel = .Design(move f)
+}

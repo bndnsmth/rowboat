@@ -1,0 +1,181 @@
+namespace rowboat
+
+/// A live adapter owns exactly the resources its library installed. A
+/// detached lease keeps the logical identity for recovery, never a route
+/// or a pointer into a released native library.
+priv enum LiveDriver { Sqlite3(u64), Libpq(PgRoute), Detached }
+
+fn Profile.handshake_issue(p: Profile,err: Error) -> ConnectionIssue {
+    let engine = p.kind() ?? return .Unknown
+    match engine.descriptor().driver {
+        .Sqlite3 => .File
+        .Libpq => {
+            let msg = lower(err.message())
+            transport_issue(msg) ?? pg_handshake_issue(msg)
+        }
+    }
+}
+
+/// The client library determines both the target syntax and the local
+/// socket name. The SSH process and its trust policy are shared.
+fn Profile.forward_target(p: Profile) -> (str,str) fails { Error } {
+    match p.kind()?.descriptor().driver {
+        .Libpq => (postgres_host(p)?,".s.PGSQL.${p.port}")
+        .Sqlite3 => fail .Unsupported("File connections do not support SSH")
+    }
+}
+
+/// libpq supports the full unsigned protocol count. The generic SQL
+/// package's Postgres cap stops at the signed maximum.
+fn EngineDescriptor.bind_limit(d: EngineDescriptor) -> u64 {
+    match d.driver {
+        .Sqlite3 => d.dialect.caps().max_bind_params
+        .Libpq => 65535
+    }
+}
+
+/// The owner can move or close the session. A borrowed session can retire
+/// a handle if a protocol exchange fails, but cannot install a new one.
+linear struct Session {
+    priv engine: Engine
+    priv link: std.sync.Shared<std.sync.Atomic<u64>>
+    priv driver: LiveDriver
+    priv readonly: bool
+    priv serial: u64 = 0
+}
+
+fn Session.open(profile: Profile, password: str, t: Ticket, socket: str = "") -> Session
+    needs { Drivers, std.sys.Fs } fails { Error } {
+    t.check()?
+    let engine = profile.kind()?
+    match engine.descriptor().driver {
+        .Sqlite3 => {
+            if !socket.is_empty() { fail .Connect("A file database cannot use a forwarded socket") }
+            open_file(profile)?
+        }
+        .Libpq => open_postgres(profile,password,t,socket)?
+    }
+}
+
+fn Session.identify(mut s: Session, serial: u64) fails { Error } {
+    if serial == 0 || s.serial != 0 { fail .Conflict("Invalid session identity") }
+    s.serial = serial
+}
+
+priv fn LiveDriver.release(move driver: LiveDriver) needs { Drivers } {
+    match move driver {
+        .Sqlite3(guard) => Native.free(guard)
+        .Libpq(route) => route.close()
+        .Detached => ()
+    }
+}
+
+fn Session.disconnect(mut s: Session) needs { Drivers } {
+    s.retire()
+    std.mem.replace(mut s.driver,.Detached).release()
+}
+
+fn Session.close(move s: Session) needs { Drivers } {
+    s.retire()
+    let Session { link,driver,.. } = move s
+    driver.release()
+    link.release_atomic()
+}
+
+/// The native handle must be closed before releasing its callbacks or relay.
+/// Subsequent retirement (including scope exit) is a no-op.
+fn Session.retire(s: Session) needs { Native } {
+    let raw = s.link.with { n => n.swap(0u64,.Relaxed) }
+    if raw == 0 { return }
+    match s.driver {
+        .Sqlite3(_) => { let _ = Native.close(raw) }
+        .Libpq(_) => Native.pg_close(raw)
+        .Detached => ()
+    }
+}
+
+priv fn Session.raw(s: Session) -> u64 fails { Error } {
+    let raw = s.link.with { n => n.load(.Relaxed) }
+    if raw == 0 { fail .Conflict("Session retired. Verify the outcome before reconnecting.") }
+    raw
+}
+
+/// Driver code borrows the matching resources together. No caller can
+/// request a PostgreSQL operation by simply passing the wrong engine tag.
+@derive(Copy)
+priv struct PgHandle { raw: u64, route: view PgRoute }
+@derive(Copy)
+priv struct FileHandle { raw: u64, guard: u64 }
+
+fn Session.pg_handle(s: Session) -> PgHandle from { s } fails { Error } {
+    let raw = s.raw()?
+    let .Libpq(route) = s.driver else { fail .Conflict("Wrong database driver") }
+    PgHandle { raw,route }
+}
+
+fn Session.file_handle(s: Session) -> FileHandle fails { Error } {
+    let raw = s.raw()?
+    let .Sqlite3(guard) = s.driver else { fail .Conflict("Wrong database driver") }
+    FileHandle { raw,guard }
+}
+
+fn Session.verify_file(s: Session,schema: str,check: FileCheck) needs { Native } fails { Error } {
+    verify_sqlite_file(s.file_handle()?,schema,check)?
+}
+
+fn Session.transaction(s: Session) -> Transaction needs { Native } {
+    let raw = s.raw() ?? return .Unknown
+    match s.driver {
+        .Sqlite3(_) => if Native.autocommit(raw) != 0 { .Idle } else { .Active }
+        .Libpq(_) => postgres_transaction(raw)
+        .Detached => .Unknown
+    }
+}
+
+fn Session.verify_idle(s: Session,t: Ticket) needs { Drivers,std.sys.Clock } fails { Error } {
+    if s.engine.descriptor().session.verify_idle is .Local || !(s.transaction() is .Idle) { return }
+    match s.driver {
+        .Libpq(_) => provide { Buffered,Connected(s,t) } { pg_verify_idle(t)? }
+        .Sqlite3(_) | .Detached => return
+    }
+    replaceable(s.transaction(),false)?
+}
+
+fn Session.epoch(s: Session) -> u64 needs { Native } {
+    match s.driver {
+        .Sqlite3(guard) => Native.epoch(guard)
+        .Libpq(_) | .Detached => 0
+    }
+}
+
+fn Session.query(s: Session,t: Ticket,text: str,params: [sql.Val],mut c: Collector)
+    needs { Drivers, Events, std.sys.Clock } fails { Error } {
+    match s.driver {
+        .Sqlite3(_) => run_sqlite(s,t,text,params,mut c)?
+        .Libpq(_) => run_postgres(s,t,text,params,mut c)?
+        .Detached => fail .Conflict("Session retired. Verify the outcome before reconnecting.")
+    }
+}
+
+/// A transaction control needs a confirmed protocol boundary, even when
+/// its result would have been discarded by the ordinary row collector.
+fn Session.control(s: Session, op: TransactionControl, cleanup: Ticket) needs { Drivers, Events, std.sys.Clock } fails { Error } {
+    let command = op.sql(s.engine)
+    match s.driver {
+        .Sqlite3(_) => sqlite_control(s,cleanup,command)?
+        .Libpq(_) => pg_control(s,cleanup,command,op.receipt())?
+        .Detached => fail .Conflict("Session retired. Verify the outcome before reconnecting.")
+    }
+}
+
+fn Session.start_transaction(s: Session,mode: TransactionMode,t: Ticket)
+    needs { Drivers, Events, std.sys.Clock } fails { Error } {
+    match s.driver {
+        .Sqlite3(_) => {
+            if mode is .Catalog { fail .Unsupported("Expected a PostgreSQL catalog") }
+            sqlite_control(s,t,if mode is .Write { "BEGIN IMMEDIATE" } else { "BEGIN" })?
+        }
+        .Libpq(_) => pg_begin(s,t,mode)?
+        .Detached => fail .Conflict("Session retired. Verify the outcome before reconnecting.")
+    }
+}

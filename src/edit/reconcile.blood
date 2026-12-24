@@ -1,0 +1,255 @@
+namespace rowboat
+
+struct CheckedRow {
+    source: Checkpoint
+    index: u64
+    page: Page
+    grid: Grid
+}
+
+struct ValidatedEdits { source: Checkpoint,grid: Grid,batch: EditBatch }
+
+/// Reuse an open page only when every verified original still occurs at
+/// the same key, with identical bytes and native storage classes. The key
+/// lookups arrive in batch order; indices in a fetched page need not.
+enum RecoveryReview { Page(EditBatch), Checked(EditBatch,Grid) }
+
+fn ValidatedEdits.review(move v: ValidatedEdits,page: Option<EditCapture>) -> RecoveryReview fails { Error } {
+    let .Some(prior) = page else { return .Checked(move v.batch,move v.grid) }
+    let .Some(checked) = v.grid.edits else { fail .Conflict("Missing recovery capture") }
+    if prior.spec != checked.spec || v.batch.spec != checked.spec {
+        fail .Conflict("The reviewed table changed. Reload its data before validation.")
+    }
+    if checked.rows.is_empty() { return .Page(move v.batch) }
+    let keys = checked.spec.key_indices()
+    let storage = checked.spec.target.engine.descriptor().values.needs_storage()
+    let needed = Map.new<str,u64>()
+    let positions = Vec.new<u64>()
+    for i in 0..checked.rows.len() {
+        let _ = needed.put(row_key(checked.rows[i],keys)?,i)
+        positions.push(0)
+    }
+    for i in 0..prior.rows.len() {
+        let j = needed.remove(row_key(prior.rows[i],keys)?) ?? continue
+        if prior.rows[i] != checked.rows[j] || (storage && prior.storage[i] != checked.storage[j]) {
+            fail .Conflict("A row in the open page changed. Refresh the table before validating.")
+        }
+        positions[j] = i
+        if needed.is_empty() { break }
+    }
+    if !needed.is_empty() { return .Checked(move v.batch,move v.grid) }
+    for row in mut v.batch.rows {
+        if row.index is .Some(j) { row.index = .Some(positions[j]) }
+    }
+    .Page(move v.batch)
+}
+
+priv fn recovery_page(keys: Vec<NamedCell>) -> Page fails { Error } {
+    let conditions = Vec.new<Predicate>()
+    for key in keys {
+        conditions.push(.Leaf(Condition { column: key.name.clone(),op: .Eq,value: key.value.clone() }))
+    }
+    let filter = Predicate.Group { all: true,children: move conditions }
+    filter.validate()?
+    Page { limit: 2,filter: .Some(move filter) }
+}
+
+priv fn Checkpoint.open(c: Checkpoint,profile: Profile) -> Vec<RowChange> fails { Error } {
+    if !profile.kind()?.durable_namespace(c.table) {
+        fail .Conflict("Temporary and attached tables have no durable recovery identity. Inspect or discard the saved batch.")
+    }
+    if !c.identified() || !c.matches_profile(profile)? {
+        fail .Conflict("Reconnect the original profile and database to inspect these edits")
+    }
+    let names = Set.new<str>()
+    for key in c.keys {
+        if names.len() >= 255 { fail .Limit("Recovery filters support at most 255 primary-key columns") }
+        validate_name(key)?
+        if !names.insert(key.clone()) { fail .Conflict("Duplicate primary-key column in recovery") }
+    }
+    c.records()?
+}
+
+/// Opening a symlink and later replacing it need not disturb SQLite's
+/// original file handle. Check the configured name as well as that handle
+/// against the worker's connection receipt before reading any saved key.
+priv fn require_recovery_session(profile: Profile,target: str) needs { Database,std.sys.Fs } fails { Error } {
+    if profile.kind()? != Database.engine() { fail .Conflict("The recovery engine changed") }
+    if !(Database.transaction() is .Idle) { fail .Conflict("End the open transaction before checking saved changes") }
+    let actual = recovery_destination(profile)?
+    if actual != target { fail .Conflict("The recovery destination changed. Reconnect and verify the database.") }
+}
+
+fn compare_row(c: Checkpoint,profile: Profile,target: str,index: u64) -> CheckedRow needs { Database,std.sys.Fs } fails { Error } {
+    let changes = c.open(profile)?
+    if index >= changes.len() { fail .Input("No such saved change") }
+    let keys = changes[index].key_values(c.keys)?
+    let page = recovery_page(keys)?
+    require_recovery_session(profile,target)?
+    Database.begin(.Snapshot)?
+    errdefer { let _ = try Database.finish(false) }
+    lock_edit_target(c.table,false)?
+    let spec = EditTarget.project(edit_target(c.table)?,[],false)?
+    let names = spec.key_names()
+    if spec.target.table != c.table || names.len() != keys.len() { fail .Conflict("The table or primary key changed") }
+    for name in names {
+        if !c.keys.contains(name) { fail .Conflict("The complete primary key is missing or changed") }
+    }
+    let grid = edit_page(c.table,page,move spec)?
+    if grid.truncated || grid.rows.len() > 1 { fail .Conflict("The saved key no longer identifies a unique row") }
+    // A collation or implicit conversion can match a value which is not the
+    // original key. Never offer a jump or a new edit for such a result.
+    if grid.rows.len() == 1 {
+        for key in keys {
+            let i = column_position(grid.columns,key.name)?
+            if i >= grid.rows[0].len() || grid.rows[0][i] != key.value {
+                fail .Conflict("The returned key differs from the saved key. Check collation and key types.")
+            }
+        }
+        if Database.engine().descriptor().values.needs_storage() && !(changes[index].op is .Insert) {
+            let proof = c.fingerprint()?
+            let .Some(capture) = grid.edits else { fail .Conflict("Missing current key evidence") }
+            if capture.storage.len() != 1 || capture.storage[0].len() != grid.columns.len() ||
+                !proof.storage.is_empty() && (proof.storage.len() != changes.len() || proof.storage[index].len() != proof.columns.len()) {
+                fail .Conflict("Incomplete key storage evidence")
+            }
+            for key in keys {
+                let old = column_position(proof.columns,key.name)?
+                let now = column_position(grid.columns,key.name)?
+                let expected = if proof.storage.is_empty() {
+                    inferred_storage(proof.columns[old],key.value) ?? fail .Conflict("Ambiguous storage class for the saved key")
+                } else { proof.storage[index][old] }
+                if capture.storage[0][now] != expected { fail .Conflict("The returned key has a different storage class") }
+            }
+        }
+    }
+    Database.finish(false)?
+    grid.mark_references(c.table)?
+    CheckedRow { source: c.clone(),index,page,grid }
+}
+
+/// An untrusted document may describe an incomplete edit. Check the whole
+/// batch without a Database effect before requesting a snapshot. The saved
+/// column list only narrows admission; the live catalog still has to match.
+struct RecoveryLookup { change: RowChange,page: Page,storage: Vec<StorageClass> }
+
+priv fn check_fields(values: Vec<NamedCell>,columns: Set<str>) fails { Error } {
+    let found = Set.new<str>()
+    for field in values {
+        if !columns.contains(field.name) || !found.insert(field.name.clone()) {
+            fail .Conflict("Unknown or duplicate column in a saved row")
+        }
+    }
+}
+
+fn Checkpoint.lookups(c: Checkpoint,profile: Profile) -> Vec<RecoveryLookup> fails { Error } {
+    if !(c.phase is .Staged) { fail .Conflict("This batch is evidence only. Compare it with the current rows, then discard it explicitly.") }
+    if profile.read_only { fail .Conflict("Recovery staging requires a writable connection") }
+    let changes = c.open(profile)?
+    let proof = c.fingerprint()?
+    let columns = proof.columns
+    let native = profile.kind()?.descriptor().values.needs_storage()
+    if !proof.storage.is_empty() && (!native || proof.storage.len() != changes.len()) {
+        fail .Conflict("Storage evidence does not match the saved batch")
+    }
+    let names = Set.new<str>()
+    let primary = Vec.new<str>()
+    for col in columns {
+        validate_name(col.name)?
+        if !names.insert(col.name.clone()) { fail .Conflict("Ambiguous recovery columns") }
+        if col.primary_key { primary.push(col.name.clone()) }
+    }
+    if primary != c.keys { fail .Conflict("Incomplete primary key in recovery") }
+    let seen = Set.new<str>()
+    let plans = Vec.with_capacity<RecoveryLookup>(changes.len())
+    for change in move changes {
+        if !(change.op is .Insert) && change.original.len() != columns.len() || change.op is .Update && change.values.is_empty() {
+            fail .Conflict("Incomplete saved row change")
+        }
+        check_fields(change.original,names)?
+        check_fields(change.values,names)?
+        let keys = change.key_values(primary)?
+        if !seen.insert(std.json.encode(keys)) { fail .Conflict("A saved key occurs more than once in this batch") }
+        let storage = Vec.new<StorageClass>()
+        if !proof.storage.is_empty() {
+            storage = proof.storage[plans.len()].clone()
+            if storage.len() != change.original.len() { fail .Conflict("Incomplete original storage evidence") }
+        } else if native && !(change.op is .Insert) {
+            for col in columns {
+                let value = field_value(change.original,col.name) ?? fail .Conflict("Missing original column")
+                storage.push(inferred_storage(col,value) ?? fail .Conflict("Cannot determine the saved value's storage class. Compare the row and edit it again."))
+            }
+        }
+        plans.push(RecoveryLookup { change: move change,page: recovery_page(keys)?,storage })
+    }
+    plans
+}
+
+priv fn check_original(change: RowChange,grid: Grid) fails { Error } {
+    if grid.truncated { fail .Conflict("Recovery lookup was truncated") }
+    if change.op is .Insert {
+        if !grid.rows.is_empty() { fail .Conflict("Insert key already exists. The change may have been committed.") }
+        return
+    }
+    if grid.rows.len() != 1 || grid.columns.len() != change.original.len() || grid.rows[0].len() != grid.columns.len() {
+        fail .Conflict("Original key is missing, incomplete or no longer unique")
+    }
+    for i in 0..grid.columns.len() {
+        if field_value(change.original,grid.columns[i].name) != .Some(grid.rows[0][i].clone()) {
+            fail .Conflict("Original row changed. The batch remains detached.")
+        }
+    }
+}
+
+/// A recovery check does no mutation. Fetch just the explicit keys under a
+/// single snapshot, verify all originals, then issue a new table capture.
+/// A failed or interrupted check cannot authorize a partial batch.
+fn validate_edits(c: Checkpoint,profile: Profile,target: str) -> ValidatedEdits needs { Database,std.sys.Fs } fails { Error } {
+    let plans = c.lookups(profile)?
+    if Database.read_only() { fail .Conflict("Recovery requires a writable connection") }
+    require_recovery_session(profile,target)?
+    let engine = Database.engine()
+    let storage = engine.descriptor().values.needs_storage()
+    Database.begin(.Snapshot)?
+    errdefer { let _ = try Database.finish(false) }
+    lock_edit_target(c.table,false)?
+    let spec = EditTarget.project(edit_target(c.table)?,[],false)?
+    if spec.target.table != c.table || spec.columns != c.fingerprint()?.columns || spec.key_names() != c.keys {
+        fail .Conflict("Table definition or primary key changed. The batch remains detached.")
+    }
+    let grid = Grid { columns: spec.columns.clone(),origins: spec.origins.clone(),complete: true }
+    let positions = Vec.new<Option<u64>>()
+    let bytes = 0u64
+    for plan in plans {
+        let change = plan.change
+        let q = page_sql(engine,c.table,spec.columns,plan.page)?
+        let (text,args) = q.build(engine.dialect()) ?? fail .Input("Invalid recovery lookup")
+        let result = Report.single(Database.execute(text,args,Options { limit: 2,storage_classes: storage,
+            single: true,bytes: 2*MIB,collector: 4*MIB }))?
+        result.columns = spec.columns.clone()
+        check_original(change,result)?
+        if change.op is .Insert { positions.push(.None); continue }
+        bytes += result.retained()
+        if bytes > 32*MIB { fail .Limit("Recovery comparison exceeds 32 MiB") }
+        positions.push(.Some(grid.rows.len()))
+        grid.rows.push(result.rows.pop() ?? fail .Conflict("Missing original"))
+        if storage {
+            if result.storage.len() != 1 || result.storage[0] != plan.storage {
+                fail .Conflict("Original storage changed. The batch remains detached.")
+            }
+            grid.storage.push(plan.storage.clone())
+        }
+    }
+    Database.finish(false)?
+    grid.seen = grid.rows.len()
+    grid.emitted = grid.seen
+    EditSpec.bind(move spec,mut grid)?
+    let .Some(capture) = grid.edits else { fail .Conflict("Expected a fresh result") }
+    let batch = capture.batch()
+    for i in 0..plans.len() {
+        batch.stage(capture,plans[i].change.op,positions[i],plans[i].change.values)?
+    }
+    if batch.rows.len() != plans.len() { fail .Conflict("Recovery contains missing or duplicate changes") }
+    batch.validate()?
+    ValidatedEdits { source: c.clone(),grid: move grid,batch: move batch }
+}

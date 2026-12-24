@@ -1,0 +1,156 @@
+namespace rowboat
+
+test "editable identifiers use decoded byte lengths throughout SELECT" {
+    let exact = "${"雪".repeat(20)}a\"b"
+    assert exact.len() == 63
+    let q = quote(exact)
+    let parsed = edit_select("SELECT $q AS $q FROM $q.$q WHERE $q = 1 ORDER BY $q",URL_ENGINE)?
+    assert parsed.table.name == exact && parsed.projections[0].column == exact
+    let long = quote("${exact}x")
+    for text in ["SELECT * FROM $long","SELECT * FROM $long.t","SELECT $long FROM t",
+        "SELECT * FROM t AS $long","SELECT id AS $long FROM t","SELECT * FROM t WHERE $long = 1",
+        "SELECT * FROM t WHERE id IN ($long)","SELECT * FROM t ORDER BY $long"] {
+        assert (try edit_select(text,URL_ENGINE)) is .Err(.Input(_))
+        assert (try edit_select(text,FILE_ENGINE)).is_ok()
+    }
+    assert (try edit_select("SELECT * FROM t WHERE id = '${exact}x'",URL_ENGINE)).is_ok()
+}
+
+test "page projections validate engine identities before filters and sorting" {
+    let table = Table { schema: "s",name: "t" }
+    let exact = "雪".repeat(21)
+    let long = "${exact}x"
+    let cols: Vec<Column> = [Column { name: exact.clone() }]
+    let page = Page { sort: [Ordering { column: long.clone() }],
+        filter: .Some(.In { column: long.clone(),values: [],negated: false }) }
+    assert (try page_sql(URL_ENGINE,table,cols,Page {})).is_ok()
+    for engine in engines() {
+        for invalid in ["","a\0b"] {
+            assert (try page_sql(engine,table,[Column { name: invalid.clone() }],Page {})).is_err()
+        }
+        assert (try page_sql(engine,table,cols,page)).is_err()
+        assert (try page_sql(engine,table,cols,Page { sort: page.sort.clone() })).is_err()
+        let pair: Vec<Column> = [Column { name: "A" },Column { name: "a" }]
+        let distinct = !engine.descriptor().identifiers.same("A","a")
+        assert (try page_sql(engine,table,pair,Page {})).is_ok() == distinct
+        for i in 0..7 { pair.push(Column { name: "item_$i" }) }
+        assert (try page_sql(engine,table,pair,Page {})).is_ok() == distinct
+    }
+    cols.push(Column { name: long })
+    assert (try page_sql(URL_ENGINE,table,cols,Page {})) is .Err(.Input(_))
+    assert (try page_sql(FILE_ENGINE,table,cols,page)).is_ok()
+}
+
+test "capture authorizer, native evidence and import limits follow independent providers" {
+    let file = FILE_ENGINE.descriptor()
+    let server = URL_ENGINE.descriptor()
+    assert file.bind_limit() == 32766 && server.bind_limit() == 65535
+    assert file.edits.insert_op(.Stream) == "INSERT OR ABORT"
+    assert file.edits.insert_op(.Changes) == "INSERT"
+    assert server.edits.insert_op(.Stream) == "INSERT"
+    let options = Options { limit: 17,delivery: .Stream }
+    let native = file.capture_options(options)
+    assert native.storage_classes && native.export && native.single && native.delivery is .EditStream
+    assert native.limit == 17
+    let typed = server.capture_options(native)
+    assert !typed.storage_classes && !typed.export && typed.single && typed.delivery is .EditStream
+    let mixed = EngineDescriptor { values: server.values,..file.clone() }
+    let independent = mixed.capture_options(options)
+    assert !independent.storage_classes && independent.export
+    assert mixed.origin_proof.required(false) && mixed.comparison is .SqliteExact
+    let extra = EngineDescriptor { values: file.values,..server }
+    assert extra.capture_options(options).storage_classes && extra.comparison is .PgProjection
+    assert !extra.origin_proof.required(false) && extra.origin_proof.required(true)
+}
+
+test "only generated browse projections with direct-query proof may lose column origins" {
+    assert Engine.SQLite.descriptor().origin_proof is .Always
+    assert Engine.PostgreSQL.descriptor().origin_proof is .DirectQuery
+    for engine in engines() {
+        for query in [false,true] {
+            let table = Table { schema: "s",name: "t" }
+            let column = Column { name: "id",primary_key: true,nullable: false }
+            let spec = EditSpec { target: EditTarget { table,engine,session: 1,identity: [] },
+                query,columns: [column.clone()],labels: ["id"],origins: [Origin { column: "id" }] }
+            let grid = Grid { columns: [column],origins: [Origin {}],complete: true }
+            if engine.descriptor().origin_proof is .DirectQuery && !query {
+                EditSpec.bind(move spec,mut grid)?
+                assert grid.edits.is_some()
+            } else {
+                assert (try EditSpec.bind(move spec,mut grid)) is .Err(.Conflict(_))
+                assert grid.edits.is_none()
+            }
+        }
+    }
+}
+
+test "default inserts need no original values and insert-only captures still verify origins" {
+    for engine in engines() {
+        let table = Table { schema: "s",name: "t" }
+        let column = Column { name: "id",primary_key: true,nullable: true }
+        let spec = EditSpec { target: EditTarget { table,engine,session: 1,identity: [] },
+            query: false,columns: [column.clone()],labels: ["id"],origins: [Origin { column: "id" }] }
+        let grid = Grid { columns: [column],origins: [Origin {}],complete: true,rows: [[.Null]],emitted: 1 }
+        if engine.descriptor().origin_proof is .Always {
+            let copy = spec.clone()
+            assert (try EditSpec.bind(move copy,mut grid)) is .Err(.Conflict(_))
+        }
+        grid.origins = spec.origins.clone()
+        EditSpec.bind(move spec,mut grid)?
+        let .Some(c) = grid.edits else { fail Error.Conflict("Missing insert source") }
+        let batch = c.batch()
+        batch.stage(c,.Insert,.None,[])?
+        assert batch.preview()? == "INSERT INTO \"s\".\"t\" DEFAULT VALUES;"
+    }
+}
+
+test "compiled binding reuses only safe casts and preserves binary and null parameters" {
+    let model = URL_ENGINE.descriptor().values
+    let numeric = model.binding("numeric(5,-2)")
+    let b = sql.begin(4,128)
+    numeric.push(mut b,.Text("1"))
+    b.lit(", ")
+    numeric.push(mut b,.Null)
+    b.lit(", ")
+    numeric.push(mut b,.Binary([255]))
+    b.lit(", ")
+    model.binding("numeric(1); DROP TABLE t").push(mut b,.Text("2"))
+    let (text,args) = b.finish().build(URL_ENGINE.dialect())?
+    assert text == r"CAST($1::pg_catalog.text AS numeric(5,-2)), CAST($2::pg_catalog.text AS numeric(5,-2)), $3::bytea, $4"
+    assert args == [sql.Val.Text("1"),.Null,.Bytes([255]),.Text("2")]
+    let storage = FILE_ENGINE.descriptor().values
+    let plain = sql.begin(1,32)
+    storage.binding("numeric(5,-2)").push(mut plain,.Binary([255]))
+    let (raw,bytes) = plain.finish().build(FILE_ENGINE.dialect())?
+    assert !raw.contains("CAST") && !raw.contains("bytea") && bytes == [sql.Val.Bytes([255])]
+    storage.validate_edit(.Text("a\0b"),"TEXT")?
+    assert (try model.validate_edit(.Text("a\0b"),"text")).is_err()
+    assert (try model.validate_edit(.Binary([255]),"text")).is_err()
+    model.validate_edit(.Binary([255]),"bytea")?
+}
+
+test "original predicates require storage evidence or compare the correct server projection" {
+    let table = Table { schema: "s",name: "t" }
+    let spec = EditSpec { target: EditTarget { table,engine: FILE_ENGINE,session: 1,identity: [] },
+        query: false,columns: [Column { name: "v",primary_key: true }] }
+    let row = StagedRow { intent: RowChange { op: .Delete,original: [NamedCell { name: "v",value: .Text("1") }] },
+        index: .Some(0),native: [] }
+    let b = sql.begin(2,128)
+    assert (try Rendering.Bound.predicate(mut b,spec,row)) is .Err(.Conflict(_))
+    row.native.push(.Integer(1))
+    Rendering.Bound.predicate(mut b,spec,row)?
+    let (text,args) = b.finish().build(FILE_ENGINE.dialect())?
+    assert text.contains("typeof(") && text.contains("COLLATE BINARY IS")
+    assert args == [sql.Val.Text("integer"),.Int(1)]
+    spec.target.engine = URL_ENGINE
+    row.native.clear()
+    for direct in [false,true] {
+        spec.query = direct
+        let server = sql.begin(2,128)
+        Rendering.Bound.predicate(mut server,spec,row)?
+        let (predicate,params) = server.finish().build(URL_ENGINE.dialect())?
+        assert predicate.contains("pg_catalog.format") == direct
+        assert predicate.contains("COLLATE pg_catalog.\"C\" IS NOT DISTINCT FROM")
+        assert params == [sql.Val.Text("1"),.Text("1")]
+    }
+}

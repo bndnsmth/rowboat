@@ -1,0 +1,340 @@
+namespace rowboat
+
+layer PragmaCatalog: Catalog needs { Database } {
+    fn version() -> str fails { Error } { scalar("SELECT sqlite_version()")? }
+    fn current_schema() -> str { "main" }
+    fn namespaces(include_temp: bool,_selected: str) -> Vec<str> fails { Error } { file_namespaces(include_temp)? }
+    fn databases() -> Vec<str> fails { Error } { file_namespaces(false)? }
+    fn search_path() -> Vec<str> fails { Error } { file_namespaces(false)? }
+    fn relations(schema: str,include_temp: bool) -> Vec<Relation> fails { Error } {
+        let kinds: FileRelationKinds = if include_temp && !schema.is_empty() { .Native } else { .Schema }
+        file_relations(schema,include_temp,kinds)?
+    }
+    fn search() -> Vec<Relation> fails { Error } { file_relations("",true,.Native)? }
+    fn completion(extra: str,purpose: IndexPurpose) -> NameIndex fails { Error } {
+        let path = file_namespaces(true)?
+        // A selected attachment must exist verbatim. SQL references instead
+        // resolve through the index using the session's identifier rules.
+        if purpose is .Suggestions && !extra.is_empty() && !path.contains(extra) {
+            fail .Input("Unknown SQLite attached namespace")
+        }
+        completion_path(path)?
+        let index = NameIndex { engine: Database.engine(),path }
+        for r in file_relations("",true)? { index.add(r.table.clone())? }
+        index
+    }
+    fn browse_source(t: Table) -> (Table,Vec<Column>) fails { Error } {
+        // Completion columns omit key and nullability evidence.
+        let (name,kind,_) = file_identity(t)?
+        let columns = file_columns(name,kind == "table")?
+        (move name,move columns)
+    }
+    fn restore_kind(t: Table) -> str fails { Error } {
+        Database.verify_file("main",.ReadIdentity)?
+        let (name,_,_) = file_identity(t)?
+        if name != t { return "" }
+        let g = metadata(sql"SELECT upper(type) FROM pragma_table_list WHERE schema=${t.schema} AND name=${t.name}",2)?
+        if g.rows.len() == 1 { g.value(0,0) } else { "" }
+    }
+    fn columns(t: Table) -> Vec<Column> fails { Error } { file_columns(t,false)? }
+    fn column_names(t: Table) -> Vec<str> fails { Error } { file_xinfo(t)?.strings(1) }
+    fn details(t: Table,move _projection: Option<Vec<Column>>) -> TableDetails fails { Error } {
+        // Recheck the full definition, including rowid, strict and PK facts.
+        file_details(t)?
+    }
+    fn constraints(t: Table) -> Vec<Grid> fails { Error } { file_constraints(t)? }
+    fn relationships(t: Table) -> Vec<Relationship> fails { Error } { file_relationships(t)? }
+    fn outgoing(t: Table) -> Vec<str> fails { Error } {
+        metadata(sql"""
+            SELECT DISTINCT x.name
+            FROM pragma_table_xinfo(${t.name},${t.schema}) x
+            JOIN (SELECT "from" AS name FROM pragma_foreign_key_list(${t.name},${t.schema})
+                  GROUP BY id HAVING count(*)=1) k ON k.name=x.name COLLATE NOCASE
+        """,2000)?.strings()
+    }
+    fn neighborhood(t: Table,limited: bool) -> Neighborhood fails { Error } {
+        let (table,kind,_) = file_identity(t)?
+        let tables = file_relations(table.schema,true)?
+        let result = Neighborhood { table: table.clone(),columns: file_columns(table,kind == "table")? }
+        result.edges = sqlite_edges(table,result.columns,file_foreign_keys(table)?,tables)?
+        result.scan(tables,limited)?
+        result
+    }
+    fn context() -> Explorer fails { Error } {
+        Explorer { database: select_sql("PRAGMA database_list")?.value(0,2),schema: "main" }
+    }
+    fn destination() -> CatalogDestination fails { Error } {
+        let epoch = Database.epoch()
+        let g = select_sql("PRAGMA database_list")?
+        if g.value(0,1) != "main" || g.value(0,2).is_empty() { fail .Conflict("Cannot verify the SQLite main database") }
+        .MainFile(Explorer { database: g.value(0,2),schema: "main",selected: "main",epoch })
+    }
+    fn refresh(_selected: str) -> CatalogRefresh { .Separate }
+}
+
+fn verify_main_file(profile: Profile,move result: Explorer) -> Explorer needs { Database,std.sys.Fs } fails { Error } {
+    let file = std.sys.Fs.stat(result.database) ?? fail .Conflict("Cannot verify SQLite file identity")
+    // database_list can still name the old destination after an unlink
+    // or a symlink retarget. Check both the configured name and the VFS.
+    let .Some(options) = profile.file else { fail .Conflict("Missing SQLite file path") }
+    if options.path != result.database {
+        let named = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(options.path)) ?? fail .Conflict("Cannot verify the configured SQLite file")
+        if named.file_id() != file.file_id() { fail .Conflict("The configured SQLite path changed. Reconnect and verify the file.") }
+    }
+    Database.verify_file("main",.ReadIdentity)?
+    result.file = .Some(file)
+    result.target = target_digest(result.live_profile(profile),result.file)?
+    result
+}
+
+fn file_namespaces(include_temp: bool) -> Vec<str> needs { Database } fails { Error } {
+    let dbs = select_sql("PRAGMA database_list")?
+    if dbs.rows.len() > 128 { fail .Limit("SQLite attachment count exceeds 128") }
+    let names: Vec<str> = []
+    // SQLite exposes temp for name resolution before the first temporary
+    // object exists, but omits it from database_list until it is opened.
+    if include_temp { names.push("temp") }
+    for i in 0..dbs.rows.len() {
+        let name = dbs.value(i, 1)
+        if name != "temp" { names.push(move name) }
+    }
+    names
+}
+
+@derive(Copy)
+enum FileRelationKinds { Schema, Native }
+
+fn file_relations(schema: str,include_temp: bool,kinds: FileRelationKinds = .Schema) -> Vec<Relation> needs { Database } fails { Error } {
+    let out: Vec<Relation> = []
+    let found = false
+    for db in file_namespaces(include_temp)? {
+        if !schema.is_empty() && db != schema { continue }
+        found = true
+        // Explorer pages need the native kind: sqlite_schema calls virtual
+        // tables and their shadow storage "table". Keep CLI labels stable.
+        let g = if kinds is .Native { metadata(sql"""
+            SELECT name,upper(type) FROM pragma_table_list
+            WHERE schema=${db} AND substr(name,1,7) <> 'sqlite_' COLLATE NOCASE
+            ORDER BY name LIMIT 10001
+        """)? } else { metadata(sql"""
+            SELECT name, upper(type) FROM ${ident_sql(db)}.sqlite_schema
+            WHERE type IN ('table','view') AND substr(name,1,7) <> 'sqlite_' COLLATE NOCASE
+            ORDER BY name LIMIT 10001
+        """)? }
+        if out.len() + g.rows.len() > 10000 { fail .Limit("SQLite catalog exceeds 10000 relations") }
+        for i in 0..g.rows.len() {
+            out.push(Relation { table: Table { schema: db.clone(), name: g.value(i,0) }, kind: g.value(i,1) })
+        }
+    }
+    if !found { fail .Input("Unknown SQLite namespace") }
+    out
+}
+
+fn file_relationships(t: Table) -> Vec<Relationship> needs { Database } fails { Error } {
+    let (target, _, _) = file_identity(t)?
+    let out: Vec<Relationship> = []
+    for rel in file_relations(target.schema,true)? {
+        if rel.kind != "TABLE" { continue }
+        let links = file_foreign_keys(rel.table)?
+        if links.rows.is_empty() { continue }
+        let cols = file_columns(rel.table, true)?
+        for link in file_links(rel.table, cols, links)? {
+            if link.source == target || link.referenced == target { out.push(link.clone()) }
+        }
+        if out.len() > 10000 { fail .Limit("Too many foreign keys") }
+    }
+    out
+}
+
+fn file_identity(t: Table) -> (Table, str, str) needs { Database } fails { Error } {
+    let g = metadata(sql"""
+        SELECT name, type, sql FROM ${ident_sql(t.schema)}.sqlite_schema
+        WHERE name=${t.name} COLLATE NOCASE AND type IN ('table','view') LIMIT 2
+    """)?
+    if g.rows.len() != 1 { fail .Query("SQLite table or view does not exist or is ambiguous") }
+    (Table { schema: t.schema.clone(), name: g.value(0,0) }, g.value(0,1), g.value(0,2))
+}
+
+fn file_xinfo(t: Table) -> Grid needs { Database } fails { Error } {
+    metadata(sql"""
+        SELECT cid,name,type,"notnull",dflt_value,pk,hidden
+        FROM pragma_table_xinfo(${t.name},${t.schema}) ORDER BY cid
+    """, 2000)?
+}
+
+fn file_columns(t: Table, ordinary: bool) -> Vec<Column> needs { Database } fails { Error } {
+    let g = file_xinfo(t)?
+    let cols: Vec<Column> = []
+    let force = false
+    let rowid = false
+    if ordinary {
+        let listed = metadata(sql"SELECT wr,strict FROM pragma_table_list WHERE schema=${t.schema} AND name=${t.name}", 2)?
+        if listed.rows.len() != 1 { fail .Query("SQLite table identity is ambiguous") }
+        force = listed.truth(0,0) || listed.truth(0,1)
+        let pk = metadata(sql"SELECT origin FROM pragma_index_list(${t.name},${t.schema}) WHERE origin='pk'", 2)?
+        let count: u64 = 0
+        for i in 0..g.rows.len() { if g.number(i,5) != 0 { count += 1 } }
+        rowid = count == 1 && pk.rows.is_empty()
+    }
+    for i in 0..g.rows.len() {
+        if g.value(i,6) == "1" { continue }
+        let pk = ordinary && g.number(i,5) != 0
+        let ty = g.value(i,2)
+        let nullable = !g.truth(i,3) && !(pk && (force || (rowid && upper(ty) == "INTEGER")))
+        cols.push(Column { name: g.value(i,1), data_type: move ty, nullable, primary_key: pk,
+            default_value: if ordinary { g.optional(i,4) } else { .None } })
+    }
+    cols
+}
+
+fn file_foreign_keys(t: Table) -> Grid needs { Database } fails { Error } {
+    metadata(sql"""
+        SELECT id,seq,"table","from","to",on_update,on_delete,match
+        FROM pragma_foreign_key_list(${t.name},${t.schema}) ORDER BY id,seq
+    """)?
+}
+
+fn file_links(t: Table, columns: Vec<Column>, rows: Grid) -> Vec<Relationship> needs { Database } fails { Error } {
+    let out: Vec<Relationship> = []
+    let implicit: Vec<str> = []
+    for i in 0..rows.rows.len() {
+        let name = "fk_${rows.value(i,0)}"
+        let target = rows.value(i,2)
+        if out.is_empty() || out[out.len()-1].name != name {
+            implicit.clear()
+            out.push(Relationship { name, source: t.clone(), referenced: Table { schema: t.schema.clone(), name: target.clone() },
+                on_update: rows.value(i,5), on_delete: rows.value(i,6) })
+        }
+        let source = rows.value(i,3)
+        let referenced = rows.value(i,4)
+        if rows.rows[i][4] is .Null {
+            if implicit.is_empty() {
+                implicit = metadata(sql"SELECT name FROM pragma_table_xinfo($target,${t.schema}) WHERE pk>0 ORDER BY pk")?.strings()
+            }
+            let ordinal = rows.number(i,1)
+            if ordinal >= implicit.len() { fail .Query("SQLite implicit referenced key unavailable") }
+            referenced = implicit[ordinal].clone()
+        }
+        let nullable = true
+        for c in columns { if c.name == source { nullable = c.nullable } }
+        let last = out.len() - 1
+        out[last].columns.push(KeyPair { source, referenced, nullable })
+    }
+    out
+}
+
+fn file_indexes(t: Table) -> Grid needs { Database } fails { Error } {
+    metadata(sql"""
+        SELECT seq,name,"unique",origin,partial FROM pragma_index_list(${t.name},${t.schema}) ORDER BY seq
+    """, 2000)?
+}
+
+fn file_details(requested: Table) -> TableDetails needs { Database } fails { Error } {
+    let (t, kind, definition) = file_identity(requested)?
+    let ordinary = kind == "table" && !upper(definition).starts_with("CREATE VIRTUAL")
+    let columns = file_columns(t, ordinary)?
+    let indexes: Vec<IndexInfo> = []
+    let g = file_indexes(t)?
+    for i in 0..g.rows.len() {
+        let name = g.value(i,1)
+        let parts = metadata(sql"SELECT coalesce(name,'<expression>') FROM pragma_index_xinfo($name,${t.schema}) WHERE key=1 ORDER BY seqno", 2000)?
+        let ddl = metadata(sql"SELECT sql FROM ${ident_sql(t.schema)}.sqlite_schema WHERE type='index' AND name=$name", 1)?
+        indexes.push(IndexInfo { name, unique: g.truth(i,2), columns: std.text.join(parts.strings(), ", "),
+            definition: ddl.optional(0,0) ?? "-- SQLite automatic index" })
+    }
+    let foreign_keys: Vec<ForeignKey> = []
+    let singles: Vec<str> = []
+    for link in file_links(t, columns, file_foreign_keys(t)?)? {
+        if link.columns.len() == 1 {
+            for c in columns {
+                if std.text.eq_ignore_ascii_case(c.name,link.columns[0].source) { singles.push(c.name.clone()); break }
+            }
+        }
+        foreign_keys.push(ForeignKey {
+            name: link.name.clone(), referenced_table: link.referenced.quoted(),
+            columns: std.text.join(link.columns.map { c => c.source.clone() }, ", "),
+            referenced_columns: std.text.join(link.columns.map { c => c.referenced.clone() }, ", "),
+            on_delete: link.on_delete.clone(), on_update: link.on_update.clone()
+        })
+    }
+    TableDetails { info: Structure { columns, indexes, foreign_keys, definition },singles }
+}
+
+fn file_constraints(t: Table) -> Vec<Grid> needs { Database } fails { Error } {
+    let objects = metadata(sql"""
+        SELECT type,name,tbl_name,rootpage,sql FROM ${ident_sql(t.schema)}.sqlite_schema
+        WHERE name=${t.name} COLLATE NOCASE OR tbl_name=${t.name} COLLATE NOCASE ORDER BY type,name
+    """)?
+    if objects.rows.is_empty() { fail .Query("SQLite object does not exist") }
+    let details = metadata(sql"""
+        SELECT il.name AS index_name,ix.seqno,ix.cid,ix.name,ix.desc,ix.coll,ix.key
+        FROM pragma_index_list(${t.name},${t.schema}) il JOIN pragma_index_xinfo(il.name,${t.schema}) ix
+        ORDER BY il.name,ix.seqno
+    """)?
+    [move objects, file_xinfo(t)?, file_indexes(t)?, move details, file_foreign_keys(t)?]
+}
+
+/// SQLite stores the spelling from REFERENCES, which may differ in ASCII
+/// case from the catalog. Canonicalize known names before matching identities.
+fn sqlite_edges(t: Table,cols: Vec<Column>,rows: Grid,tables: Vec<Relation>) -> Vec<Relationship> needs { Database } fails { Error } {
+    let links = file_links(t,cols,rows)?
+    let spelling = Map.new<str,Vec<str>>()
+    for i in 0..links.len() {
+        let name = links[i].referenced.name.clone()
+        for rel in tables {
+            if std.text.eq_ignore_ascii_case(rel.table.name,name) {
+                links[i].referenced = rel.table.clone()
+                break
+            }
+        }
+        let target = links[i].referenced
+        if spelling.lookup(target.name).is_none() {
+            let fields = metadata(sql"SELECT name FROM pragma_table_xinfo(${target.name},${target.schema}) ORDER BY cid",2000)?.strings()
+            let _ = spelling.put(target.name.clone(),move fields)
+        }
+        let fields = spelling.lookup(target.name) ?? fail .Conflict("Missing referenced columns")
+        for j in 0..links[i].columns.len() {
+            for c in cols {
+                if std.text.eq_ignore_ascii_case(links[i].columns[j].source,c.name) {
+                    links[i].columns[j].source = c.name.clone()
+                    links[i].columns[j].nullable = c.nullable
+                    break
+                }
+            }
+            for c in fields {
+                if std.text.eq_ignore_ascii_case(links[i].columns[j].referenced,c) {
+                    links[i].columns[j].referenced = c.clone()
+                    break
+                }
+            }
+        }
+    }
+    links
+}
+
+fn Neighborhood.scan(mut n: Neighborhood,tables: Vec<Relation>,limited: bool) needs { Database } fails { Error } {
+    let others = 0u64
+    for rel in tables { if rel.kind == "TABLE" && rel.table != n.table { others += 1 } }
+    if limited && others > 32 { n.warnings.push("Partial SQLite incoming keys: first 32 of $others other tables scanned. Expand other tables to check for more.") }
+    let scanned = 0u64
+    for rel in tables {
+        if rel.kind != "TABLE" || rel.table == n.table { continue }
+        if limited && (scanned >= 32 || n.edges.len() > 128) { break }
+        scanned += 1
+        try {
+            let rows = file_foreign_keys(rel.table)?
+            for i in 0..rows.rows.len() {
+                if std.text.eq_ignore_ascii_case(rows.value(i,2),n.table.name) { break }
+            } else { continue }
+            let cols = file_columns(rel.table,true)?
+            let edges = sqlite_edges(rel.table,cols,rows,tables)?
+            for edge in move edges {
+                if edge.referenced == n.table { n.edges.push(move edge) }
+            }
+        } catch { e => {
+            if !limited || e is .Cancelled(_) || e is .Deadline { fail e }
+            if n.warnings.len() < 8 { n.warnings.push("Incoming keys unavailable for ${rel.table.quoted()}: ${e.message()}") }
+        } }
+        if n.edges.len() > 10000 { fail .Limit("Too many foreign keys") }
+    }
+}

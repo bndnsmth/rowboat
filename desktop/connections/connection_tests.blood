@@ -1,0 +1,1216 @@
+namespace rowboat
+
+test "private fields project graphemes, including clipboard edits and newlines from URLs" {
+    let f = PrivateField {}
+    f.fill(.Some("a👩‍💻b\n"))
+    assert f.mask.value == "••••" && f.read() == .Some("a👩‍💻b\n")
+    let selected = ui.FieldSelection { anchor: 6,caret: 3 }
+    assert !f.change(ui.FieldChange { operation: .Select,selection: selected },8191)?
+    assert f.mask.selected() == "•" && f.read() == .Some("a👩‍💻b\n")
+    assert f.change(ui.FieldChange { operation: .Paste,selection: selected,text: "🧭" },8191)?
+    assert f.read() == .Some("a🧭b ") && f.mask.value == "••••"
+    let last = f.mask.rev
+    assert f.change(ui.FieldChange { operation: .Backspace,selection: f.mask.selection },8191)?
+    assert f.read() == .Some("ab ") && f.mask.value == "•••"
+    assert !f.change(ui.FieldChange { operation: .Type,selection: f.mask.selection,basis: .Some(last),text: "a" },8191)?
+    assert (try f.change(ui.FieldChange { operation: .Paste,selection: f.mask.selection,text: "four" },3)).is_err()
+    assert f.read() == .Some("ab ")
+    f.fill(.None)
+    let _ = f.change(ui.FieldChange { operation: .Undo,selection: f.mask.selection },8191)?
+    assert f.read().is_none() && f.mask.value.is_empty()
+}
+
+test "connection URL fill is all or nothing and never serializes credentials" {
+    provide { std.sys.Host } {
+        let state = State {}
+        let f = ConnectForm { engine: .PostgreSQL,name: "Reports",automatic: false,read_only: true,group: "Sales" }
+        f.net.ssh = true
+        f.net.jump_user = "jump"
+        f.net.jump_host = "tunnel.example.com"
+        let url = "postgresql://alice:secret%0A@db.example.com:1111/books?sslmode=verify-full&sslrootcert=/etc/ca"
+        f.net.url.fill(.Some(url))
+        assert !f.net.url.mask.value.contains("alice")
+        let r = f.request(state)?
+        assert f.net.url.read().is_none() && r.password == .Some("secret\n")
+        assert r.profile.port == 1111 && r.profile.read_only && r.profile.ssh.is_some()
+        assert r.profile.name == "Reports" && r.profile.group == "Sales" && r.profile.ssl_ca == .Some("/etc/ca")
+        assert !std.json.encode(r.profile).contains("secret")
+        let err = try { f.fill_url(state,"postgres://s:unsafe@change/this?host=unsafe")?; "" } catch { e => e.message() }
+        assert !err.is_empty() && !err.contains("unsafe") && f.net.host == "db.example.com" && f.invalid == .Some(.Url)
+        f.fill_url(state,"postgres://bob@db.example.com/books")?
+        assert f.net.password.read() == .Some("") && f.net.ca.is_empty()
+        f.net.jump_port = "0"
+        assert (try f.request(state)).is_err()
+        assert f.invalid == .Some(.JumpPort) && f.section is .Ssh
+        f.net.jump_port = "22"
+        f.net.key = "/client"
+        // Offline metadata can include one path. A live TLS connection
+        // still requires a complete explicit identity before opening.
+        let incomplete = f.request(state)?.profile
+        assert incomplete.ssl_key == .Some("/client") && incomplete.ssl_cert.is_none()
+        assert (try postgres_root(incomplete)) is .Err(.Connect(_))
+        f.net.cert = "/client\n"
+        assert (try f.request(state)).is_err() && f.invalid == .Some(.Cert) && f.section is .Tls
+        assert !connection_issue(.Connect("password authentication failed: secret"),r.profile).message().contains("secret")
+        assert !connection_issue(.Connect("secret"),r.profile).message().contains("secret")
+    }
+}
+
+test "SQLite probes and reopening profiles never inherit file creation permission" {
+    provide { std.sys.Host,Drivers } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-probe")?
+        defer dir.close_quiet()
+        let path = dir.join("sales.db")?
+        let f = ConnectForm { create: true }
+        let state = State { connections: [Profile.offline("Sales"),Profile.offline("sales (2)")] }
+        f.input(.Path,path.clone(),state)?
+        assert f.name == "sales (3)"
+        let request = f.request(state,true)?
+        assert request.profile.file is .Some(file) && file.mode is .OpenExisting
+        let t = Ticket.new(1000)?
+        defer t.close()
+        let failed = try { let db = Session.open(request.profile,"",t)?; db.close(); false } catch {
+            Error.Connect(why) => why.contains("does not exist")
+            e => fail e
+        }
+        assert failed && !present(path)?
+        let saved = f.request(state)?.profile
+        assert saved.file is .Some(file) && file.mode is .CreateIfMissing
+        assert !ConnectForm.from(saved)?.create && existing_profile(saved).file == request.profile.file
+        f.input(.Name,"Annual",state)?
+        f.input(.Path,"./other.db",state)?
+        assert f.name == "Annual" && f.request(state)?.profile.file is .Some(db) && db.path == "./other.db"
+    }
+}
+
+test "connection fields trim Unicode separators before validation and keep exact credentials and identity" {
+    provide { std.sys.Host } {
+        let state = State {}
+        let f = ConnectForm { engine: .PostgreSQL,automatic: false,name: "\u{3000}Ledger\u{a0}",group: "  Work\u{2002}" }
+        f.net = NetworkForm { host: "\u{3000}SQL.Example ",database: "\u{2002}Two words  ",username: " test\u{202f}",
+            port: " +5432\u{2003}",ca: " \u{3000}",cert: " /secrets/cert.pem  ",key: " /secrets/key.pem  ",
+            ssh: true,jump_host: " Server.Example\u{2003}",jump_user: "\u{a0}jump ",jump_port: " 22 ",identity: " /keys/a b " }
+        f.net.password.fill(.Some(" \u{2003}private\n "))
+        f.net.url.fill(.Some("\u{3000} "))
+        let r = f.request(state)?
+        let p = r.profile
+        assert p.host == "SQL.Example" && p.port == 5432 && p.database == "Two words" && p.username == "test"
+        assert p.name == "Ledger" && p.group == "Work" && p.ssl_ca.is_none() && p.ssl_cert == .Some("/secrets/cert.pem")
+        assert p.ssh is .Some(ssh) && ssh.host == "Server.Example" && ssh.username == "jump" && ssh.identity_file == .Some("/keys/a b")
+        assert r.password == .Some(" \u{2003}private\n ") && !std.json.encode(p).contains("private")
+        let edit = ConnectForm.from(p)?
+        assert edit.request(state)?.password.is_none()
+        edit.net.username = "different"
+        assert edit.request(state)?.password == .Some("")
+        f.net.host = "\tSQL.Example"
+        assert (try f.request(state)).is_err() && f.invalid == .Some(.Host)
+        f.net.host = "SQL.Example"
+        f.net.jump_user = "two words"
+        assert (try f.request(state)).is_err() && f.invalid == .Some(.JumpUser)
+        let file = ConnectForm { path: "\u{3000}/folder/name here.db\u{a0}" }
+        let local = file.request(state)?.profile
+        assert local.name == "name here" && local.file is .Some(db) && db.path == "/folder/name here.db"
+        for path in [" \u{a0}", " :memory: ", " FiLE:foo ", " SQLITE:/tmp/test", "\n/tmp/sql"] {
+            file.path = path.clone()
+            assert (try file.request(state,true)).is_err() && file.invalid == .Some(.Path)
+        }
+    }
+}
+
+test "engine drafts preserve separate policies, explicit creation, automatic file stems and imported credentials" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let store = Store { path: "" }
+        let s = Workbench {}
+        s.manage(.Start(.SQLite,.General),pool,0,store,w)?
+        let open = pool.inputs[0].try_recv()?
+        assert open.work is .ChooseFile(false)
+        s.finish_manager(Finished { key: open.key,answer: .Chosen(.Some("/missing/acct.雪.sqlite")) },pool,store,w)?
+        assert s.draft.name == "acct.雪" && !s.draft.create && s.pending == 0
+        s.manage(.Create,pool,0,store,w)?
+        s.manage(.Choice(.Path),pool,0,store,w)?
+        let create = pool.inputs[0].try_recv()?
+        assert create.work is .ChooseFile(true)
+        s.finish_manager(Finished { key: create.key,answer: .Chosen(.None) },pool,store,w)?
+        s.manage(.Engine(.PostgreSQL),pool,0,store,w)?
+        s.manage(.ReadOnly,pool,0,store,w)?
+        s.draft.fill_url(s.state,"postgres://reader:secret%0A@localhost/ledger")?
+        assert s.draft.read_only && s.draft.net.password.read() == .Some("secret\n")
+        s.manage(.Engine(.SQLite),pool,0,store,w)?
+        assert s.draft.create && !s.draft.read_only && s.draft.name == "acct.雪"
+        s.manage(.Type(.Path,"/missing/.ledger"),pool,0,store,w)?
+        assert s.draft.name == ".ledger"
+        s.manage(.Engine(.PostgreSQL),pool,0,store,w)?
+        assert s.draft.read_only && s.draft.net.password.read() == .Some("secret\n")
+        assert s.manager.job == 0 && s.pending == 0 && s.state.connections.is_empty()
+    }
+}
+
+test "desktop URL sharing projects the reviewed PostgreSQL fields without a password or policy downgrade" {
+    provide { std.sys.Host } {
+        let state = State {}
+        let f = ConnectForm { engine: .PostgreSQL }
+        f.fill_url(state,"postgres://u%40x:sensitive%0A@[::1]/a%2Fb?sslmode=verify-full&sslrootcert=%2Fca")?
+        f.net.remember = true
+        let url = f.share_url()?
+        assert url == "postgresql://u%40x@[::1]:5432/a%2Fb?sslmode=verify%2Dfull&sslrootcert=%2Fca"
+        assert parse_url(url)?.password.is_none() && f.net.password.read() == .Some("sensitive\n")
+        f.read_only = true
+        assert (try f.share_url()).is_err()
+        f.read_only = false
+        f.net.ssh = true
+        f.net.jump_host = "relay.example"
+        f.net.jump_user = "jump"
+        assert (try f.share_url()).is_err()
+        f.net.ssh = false
+        f.net.url.fill(.Some("postgres://other:secret@other/other"))
+        assert (try f.share_url()) is .Err(.Conflict(_))
+        let oversized = "postgres://reader:secret@host/"
+        for _ in 0..1024 { oversized.push("0123456789abcdef") }
+        assert (try f.fill_url(state,oversized)) is .Err(.Limit(_))
+        assert f.net.host == "::1" && f.net.password.read() == .Some("sensitive\n")
+    }
+}
+
+test "Quick Open restores one owner, reviews in its window and cannot create a missing saved database" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let p = file_profile("/missing/workshop.sqlite",.CreateIfMissing)?
+        for separate in [false,true] {
+            let s = Workbench { state: State { connections: [p.clone()] } }
+            let main = s.space(Profile.offline())
+            let old = Desk.new(78,p.clone(),Explorer {},false)
+            old.tabs[0].editor.replace("DELETE FROM invoices;",.SQLite)
+            s.archived.push(old.capture(s.state))
+            let source = s.spaces[main].id
+            for msg in [PickerMsg.Show(.Quick),.Text(if separate { "open window" } else { "workshop.sqlite" }),.Choose(.None,false)] {
+                let event = s.message(0,source,.Picker(msg.clone()))
+                s.route(move event,pool,store,writer,0)?
+            }
+            assert !s.browser && s.spaces.len() == 2 && s.archived.is_empty()
+            let i = s.owner(p.id) ?? fail Error.Input("No restored workspace")
+            let id = s.spaces[i].id
+            let host = if separate { id } else { 0u64 }
+            assert s.spaces[i].separate == separate && s.active == (if separate { main } else { i })
+            assert s.spaces[i].panel is .Login(f) && f.profile == p && !s.spaces[i].online
+            assert s.spaces[i].tabs[0].editor.text == "DELETE FROM invoices;" && s.pending == 0
+            assert s.open_profile(p.id,true)? is .Some(.Activate(existing)) && existing == id && s.spaces.len() == 2
+            let stale = s.message(host,id,.Login(.Connect))
+            let cancel = s.message(host,id,.Dismiss)
+            s.route(move cancel,pool,store,writer,0)?
+            assert s.spaces[i].panel is .None && s.pending == 0
+            assert s.open_profile(p.id,false)? is .Some(.Activate(existing)) && existing == id
+            s.route(move stale,pool,store,writer,0)?
+            assert s.pending == 0 && s.spaces[i].panel is .Login(_)
+            let current = s.message(host,id,.Login(.Connect))
+            s.route(move current,pool,store,writer,0)?
+            assert s.pending != 0 && s.target == id && s.spaces[i].panel is .None
+            let slot = id%pool.inputs.len()
+            assert pool.inputs[slot].len() == 1
+            let job = pool.inputs[slot].recv() ?? fail Error.Input("No connection")
+            assert job.work is .Open { request,purpose: .Open } && request.profile == existing_profile(p) && request.password.is_none()
+            s.finish(Finished { key: job.key,answer: .Open(existing_profile(p),Explorer {},.None) },pool)?
+            assert s.spaces[i].online && s.spaces[i].tabs[0].editor.text == "DELETE FROM invoices;"
+            assert s.state.connections[0] == p && pool.inputs[slot].len() == 0 && s.state.history.is_empty()
+            assert s.open_profile(p.id,false)? is .Some(.Activate(existing)) && existing == id && s.spaces[i].panel is .None
+        }
+    }
+}
+
+test "Quick Open guards changed destinations, session-only credentials, and uncertain transactions" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://user@example.org/orders")?.profile
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        let i = s.space(p)
+        let id = s.spaces[i].id
+        let _ = s.open_profile(p.id,false)?
+        let edit = ui.FieldChange { operation: .Paste,selection: ui.FieldSelection {},text: "only-in-ram" }
+        s.login(.Password(move edit),pool,0,store,writer)?
+        assert s.spaces[i].panel.unstaged() && s.spaces[i].panel is .Login(f) && f.password.mask.value == "•••••••••••"
+        assert !std.json.encode(s.snapshot()).contains("only-in-ram") && !std.json.encode(s.state).contains("only-in-ram")
+        s.state.connections[0].host = "other.example"
+        assert (try s.login(.Connect,pool,0,store,writer)) is .Err(.Conflict(_))
+        assert s.pending == 0 && s.spaces[i].panel is .Login(_)
+        s.state.connections[0] = p.clone()
+        s.login(.Connect,pool,0,store,writer)?
+        assert s.target == id && s.pending != 0 && pool.inputs[1].len() == 1
+        let job = pool.inputs[1].recv() ?? fail Error.Input("Missing login")
+        assert job.work is .Open { request,.. } && request.profile == p && request.password == .Some("only-in-ram")
+        s.finish(Finished { key: job.key,answer: .Open(p.clone(),Explorer {},.Some("only-in-ram")) },pool)?
+        s.spaces[i].transaction = .Unknown
+        let _ = s.open_profile(p.id,false)?
+        assert s.spaces[i].panel is .Login(f) && f.unknown && !f.password.supplied
+        s.login(.Connect,pool,0,store,writer)?
+        assert s.browser && s.unknown_owner() && s.draft.acknowledged.is_none() && s.manager.session_only
+        assert (try s.submit_form(pool,store,writer,.Connect)) is .Err(.Conflict(_))
+        assert s.pending == 0 && pool.inputs[1].len() == 0 && s.state.history.is_empty()
+    }
+}
+
+test "lost session recovery preserves staged values as evidence before the next handshake and never resubmits them" {
+    provide { std.sys.Host,Drivers,Buffered,IsolatedState,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-unknown-reconnect")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let lock = store.lock()?
+        defer std.sys.close_quiet(move lock)
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let original = file_profile(dir.join("items.sqlite")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(original,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let p = existing_profile(original)
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.tabs[0].editor.replace("DELETE FROM items;",.SQLite)
+            d.paste_text("preserve me")?
+            let s = Workbench { browser: false,spaces: [move d],state: State { connections: [p.clone()] } }
+            let before = s.snapshot().workspaces[0].staged[0].clone()
+            assert before.phase is .Staged && !CommandAction.Reconnect.reason(s.spaces[0]).is_empty()
+            assert (try s.connect_workspace(pool,true)) is .Err(.Conflict(_)) && !s.browser
+            s.spaces[0].transaction = .Unknown
+            s.spaces[0].accept_context(.Unchanged)
+            let expected = before.clone()
+            expected.phase = .Stale
+            assert s.snapshot().workspaces[0].staged == [expected.clone()]
+            assert CommandAction.Reconnect.reason(s.spaces[0]).is_empty()
+            let _ = s.open_profile(p.id,false)?
+            assert s.spaces[0].panel is .Login(f) && f.unknown
+            s.login(.Connect,pool,0,store,writer)?
+            assert s.browser && s.manager.session_only
+            let review = s.replacement() ?? fail Error.Input("Missing replacement review")
+            assert review.rows == 1 && review.changes != 0 && review.result == .Some(s.spaces[0].result_target())
+            assert (try s.submit_form(pool,store,writer,.Connect)) is .Err(.Conflict(_))
+            s.manage(.Acknowledge(review.clone()),pool,0,store,writer)?
+            s.spaces[0].tabs[1].results[0].changes += 1
+            assert (try s.submit_form(pool,store,writer,.Connect)) is .Err(.Conflict(_))
+            assert (try s.manage(.Acknowledge(review),pool,0,store,writer)) is .Err(.Conflict(_))
+            let fresh = s.replacement() ?? fail Error.Input("Missing refreshed review")
+            s.manage(.Acknowledge(fresh),pool,0,store,writer)?
+            let file = dir.join("session.json")?
+            private_directory(file)?
+            assert (try s.submit_form(pool,store,writer,.Connect)) is .Err(.Storage(_))
+            assert s.pending == 0 && pool.inputs[1].len() == 0 && s.spaces[0].detached.is_empty()
+            assert s.spaces[0].staged is .Some(st) && st.marker == before && !st.submitting
+            assert s.spaces[0].tabs[1].results[0].display_cell(0,1) == .Text("preserve me")
+            std.sys.Fs.remove_tree(file)?
+            s.submit_form(pool,store,writer,.Connect)?
+            let first = pool.inputs[1].try_recv()?
+            assert first.work is .Open { purpose: .ReplaceUnknown,.. } && s.pending == first.key.serial
+            assert s.spaces[0].staged.is_none() && s.spaces[0].detached == [expected.clone()]
+            assert s.spaces[0].tabs[1].results[0].display_cell(0,1) == .Text("red")
+            assert store.recover()? == s.snapshot() && !s.has_storage_error()
+            s.finish(Finished { key: first.key,transaction: .Unknown,answer: .Failed(.Attention(.File)) },pool)?
+            assert s.draft.acknowledged.is_none() && (try s.submit_form(pool,store,writer,.Connect)) is .Err(.Conflict(_))
+            assert s.spaces[0].detached == [expected.clone()] && pool.inputs[1].len() == 0
+            let retry = s.replacement() ?? fail Error.Input("Missing retry review")
+            assert retry.rows == 0 && retry.result.is_none()
+            s.manage(.Acknowledge(retry),pool,0,store,writer)?
+            s.submit_form(pool,store,writer,.Connect)?
+            let job = pool.inputs[1].try_recv()?
+            assert job.work is .Open { purpose: .ReplaceUnknown,.. }
+            s.finish(Finished { key: job.key,answer: .Open(p.clone(),inspect_session(p,"")?,.None) },pool)?
+            assert s.spaces[0].tabs[0].editor.text == "DELETE FROM items;" && s.state.history.is_empty()
+            assert s.spaces[0].detached == [expected.clone()] && s.spaces[0].staged.is_none()
+            assert pool.inputs[1].try_recv()?.work is .Resume(_) && pool.inputs[1].len() == 0
+            s.spaces[0].running = 0
+            s.spaces[0].recovery_form(.Some(expected.id.clone()),0)?
+            assert (try s.spaces[0].recovery_input(.Validate,pool,0)) is .Err(.Conflict(_))
+            assert scalar("SELECT name FROM items WHERE id=1")? == "red" && pool.inputs[1].len() == 0
+        }
+    }
+}
+
+test "unknown session settings cannot change a profile or forget credentials before a successful checkpoint" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-replace-settings")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let p = parse_url("postgres://writer@original.example/work")?.profile
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        store.save(s.state)?
+        let i = s.space(p)
+        s.spaces[i].renew(p.clone(),Explorer {},s.state,.Some("temporary"))
+        s.spaces[i].transaction = .Unknown
+        s.manage(.Settings,pool,0,store,w)?
+        let review = s.replacement() ?? fail Error.Input("Missing review")
+        s.manage(.Acknowledge(review.clone()),pool,0,store,w)?
+        s.manage(.Type(.Host,"another.example"),pool,0,store,w)?
+        s.manage(.Forget,pool,0,store,w)?
+        assert s.draft.acknowledged.is_none()
+        assert (try s.submit_form(pool,store,w,.Connect)) is .Err(.Conflict(_))
+        assert (try s.manage(.Acknowledge(review),pool,0,store,w)) is .Err(.Conflict(_))
+        let current = s.replacement() ?? fail Error.Input("Missing updated review")
+        s.manage(.Acknowledge(current),pool,0,store,w)?
+        private_directory(dir.join("session.json")?)?
+        assert (try s.submit_form(pool,store,w,.Connect)) is .Err(.Storage(_))
+        assert pool.inputs[0].len() == 0 && pool.inputs[1].len() == 0 && s.manager.job == 0
+        assert s.pending == 0 && s.state.connections == [p.clone()] && store.load()?.connections == [p.clone()]
+    }
+}
+
+test "connecting Explorer accepts local text without catalog access and preserves focus when the session arrives" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://user@example.org/orders")?.profile
+        let s = Workbench { browser: false,state: State { connections: [p.clone()] } }
+        let i = s.space(p)
+        let id = s.spaces[i].id
+        let slot = id%pool.inputs.len()
+        let old = s.message(0,id,.Desk(.Search("old")))
+        s.connect(pool,Request { profile: p.clone() })?
+        let job = pool.inputs[slot].try_recv()?
+        assert !s.spaces[i].can_browse_session() && !s.current_message(old)
+        for a in [DeskMsg.Search("cust"),.Search("custom"),.TreeMove(.End),.TreeOpen(true),.Refresh("public")] {
+            let msg = s.message(0,id,.Desk(a.clone()))
+            s.route(move msg,pool,store,writer,0)?
+        }
+        assert s.spaces[i].search == "custom" && s.spaces[i].explorer_focus
+        let focus = s.focus_targets()[0].key
+        assert focus == desk_root().child("work").child("explorer").child("search")
+        let late = s.message(0,id,.Desk(.Search("late")))
+        s.finish(Finished { key: job.key,answer: .Open(p,Explorer { selected: "public" },.None) },pool)?
+        assert !s.current_message(late) && s.spaces[i].can_browse_session()
+        assert s.focus_targets()[0].key == focus && s.spaces[i].search == "custom"
+        assert pool.inputs[slot].len() == 0 && s.state.history.is_empty()
+    }
+}
+
+test "a pending satellite reconnect allows typing but no SQL on either side of the worker handoff" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://user@example.org/orders")?.profile
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        let main = s.space(Profile.offline())
+        let i = s.space(p)
+        let id = s.spaces[i].id
+        let slot = id%pool.inputs.len()
+        s.spaces[i].renew(p.clone(),Explorer {},s.state,.Some("temporary"))
+        s.toggle_window(i)
+        let form = s.message(id,id,.ConnectWorkspace(true))
+        s.route(move form,pool,store,writer,0)?
+        assert s.browser && s.active == main && s.reconnect == .Some(s.spaces[i].session_owner())
+        let send = s.message(0,0,.Manage(.Save(true)))
+        s.route(move send,pool,store,writer,0)?
+        let job = pool.inputs[slot].try_recv()?
+        assert s.pending == job.key.serial && s.target == id && job.work is .Open { request,.. } &&
+            request.password == .Some("temporary")
+        let edit = input_at(.Text { text: "DELETE FROM invoices;" },0.0,0.0)
+        let typing = s.message(id,id,.Desk(.Edit(1,false,move edit,8.0,19.0)))
+        s.route(move typing,pool,store,writer,0)?
+        assert s.spaces[i].tabs[0].editor.text == "DELETE FROM invoices;"
+        let stale = s.message(id,id,.Desk(.Run(true)))
+        for action in [Msg.Desk(.Run(true)),.Desk(.Begin),.Desk(.Disconnect),.New,.Browser,.Picker(.Show(.Quick)),.MoveWindow] {
+            let event = s.message(id,id,action.clone())
+            s.route(move event,pool,store,writer,0)?
+        }
+        assert pool.inputs[slot].len() == 0 && s.pending == job.key.serial && s.manager.session_only
+        let token = Ticket.new(1000)?
+        defer token.close()
+        defer retire(job.key.serial,pool.gate)
+        token.register(job.key.serial,pool.gate)
+        assert claim_delivery(pool.gate,job.key.serial)
+        let late = s.message(0,0,.Stop(job.key.serial))
+        s.route(move late,pool,store,writer,0)?
+        token.check()?
+        s.finish(Finished { key: job.key,answer: .Open(p.clone(),Explorer {},.Some("temporary")) },pool)?
+        s.route(move stale,pool,store,writer,0)?
+        assert s.pending == 0 && s.activation == .Some(id) && s.spaces[i].generation == 2
+        assert s.spaces[i].tabs[0].editor.text == "DELETE FROM invoices;" && s.state.history.is_empty() && pool.inputs[slot].len() == 0
+    }
+}
+
+test "session edits test and reconnect to the reviewed endpoint without reusing another login or publishing settings" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://reader@original.example/orders")?.profile
+        let s = Workbench { writable: false,state: State { connections: [p.clone()] } }
+        let i = s.space(p)
+        s.spaces[i].renew(p.clone(),Explorer { database: "orders" },s.state,.Some("old-password"))
+        s.spaces[i].tabs[0].editor.replace("DELETE FROM invoices;",.PostgreSQL)
+        s.connect_workspace(pool,true)?
+        let stale = s.message(0,0,.Manage(.Save(true)))
+        s.manage(.EditSession,pool,0,store,w)?
+        s.route(move stale,pool,store,w,0)?
+        assert s.manager.session_fields && s.pending == 0 && s.draft.net.password.read() == .Some("old-password")
+        s.manage(.Type(.Host,"other.example"),pool,0,store,w)?
+        assert !s.draft.net.password.supplied && s.session_request(true)?.password == .Some("")
+        s.manage(.Type(.Database,"ledger"),pool,0,store,w)?
+        s.manage(.ReadOnly,pool,0,store,w)?
+        s.manage(.Test,pool,0,store,w)?
+        let probe = pool.inputs[s.target%pool.inputs.len()].try_recv()?
+        assert probe.key.workspace != s.spaces[i].id && probe.work is .Open { purpose: .Probe,request } &&
+            request.password == .Some("") && request.profile.host == "other.example" && request.profile.read_only
+        s.finish(Finished { key: probe.key,answer: .Failed(.Attention(.Refused)) },pool)?
+        assert s.manager.retry_test()
+        s.recover_connection(pool,store,w)?
+        let retry = pool.inputs[s.target%pool.inputs.len()].try_recv()?
+        assert retry.key.workspace != s.spaces[i].id && retry.work is .Open { purpose: .Probe,.. }
+        assert s.spaces[i].profile == p && s.spaces[i].session_secret == .Some("old-password")
+        s.finish(Finished { key: retry.key,answer: .Failed(.Attention(.Tls)) },pool)?
+        s.recover_connection(pool,store,w)?
+        assert s.manager.session_only && s.manager.session_fields && s.draft.section is .Tls && s.draft.net.host == "other.example"
+        s.manage(.Tls("verify-full"),pool,0,store,w)?
+        s.manage(.Section(.General),pool,0,store,w)?
+        s.draft.net.password.fill(.Some("temporary"))
+        assert (try s.submit_form(pool,store,w,.Save)) is .Err(.Conflict(_))
+        s.submit_form(pool,store,w,.Connect)?
+        let first = pool.inputs[s.target%pool.inputs.len()].try_recv()?
+        assert first.key.workspace == s.spaces[i].id && first.work is .Open { purpose: .Open,request } &&
+            request.password == .Some("temporary") && request.profile.host == "other.example" &&
+            request.profile.id == p.id && request.profile.ssl_mode == "verify-full" && request.profile.database == "ledger"
+        let active = s.session_request(false)?.profile
+        s.finish(Finished { key: first.key,answer: .Open(active.clone(),Explorer { database: "ledger" },.Some("temporary")) },pool)?
+        assert s.state.connections == [p.clone()] && s.spaces[i].profile == active && s.spaces[i].profile.read_only
+        assert s.spaces[i].tabs[0].editor.text == "DELETE FROM invoices;" && s.state.history.is_empty()
+        assert pool.inputs[0].len() == 0 && s.manager.job == 0 && s.spaces[i].running == 0
+        s.connect_workspace(pool,true)?
+        assert s.draft.net.host == "other.example" && s.draft.net.password.read() == .Some("temporary")
+        s.draft.net.password.fill(.None)
+        assert s.session_request(false)?.password == .Some("")
+        s.manage(.EditSession,pool,0,store,w)?
+        assert s.session_request(true)?.password == .Some("")
+    }
+}
+
+test "connection settings and submission recheck the old transaction before saving a changed login" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        let i = s.space(p)
+        s.spaces[i].renew(p.clone(),Explorer {},s.state,.Some("temporary"))
+        for tx in [Transaction.Active,.Failed] {
+            s.spaces[i].transaction = tx
+            assert !CommandAction.ConnectionSettings.reason(s.spaces[i]).is_empty()
+            assert (try s.manage(.Settings,pool,0,store,w)) is .Err(.Conflict(_))
+            assert !s.browser && s.reconnect.is_none()
+        }
+        s.spaces[i].transaction = .Idle
+        s.manage(.Settings,pool,0,store,w)?
+        s.manage(.Type(.Host,"other.example"),pool,0,store,w)?
+        s.manage(.Forget,pool,0,store,w)?
+        s.spaces[i].transaction = .Active
+        assert (try s.submit_form(pool,store,w,.Connect)) is .Err(.Conflict(_))
+        assert (try s.submit_form(pool,store,w,.Save)) is .Err(.Conflict(_))
+        assert s.manager.job == 0 && s.pending == 0 && pool.inputs[0].len() == 0 && s.state.connections == [p.clone()]
+    }
+}
+
+test "a keyring receipt cannot publish changed settings over another transaction, session or window" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-credential-owner")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        for change in 0..4 {
+            let s = Workbench { state: State { connections: [p.clone()] } }
+            store.save(s.state)?
+            let i = s.space(p)
+            s.spaces[i].renew(p.clone(),Explorer {},s.state,.Some("initial"))
+            s.manage(.Settings,pool,0,store,w)?
+            s.draft.net.url.fill(.Some("postgres://user:imported@remote.example/work"))
+            s.manage(.Fill(false),pool,0,store,w)?
+            assert s.draft.net.password.read() == .Some("imported")
+            s.manage(.Type(.User,"new-user"),pool,0,store,w)?
+            assert s.draft.net.password.read().is_none() && s.draft.request(s.state,true)?.password == .Some("")
+            s.draft.net.password.fill(.Some("new-secret"))
+            s.manage(.Remember,pool,0,store,w)?
+            s.submit_form(pool,store,w,.Connect)?
+            let clear = pool.inputs[0].try_recv()?
+            assert clear.work is .Credential(_, .Forget) && s.manager.writing()
+            match change {
+                0 => s.spaces[i].transaction = .Active
+                1 => s.spaces[i].generation += 1
+                2 => s.spaces[i].host_epoch += 1
+                _ => s.spaces[i].transaction = .Unknown
+            }
+            let reply = Finished { key: clear.key,answer: .Credential(.None) }
+            assert (try s.finish_manager(move reply,pool,store,w)) is .Err(.Storage(_))
+            assert s.state.connections == [p.clone()] && store.load()?.connections == [p.clone()]
+            assert s.pending == 0 && pool.inputs[0].len() == 0 && pool.inputs[1].len() == 0 && !s.manager.writing()
+        }
+    }
+}
+
+test "manager actions and credential edits cannot cross a reopened form or a changed satellite session" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://user@example.org/orders")?.profile
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        let i = s.space(p)
+        let _ = s.open_profile(p.id,false)?
+        let edit = ui.FieldChange { operation: .Paste,selection: ui.FieldSelection {},text: "only-for-reviewed-server" }
+        s.login(.Password(move edit),pool,0,store,writer)?
+        s.login(.Settings,pool,0,store,writer)?
+        assert s.browser && s.draft.net.password.supplied && !s.draft.net.remember
+        s.manage(.Type(.Host,"different.example"),pool,0,store,writer)?
+        assert s.draft.net.password.read().is_none() && s.draft.request(s.state,true)?.password == .Some("")
+        let change = s.message(0,0,.Manage(.Type(.Host,"stale.example")))
+        let save = s.message(0,0,.Manage(.Save(true)))
+        s.reset_form(pool)
+        s.manage(.Settings,pool,0,store,writer)?
+        s.route(move change,pool,store,writer,0)?
+        s.route(move save,pool,store,writer,0)?
+        assert s.draft.net.host == p.host && s.pending == 0 && s.manager.job == 0 && pool.inputs[1].len() == 0
+        s.spaces[i].generation += 1
+        assert (try s.submit_form(pool,store,writer,.Connect)) is .Err(.Conflict(_))
+        assert s.pending == 0 && s.state.connections == [p.clone()]
+        s.reset_form(pool)
+        s.connect_workspace(pool,true)?
+        s.spaces[i].host_epoch += 1
+        assert (try s.submit_form(pool,store,writer,.Connect)) is .Err(.Conflict(_))
+        assert s.pending == 0 && s.state.connections == [p.clone()]
+    }
+}
+
+test "a cancelled login cannot cancel another attempt or let an old owner steal the connection manager" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://user@example.org/orders")?.profile
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        let main = s.space(Profile.offline())
+        let first = s.spaces[main].id
+        let _ = s.open_profile(p.id,true)?
+        let i = s.owner(p.id) ?? fail Error.Input("Missing workspace")
+        let second = s.spaces[i].id
+        let login = s.message(second,second,.Login(.Connect))
+        s.route(move login,pool,store,writer,0)?
+        let job = pool.inputs[second%pool.inputs.len()].try_recv()?
+        let stop = s.message(second,second,.Stop(job.key.serial))
+        let stale = s.message(second,second,.Stop(job.key.serial))
+        let key = input_at(.Key { key: .Escape,repeat: false },0.0,0.0)
+        let escape = s.message(second,second,.Desk(.Edit(1,false,move key,8.0,19.0)))
+        let surface_stop = s.message(second,second,.Desk(.Stop))
+        let other = s.message(first,first,.New)
+        s.route(move other,pool,store,writer,0)?
+        assert !s.browser && s.active == main && s.pending == job.key.serial
+        s.route(move stop,pool,store,writer,0)?
+        let token = Ticket.new(1000)?
+        defer token.close()
+        token.register(job.key.serial,pool.gate)
+        assert (try token.check()) is .Err(.Cancelled(_)) && !claim_delivery(pool.gate,job.key.serial)
+        retire(job.key.serial,pool.gate)
+        s.finish(Finished { key: job.key,answer: .Failed(.Connect("Connection cancelled.")) },pool)?
+        let _ = s.open_profile(p.id,false)?
+        let retry = s.message(second,second,.Login(.Connect))
+        s.route(move retry,pool,store,writer,0)?
+        let next = pool.inputs[second%pool.inputs.len()].try_recv()?
+        assert s.pending == next.key.serial && s.pending != job.key.serial
+        let fresh = Ticket.new(1000)?
+        defer fresh.close()
+        defer retire(next.key.serial,pool.gate)
+        fresh.register(next.key.serial,pool.gate)
+        let wrong = s.message(first,first,.Stop(next.key.serial))
+        s.route(move stale,pool,store,writer,0)?
+        s.route(move escape,pool,store,writer,0)?
+        s.route(move surface_stop,pool,store,writer,0)?
+        s.route(move wrong,pool,store,writer,0)?
+        fresh.check()?
+        assert claim_delivery(pool.gate,next.key.serial)
+    }
+}
+
+test "a failed reconnect cannot release delayed SQL and Escape belongs to the displayed operation" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://user@example.org/orders")?.profile
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        let i = s.space(p)
+        let id = s.spaces[i].id
+        let slot = id%pool.inputs.len()
+        s.spaces[i].renew(p.clone(),Explorer {},s.state,.None)
+        s.spaces[i].tabs[0].editor.replace("DELETE FROM invoices;",.PostgreSQL)
+        s.reconnect = .Some(s.spaces[i].session_owner())
+        s.connect(pool,Request { profile: p.clone() })?
+        let job = pool.inputs[slot].try_recv()?
+        let stale = s.message(0,id,.Desk(.Run(true)))
+        let escape = input_at(.Key { key: .Escape,repeat: false },0.0,0.0)
+        let cancel = s.message(0,id,.Desk(.Edit(1,false,move escape,8.0,19.0)))
+        s.route(move cancel,pool,store,writer,0)?
+        let t = Ticket.new(1000)?
+        defer t.close()
+        t.register(job.key.serial,pool.gate)
+        assert (try t.check()) is .Err(.Cancelled(_))
+        retire(job.key.serial,pool.gate)
+        s.finish(Finished { key: job.key,answer: .Failed(.Cancelled(2)) },pool)?
+        s.route(move stale,pool,store,writer,0)?
+        assert pool.inputs[slot].len() == 0 && s.spaces[i].online && s.pending == 0
+        let old = s.message(0,id,.Desk(.Stop))
+        s.spaces[i].queue(pool,.Begin,"Beginning transaction")?
+        let begin = pool.inputs[slot].try_recv()?
+        let ticket = Ticket.new(1000)?
+        defer ticket.close()
+        defer retire(begin.key.serial,pool.gate)
+        ticket.register(begin.key.serial,pool.gate)
+        s.route(move old,pool,store,writer,0)?
+        ticket.check()?
+        let fresh = s.message(0,id,.Desk(.Stop))
+        s.route(move fresh,pool,store,writer,0)?
+        assert (try ticket.check()) is .Err(.Cancelled(_))
+    }
+}
+
+test "a compact connection list virtualizes groups, guards stale filters and never opens a session on review" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let s = Workbench {}
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let dir = std.r#test.TempDir.with_prefix("rowboat-connection-list")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        // Search includes the endpoint. A temporary path containing "8765"
+        // would match the entire group. Review never opens this fixture.
+        let example = file_profile("/fixtures/review.sqlite",.ReadOnly)?
+        for k in 0..10000 {
+            let n = 19999-k
+            let p = example.clone()
+            p.id = "id$n"
+            p.name = "File ${n/2}"
+            p.group = if n < 15000 { "Local" } else { "Ångström" }
+            s.state.connections.push(move p)
+        }
+        s.project_profiles()
+        let serial = s.profile_serial
+        let screen = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,800.0,480.0)
+        screen.prefer(.Instant)
+        let text = ui.OutlineText {}
+        let shell = ui.FakeShell {}
+        let _ = screen.step_with(s,mut shell,text,feedback_draw)
+        let rail = ui.key("window").child("manager").child("body").child("rail")
+        let scroll = rail.child("saved:$serial")
+        let entries = scroll.child("entries")
+        let search = screen.rect_of(rail.child("search")) ?? fail Error.Input("Missing connection search")
+        let visible = screen.rect_of(scroll) ?? fail Error.Input("Missing saved profiles")
+        let scratch = screen.rect_of(rail.child("scratch")) ?? fail Error.Input("Missing draft action")
+        assert visible.h >= 77.0 && search.y+search.h <= visible.y && visible.y+visible.h <= scratch.y
+        assert scratch.y+scratch.h <= 480.0 && screen.rect_of(entries.child("row5000")).is_none()
+        assert s.profiles is .Some(f) && f.items.len() == 10000 && f.items[0] == 9999 && f.items[9999] == 0
+        s.manage(.Browse(serial,.Step(.First)),pool,0,store,w)?
+        s.manage(.Browse(serial,.Page(true)),pool,0,store,w)?
+        assert s.profiles is .Some(f) && f.cursor is .Some(i) && i > 0 && i < 10
+        s.manage(.Browse(serial,.Page(false)),pool,0,store,w)?
+        assert s.profiles is .Some(f) && f.cursor == .Some(0)
+        s.manage(.Browse(serial,.Step(.Last)),pool,0,store,w)?
+        assert s.measure_profiles(mut screen) && !s.measure_profiles(mut screen)
+        screen.invalidate()
+        let _ = screen.step_with(s,mut shell,text,feedback_draw)
+        let end = screen.rect_of(entries.child("row9999").child("profile")) ?? fail Error.Input("Missing last profile")
+        assert end.y >= visible.y && end.y+end.h <= visible.y+visible.h+0.5
+        assert screen.rect_of(entries.child("row0")).is_none()
+        let content = screen.rect_of(entries) ?? fail Error.Input("Missing connection list")
+        assert screen.eph.scroll_by(scroll,-5000.0*56.0,content.h-visible.h,screen.now_ns)
+        assert s.measure_profiles(mut screen)
+        s.manage(.Select(serial,.None),pool,0,store,w)?
+        assert s.manager.page is .List && s.measure_profiles(mut screen)
+        s.manage(.Select(serial,.None),pool,0,store,w)?
+        assert s.manager.page is .Details
+        assert s.draft.original is .Some(p) && p.id == "id19999"
+        assert s.spaces.is_empty() && s.pending == 0 && s.manager.job == 0
+        s.manage(.Search("ÅNGSTRÖM SQLITE 8765"),pool,0,store,w)?
+        s.project_profiles()
+        assert s.profile_serial > serial && s.profiles is .Some(f) && f.items.len() == 2 && f.cursor == .Some(0)
+        let current = s.profile_serial
+        s.manage(.Select(serial,.Some(0)),pool,0,store,w)?
+        assert s.draft.original is .Some(p) && p.id == "id19999"
+        s.manage(.Select(current,.Some(1)),pool,0,store,w)?
+        assert s.draft.original is .Some(p) && p.id == "id17531"
+        s.project_profiles()
+        assert s.profile_serial == current
+        let next = s.state.clone()
+        next.connections[0].name = "Renamed"
+        s.publish(store,move next)?
+        assert s.profiles.is_none()
+        s.manage(.Select(current,.Some(0)),pool,0,store,w)?
+        assert s.draft.original is .Some(p) && p.id == "id17531"
+        assert s.spaces.is_empty() && s.pending == 0 && s.manager.job == 0
+        s.palette.base_size = 16.0
+        s.manage(.Search(""),pool,0,store,w)?
+        s.project_profiles()
+        screen.invalidate()
+        let _ = screen.step_with(s,mut shell,text,feedback_draw)
+        assert s.measure_profiles(mut screen)
+        let large = rail.child("saved:${s.profile_serial}")
+        let viewport = screen.rect_of(large) ?? fail Error.Input("Missing large type connection list")
+        assert viewport.h >= 64.0
+        assert screen.rect_of(rail.child("scratch")) is .Some(r) && r.y+r.h <= 480.0
+        s.manage(.Browse(s.profile_serial,.Step(.Last)),pool,0,store,w)?
+        let _ = s.measure_profiles(mut screen)
+        screen.invalidate()
+        let _ = screen.step_with(s,mut shell,text,feedback_draw)
+        let row = large.child("entries").child("row9999").child("profile")
+        assert screen.rect_of(row) is .Some(r) && r.y >= viewport.y-0.5 && r.y+r.h <= viewport.y+viewport.h+0.5
+    }
+}
+
+test "resizing a profile preserves all four actions and a complete import row with large interface type" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let p = parse_url("postgres://reader@reports.example/ledger?sslmode=verify-full")?.profile
+        let s = Workbench { palette: Palette { base_size: 16.0 },state: State { connections: [p.clone()] },
+            draft: ConnectForm.from(p)?,manager: Manager { page: .Details } }
+        let _ = s.space(p)
+        s.browser = true
+        s.project_profiles()
+        let viewport = ui.Size { w: 581.0,h: 440.0 }
+        let initial = s.dialogs.frame(0,.Connections,viewport)
+        s.dialogs.edit(0,initial,.Step(-500.0,-500.0))
+        let scene = ui.Scene.open<WindowMessage>(256,800.0,480.0)
+        scene.prefer(.Instant)
+        let text = ui.OutlineText {}
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let card = ui.key("window").child("manager").child("body").child("center").child("card")
+        let frame = scene.rect_of(card) ?? fail Error.Input("Missing profile review")
+        assert frame.w == 420.0
+        let right = frame.x
+        for key in ["edit","remove","export","open"] {
+            let control = scene.rect_of(card.child("foot").child("actions").child(key)) ?? fail Error.Input("Missing $key")
+            assert control.x >= right && control.w > 20.0 && control.x+control.w <= frame.x+frame.w
+            right = control.x+control.w
+        }
+        s.manager = Manager { page: .Import,path: "/portable.json",
+            incoming: .Some(ProfileReview { serial: 19,items: [p.clone(),p.clone(),p.clone()] }) }
+        s.notice("Each connection will receive a new ID.")
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        s.manager.preview_page(.Last)
+        assert s.manager.measure_preview(mut scene)
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let list = card.child("body").child("profiles:19")
+        let rect = scene.rect_of(list) ?? fail Error.Input("Missing profile preview")
+        let last = scene.rect_of(list.child("list").child("item2")) ?? fail Error.Input("Missing last reviewed profile")
+        assert rect.h >= last.h && last.y >= rect.y-0.5 && last.y+last.h <= rect.y+rect.h+0.5
+        assert s.spaces.len() == 1 && s.state.connections.len() == 1 && s.pending == 0
+    }
+}
+
+test "preview paging reaches every complete record even when a fractional row remains visible" {
+    verify.property(name: "preview_reveal",seed: 0xe21f7u64,trials: 360u64,shrink_replays: 64u64) { mut t =>
+        let last = t.pick(160)
+        let stride = 76.0f32
+        let v = PickerView { stride,height: stride+t.pick(1401).to_f32()/4.0 }
+        let most = std.num.max(0.0,(last+1).to_f32()*stride-v.height)
+        let ok = true
+        for key in [MenuKey.Next,.Previous] {
+            let goal = if key is .Next { most } else { 0.0f32 }
+            for _ in 0..last+1 {
+                if v.offset == goal { break }
+                let n = preview_target(v,last,key)
+                let before = v.offset
+                let y = n.to_f32()*stride
+                if key is .Next { v.offset = y+stride-v.height } else { v.offset = y }
+                if n > last || !v.contains(n) || v.offset == before || v.offset < 0.0 || v.offset > most { ok = false; break }
+                if key is .Next && (v.offset < before || v.offset > before+v.height) { ok = false; break }
+                if key is .Previous && (v.offset > before || v.offset+v.height < before) { ok = false; break }
+            }
+            if v.offset != goal { ok = false; break }
+        }
+        ok
+    }
+}
+
+test "restricted storage keeps connections browsable but cannot start a profile edit, keyring lookup or file job" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let p = parse_url("postgres://analyst@example.org/reports")?.profile
+        let s = Workbench { writable: false,state: State { connections: [p.clone()] } }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let store = Store { path: "" }
+        s.project_profiles()
+        s.manage(.Select(s.profile_serial,.Some(0)),pool,0,store,w)?
+        assert s.manager.page is .Details && s.current_profile()? == p
+        for action in [ManageMsg.Edit,.Remove,.Import,.Export(true),.Export(false),.Start(.SQLite,.General),.StartUrl,.Settings] {
+            assert (try s.manage(action.clone(),pool,0,store,w)) is .Err(.Storage(_))
+        }
+        assert (try s.dispatch(.New,pool,0,store,w)) is .Err(.Storage(_))
+        assert pool.inputs[0].len() == 0 && s.manager.job == 0 && s.spaces.is_empty() && s.pending == 0
+        let i = s.space(p)
+        for action in [CommandAction.Key(.Connection),.ImportProfiles,.ExportProfiles,.ConnectionUrl,.ConnectionSettings] {
+            assert s.command_reason(s.spaces[i],action) == s.profile_reason()
+        }
+        s.spaces[i].connection_issue = .Some(.Tls)
+        s.recover_connection(pool,store,w)?
+        assert s.manager.session_only && s.manager.session_fields && s.draft.section is .Tls
+        assert s.pending == 0 && s.manager.job == 0 && pool.inputs[0].len() == 0
+        s.manage(.Back,pool,0,store,w)?
+        s.manage(.Select(s.profile_serial,.Some(0)),pool,0,store,w)?
+        s.manage(.Open,pool,0,store,w)?
+        assert !s.browser && s.active == i && s.spaces.len() == 1 && !s.spaces[i].online && s.pending == 0
+    }
+}
+
+test "a profile file action owns the displayed destination and cannot discard an open form" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-export-destination")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let first = dir.join("first.json")?
+        let second = dir.join("second.json")?
+        let p = parse_url("postgres://analyst@example.org/reports")?.profile
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        s.project_profiles()
+        s.manage(.Export(false),pool,0,store,w)?
+        s.manage(.Type(.Portable,first.clone()),pool,0,store,w)?
+        let stale = ProfileAction.Export(s.manager.path_revision)
+        s.manage(.Choice(.Portable),pool,0,store,w)?
+        let job = pool.inputs[0].try_recv()?
+        assert job.work is .ChooseFile(true)
+        retire(job.key.serial,pool.gate)
+        s.finish_manager(Finished { key: job.key,answer: .Chosen(.Some(second.clone())) },pool,store,w)?
+        assert (try s.manage(.Transfer(stale),pool,0,store,w)) is .Err(.Conflict(_))
+        s.manage(.Type(.Portable,first.clone()),pool,0,store,w)?
+        assert (try s.manage(.Transfer(stale),pool,0,store,w)) is .Err(.Conflict(_))
+        for action in [Msg.New,.Offline,.Manage(.Import),.Manage(.Select(s.profile_serial,.Some(0)))] {
+            s.dispatch(action.clone(),pool,0,store,w)?
+            assert s.manager.page is .Export && s.manager.path == first && s.draft.original.is_none()
+        }
+        assert !present(first)? && !present(second)? && pool.inputs[0].len() == 0 && s.spaces.is_empty()
+        s.manage(.Transfer(.Export(s.manager.path_revision)),pool,0,store,w)?
+        s.finish_manager(next_profiles(pool)?,pool,store,w)?
+        assert present(first)? && !present(second)? && s.manager.page is .List
+    }
+}
+
+priv fn next_profiles(pool: Workers) -> Finished needs { std.sys.Fs,std.sys.Random } fails { Error } {
+    let .Ok(job) = pool.inputs[0].try_recv() else { fail .Input("Expected queued file work") }
+    defer retire(job.key.serial,pool.gate)
+    let .Profiles(task) = job.work else { fail .Input("Expected a connection document task") }
+    let answer = try { Answer.Profiles(task.run()?) } catch { e => .Failed(move e) }
+    Finished { key: job.key,answer: move answer }
+}
+
+test "profile saves and reviewed removals reject stale data and preserve history and SQL archives" {
+    provide { std.sys.Host,IsolatedState } {
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let dir = std.r#test.TempDir.with_prefix("rowboat-manager")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let s = Workbench {}
+        let p = file_profile(dir.join("archive.sqlite")?,.ReadOnly)?
+        s.save_profile(p,store)?
+        assert store.load()?.connections == [p.clone()] && s.spaces.is_empty()
+        s.state.history.push(HistoryEntry { sql: "select 42;",connection_id: p.id.clone() })
+        let dest = dir.join("portable.json")?
+        s.manager = Manager { page: .Export,path: dest.clone() }
+        s.portable(.Export(0),pool,store)?
+        assert s.manager.writing() && !present(dest)?
+        s.finish_manager(next_profiles(pool)?,pool,store,w)?
+        assert (std.sys.Fs.stat(dest)?.mode & 511) == 384
+        s.manager = Manager { page: .Export,path: dest.clone() }
+        s.portable(.Export(0),pool,store)?
+        assert (try s.finish_manager(next_profiles(pool)?,pool,store,w)).is_err()
+        s.manager.page = .Import
+        s.portable(.Preview(0),pool,store)?
+        let serial = s.manager.job
+        assert !s.manager.writing() && s.manager.incoming.is_none()
+        s.finish_manager(next_profiles(pool)?,pool,store,w)?
+        assert s.manager.incoming is .Some(f) && f.items.len() == 1 && f.items[0].id != p.id && s.state.connections.len() == 1
+        s.portable(.Import(serial),pool,store)?
+        assert store.load()?.connections.len() == 2 && s.spaces.is_empty()
+        s.draft = ConnectForm.from(p)?
+        s.state.connections[0].name = "Updated"
+        assert (try s.remove_profile(p,store)).is_err() && (try s.save_profile(p,store)).is_err()
+        s.state.connections[0] = p.clone()
+        let n = s.space(p)
+        s.spaces[n].tabs[0].editor.replace("SELECT 1",.SQLite)
+        assert (try s.remove_profile(p,store)).is_err()
+        let old = s.spaces.pop()?
+        s.archived.push(old.capture(s.state))
+        s.remove_profile(p,store)?
+        let remaining = store.load()?
+        assert remaining.connections.len() == 1 && remaining.history[0].sql == "select 42;"
+        assert s.archived[0].tabs[0].sql == "SELECT 1"
+        assert matching_profiles(remaining,"SQLITE arch").len() == 1
+        assert matching_profiles(remaining,"postgres").is_empty()
+    }
+}
+
+test "only an accepted preview may import its exact profiles, even across edits and delayed file replies" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-import-profiles")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let a = parse_url("postgres://r@first.example/books")?.profile
+        let b = parse_url("postgres://r@second.example/ledger")?.profile
+        let one = dir.join("first.json")?
+        let two = dir.join("second.json")?
+        save_private(one,export_profiles([a.clone()])?)?
+        save_private(two,export_profiles([b.clone()])?)?
+        let s = Workbench { manager: Manager { page: .Import,path: one.clone() } }
+        s.manage(.Transfer(.Preview(0)),pool,0,store,w)?
+        let delayed = next_profiles(pool)?
+        let old = delayed.key.serial
+        s.manage(.Type(.Portable,two.clone()),pool,0,store,w)?
+        assert s.manager.job == 0 && s.manager.incoming.is_none()
+        assert (try s.manage(.Transfer(.Preview(0)),pool,0,store,w)) is .Err(.Conflict(_))
+        assert s.manager.job == 0 && pool.inputs[0].len() == 0
+        s.manage(.Transfer(.Preview(1)),pool,0,store,w)?
+        let current = s.manager.job
+        s.finish_manager(move delayed,pool,store,w)?
+        assert s.manager.job == current && s.manager.incoming.is_none() && s.state.connections.is_empty()
+        s.finish_manager(next_profiles(pool)?,pool,store,w)?
+        assert s.manager.incoming is .Some(f) && f.items[0].host == "second.example"
+        s.manage(.Transfer(.Preview(1)),pool,0,store,w)?
+        assert (try s.manage(.Transfer(.Import(old)),pool,0,store,w)) is .Err(.Conflict(_))
+        assert s.state.connections.is_empty() && s.manager.job == 0
+        save_private(two,export_profiles([a.clone()])?)?
+        s.manage(.Transfer(.Import(current)),pool,0,store,w)?
+        assert s.state.connections.len() == 1 && s.state.connections[0].host == "second.example"
+        assert store.load()?.connections == s.state.connections && s.state.connections[0].id != b.id
+        assert s.manager.page is .List && s.pending == 0 && s.spaces.is_empty()
+        s.manage(.Import,pool,0,store,w)?
+        s.manage(.Type(.Portable,one.clone()),pool,0,store,w)?
+        s.manage(.Transfer(.Preview(1)),pool,0,store,w)?
+        let stale = next_profiles(pool)?
+        s.manage(.Back,pool,0,store,w)?
+        s.finish_manager(move stale,pool,store,w)?
+        assert s.manager.page is .List && s.manager.incoming.is_none() && s.state.connections.len() == 1
+    }
+}
+
+test "profile removal binds additional confirmation to its own exact definitions before deleting credentials" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-remove")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let p = parse_url("postgres://demo@localhost/one")?.profile
+        let other = parse_url("postgres://demo@localhost/two")?.profile
+        let s = Workbench { draft: ConnectForm.from(p)?,state: State { connections: [p.clone(),other.clone()] } }
+        s.state.custom_metrics.push(CustomMetric { id: "x",connection_id: p.id.clone(),name: "Server one",sql: "SELECT 1" })
+        s.state.custom_metrics.push(CustomMetric { id: "y",connection_id: other.id.clone(),name: "Server two",sql: "SELECT 2" })
+        s.state.preferences.ai.investigation_connections = ConnectionIds.from([p.id.clone(),other.id.clone()])
+        store.save(s.state)?
+        s.manage(.Remove,pool,0,store,writer)?
+        assert s.manager.definitions.metrics.len() == 1 && s.manager.forget
+        assert (try s.manage(.ConfirmRemove,pool,0,store,writer)).is_err() && s.manager.job == 0
+        s.manage(.RemoveDefinitions,pool,0,store,writer)?
+        s.state.custom_metrics[0].sql = "SELECT 3"
+        assert (try s.manage(.ConfirmRemove,pool,0,store,writer)).is_err() && s.manager.job == 0
+        assert store.load()?.connections.len() == 2
+        s.manage(.Remove,pool,0,store,writer)?
+        s.manage(.RemoveDefinitions,pool,0,store,writer)?
+        s.manage(.Forget,pool,0,store,writer)?
+        s.manage(.ConfirmRemove,pool,0,store,writer)?
+        let result = store.load()?
+        assert result.connections == [other.clone()] && result.custom_metrics.len() == 1
+        assert result.custom_metrics[0].id == "y" && result.preferences.ai.investigation_connections.ids == [other.id.clone()]
+    }
+}
+
+test "late keyring responses and stale tests cannot replace a manually edited connection" {
+    provide { std.sys.Host,IsolatedState } {
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let s = Workbench { draft: ConnectForm.from(p)?,state: State { connections: [p.clone()] } }
+        s.manager = Manager { page: .Edit,job: 3,task: .Load(p.clone(),0) }
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        s.draft.net.password.fill(.Some("manual"))
+        let done = Finished { key: TaskKey { serial: 3,workspace: 0 },answer: .Credential(.Some("old")) }
+        s.finish_manager(move done,pool,Store { path: "" },writer)?
+        assert s.draft.net.password.read() == .Some("manual") && !s.draft.net.remember
+        s.pending = 4
+        s.testing = .Some(0)
+        s.revision = 1
+        s.finish(Finished { key: TaskKey { workspace: 0,serial: 4 },answer: .Tested("v1") },pool)?
+        assert !s.draft.verified && s.pending == 0
+        assert (try replaceable(.Unknown,false)).is_err()
+        replaceable(.Unknown,true)?
+        assert (try replaceable(.Active,true)).is_err() && (try replaceable(.Failed,true)).is_err()
+        s.draft.net.password.fill(.None)
+        s.draft.net.host = "other.example"
+        assert s.draft.request(s.state,true)?.password == .Some("")
+    }
+}
+
+test "changing a saved login clears the previous credential before publishing the new destination" {
+    provide { std.sys.Host,IsolatedState } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-login")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let p = parse_url("postgres://person@original.example/work")?.profile
+        let s = Workbench { draft: ConnectForm.from(p)?,state: State { connections: [p.clone()] } }
+        s.manager.page = .Edit
+        store.save(s.state)?
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        s.draft.net.host = "new.example"
+        s.draft.net.password.fill(.Some("session only"))
+        assert (try s.submit_form(pool,store,writer,.Connect)).is_err()
+        assert store.load()?.connections == [p.clone()] && s.manager.job == 0
+        s.draft.net.remember = true
+        for rejected in [true,false] {
+            s.submit_form(pool,store,writer,.Connect)?
+            let job = pool.inputs[0].recv() ?? fail Error.Input("No credential removal queued")
+            assert job.work is .Credential(id,.Forget) && id == p.id && s.manager.writing()
+            assert store.load()?.connections == [p.clone()] && s.pending == 0
+            let response: Answer = if rejected { .Failed(.Connect("Keyring offline")) } else { .Credential(.None) }
+            let result = try s.finish_manager(Finished { key: job.key,answer: move response },pool,store,writer)
+            assert result.is_err() == rejected && s.pending == 0
+            if rejected { assert store.load()?.connections == [p.clone()] && !s.manager.writing() }
+        }
+        let job = pool.inputs[0].recv() ?? fail Error.Input("No credential update queued")
+        assert job.work is .Credential(id,.Remember(password)) && id == p.id && password == "session only"
+        assert store.load()?.connections[0].host == "new.example" && !std.json.encode(store.load()?).contains("session only")
+        assert (try s.finish_manager(Finished { key: job.key,answer: .Failed(.Connect("no access")) },pool,store,writer)).is_err()
+        assert s.pending == 0 && s.manager.page is .Edit && !s.manager.writing()
+    }
+}
+
+test "manual recovery preserves read-only policy and has no SQL, keyring write or file creation side effect" {
+    provide { std.sys.Host,IsolatedState } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let store = Store { path: "" }
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        p.read_only = true
+        let s = Workbench { state: State { connections: [p.clone()] } }
+        let i = s.space(p)
+        s.spaces[i].tabs[0].editor.replace("SELECT 123",.PostgreSQL)
+        s.spaces[i].connection_issue = .Some(.Keyring)
+        s.recover_connection(pool,store,writer)?
+        assert s.manager.session_only && s.draft.focus is .Password && s.manager.job == 0
+        assert s.draft.net.password.read() == .Some("")
+        s.draft.read_only = false
+        s.draft.net.host = "changed.example"
+        s.draft.net.password.fill(.Some("temporary"))
+        s.submit_form(pool,store,writer,.Connect)?
+        let job = pool.inputs[1].recv() ?? fail Error.Input("No login queued")
+        assert job.work is .Open { request,purpose: .Open } && request.profile == p && request.password == .Some("temporary")
+        s.finish(Finished { key: job.key,answer: .Open(p.clone(),Explorer {},.Some("temporary")) },pool)?
+        assert !s.browser && s.spaces[i].online && s.spaces[i].tabs[0].editor.text == "SELECT 123"
+        assert s.spaces[i].connection_issue.is_none() && s.spaces[i].running == 0 && s.state.history.is_empty()
+        let f = file_profile("/missing.sqlite",.CreateIfMissing)?
+        s.state.connections.push(f.clone())
+        let j = s.space(f)
+        s.spaces[j].connection_issue = .Some(.File)
+        s.recover_connection(pool,store,writer)?
+        let chooser = pool.inputs[0].recv() ?? fail Error.Input("No chooser queued")
+        assert chooser.work is .ChooseFile(false) && s.manager.locating && s.manager.session_only
+        s.finish_manager(Finished { key: chooser.key,answer: .Chosen(.Some("/other.sqlite")) },pool,store,writer)?
+        s.draft.create = true
+        s.submit_form(pool,store,writer,.Connect)?
+        let replacement = pool.inputs[2].recv() ?? fail Error.Input("No SQLite request queued")
+        assert replacement.work is .Open { request,.. } && request.profile.file == .Some(FileOptions { path: "/other.sqlite" })
+        assert s.state.connections[1] == f && s.manager.job == 0
+        assert remedy(.Tls) == .Settings(.Tls) && remedy(.SshTrust) == .Settings(.Ssh)
+        assert remedy(.Refused) is .Retry && remedy(.Authentication) is .Password
+    }
+}
+
+test "initial discovery follows foreground SQL, keeps a verified session usable and cannot overwrite a replacement" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        let p = parse_url("postgres://user@localhost/work")?.profile
+        let origin = Explorer { target: "origin",schema: "public",selected: "public" }
+        let d = Desk.new(1,p.clone(),origin.clone(),true)
+        d.discovery = .Pending
+        d.running = 55
+        assert !d.discover(pool)
+        d.running = 0
+        d.transaction = .Active
+        assert !d.discover(pool)
+        d.transaction = .Idle
+        assert d.discover(pool) && d.running == 0 && !d.discover(pool)
+        let first = pool.inputs[1].try_recv()?
+        assert first.work is .Discover(ns) && ns == "public"
+        d.new_tab("select 42")
+        d.run(pool,state.preferences,Intent { scope: .All })?
+        let sql = pool.inputs[1].try_recv()?
+        assert sql.work is .Run { text,.. } && text == "select 42"
+        let _ = d.finish(Finished { key: first.key,answer: .Failed(.Deadline) },mut state)
+        assert d.running == sql.key.serial && d.unverified.is_empty() && !d.explorer.warning.is_empty()
+        assert d.discovery is .Settled && !d.discover(pool)
+        d.running = 0
+        d.discovery = .Pending
+        assert d.discover(pool)
+        let late = pool.inputs[1].try_recv()?
+        let fresh = Explorer { target: "new",schema: "different",selected: "different" }
+        d.renew(p.clone(),fresh,state,.None)
+        let _ = d.finish(Finished { key: late.key,answer: .Refreshed(origin.clone()) },mut state)
+        assert d.explorer.target == "new" && d.explorer.selected == "different" && d.explorer.warning.is_empty()
+        d.discovery = .Pending
+        d.accept_context(.Verified(Explorer { target: "new",schema: "new" }))
+        assert !d.discover(pool) && pool.inputs[1].try_recv().is_err()
+    }
+}

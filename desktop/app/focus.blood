@@ -1,0 +1,262 @@
+namespace rowboat
+
+/// A logical destination survives removal of the editor/grid while a page is
+/// open. A workspace or document change can reuse precisely the same View id.
+@derive(Eq,Copy)
+struct FocusTarget {
+    window: u64
+    workspace: u64
+    tab: u64
+    key: ui.Id
+    request: u64 = 0
+    output: ui.Id = ui.Id.none()
+}
+
+@derive(Copy)
+struct DeferredFocus { target: FocusTarget, replaces: Option<ui.Id> = .None }
+
+struct FocusFrame {
+    targets: Vec<FocusTarget> = []
+    pending: Vec<DeferredFocus> = []
+    observed: Vec<FocusTarget> = []
+}
+
+/// Keep the previous presentation available throughout dispatch. Reuse
+/// the older frame for the next set of requests, including empty turns.
+struct FocusBook {
+    frame: FocusFrame = FocusFrame {}
+    spare: FocusFrame = FocusFrame {}
+}
+
+fn field_target(page: str) -> ui.Id {
+    ui.key("window").child(page).child("panel").child("viewport").child("span").child("contents")
+}
+
+fn Desk.panel_key(d: Desk) -> ui.Id {
+    match d.panel {
+        .None | .Links(_) | .Jobs | .Tools => ui.Id.none()
+        .Snapshots => d.pin_focus()
+        .Execution => ui.key("window").child("execution").child("panel").child("foot").child("actions").child("close")
+        .Catalog(f) => if f.pages.is_empty() { ui.Id.none() }
+            else if f.value.is_some() { field_target("catalog").child("value") }
+            else { d.grid_id() }
+        .Metrics(f) => if f.deleting { ui.key("window").child("metrics").child("panel").child("foot").child("actions").child("back") }
+            else if f.page is .Edit || f.page is .Define { field_target("metrics").child("meta").child("name").child("input") }
+            else { ui.Id.none() }
+        .Object(f) => {
+            let k = field_target("object")
+            if f.page is .List { k.child("search").child("name") }
+            else if !(f.page is .Edit) { k.child("source") }
+            else if f.draft.field is .Options { k.child("row0").child("f0").child("input") }
+            else if f.draft.field is .Index { k.child("name").child("input") }
+            else { k.child("editor") }
+        }
+        .Transfer(f) => if f.reviewed.is_some() { field_target("transfer").child("confirmation").child("input") }
+            else { field_target("transfer").child("file").child("path") }
+        .Diagram(_) => field_target("diagram").child("workspace").child("canvas")
+        .Settings(f) => f.focus_key()
+        .Design(f) => f.focus_key()
+        .Role(f) => f.focus_key()
+        .Live(f) => f.focus_key()
+        .Share(_) => field_target("share").child("body")
+        .Plan(_) => field_target("plan").child("body")
+        .Picker(f) => field_target("picker").child("filter${ui.Choice.index(f.mode)}")
+        .Login(f) => if f.accepts_password() { field_target("login").child("password") }
+            else { ui.key("window").child("login").child("panel").child("foot").child("actions").child("connect") }
+        .Definition(_) => field_target("definition").child("search")
+        .Value(_) => field_target("value").child("body")
+        .Row(f) => {
+            if f.multiline.is_some() { return field_target("row").child("raw") }
+            if f.op is .Delete || f.focus >= f.fields.len() {
+                return ui.key("window").child("row").child("panel").child("foot").child("actions").child("cancel")
+            }
+            let key = field_target("row").child("fields").child("c${f.focus}")
+            if f.fields[f.focus].single_line() { key.child("input") } else { key.child("info").child("expand") }
+        }
+        .Review(_) => ui.key("window").child("review").child("panel").child("foot").child("actions").child("back")
+        .Recovery(f) => ui.key("window").child("recovery").child("panel").child("foot").child("actions")
+            .child(if f.selected.is_none() { "close" } else { "back" })
+        .Paste(_) => ui.Id.none()
+        .Filters(f) => if f.deleting { ui.key("window").child("filter").child("panel").child("foot").child("actions").child("keep") }
+            else if f.picking && !f.library { field_target("filter").child("builder").child("edit").child("search") }
+            else { ui.Id.none() }
+        .Fill(f) => f.input_key()
+        .Parameters(f) => f.field_key(f.focus)
+        .Library(f) => if f.choices.is_some() {
+            field_target(if f.page is .History { "library" } else { "name" }).child("connections")
+        } else if f.return_to_choice && f.page is .History {
+            field_target("library").child("filters").child("association")
+        } else if f.return_to_choice && (f.page is .Name || f.page is .Rename) {
+            field_target("name").child("association")
+        } else { match f.page {
+            .OpenFile | .SaveFile => field_target("file").child("path").child("input")
+            .Name | .Rename => field_target("name").child("name").child("input")
+            .Template => field_target("library").child("meta").child("name").child("input")
+            .Delete => ui.Id.none()
+            _ => field_target("library").child("search")
+        } }
+    }
+}
+
+fn Tab.has_grid(tab: Tab) -> bool {
+    !(tab.mode is .Structure) && !tab.display_plan && tab.restore.is_none() &&
+        tab.index < tab.results.len() && !tab.results[tab.index].source.columns.is_empty()
+}
+
+/// The inspector, Find, Explorer and assistant share one native keyboard
+/// focus. A command that explicitly chooses the grid must leave all four.
+fn Desk.request_grid_focus(mut d: Desk) {
+    d.assistant.focus = false
+    d.explorer_focus = false
+    d.show_find = false
+    d.grid_focus = true
+    d.focus_request += 1
+}
+
+fn Desk.initial_key(d: Desk) -> ui.Id {
+    if d.approval is .Some(f) {
+        if d.running != 0 { return ui.Id.none() }
+        return field_target("approval").child(if f.show_details { "details" } else { "sql" })
+    }
+    if d.panel is .Object(_) && d.running != 0 { return ui.Id.none() }
+    if d.panel is .Live(_) && d.running != 0 { return ui.Id.none() }
+    if d.panel is .Recovery(_) && d.running != 0 {
+        return ui.key("window").child("recovery").child("panel").child("foot").child("actions").child("stop")
+    }
+    if d.panel is .Transfer(_) && d.running != 0 { return ui.Id.none() }
+    if d.panel is .Library(_) && d.file.is_some() { return ui.Id.none() }
+    if !(d.panel is .None) { return d.panel_key() }
+    let key = desk_root()
+    if d.tab_close.is_some() { return key.child("confirm").child("cancel") }
+    if d.actions is .Some(f) { return f.focus() }
+    if d.popup is .Some(f) { return f.focus() }
+    if d.assistant.open && d.assistant.confirm {
+        return key.child("work").child("assistant").child("consent").child("buttons").child("cancel")
+    }
+    if d.assistant.open && d.assistant.focus {
+        if d.assistant.pending != 0 { return key.child("work").child("assistant").child("compose").child("stop") }
+        if d.assistant.active.turns.len() >= 8 { return key.child("work").child("assistant").child("top").child("new") }
+        if d.assistant.active.analysis.is_some() && d.assistant.active.turns.is_empty() {
+            return key.child("work").child("assistant").child("compose").child("submit").child("review")
+        }
+        return key.child("work").child("assistant").child("compose").child("prompt")
+    }
+    if d.explorer_focus && d.online { return key.child("work").child("explorer").child("search") }
+    let body = workspace_id(d.id)
+    let tab = d.tabs[d.active]
+    if d.show_find && tab.mode is .Structure { return body.child("structurebar").child("search") }
+    if d.show_find && tab.has_grid() { return body.child("resultbar").child(d.result_target().field()) }
+    if tab.has_grid() && (d.grid_focus || tab.mode is .Data) { return d.grid_id() }
+    if !(tab.mode is .SQL) { return ui.Id.none() }
+    d.editor_id(tab,d.other_sql.is_none() && tab.editor.split && tab.editor.second)
+}
+
+/// Reusing one surface id across tabs suppresses the toolkit's Focus event
+/// when a new document replaces the old one in the same screen position.
+fn editor_side(second: bool) -> str { if second { "right" } else { "left" } }
+
+fn Desk.editor_id(d: Desk,tab: Tab,second: bool) -> ui.Id {
+    let editors = workspace_id(d.id).child("editors")
+    if second { editors = editors.child("mirror").index(tab.id) }
+    else if d.other_sql.is_some() || tab.editor.split { editors = editors.child("document").index(tab.id) }
+    editors.child(editor_side(second)).index(tab.id)
+}
+
+fn Workbench.collect_focus(s: Workbench,mut targets: Vec<FocusTarget>) {
+    targets.clear()
+    if s.headless { return }
+    if s.closing is .Some(req) {
+        if !req.silent {
+            let key = ui.key("window").child("close").child("panel").child("foot").child("actions").child("cancel")
+            targets.push(FocusTarget { window: req.window,workspace: req.workspace,tab: 0,key,request: s.close_epoch })
+        }
+        return
+    }
+    if s.browser && s.options is .Some(f) { targets.push(FocusTarget { window: 0,workspace: 0,tab: 0,key: f.focus_key() }) }
+    else if s.browser { targets.push(FocusTarget { window: 0,workspace: 0,tab: s.manager.focus,key: s.manager_focus() }) }
+    for i in 0..s.spaces.len() {
+        let d = s.spaces[i]
+        if !d.separate && (s.browser || i != s.active) { continue }
+        let key = if s.pending != 0 && s.target == d.id {
+            let tab = d.tabs[d.active]
+            if d.explorer_focus { desk_root().child("work").child("explorer").child("search") }
+            else if tab.mode is .SQL { d.editor_id(tab,d.other_sql.is_none() && tab.editor.split && tab.editor.second) }
+            else { desk_root().child("top").child("cancel") }
+        } else if d.assistant.open && d.assistant.focus && !s.state.preferences.ai.allowed(d.profile.id) && !d.assistant.confirm &&
+            d.can_navigate() {
+            let assistant = desk_root().child("work").child("assistant")
+            if s.writable { assistant.child("disabled").child("enable") } else { assistant.child("top").child("close") }
+        } else { d.initial_key() }
+        let grid = d.grid_address()
+        targets.push(FocusTarget { window: if d.separate { d.id } else { 0 }, workspace: d.id,
+            tab: d.tabs[d.active].id,key,request: d.focus_request,
+            output: if key == grid.key { grid.output } else { ui.Id.none() } })
+    }
+}
+
+/// A new projection retires the grid's input key. Restore that grid only
+/// when it had focus or the toolkit has cleared it. In particular, typing
+/// into Find must not cause the panel's default grid to take focus back.
+fn FocusFrame.plan(f: FocusFrame,target: FocusTarget) -> DeferredFocus {
+    if !target.output.is_none() {
+        for old in f.targets {
+            if old == (FocusTarget { key: old.key,..target }) {
+                // A sorted batch can arrive before an explicit request
+                // reaches the grid. Carry it to the same output's new key.
+                for waiting in f.pending {
+                    if waiting.target == old && waiting.replaces.is_none() { return DeferredFocus { target } }
+                }
+                return DeferredFocus { target,replaces: .Some(old.key) }
+            }
+        }
+    }
+    DeferredFocus { target }
+}
+
+fn DeferredFocus.allowed(p: DeferredFocus,mut runner: ui.app.Runner<u64,WindowMessage>) -> bool {
+    let .Some(previous) = p.replaces else { return true }
+    runner.with_slot(p.target.window) { mut slots,slot =>
+        let focused = slots[slot].session.scene.focused()
+        focused.is_none() || focused == previous
+    }
+}
+
+/// Runner.send resolves against the last presented tree. Defer a newly
+/// revealed target by a frame so the toolkit can validate its owner.
+fn FocusBook.restore(mut b: FocusBook,mut runner: ui.app.Runner<u64,WindowMessage>,mut s: Workbench) needs { ui.WindowHost } {
+    let next = std.mem.replace(mut b.spare,FocusFrame {})
+    next.pending.clear()
+    next.observed.clear()
+    s.collect_focus(mut next.targets)
+    let changed = false
+    for target in next.targets {
+        if !target.key.is_none() && !b.frame.targets.contains(target) {
+            let plan = b.frame.plan(target)
+            if plan.allowed(mut runner) { next.pending.push(plan) }
+        } else {
+            for plan in b.frame.pending {
+                if plan.target != target || !plan.allowed(mut runner) { continue }
+                let m = s.message(target.window,target.workspace,.Focus(target.key))
+                let _ = runner.send(mut s,target.window,move m,update)
+                break
+            }
+        }
+        let redraw = runner.with_slot(target.window) { mut slots,slot =>
+            let redraw = slots[slot].session.scene.constrain_scrolls()
+            let popup = s.index(target.workspace) is .Some(i) && s.spaces[i].popup.is_some()
+            if popup || s.dialog_kind(target.window,target.workspace).is_some() {
+                let actual = target
+                actual.key = slots[slot].session.scene.focused()
+                if !actual.key.is_none() && slots[slot].session.scene.focus_visible() {
+                    if !b.frame.observed.contains(actual) && slots[slot].session.scene.reveal_control(actual.key) { redraw = true }
+                    next.observed.push(actual)
+                }
+            }
+            redraw
+        }
+        if redraw { changed = true }
+    }
+    if changed { runner.invalidate_all() }
+    if !next.pending.is_empty() { runner.wake_now() }
+    b.spare = std.mem.replace(mut b.frame,move next)
+}

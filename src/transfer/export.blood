@@ -1,0 +1,189 @@
+namespace rowboat
+
+@derive(Copy, Eq)
+struct TransferStats { rows: u64 = 0, bytes: u64 = 0 }
+
+fn Engine.permits_transfer(engine: Engine,tx: Transaction,streaming: bool) -> bool {
+    tx is .Idle || streaming && tx is .Active && engine.supports(.ExportInTransaction)
+}
+
+priv struct ExportState {
+    totals: TransferStats = TransferStats {}
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn export_chunk(file: std.os.Fd, state: std.sync.Mutex<ExportState>, move bytes: std.bytes.Bytes, count: u64)
+    needs { std.sys.Fs, Progress } fails { Error } {
+    std.sys.Fs.write_all(file,bytes.view_of()) ?? fail .Output("Writing export failed")
+    let size = bytes.len()
+    bytes.clear()
+    let now = state.with { mut s =>
+        s.totals.rows += count
+        s.totals.bytes += size
+        // Reuse normal batches without pinning an unusually large encoding.
+        if size <= MIB { s.scratch = std.mem.take(mut bytes) }
+        s.totals
+    }
+    Progress.update(ProgressInfo { phase: .Writing, done: now.bytes, rows: now.rows })
+}
+
+priv layer ExportFile(file: std.os.Fd, state: std.sync.Mutex<ExportState>, format: Format, engine: Engine, table: Table):
+    Events needs { std.sys.Fs, Progress } {
+    fn schema(index: u64, columns: Vec<Column>, metadata: Metadata) fails { Error } {
+        if index != 0 || !(metadata is .Complete) { fail .Output("Export requires one result with a complete schema") }
+        let names = columns.map { c => c.name.clone() }
+        validate_names(names)?
+        if format is .Csv {
+            let out = std.bytes.Bytes.new()
+            csv_record(mut out,names)
+            if out.len() > MIB { fail .Limit("Encoded export header exceeds 1 MiB") }
+            export_chunk(file,state,move out,0)?
+        }
+    }
+    fn rows(_index: u64, columns: Vec<Column>, move values: Vec<Vec<Cell>>) fails { Error } {
+        let out = state.with { mut s => std.mem.take(mut s.scratch) }
+        if format is .Jsonl {
+            // Only the cleared byte storage crosses batch boundaries.
+            let w = std.json.Writer.from_bytes(move out)
+            for row in values {
+                if row.len() != columns.len() { fail .Output("Row has an unexpected width") }
+                let start = w.len()
+                row_object(mut w,columns,row)
+                w.newline()
+                if w.len()-start > MIB { fail .Limit("Encoded export record exceeds 1 MiB") }
+            }
+            export_chunk(file,state,w.finish_bytes(),values.len())?
+            return
+        }
+        let prefix = if format is .Sql { insert_prefix(engine,table,columns) } else { "" }
+        for row in values {
+            let start = out.len()
+            render_row(mut out,format,engine,prefix,columns,row)?
+            if out.len()-start > MIB { fail .Limit("Encoded export record exceeds 1 MiB") }
+        }
+        export_chunk(file,state,move out,values.len())?
+    }
+    fn end(_index: u64, grid: Grid) fails { Error } {
+        if grid.truncated || grid.seen != grid.emitted { fail .Limit("Incomplete export; destination was preserved") }
+    }
+}
+
+priv fn write_export(s: Session, t: Ticket, file: std.os.Fd, state: std.sync.Mutex<ExportState>,
+    table: Table, text: str, params: Vec<sql.Val>, format: Format) -> Report
+    needs { Drivers, std.sys.Clock, std.sys.Fs, Progress } {
+    provide { ExportFile(file, state, format, s.engine, table), Connected(s,t) } {
+        Database.execute(text, params, Options {
+            limit: std.u64.MAX, bytes: std.u64.MAX, max_cell: MIB, max_batch: 4 * MIB, delivery: .Stream, export: true,single: true
+        })
+    }
+}
+
+/// Publication only follows a full read and a successful result boundary.
+/// The sink receives bounded batches; it never holds the complete relation.
+fn stream_export(s: Session, t: Ticket, table: Table, query: sql.Query, format: Format, path: std.path.OsPath) -> TransferStats
+    needs { Drivers, std.sys.Clock, std.sys.Fs, Progress } fails { Error } {
+    let (text, params) = query.build(s.engine.dialect()) ?? fail .Input("Invalid export query")
+    stream_select(s,t,table,text,params,format,path)?
+}
+
+fn stream_select(s: Session, t: Ticket, table: Table, text: str, params: Vec<sql.Val>, format: Format, path: std.path.OsPath) -> TransferStats
+    needs { Drivers, std.sys.Clock, std.sys.Fs, Progress } fails { Error } {
+    if format is .Sql { table.check_for(s.engine)? }
+    stream_checked_select(s,t,table,text,params,format,path)?
+}
+
+/// The CLI streams a direct SELECT. With --schema '' the server searches
+/// its path and INSERT output keeps the same unqualified spelling.
+fn TableArgs.stream_cli_table(a: TableArgs,s: Session,t: Ticket,format: Format,path: std.path.OsPath) -> TransferStats
+    needs { Drivers, std.sys.Clock, std.sys.Fs, Progress } fails { Error } {
+    a.admit(s.engine)?
+    let table = a.target(s.engine)
+    stream_checked_select(s,t,table,"SELECT * FROM ${table.sql_name(s.engine)}",[],format,path)?
+}
+
+priv fn stream_checked_select(s: Session, t: Ticket, table: Table, text: str, params: Vec<sql.Val>, format: Format, path: std.path.OsPath) -> TransferStats
+    needs { Drivers, std.sys.Clock, std.sys.Fs, Progress } fails { Error } {
+    if !(format is .Csv || format is .Sql || format is .Jsonl) { fail .Input("Streaming export expects csv, sql or jsonl") }
+    if present_os(path)? { fail .Output("Export destination already exists") }
+    let statements = read_statements(text, s.engine, .Sample)?
+    if !s.engine.permits_transfer(s.transaction(),true) {
+        fail .Conflict("Finish the current transaction before exporting")
+    }
+    let staged = std.sys.AtomicFile.create_os(path, 384) ?? fail .Output("Cannot create a private export file")
+    let (temp,file) = staged.into_parts()
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    defer std.sys.close_quiet(move file)
+    let state = std.sync.Mutex.new(ExportState {})
+    let result = write_export(s, t, file, state, table, statements[0].text, params, format)
+    let totals = state.into_inner().totals
+    let grid = result.single()?
+    if grid.emitted != totals.rows { fail .Output("Export row count mismatch") }
+    publish_transfer(temp,file,path,t,.Export)?
+    totals
+}
+
+fn stream_table(s: Session, t: Ticket, table: Table, format: Format, path: std.path.OsPath) -> TransferStats
+    needs { Drivers, std.sys.Clock, std.sys.Fs, Progress } fails { Error } {
+    table.check_for(s.engine)?
+    stream_export(s, t, table, sql"SELECT * FROM ${sql.frag(table.sql_name(s.engine))}", format, path)?
+}
+
+/// Only a selection needs a second copy of the displayed values. For a full
+/// loaded export the worker borrows the underlying row storage by ownership
+/// transfer and follows the exact order of the Find/sort projection.
+struct LoadedExport {
+    engine: Engine
+    table: Option<Table>
+    path: str
+    format: Format
+    columns: Vec<Column>
+    values: Vec<Vec<Cell>>
+    order: RowProjection = .Identity(0)
+    selection: bool = false
+    execution: u64
+    index: u64
+}
+
+fn LoadedExport.write(job: LoadedExport,t: Ticket) -> TransferStats needs { Native,std.sys.Fs,Progress } fails { Error } {
+    t.check()?
+    if job.columns.is_empty() { fail .Output("Export requires columns") }
+    headers(job.columns)?
+    let prefix = match job.format {
+        .Sql => {
+            let .Some(table) = job.table else { fail .Input("INSERT SQL requires a table") }
+            table.check_for(job.engine)?
+            insert_prefix(job.engine,table,job.columns)
+        }
+        .Csv | .Json => ""
+        _ => fail .Input("Loaded data supports CSV, JSON or INSERT SQL")
+    }
+    if present(job.path)? { fail .Output("Export destination already exists") }
+    let staged = std.sys.AtomicFile.create(job.path,384) ?? fail .Output("Cannot create private export")
+    let (temp,file) = staged.into_parts()
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    defer std.sys.close_quiet(move file)
+    let buffer = std.bytes.Bytes.new()
+    let stats = TransferStats {}
+    if job.format is .Csv { csv_record(mut buffer,job.columns.map { col => col.name.clone() }) }
+    if job.format is .Json { buffer.push_str("[") }
+    let count = if job.selection { job.values.len() } else { job.order.len() }
+    for i in 0..count {
+        t.check()?
+        let n = if job.selection { i } else { job.order.at(i) }
+        if n >= job.values.len() { fail .Conflict("Loaded row order changed") }
+        if job.format is .Json { buffer.push_str(if i == 0 { "\n  " } else { ",\n  " }) }
+        render_row(mut buffer,job.format,job.engine,prefix,job.columns,job.values[n])?
+        stats.rows += 1
+        if buffer.len() >= 65536 {
+            std.sys.Fs.write_all(file,buffer) ?? fail .Output("Could not write export")
+            stats.bytes += buffer.len()
+            buffer.clear()
+            Progress.update(ProgressInfo { phase: .Writing,done: stats.bytes,rows: stats.rows })
+        }
+    }
+    if job.format is .Json { buffer.push_str(if count == 0 { "]\n" } else { "\n]\n" }) }
+    std.sys.Fs.write_all(file,buffer) ?? fail .Output("Could not finish export")
+    stats.bytes += buffer.len()
+    publish_transfer(temp,file,std.path.OsPath.from_str(job.path),t,.Export)?
+    stats
+}

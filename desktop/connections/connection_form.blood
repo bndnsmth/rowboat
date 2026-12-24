@@ -1,0 +1,479 @@
+namespace rowboat
+
+/// The native field only sees bullets. Clipboard reads, selection painting,
+/// layout and accessibility work on that projection. Keep the real editor
+/// local to the form and translate its grapheme offsets at the boundary.
+struct PrivateField {
+    editor: ui.TextField = ui.TextField {}
+    mask: ui.TextField = ui.TextField {}
+    offsets: Vec<u64> = [0]
+    imported: Option<str> = .None
+    supplied: bool = false
+}
+
+fn PrivateField.project(mut f: PrivateField) {
+    let dots = ""
+    let pos: u64 = 0
+    let select = ui.FieldSelection {}
+    f.offsets = [0]
+    while pos < f.editor.value.len() {
+        pos = std.text.next_grapheme(f.editor.value,pos)
+        f.offsets.push(pos)
+        dots.push("•")
+        if pos == f.editor.selection.anchor { select.anchor = dots.len() }
+        if pos == f.editor.selection.caret { select.caret = dots.len() }
+    }
+    f.mask = ui.TextField { value: move dots,selection: select,rev: f.editor.rev }
+}
+
+fn PrivateField.fill(mut f: PrivateField, move value: Option<str>) {
+    f.supplied = value.is_some()
+    f.editor.set(value.clone() ?? "")
+    f.imported = if value is .Some(text) && f.editor.value != text { move value } else { .None }
+    f.project()
+}
+
+fn PrivateField.read(f: PrivateField) -> Option<str> {
+    if !f.supplied { return .None }
+    if f.imported.is_some() { return f.imported.clone() }
+    .Some(f.editor.value.clone())
+}
+
+fn PrivateField.change(mut f: PrivateField, move edit: ui.FieldChange, limit: u64) -> bool fails { Error } {
+    if edit.selection.anchor > f.mask.value.len() || edit.selection.caret > f.mask.value.len() { return false }
+    edit.selection.anchor = f.offsets[edit.selection.anchor/3]
+    edit.selection.caret = f.offsets[edit.selection.caret/3]
+    if edit.text.contains("\0") || edit.text.len() > limit { fail .Input("Invalid input or size limit exceeded") }
+    let next = f.editor.clone()
+    let result = next.apply_change(edit)
+    if next.value.len() > limit { fail .Limit("This field accepts at most $limit bytes") }
+    if result is .Changed {
+        f.supplied = true
+        f.imported = .None
+    }
+    f.editor = move next
+    f.project()
+    result is .Changed
+}
+
+@derive(Copy,Eq,ui.Choice)
+enum Entry {
+    Name, Group, Path, Host, Port, Database, User, Password, Url, Ca, Cert, Key,
+    JumpHost, JumpPort, JumpUser, Identity, Portable
+}
+
+@derive(Copy,Eq,ui.Choice)
+enum ConnectionSection { General, Tls, Ssh, Url }
+
+fn ConnectionSection.enabled(section: ConnectionSection,d: EngineDescriptor) -> bool {
+    match section {
+        .General => true
+        .Tls => d.supports(.Tls)
+        .Ssh => d.supports(.Ssh)
+        .Url => d.supports(.ConnectionUrl)
+    }
+}
+
+fn ConnectionSection.title(section: ConnectionSection) -> str {
+    match section { .General => "Database", .Tls => "TLS", .Ssh => "SSH", .Url => "URL" }
+}
+
+fn connection_sections(d: EngineDescriptor) -> Vec<ConnectionSection> {
+    [section for section in [ConnectionSection.General,.Tls,.Ssh,.Url] if section.enabled(d)]
+}
+
+fn ConnectionSection.available(section: ConnectionSection,d: EngineDescriptor) -> ConnectionSection {
+    if section.enabled(d) { section } else { .General }
+}
+
+fn Entry.section(e: Entry) -> ConnectionSection {
+    match e {
+        .Ca | .Cert | .Key => .Tls
+        .JumpHost | .JumpPort | .JumpUser | .Identity => .Ssh
+        .Url => .Url
+        _ => .General
+    }
+}
+
+@derive(Copy,Eq)
+enum EntryKind { Text, Path, Private }
+
+fn Entry.kind(e: Entry) -> EntryKind {
+    match e {
+        .Password | .Url => .Private
+        .Path | .Ca | .Cert | .Key | .Identity | .Portable => .Path
+        _ => .Text
+    }
+}
+
+/// Portable documents belong to Import/Export, never to a database draft.
+fn Entry.enabled(e: Entry,d: EngineDescriptor) -> bool {
+    match e {
+        .Name | .Group => true
+        .Portable => false
+        .Path => d.supports(.DatabaseFile)
+        .Password => d.supports(.Credentials)
+        _ => d.supports(.NetworkAddress) && e.section().enabled(d)
+    }
+}
+
+fn profile_accepts_password(p: Profile) -> bool {
+    let engine = p.kind() ?? return false
+    p.file.is_none() && Entry.Password.enabled(engine.descriptor())
+}
+
+fn Entry.destination(e: Entry) -> bool {
+    !(e is .Name || e is .Group || e is .Path || e is .Portable) && !(e.kind() is .Private)
+}
+
+struct NetworkForm {
+    host: str = "localhost"
+    port: str = ""
+    database: str = ""
+    username: str = ""
+    // URL and saved identifiers are literal until edited individually.
+    exact_database: bool = false
+    exact_username: bool = false
+    mode: str = "disable"
+    ca: str = ""
+    cert: str = ""
+    key: str = ""
+    ssh: bool = false
+    jump_host: str = ""
+    jump_port: str = "22"
+    jump_user: str = ""
+    identity: str = ""
+    url: PrivateField = PrivateField {}
+    password: PrivateField = PrivateField {}
+    remember: bool = false
+}
+
+fn NetworkForm.new(d: EngineDescriptor) -> NetworkForm {
+    let (database,username) = d.initial_login()
+    NetworkForm { port: d.port_hint(),database,username,mode: d.default_tls_mode() }
+}
+
+/// Only name and group follow the user across engines. Even engines using
+/// the same driver must never inherit another draft's password or create flag.
+struct EngineDraft {
+    engine: Engine
+    path: str = ""
+    create: bool = false
+    read_only: bool = false
+    net: NetworkForm = NetworkForm {}
+}
+
+@derive(Copy,Eq)
+enum UrlBinding { Scheme, Selected }
+
+struct ConnectForm {
+    engine: Engine = FILE_ENGINE
+    url_binding: UrlBinding = .Selected
+    name: str = ""
+    automatic: bool = true
+    group: str = "Development"
+    path: str = ""
+    create: bool = false
+    read_only: bool = false
+    drafts: Vec<EngineDraft> = []
+    original: Option<Profile> = .None
+    net: NetworkForm = NetworkForm {}
+    section: ConnectionSection = .General
+    focus: Entry = .Path
+    invalid: Option<Entry> = .None
+    verified: bool = false
+    recovery_revision: u64 = 0
+    acknowledged: Option<ReplacementReview> = .None
+}
+
+fn ConnectForm.expire_replacement(mut f: ConnectForm) {
+    f.acknowledged = .None
+    f.recovery_revision += 1
+}
+
+fn NetworkForm.load(mut n: NetworkForm,d: EngineDescriptor,p: Profile,move password: Option<str>) {
+    // URL fill replaces the login and TLS settings, retaining a configured tunnel.
+    if !ConnectionSection.Ssh.enabled(d) {
+        n.ssh = false
+        n.jump_host = ""
+        n.jump_port = "22"
+        n.jump_user = ""
+        n.identity = ""
+    }
+    n.host = p.host.clone()
+    n.port = "${p.port}"
+    n.database = p.database.clone()
+    n.username = p.username.clone()
+    n.exact_database = true
+    n.exact_username = true
+    let tls = ConnectionSection.Tls.enabled(d)
+    n.mode = if tls { p.ssl_mode.clone() } else { "disable" }
+    n.ca = if tls { p.ssl_ca.clone() ?? "" } else { "" }
+    n.cert = if tls { p.ssl_cert.clone() ?? "" } else { "" }
+    n.key = if tls { p.ssl_key.clone() ?? "" } else { "" }
+    n.password.fill(if Entry.Password.enabled(d) { move password } else { .None })
+    n.url.fill(.None)
+    n.remember = false
+}
+
+fn ConnectForm.from(p: Profile) -> ConnectForm fails { Error } {
+    ConnectForm.from_adapter(p,p.kind()?.descriptor())?
+}
+
+fn ConnectForm.from_adapter(p: Profile,d: EngineDescriptor) -> ConnectForm fails { Error } {
+    let engine = p.check_adapter(d)?
+    let f = ConnectForm { engine,name: p.name.clone(),automatic: false,group: p.group.clone(),
+        read_only: p.read_only,original: .Some(p.clone()) }
+    if ConnectionEditor.for_adapter(d) is .FilePath {
+        let .Some(file) = p.file else { fail .Input("${f.engine.label()} requires typed file options") }
+        // Creation is a one-time opt-in, even when editing a saved profile.
+        f.path = file.path.clone()
+    } else {
+        f.net.load(d,p,.None)
+        f.focus = .Host
+        if p.ssh is .Some(ssh) {
+            f.net.ssh = true
+            f.net.jump_host = ssh.host.clone()
+            f.net.jump_port = "${ssh.port}"
+            f.net.jump_user = ssh.username.clone()
+            f.net.identity = ssh.identity_file.clone() ?? ""
+        }
+    }
+    f
+}
+
+fn ConnectForm.show(mut f: ConnectForm, section: ConnectionSection) {
+    let d = f.engine.descriptor()
+    f.section = section.available(d)
+    if !(f.section is .Url) { f.url_binding = .Selected }
+    f.focus = match f.section { .General => ConnectionEditor.for_adapter(d).first_field(),
+        .Url => .Url, .Tls => .Ca, .Ssh => .JumpHost }
+}
+
+fn ConnectForm.reject(mut f: ConnectForm, entry: Entry) {
+    if !entry.enabled(f.engine.descriptor()) { return }
+    f.section = entry.section()
+    f.focus = entry
+    f.invalid = .Some(entry)
+}
+
+fn unique_name(state: State, base: str) -> str {
+    let used = Set.new<str>()
+    for profile in state.connections { let _ = used.insert(lower(profile.name)) }
+    let name = base.clone()
+    let i: u64 = 1
+    while used.contains(lower(name)) { i += 1; name = "$base ($i)" }
+    name
+}
+
+fn ConnectForm.suggest_name(mut f: ConnectForm, state: State) {
+    if !f.automatic { return }
+    let base = if ConnectionEditor.for_adapter(f.engine.descriptor()) is .FilePath {
+        let file = std.path.file_name(trim_space(f.path)) ?? ""
+        trim_space(std.path.with_extension(file,"") ?? file.clone())
+    } else { "${trim_space(f.net.database)} @ ${trim_space(f.net.host)}" }
+    f.name = unique_name(state,base)
+}
+
+fn ConnectForm.switch_engine(mut f: ConnectForm,engine: Engine,state: State) fails { Error } {
+    if engine == f.engine { return }
+    if f.original.is_some() { fail .Conflict("Use a new profile to change engines.") }
+    let next = EngineDraft { engine,net: NetworkForm.new(engine.descriptor()) }
+    for i in 0..f.drafts.len() {
+        if f.drafts[i].engine != engine { continue }
+        next = f.drafts.remove(i) ?? fail .Conflict("Connection draft changed.")
+        break
+    }
+    f.drafts.push(EngineDraft { engine: f.engine,
+        read_only: std.mem.replace(mut f.read_only,next.read_only),
+        create: std.mem.replace(mut f.create,next.create),
+        path: std.mem.replace(mut f.path,move next.path),
+        net: std.mem.replace(mut f.net,move next.net) })
+    f.engine = engine
+    f.invalid = .None
+    f.verified = false
+    f.show(.General)
+    f.suggest_name(state)
+}
+
+fn NetworkForm.clear_login(mut n: NetworkForm) {
+    if n.password.supplied { n.password.fill(.None); n.remember = false }
+}
+
+fn ConnectForm.input(mut f: ConnectForm, e: Entry, move text: str, state: State) fails { Error } {
+    if !e.enabled(f.engine.descriptor()) || e.kind() is .Private { fail .Unsupported("Unavailable connection field") }
+    if text.len() > 65536 { fail .Limit("Value exceeds 64 KiB") }
+    if e.destination() { f.net.clear_login() }
+    match e {
+        .Path => { f.path = move text; f.suggest_name(state) }
+        .Name => { f.name = move text; f.automatic = blank_text(f.name) }
+        .Group => f.group = move text
+        .Host => { f.net.host = move text; f.suggest_name(state) }
+        .Port => f.net.port = move text
+        .Database => { f.net.exact_database = false; f.net.database = move text; f.suggest_name(state) }
+        .User => { f.net.exact_username = false; f.net.username = move text }
+        .Ca => f.net.ca = move text
+        .Cert => f.net.cert = move text
+        .Key => f.net.key = move text
+        .JumpHost => f.net.jump_host = move text
+        .JumpPort => f.net.jump_port = move text
+        .JumpUser => f.net.jump_user = move text
+        .Identity => f.net.identity = move text
+        _ => fail .Input("Use the corresponding private input")
+    }
+}
+
+fn ConnectForm.fill_url(mut f: ConnectForm, state: State, text: str) needs { std.sys.Random } fails { Error } {
+    if blank_text(text) { return }
+    let standalone = f.original.is_none() && (f.url_binding is .Scheme || f.engine.supports(.DatabaseFile))
+    if !standalone && !Entry.Url.enabled(f.engine.descriptor()) { fail .Unsupported("Connection URLs unavailable") }
+    f.reject(.Url)
+    if text.len() > 16384 { fail .Limit("Connection URL exceeds 16 KiB") }
+    let input = trim_space(text)
+    let r = if standalone { parse_url(input)? } else { f.engine.parse_connection_url(input)? }
+    let engine = r.profile.kind()?
+    if r.password is .Some(pw) {
+        if pw.len() >= 8192 { fail .Input("Password must contain fewer than 8192 bytes") }
+    }
+    // Never save the unredacted URL in the previous engine's dormant draft.
+    if engine != f.engine { f.net.url.fill(.None) }
+    f.switch_engine(engine,state)?
+    f.expire_replacement()
+    f.net.load(engine.descriptor(),r.profile,.Some(r.password ?? ""))
+    f.invalid = .None
+    f.verified = false
+    f.suggest_name(state)
+    f.show(.General)
+}
+
+/// Copy only the fields already presented for review. The source URL,
+/// password and keyring preference never participate in this projection.
+fn ConnectForm.share_url(f: ConnectForm) -> str fails { Error } {
+    if !Entry.Url.enabled(f.engine.descriptor()) { fail .Unsupported("${f.engine.label()} does not support connection URLs") }
+    if !blank_text(f.net.url.editor.value) { fail .Conflict("Fill fields from the URL and review the destination before copying.") }
+    let p = try { f.net.profile(f.engine.descriptor(),"preview")? } catch { e => fail Error.Input(e.guidance()) }
+    check_text(f.name,"Profile name")?
+    check_text(f.group,"Profile group",false)?
+    p.name = trim_space(f.name)
+    p.group = trim_space(f.group)
+    p.read_only = f.read_only
+    p.url()?
+}
+
+/// Validate the original field before projecting its trimmed value. This
+/// keeps a pasted control character visible as an error. Passwords never
+/// pass through these helpers.
+priv fn Entry.content(field: Entry,text: str,required: bool = true,exact: bool = false) -> str fails { Entry } {
+    check_text(text,"Connection field",required) ?? fail field
+    if exact { text.clone() } else { trim_space(text) }
+}
+
+priv fn Entry.file(field: Entry,text: str) -> Option<str> fails { Entry } {
+    let path = field.content(text,false)?
+    if path.is_empty() { .None } else { .Some(move path) }
+}
+
+priv fn Entry.address(field: Entry,text: str) -> str fails { Entry } {
+    let host = field.content(text)?
+    let _ = canonical_host(host) ?? fail field
+    host
+}
+
+priv fn Entry.port(field: Entry,text: str) -> u16 fails { Entry } {
+    let value = trim_space(text)
+    let start = if value.starts_with("+") { 1u64 } else { 0u64 }
+    parse_port(value[start..value.len()]) ?? fail field
+}
+
+fn NetworkForm.profile(n: NetworkForm, d: EngineDescriptor, id: str) -> Profile fails { Entry } {
+    if !d.supports(.NetworkAddress) { fail .Path }
+    let host = Entry.Host.address(n.host)?
+    let port = Entry.Port.port(n.port)?
+    let database = Entry.Database.content(n.database,true,n.exact_database)?
+    let username = Entry.User.content(n.username,true,n.exact_username)?
+    let p = Profile { id: id.clone(),engine: d.profile,host,port,database,username,ssl_mode: "disable",..Profile.offline("") }
+    if d.supports(.Tls) {
+        p.ssl_mode = trim_space(n.mode)
+        p.ssl_ca = Entry.Ca.file(n.ca)?
+        p.ssl_cert = Entry.Cert.file(n.cert)?
+        p.ssl_key = Entry.Key.file(n.key)?
+    }
+    if d.supports(.Ssh) && n.ssh {
+        let jump = Entry.JumpHost.address(n.jump_host)?
+        let ssh_port = Entry.JumpPort.port(n.jump_port)?
+        let user = Entry.JumpUser.content(n.jump_user)?
+        if has_space(user) { fail .JumpUser }
+        p.ssh = .Some(Tunnel { host: jump,port: ssh_port,username: user,identity_file: Entry.Identity.file(n.identity)? })
+    }
+    p
+}
+
+fn Entry.guidance(e: Entry) -> str {
+    match e {
+        .Host | .JumpHost => "Enter a valid host name or IP address."
+        .Port | .JumpPort => "Port must be between 1 and 65535."
+        .Database => "Enter the database name."
+        .User | .JumpUser => "Enter a valid username."
+        .Password => "Enter a password to remember, up to 8191 UTF-8 bytes."
+        .Ca => "Use a valid CA certificate path."
+        .Cert => "Use a valid client certificate path."
+        .Key => "Use a valid private key path."
+        .Identity => "Use a valid SSH identity file path."
+        .Name => "Enter a connection name."
+        .Group => "Group names cannot contain control characters."
+        _ => "Check the database path and file permissions."
+    }
+}
+
+/// Keep the entered path in the saved profile, including relative paths.
+/// Test and Locate never acquire permission to create a database.
+fn ConnectForm.file_profile(mut f: ConnectForm,move id: str,probe: bool) -> Profile fails { Error } {
+    if !Entry.Path.enabled(f.engine.descriptor()) { fail .Unsupported("Database files unavailable") }
+    errdefer f.reject(.Path)
+    let mode = if f.create { FileMode.CreateIfMissing } else { FileMode.OpenExisting }
+    let access = f.engine.file_access(mode,f.read_only)?
+    if probe && access is .CreateIfMissing { access = .Existing }
+    check_text(f.path,"${f.engine.label()} file path")?
+    f.engine.bind_file(move id,trim_space(f.path),access)?
+}
+
+/// None authorizes a keyring lookup. An explicit empty password bypasses
+/// it for a new profile or a changed destination, including TLS and SSH.
+priv fn ConnectForm.network_request(mut f: ConnectForm,id: str) -> Request fails { Error } {
+    let profile = try { f.net.profile(f.engine.descriptor(),id)? } catch { e => { f.reject(e); fail Error.Input(e.guidance()) } }
+    if !Entry.Password.enabled(f.engine.descriptor()) { return Request { profile } }
+    let password = f.net.password.read()
+    if password is .Some(value) && (try check_credential(value)).is_err() || f.net.remember && (password ?? "").is_empty() {
+        f.reject(.Password)
+        fail .Input(Entry.Password.guidance())
+    }
+    if password.is_none() && !(f.original is .Some(original) && original.same_login(profile)) { password = .Some("") }
+    Request { profile,password }
+}
+
+fn ConnectForm.request(mut f: ConnectForm, state: State, probe: bool = false) -> Request
+    needs { std.sys.Random } fails { Error } {
+    f.invalid = .None
+    f.verified = false
+    if Entry.Url.enabled(f.engine.descriptor()) && !blank_text(f.net.url.editor.value) {
+        let url = f.net.url.editor.value.clone()
+        f.fill_url(state,url)?
+    }
+    f.suggest_name(state)
+    let id = if f.original is .Some(p) { p.id.clone() } else { fresh_id()? }
+    let r = match ConnectionEditor.for_adapter(f.engine.descriptor()) {
+        .ServerLogin => f.network_request(id)?
+        .FilePath => Request { profile: f.file_profile(move id,probe)? }
+    }
+    if f.original is .Some(p) {
+        if p.kind()? != f.engine { fail .Conflict("Create a new profile to change the database engine") }
+        r.profile.color = p.color.clone()
+    }
+    if (try check_text(f.name,"Profile name")).is_err() { f.reject(.Name); fail .Input(Entry.Name.guidance()) }
+    if (try check_text(f.group,"Profile group",false)).is_err() { f.reject(.Group); fail .Input(Entry.Group.guidance()) }
+    r.profile.name = trim_space(f.name)
+    r.profile.group = trim_space(f.group)
+    r.profile.read_only = f.read_only
+    r.profile.validate()?
+    r
+}

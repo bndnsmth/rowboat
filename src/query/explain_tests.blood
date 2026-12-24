@@ -1,0 +1,142 @@
+namespace rowboat
+
+test "Analyze checks one unambiguous statement and retains its own admission rules" {
+    let intent = PlanIntent.Analyze
+    let query = "/* lead */ WITH x AS (SELECT ';' AS v) SELECT * FROM x"
+    assert intent.input("  $query; -- tail",.PostgreSQL)? == query
+    for sql in [r#"SELECT 'UPDATE', "INSERT", 'it''s fine' -- a final comment"#,
+            r"SELECT $x$; DELETE FROM t$x$",r"SELECT E'foo\'bar'",r"SELECT U&'\0061'",
+            "WITH x AS (SELECT 1) VALUES (1)","SELECT 1 AS call, 2 AS copy",
+            "SELECT set_config('application_name','example',true)","SELECT 1 /* ${"x".repeat(65536)} */"] {
+        assert intent.input(sql,.PostgreSQL)? == sql
+    }
+    assert (try read_statements("SELECT set_config('application_name','example',true)",.PostgreSQL,.Sample)).is_err()
+    assert (try strict_read("SELECT 1 /* ${"x".repeat(65536)} */",.PostgreSQL)).is_err()
+    assert (try intent.input("SELECT 1",.SQLite)).is_err()
+    for sql in ["SELECT 1; SELECT 2","SELECT 1; 'hidden'","SELECT 1;;",";SELECT 1","SELECT 1\0",
+            "SELECT 1; /* bad","-- empty","SELECT 'unclosed","EXPLAIN ANALYZE SELECT 1",
+            "SELECT 1 -- hidden\r; DELETE FROM t",r"SELECT 'safe\'; DELETE FROM t; -- '"] {
+        assert (try intent.input(sql,.PostgreSQL)).is_err()
+        assert (try PlanIntent.Estimate.input(sql,.PostgreSQL)).is_err()
+    }
+    for sql in ["VALUES(1)","TABLE items","INSERT INTO x VALUES(1)","UPDATE x SET id=2","DELETE FROM x",
+            "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x","WITH x AS (SELECT 1) UPDATE t SET id=1",
+            "WITH x AS (SELECT 1) MERGE INTO y","SELECT 1 INTO t","SELECT * FROM t FOR UPDATE","SELECT 1 AS lock"] {
+        assert (try intent.input(sql,.PostgreSQL)).is_err()
+        assert PlanIntent.Estimate.input(sql,.PostgreSQL)? == sql
+    }
+}
+
+test "PostgreSQL plan numbers retain precision, native spelling and independent timing" {
+    let raw = r#"[{"Plan":{"Node Type":"Unknown","Plan Rows":9007199254740993,"Startup Cost":"0.00000","Total Cost":123.000000000000001,"Plan Width":1E30,"Filter":"v = 'ok'","Plans":[{"Node Type":"Result","Actual Rows":"1.0E05","Actual Loops":2}],"Future":{"number":111222333444555666777888999}},"Planning Time":"0.010","Execution Time":0.000000001}]"#
+    let plan = pg_plan(raw,.Analyze)?
+    assert plan.raw_report == raw && plan.raw_json == raw && plan.warnings.is_empty()
+    assert plan.timing.get("Planning Time")? == "0.010" && plan.timing.get("Execution Time")? == "0.000000001"
+    let n = plan.roots[0]
+    assert n.operation == "Unknown" && n.estimates.get("Plan Rows")? == "9007199254740993"
+    assert n.estimates.get("Total Cost")? == "123.000000000000001" && n.estimates.get("Startup Cost")? == "0.00000"
+    assert n.estimates.get("Plan Width")? == "1e+30" && n.actual.is_empty()
+    assert n.children[0].actual.get("Actual Rows")? == "1.0E05" && n.children[0].actual.get("Actual Loops")? == "2"
+    assert item(n.raw,"Future").encode().contains("111222333444555666777888999")
+    assert plan.tree().contains("Filter: v = \\'ok\\'") && plan.tree().contains("  - Result")
+}
+
+test "metric strings retain JSON whitespace and distinguish a Unicode space from a JSON space" {
+    let raw = r#"[{"Planning Time":"\t1\n","Execution Time":" 2.00 ","Plan":{"Node Type":"Result","Total Cost":" 1.00 ","Plan Width":"\u00a01","Plan Rows":1E35}}]"#
+    let p = pg_plan(raw)?
+    assert p.raw_report == raw && p.timing.get("Planning Time")? == "\t1\n" && p.timing.get("Execution Time")? == " 2.00 "
+    assert p.roots[0].estimates.get("Total Cost")? == " 1.00 " && p.roots[0].estimates.get("Plan Rows")? == "1e+35"
+    assert p.warnings == ["Invalid numeric plan field Plan Width; retained raw value"]
+    assert p.tree().contains("Planning Time: \t1\n ms\n") && p.tree().ends_with("Total Cost:  1.00")
+}
+
+test "unsupported PostgreSQL plan fields remain raw with ordered warnings" {
+    let raw = r#"[{"Planning Time":false,"Execution Time":"-","Plan":{"Plan Rows":null,"Total Cost":"01","Actual Loops":{},"Plans":[1,{"Node Type":"Result","Plans":null}]}},{"Plan":false}]"#
+    let p = pg_plan(raw)?
+    assert p.raw_report == raw && p.timing.is_empty() && p.roots[0].estimates.is_empty()
+    assert p.warnings == ["Non-numeric plan field Planning Time; retained raw value",
+        "Invalid numeric plan field Execution Time; retained raw value","Plan node has no textual Node Type",
+        "Invalid numeric plan field Total Cost; retained raw value","Non-numeric plan field Plan Rows; retained raw value",
+        "Non-numeric plan field Actual Loops; retained raw value","Non-object PostgreSQL child plan retained in raw",
+        "PostgreSQL Plans is not an array","PostgreSQL entry has no object-valued Plan; retained raw document"]
+    let unsupported = pg_plan("{}")?
+    assert unsupported.roots.is_empty() && unsupported.warnings == ["Unsupported PostgreSQL JSON root (expected array)",
+        "No supported plan tree decoded; use raw JSON"]
+    let grid = Grid { rows: [[Cell.Text(raw.clone())]] }
+    assert (try decode_plan(grid,.PostgreSQL,.Estimate)).is_err()
+    assert decode_plan(grid,.PostgreSQL,.Analyze)?.mode == "analyze"
+    grid.columns.push(Column { name: "QUERY PLAN" })
+    grid.truncated = true
+    assert (try decode_plan(grid,.PostgreSQL,.Analyze)).is_err()
+    grid.truncated = false
+    grid.rows[0].push(.Text("another"))
+    assert (try decode_plan(grid,.PostgreSQL,.Estimate)).is_err()
+}
+
+priv fn plan_grid() -> Grid {
+    Grid { columns: [Column { name: "id" }, Column { name: "parent" }, Column { name: "notused" }, Column { name: "detail" }] }
+}
+
+test "SQLite plans preserve source order and exact IDs, including empty and unfamiliar strategies" {
+    let g = plan_grid()
+    let empty = sqlite_plan(g)?
+    assert empty.raw_report == "[]" && empty.roots.is_empty() && empty.warnings.len() == 1
+    g.columns[2].name = "aux"
+    g.rows = [[.Text("9"),.Text("50"),.Text("9223372036854775807"),.Text("a future strategy")],
+        [.Text("50"),.Text("0"),.Text("0"),.Text("unknown parent")],
+        [.Text("2"),.Text("50"),.Text("0"),.Text("SCAN table")],
+        [.Text("1"),.Text("0"),.Text("-5"),.Text("SEARCHING")],
+        [.Text("20"),.Text("2"),.Text("0"),.Text("SEARCH with index")]]
+    let p = sqlite_plan(g)?
+    let rows = std.json.decode<Vec<PlanRow>>(p.raw_report)?
+    assert rows.len() == 5 && rows[0].id == 9 && rows[0].aux == std.i64.MAX && rows[3].aux == -5
+    assert p.roots.len() == 2 && p.roots[0].operation == "unknown parent" && p.roots[1].access.is_none()
+    let kids = p.roots[0].children
+    assert kids.len() == 2 && kids[0].operation == "a future strategy" && kids[0].actual.is_empty()
+    assert kids[1].access == .Some("SCAN") && kids[1].children[0].access == .Some("SEARCH")
+    assert p.raw_json.is_empty() && p.timing.is_empty() && p.warnings.is_empty()
+    assert (try decode_plan(g,.SQLite,.Analyze)).is_err()
+}
+
+test "SQLite plan decoding validates native headings, cells, graph and resource boundaries" {
+    let g = plan_grid()
+    g.rows = [[.Text("1"),.Text("0"),.Text("0"),.Text("detail")]]
+    for i in 0..4 {
+        let h = g.clone()
+        h.columns[i].name = "unknown"
+        assert (try sqlite_plan(h)).is_err()
+        let r = g.clone()
+        r.rows[0][i] = .Null
+        assert (try sqlite_plan(r)).is_err()
+        r.rows[0][i] = .Binary([0,1])
+        assert (try sqlite_plan(r)).is_err()
+    }
+    for pair in [("1","1"),("1","2"),("-1","0"),("1","-1"),("9223372036854775808","0")] {
+        let (id,parent) = pair
+        let r = g.clone()
+        r.rows[0][0] = .Text(id.clone())
+        r.rows[0][1] = .Text(parent.clone())
+        assert (try sqlite_plan(r)).is_err()
+    }
+    g.rows.push([.Text("1"),.Text("0"),.Text("0"),.Text("dup")])
+    assert (try sqlite_plan(g)).is_err()
+    g.rows[0][1] = .Text("2")
+    g.rows[1][0] = .Text("2")
+    g.rows[1][1] = .Text("1")
+    assert (try sqlite_plan(g)).is_err()
+    for width in [false,true] {
+        let r = plan_grid()
+        let n = if width { 1000u64 } else { 128u64 }
+        for i in 0..n {
+            r.rows.push([.Text("${i+1}"),.Text(if width { "0" } else { "$i" }),.Text("0"),.Text("step")])
+        }
+        let p = sqlite_plan(r)?
+        assert !std.json.encode(p).is_empty() && p.roots.len() == if width { n } else { 1 }
+        r.rows.push([.Text("${n+1}"),.Text("$n"),.Text("0"),.Text("too many")])
+        assert (try sqlite_plan(r)).is_err()
+    }
+    g.rows = [[.Text("0"),.Text("0"),.Text("0"),.Text("x".repeat(MIB))]]
+    assert sqlite_plan(g)?.roots.len() == 1
+    g.rows.push([.Text("1"),.Text("0"),.Text("0"),.Text("!")])
+    assert (try sqlite_plan(g)).is_err()
+}

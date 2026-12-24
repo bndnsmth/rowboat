@@ -1,0 +1,300 @@
+namespace rowboat
+
+fn tool_item(mut v: ui.View<Msg>,key: str,title: str,hint: str,action: CommandAction,d: Desk,p: Palette) {
+    if !action.offered(d.engine.descriptor()) { return }
+    let reason = action.reason(d)
+    let enabled = reason.is_empty()
+    let style = v.style(ui.Style { bg: .Some(rgb(p.panel)),hover_bg: .Some(rgb(if enabled { p.hover } else { p.panel })),radius: 7.0 })
+    let width = positive((std.num.min(v.width()-96.0,793.0)-244.0)/7.0)
+    v.row(key,ui.Box { h: .Fixed(45.0),gap: 10.0,align: .Center,pad: ui.Insets.xy(13.0,0.0),style }) { mut v =>
+        if enabled { v.on_click(action.action(d)) }
+        p.label(mut v,"action",title,if enabled { p.text } else { p.muted },14.0,ui.FACE_MEDIUM)
+        v.space()
+        p.label(mut v,"hint",short_text(if enabled { hint.clone() } else { reason.clone() },width),p.muted,12.0)
+        if enabled { p.label(mut v,"chevron","›",p.accent,19.0) }
+    }
+}
+
+fn tools_panel(mut v: ui.View<Msg>,d: Desk,p: Palette,frame: DialogFrame) {
+    let subtitle = if d.online { "${d.profile.name}  ·  ${d.engine.label()}  ·  ${d.explorer.database}" } else { "Offline workspace" }
+    panel(mut v,frame,"Database tools",subtitle,p,"") { mut v,footer =>
+        if footer {
+            chip(mut v,"close","Close",.Dismiss,p)
+            v.space()
+            chip(mut v,"jobs","Jobs and diagnostics",.Transfer(.Jobs),p,true)
+        } else { tool_list(mut v,d,p) }
+    }
+}
+
+fn tool_list(mut v: ui.View<Msg>,d: Desk,p: Palette) {
+    v.scroll("list",ui.Box { h: .Fill,gap: 6.0 }) { mut v =>
+        p.label(mut v,"data","TRANSFER",p.accent,11.0,ui.FACE_SEMIBOLD)
+        tool_item(mut v,"loaded","Export loaded rows","Original values in local Find and sort order",.Transfer(.Loaded),d,p)
+        tool_item(mut v,"selection","Export selection","Visible cells including staged changes",.Transfer(.Selection),d,p)
+        if d.tabs[d.active].table.is_some() {
+            tool_item(mut v,"matching","Export all matching","Filter and sort across every page",.Transfer(.Matching),d,p)
+            tool_item(mut v,"entire","Export entire table","All rows, ignoring filters and order",.Transfer(.Entire),d,p)
+        } else { tool_item(mut v,"select","Rerun SELECT to export","Stream a new result from the active session",.Transfer(.Select),d,p) }
+        tool_item(mut v,"import","Import rows","Review CSV, JSON Lines or a JSON array",.Transfer(.Import),d,p)
+        p.label(mut v,"db","DATABASE",p.accent,11.0,ui.FACE_SEMIBOLD)
+        tool_item(mut v,"backup","Back up database",d.engine.descriptor().backup.description(),.Transfer(.Backup),d,p)
+        tool_item(mut v,"restore","Restore database","Review the file and confirm the destination",.Transfer(.Restore),d,p)
+        tool_item(mut v,"diagram","Relationship diagram","Explore declared foreign keys",.Diagram,d,p)
+        tool_item(mut v,"pins","Pinned results","Inspect and compare snapshots",.Pins,d,p)
+        tool_item(mut v,"edits","Recover staged edits","Review and validate saved drafts",.RecoverRows,d,p)
+        if d.engine.supports(.Objects) {
+            tool_item(mut v,"objects","Database objects",object_description(d.engine.descriptor()),.Objects,d,p)
+        }
+        if d.engine.supports(.Metrics) || d.engine.supports(.InspectServer) {
+            p.label(mut v,"monitor","MONITOR",p.accent,11.0,ui.FACE_SEMIBOLD)
+        }
+        if d.engine.supports(.Metrics) {
+            tool_item(mut v,"boards","Dashboards","Saved cards, rates and custom SQL metrics",.Metrics(false),d,p)
+            tool_item(mut v,"metrics","Server metrics","Read current database counters",.Metrics(true),d,p)
+        }
+        if d.engine.supports(.InspectServer) {
+            tool_item(mut v,"activity","Server activity","Sessions, wait events and queries",.Activity,d,p)
+            tool_item(mut v,"info","Connection information","Server, session and database",.ConnectionInfo,d,p)
+        }
+        p.label(mut v,"schema","SCHEMA",p.accent,11.0,ui.FACE_SEMIBOLD)
+        tool_item(mut v,"design","Create table","Design columns and a primary key",.Schema(.CreateTable),d,p)
+        tool_item(mut v,"changes","Schema tools","Review changes to database objects",.Schema(.Menu),d,p)
+        tool_item(mut v,"constraints","Inspect constraints","Read native definitions and keys",.Constraints,d,p)
+        if d.engine.supports(.Compare) {
+            tool_item(mut v,"compare","Compare schemas","Review a migration between two connected workspaces",.CompareLive,d,p)
+        }
+        let adapter = d.engine.descriptor()
+        if role_shortcut(adapter,.Directory) || role_shortcut(adapter,.Matrix) || role_shortcut(adapter,.Inspect) {
+            p.label(mut v,"access","ACCESS",p.accent,11.0,ui.FACE_SEMIBOLD)
+        }
+        if role_shortcut(adapter,.Directory) {
+            tool_item(mut v,"roles","Roles and privileges","Accounts, membership and permissions",.Role(.Directory),d,p)
+        } else if role_shortcut(adapter,.Inspect) {
+            tool_item(mut v,"inspect","Inspect privileges","Account information and grants",.Role(.Inspect),d,p)
+        }
+        if role_shortcut(adapter,.Matrix) {
+            tool_item(mut v,"matrix","Effective access","Check access, grant options and inheritance",.Role(.Matrix),d,p)
+        }
+    }
+}
+
+fn transfer_hint(f: TransferForm,d: Desk) -> str {
+    match f.mode {
+        .Loaded => "All original columns, including hidden columns. Uses local Find and sort. Excludes staged edits."
+        .Selection => "Visible cells in display order, including staged values. Clipboard size limits apply."
+        .Matching => "Streams every matching row in table sort order. Ignores pagination and local Find."
+        .Entire => "Streams all rows and columns. Ignores filters, sort and pagination."
+        .Select => "Executes the captured SELECT again. Rows may differ. Functions can have external effects."
+        .Import => "Scan the whole file, review a sample, then insert all rows in one transaction."
+        .Backup | .Restore => d.engine.descriptor().backup.hint(f.mode is .Restore)
+    }
+}
+
+fn transfer_format(format: Format) -> str {
+    match format {
+        .Csv => "CSV"
+        .Json => "JSON"
+        .JsonArray => "JSON array"
+        .Jsonl => "JSON Lines"
+        .Sql => "INSERT SQL"
+        _ => ""
+    }
+}
+
+fn transfer_setup(mut v: ui.View<Msg>,d: Desk,f: TransferForm,p: Palette,area: ui.Size) {
+    let max_chars = positive((area.w-60.0)/7.2)
+    if f.mode.exporting() {
+        v.row("scope",ui.Box.row(6.0)) { mut v =>
+            p.label(mut v,"label","Include",p.muted,12.0)
+            for mode in [TransferMode.Loaded,.Selection,.Matching,.Entire,.Select] {
+                if !d.transfer_reason(mode).is_empty() && f.mode != mode { continue }
+                chip(mut v,"m$mode",mode.label(),.Transfer(.Show(mode)),p,f.mode == mode)
+                v.describe(if f.mode == mode { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },mode.label())
+            }
+        }
+    }
+    if !f.mode.database() {
+        v.row("format",ui.Box.row(6.0)) { mut v =>
+            p.label(mut v,"label","Format",p.muted,12.0)
+            for format in [Format.Csv,.Json,.Jsonl,.JsonArray,.Sql] {
+                if f.permits(format) {
+                    chip(mut v,transfer_format(format),transfer_format(format),.Transfer(.Format(format)),p,format == f.format)
+                    v.describe(if f.format == format { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },transfer_format(format))
+                }
+            }
+        }
+    } else if d.engine.supports(.BackupClient) {
+        v.row("runtime",ui.Box.row(6.0)) { mut v =>
+            p.label(mut v,"label","${d.engine.label()} tools",p.muted,12.0)
+            if f.accepts(.Native,d) {
+                chip(mut v,"toggle",if f.native_client { "Use Podman" } else { "Use native client" },.Transfer(.Native),p)
+            } else { p.label(mut v,"required","SSH requires Podman",p.muted,12.0) }
+            if f.accepts(.Image(""),d) {
+                light_field(mut v,"image","Cached Podman image",f.image,p,.Fill) { move text => .Transfer(.Image(move text)) }
+            } else if f.native_client { p.label(mut v,"client","Native client from PATH",p.accent,12.0) }
+        }
+    }
+    let read = f.mode is .Import || f.mode is .Restore
+    let target = "${d.profile.name} · ${d.engine.label()} · Target: ${f.destination}"
+    let provider = d.engine.descriptor().backup
+    let warning = if f.mode is .Restore { provider.restore_warning() } else { "" }
+    v.row("file",ui.Box.row(8.0)) { mut v =>
+        light_field(mut v,"path",if read { "Existing file path" } else { "New file path" },f.path,p,.Fill) { move text =>
+            .Transfer(.Path(move text))
+        }
+        if f.mode is .Backup { v.field_name("Backup destination · $target") }
+        if f.mode is .Restore { v.field_name("Backup to restore · $target · $warning") }
+        if f.accepts(.Choose,d) {
+            chip(mut v,"choose","Choose file…",.Transfer(.Choose),p)
+            if f.mode.database() { v.describe(0,"Choose file · ${f.mode.label()} · $target") }
+        }
+    }
+    if f.reviewed is .Some(review) {
+        // Keep the target visible while typing. A placeholder resembling a
+        // filled confirmation is especially misleading after cancellation.
+        let prompt = "Type ${f.destination} to confirm restore"
+        let long = v.measure_text(prompt,p.font(13.0,ui.FACE_MEDIUM)) > area.w-48.0
+        if long {
+            v.scroll("target",ui.Box { h: .Fixed(70.0) }) { mut v =>
+                source_block(mut v,"destination",f.destination,p,area.w-48.0)
+            }
+        }
+        let label = FieldLabel { title: if long { "Type the full destination above to confirm restore" } else { prompt.clone() },
+            spoken: "$prompt · ${d.profile.name} · $warning" }
+        panel_field(mut v,"confirmation",label,f.confirmation,p) { move text => .Transfer(.Confirm(move text)) }
+        let size = review.stamp.image.len
+        let summary = provider.restore_summary(review)
+        p.label(mut v,"details","${quantity(size,"byte")}  ·  $summary",p.amber,13.0,ui.FACE_MEDIUM)
+        let extra = (if d.engine.supports(.BackupClient) { 44.0 } else { 0.0 })+if long { 83.0 } else { 0.0 }
+        let h = std.num.max(65.0,area.h-371.0-extra-if d.problem { 36.0 } else { 0.0 })
+        panel_editor(mut v,"preview",f.body,p,h,"Backup preview · $target") { move e,w,line => .Transfer(.ReviewInput(move e,w,line)) }
+        return
+    }
+    if f.sample is .Some(sample) { sample_preview(mut v,f,sample,p); return }
+    v.scroll("source",ui.Box { h: .Fill,gap: 13.0 }) { mut v =>
+        p.label(mut v,"hint",short_text(transfer_hint(f,d),max_chars),if f.mode is .Restore { p.amber } else { p.body },13.0)
+        if f.mode is .Restore { v.describe(0,warning) }
+        let card = box_style(mut v,p.panel,p.line,8.0)
+        v.col("detail",ui.Box { style: card,pad: ui.Insets.all(17.0),gap: 12.0 }) { mut v =>
+            transfer_detail(mut v,d,f,p,max_chars)
+        }
+        if !read { p.label(mut v,"publication","Private output  ·  Existing files are never overwritten.",p.muted,12.0) }
+        else if f.mode is .Import {
+            let help = if f.format is .Csv { "Use a header row.  \\N = NULL,  \\x followed by hex = binary,  \\\\ escapes a leading backslash." }
+                else { "Use objects with matching field names. JSON null is SQL NULL. Use {\"$$binary\":\"00ff\"} for bytes." }
+            p.label(mut v,"lossless",short_text(help,max_chars),p.muted,12.0)
+        }
+    }
+}
+
+fn transfer_detail(mut v: ui.View<Msg>,d: Desk,f: TransferForm,p: Palette,width: u64) {
+    let tab = d.tabs[d.active]
+    let title = if f.mode is .Import || f.mode is .Restore { "DESTINATION" } else { "SOURCE" }
+    p.label(mut v,"label",title,p.accent,11.0,ui.FACE_SEMIBOLD)
+    let target = if f.table is .Some(table) { table.quoted() } else if f.mode.database() { f.destination.clone() } else { tab.title.clone() }
+    let limit = std.u64.saturating_sub(width,12)
+    p.label(mut v,"name",short_text(target,limit),p.text,14.0,ui.FACE_MONO)
+    v.describe(0,target)
+    if f.mode.database() {
+        let endpoint = d.engine.descriptor().backup.endpoint(d.profile)
+        p.label(mut v,"endpoint",short_text(endpoint,limit),p.body)
+        if f.mode is .Restore { p.label(mut v,"notice","Review is read only. Restore requires explicit confirmation.",p.amber,12.0) }
+        return
+    }
+    let sh = tab.results[tab.index]
+    if f.mode is .Loaded {
+        let partial = if tab.table.is_some() { "  ·  Current page" } else if !sh.source.complete { "  ·  Unfinished" }
+            else if sh.source.truncated { "  ·  Truncated" } else { "" }
+        p.label(mut v,"size","${grid_size(sh.visible.len(),sh.source.columns.len())}$partial",p.body)
+    } else if f.mode is .Selection && f.grid is .Some(g) && g.selection() is .Some(b) {
+        p.label(mut v,"selection",grid_size(b.last.row-b.first.row+1,b.last.col-b.first.col+1),p.body)
+    } else if f.mode is .Matching {
+        p.label(mut v,"where",if f.page.filter.is_some() { "Table filter active" } else { "No table filter" },p.body)
+        for i in 0..f.page.sort.len() {
+            let key = f.page.sort[i]
+            let dir = if key.ascending { "ASC" } else { "DESC" }
+            p.label(mut v,"key$i","${i+1}.  ${short_text(key.column,42)}   $dir",p.muted,12.0,ui.FACE_MONO)
+        }
+    } else if f.mode is .Select && tab.source is .Some(src) && src.capture is .Linked(link) {
+        excerpt(mut v,"sql",link.editor[link.span.start..link.span.end],d.engine,p,limit)
+        if src.rewritten { p.label(mut v,"params","Uses the same parameters. Values are hidden.",p.muted) }
+    } else if f.mode is .Import {
+        let names = sh.source.columns.map { c => c.name.clone() }
+        p.label(mut v,"columns",short_text(std.text.join(names,"   ·   "),limit),p.body,12.0,ui.FACE_MONO)
+    }
+}
+
+fn sample_preview(mut v: ui.View<Msg>,f: TransferForm,sample: ImportPreview,p: Palette) {
+    v.row("summary",ui.Box.row(8.0)) { mut v =>
+        let summary = "${row_label(sample.rows)}  ·  ${quantity(sample.columns.len(),"field")}  ·  ${quantity(sample.stamp.len,"byte")}"
+        p.label(mut v,"total",summary,p.text,14.0,ui.FACE_SEMIBOLD)
+        v.space()
+        if f.sample_row > 0 { chip(mut v,"prev","‹",.Transfer(.Sample(false)),p) }
+        if !sample.sample.is_empty() { p.label(mut v,"pos","Sample ${f.sample_row+1} / ${sample.sample.len()}",p.muted,12.0) }
+        if f.sample_row+1 < sample.sample.len() { chip(mut v,"next","›",.Transfer(.Sample(true)),p) }
+    }
+    v.scroll("records",ui.Box { h: .Fill,gap: 5.0 }) { mut v =>
+        for i in 0..sample.columns.len() {
+            let row = bar(mut v,p.panel,37.0,15.0)
+            v.row("c$i",row) { mut v =>
+                p.label(mut v,"name",short_text(sample.columns[i],25),p.accent,13.0,ui.FACE_MONO)
+                v.space()
+                if f.sample_row < sample.sample.len() {
+                    let c = sample.sample[f.sample_row][i]
+                    let value = if c is .Null { "SQL NULL" } else if c is .Text("") { "Empty text" } else { cell_preview(c,52) }
+                    p.label(mut v,"value",value,if c is .Null || c is .Text("") { p.amber } else { p.text },13.0,ui.FACE_MONO)
+                }
+            }
+        }
+    }
+    p.label(mut v,"sha","Verified ${sample.fingerprint[0..16]}…   ·   No rows written. Apply rechecks the entire file.",p.muted,12.0)
+}
+
+fn transfer_actions(mut v: ui.View<Msg>,d: Desk,f: TransferForm,p: Palette) {
+    if d.running != 0 {
+        if d.committing_import() { p.label(mut v,"commit","Waiting for commit confirmation. The import can no longer be cancelled.",p.muted) }
+        else if d.jobs.cancelling { p.label(mut v,"wait","Waiting for the worker to stop…",p.muted) }
+        else { action(mut v,"cancel","Cancel operation",.Desk(.Stop),p) }
+        return
+    }
+    chip(mut v,"cancel","Close",.Dismiss,p)
+    v.space()
+    if f.mode.database() && (try f.runtime(d)) is .Err(e) {
+        p.label(mut v,"runtime-error",e.message(),p.amber,12.0)
+        return
+    }
+    if f.sample is .Some(preview) {
+        chip(mut v,"refresh","Preview again",.Transfer(.Start),p)
+        if preview.rows > 0 { action(mut v,"apply","Apply ${row_label(preview.rows)}",.Transfer(.Apply),p,true) }
+    } else if f.reviewed.is_some() {
+        chip(mut v,"check","Review again",.Transfer(.Start),p)
+        if f.destination == f.confirmation && !f.confirmation.is_empty() {
+            action(mut v,"apply","Restore database",.Transfer(.Apply),p,true)
+        } else { p.label(mut v,"prompt","Enter the exact destination to restore",p.amber,12.0) }
+    } else {
+        let label = match f.mode {
+            .Import => "Preview file",.Restore => "Review backup",.Backup => "Save backup",
+            .Select => "Rerun and export",_ => "Export"
+        }
+        action(mut v,"start",label,.Transfer(.Start),p,true)
+    }
+}
+
+fn transfer_panel(mut v: ui.View<Msg>,d: Desk,f: TransferForm,p: Palette,frame: DialogFrame) {
+    let title = if f.mode.exporting() { "Export  ·  ${f.mode.label()}" } else { f.mode.label() }
+    let scope = if f.table is .Some(t) { t.quoted() } else { f.destination.clone() }
+    let subtitle = "${d.profile.name}   ·   ${d.engine.label()}   ·   $scope"
+    panel(mut v,frame,title,subtitle,p,panel_problem(d)) { mut v,footer =>
+        if footer { transfer_actions(mut v,d,f,p) }
+        else if d.running != 0 {
+            v.space()
+            draw_progress(mut v,d,p,frame.content.w)
+            if f.mode is .Restore { p.label(mut v,"note","If interrupted, verify the database before retrying.",p.amber,12.0) }
+            v.space()
+        } else { transfer_setup(mut v,d,f,p,frame.content) }
+    }
+    if d.running == 0 {
+        if f.accepts(.Start,d) { v.key(.Enter,ui.Mods { cmd: true },.Transfer(.Start)) }
+        if f.accepts(.Apply,d) { v.key(.Enter,ui.Mods { cmd: true,shift: true },.Transfer(.Apply)) }
+    }
+}

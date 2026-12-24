@@ -1,0 +1,282 @@
+namespace rowboat
+
+/// A local boundary failure has an offset in the editor document. Server
+/// errors instead refer to the SQL that was actually submitted.
+@derive(Eq,Show)
+struct BoundaryIssue { offset: u64, cause: Error }
+
+@derive(Copy)
+priv enum TriggerScan { Start, Create, Temporary, Plain, Body, Separator, End }
+
+/// SQLite recognizes CREATE [TEMP|TEMPORARY] TRIGGER at the head and
+/// `; END ;` at the tail. A table called "trigger" and an expression ending
+/// in CASE ... END must not change either boundary. Skip trivia throughout.
+priv fn TriggerScan.token(s: TriggerScan,word: str) -> TriggerScan {
+    match s {
+        .Start => if std.text.eq_ignore_ascii_case(word,"CREATE") { .Create } else { .Plain }
+        .Create | .Temporary => {
+            if std.text.eq_ignore_ascii_case(word,"TRIGGER") { .Body }
+            else if s is .Create && (std.text.eq_ignore_ascii_case(word,"TEMP") || std.text.eq_ignore_ascii_case(word,"TEMPORARY")) { .Temporary }
+            else { .Plain }
+        }
+        .Plain => .Plain
+        .Body | .End => .Body
+        .Separator => if std.text.eq_ignore_ascii_case(word,"END") { .End } else { .Body }
+    }
+}
+
+/// Validate the entire document before returning any executable range.
+/// Scan borrowed text without allocating a second vector of syntax tokens.
+/// The highlighting budget cannot truncate this proof or disable Current.
+fn statement_ranges(text: str, engine: Engine) -> Vec<Span> fails { BoundaryIssue } {
+    statement_index(text,engine,[])?
+}
+
+/// Reuse the indexes across normal edits. A replacement can keep the byte
+/// length identical while eliminating nearly every line, token or statement.
+fn trim_index<T: std.Copy>(mut index: Vec<T>) {
+    if index.cap() <= 16384 || index.cap() <= 4*index.len() { return }
+    let compact = Vec.with_capacity<T>(index.len())
+    compact.append_copy(index)
+    index = move compact
+}
+
+/// Pass ownership of the previous index to reuse its storage. On failure
+/// the partially built index is dropped, so no caller can read a valid prefix.
+fn statement_index(text: str, engine: Engine,move result: Vec<Span>) -> Vec<Span> fails { BoundaryIssue } {
+    let syntax = try { engine.syntax()? } catch { cause => fail BoundaryIssue { offset: 0,cause } }
+    if text.len() > MIB {
+        fail BoundaryIssue { offset: 0,cause: .Limit("Current supports buffers up to 1 MiB. Use an explicit selection or Run all.") }
+    }
+    if (try text.find("\0")) is .Ok(offset) { fail BoundaryIssue { offset,cause: .Input("SQL contains NUL") } }
+    let bytes: [u8] = text
+    result.clear()
+    let start = 0u64
+    let i = 0u64
+    let depth = 0u64
+    let substantive = false
+    let words = 0u64
+    let copy = false
+    let begin = false
+    let trigger = TriggerScan.Start
+    let create = false
+    let check_complete = false
+    let separators = 0u64
+    while i < bytes.len {
+        let offset = i
+        let b = bytes[i]
+        i += 1
+        if white(b) { continue }
+        if b == ';' && depth == 0 {
+            if trigger is .Body || trigger is .Separator || trigger is .End {
+                separators += 1
+                if separators > 4096 { fail BoundaryIssue { offset: start,cause: .Limit("Trigger exceeds the Current boundary limit") } }
+                if !(trigger is .End) { trigger = .Separator; continue }
+            }
+            if substantive { result.push(trim_space_span(text,start,i)) }
+            start = i
+            substantive = false
+            words = 0
+            check_complete = false
+            begin = false
+            trigger = .Start
+            separators = 0
+            continue
+        }
+        if letter(b) {
+            while i < bytes.len && ident_byte(bytes[i]) { i += 1 }
+            let word = text[offset..i]
+            if !substantive && std.text.eq_ignore_ascii_case(word,"DELIMITER") {
+                fail BoundaryIssue { offset,cause: .Input("Client directives are not SQL. Choose an explicit SQL statement.") }
+            }
+            if syntax.trigger_body {
+                // Check SQLite statement completeness for any CREATE with
+                // TRIGGER in the first three words. An object named trigger
+                // still ends at its first semicolon; at EOF a line comment
+                // can consume the implicit semicolon on either kind of DDL.
+                if words == 0 { create = std.text.eq_ignore_ascii_case(word,"CREATE") }
+                if create && words < 3 && std.text.eq_ignore_ascii_case(word,"TRIGGER") { check_complete = true }
+                trigger = trigger.token(word)
+            }
+            if syntax.copy_stdin {
+                if words == 0 { copy = std.text.eq_ignore_ascii_case(word,"COPY") }
+                if copy && std.text.eq_ignore_ascii_case(word,"STDIN") {
+                    fail BoundaryIssue { offset,cause: .Input("Use streaming import for COPY FROM STDIN") }
+                }
+            }
+            if syntax.begin_atomic {
+                if begin && std.text.eq_ignore_ascii_case(word,"ATOMIC") {
+                    fail BoundaryIssue { offset,cause: .Input("Select the complete BEGIN ATOMIC definition explicitly") }
+                }
+                begin = std.text.eq_ignore_ascii_case(word,"BEGIN")
+            }
+            words += 1
+            substantive = true
+            continue
+        }
+        if syntax.quotes.region(text,offset) is .Some(part) {
+            i = part.stop
+            if b == '-' {
+                // A final line comment consumes the implicit semicolon
+                // SQLite would otherwise accept after an unterminated END.
+                if i == bytes.len && check_complete { trigger = .Body }
+                continue
+            }
+            if syntax.quotes.escape_strings && b == '\'' && part.slash is .Some(at) {
+                fail BoundaryIssue { offset: at,cause: .Input("Current cannot infer session-dependent backslash quoting. Use explicit E-strings or select the statement.") }
+            }
+            try { part.check(b)? } catch { cause => fail BoundaryIssue { offset,cause } }
+            if part.kind is .Comment { continue }
+        } else if b == '\\' || b == '.' && !substantive && syntax.dot_commands {
+            fail BoundaryIssue { offset,cause: .Input("Client directives are not SQL. Choose an explicit SQL statement.") }
+        } else if b == '(' { depth += 1 }
+        else if b == ')' {
+            if depth == 0 { fail BoundaryIssue { offset,cause: .Input("Unmatched closing parenthesis") } }
+            depth -= 1
+        }
+        if syntax.trigger_body { trigger = trigger.token("") }
+        substantive = true
+    }
+    if depth != 0 { fail BoundaryIssue { offset: bytes.len,cause: .Input("Unclosed parenthesis") } }
+    if trigger is .Body || trigger is .Separator {
+        fail BoundaryIssue { offset: start,cause: .Input("Incomplete SQLite trigger body") }
+    }
+    if substantive {
+        let span = trim_space_span(text,start,bytes.len)
+        if span.start < span.end { result.push(span) }
+    }
+    trim_index(mut result)
+    result
+}
+
+@derive(Copy,Eq,Show)
+enum RunScope { Current, Selection, All }
+
+fn RunScope.label(scope: RunScope) -> str {
+    match scope { .Current => "current statement",.Selection => "selection",.All => "all" }
+}
+
+fn current_span(ranges: Vec<Span>, at: u64) -> Span fails { Error } {
+    if ranges.is_empty() { fail .Input("No statement at the caret") }
+    let lo = 0u64
+    let hi = ranges.len()-1
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if at < ranges[mid].end { hi = mid } else { lo = mid+1 }
+    }
+    ranges[lo]
+}
+
+@derive(Copy)
+struct Replacement { slot: u64, span: Span }
+struct SqlTemplate {
+    names: Vec<str> = []
+    positions: Vec<Replacement> = []
+}
+
+fn parameter_at(sql: str, i: u64) -> Option<Span> {
+    if i+1 >= sql.len() || sql.byte(i) != ':' || (i > 0 && sql.byte(i-1) == ':') { return .None }
+    let start = sql.byte(i+1)
+    if start >= 128 || !letter(start) { return .None }
+    let at = i+2
+    while at < sql.len() {
+        let c = sql.byte(at)
+        if c >= 128 || !(digit(c) || letter(c)) { break }
+        at += 1
+    }
+    .Some(Span { start: i,end: at })
+}
+
+/// Explicit selections and Run all validate quotes and comments, leaving
+/// SQL grammar (including parentheses) to the database. Even an input
+/// without placeholders must pass the same scan before any statement runs.
+fn parameters(sql: str, engine: Engine) -> SqlTemplate from {} fails { Error } {
+    let syntax = engine.syntax()?
+    let out = SqlTemplate {}
+    if sql.contains("\0") { fail .Input("SQL contains NUL") }
+    let seen = Map.new<str,u64>()
+    let i = 0u64
+    let ambiguous = false
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == ':' && parameter_at(sql,i) is .Some(span) {
+            let name = sql[i+1..span.end].clone()
+            let slot = if seen.lookup(name) is .Some(n) { n } else {
+                let index = out.names.len()
+                let _ = seen.put(name.clone(),index)
+                out.names.push(move name)
+                index
+            }
+            out.positions.push(Replacement { slot,span })
+            i = span.end
+        } else if syntax.quotes.region(sql,i) is .Some(part) {
+            part.check(b)?
+            ambiguous = ambiguous || syntax.quotes.ambiguous(sql,i,part)
+            i = part.stop
+        } else { i += 1 }
+    }
+    if !out.names.is_empty() && ambiguous {
+        fail .Input("Parameter locations depend on the server's quote mode. Use explicit E-strings.")
+    }
+    out
+}
+
+fn parameter_values(text: str) -> Map<str,std.json.Value> fails { Error } {
+    let out = Map.new<str,std.json.Value>()
+    if blank_text(text) { return out }
+    let parsed = ordered_json(text) ?? fail .Input("Invalid JSON in parameters")
+    let .Object { keys,values } = move parsed else { fail .Input("Parameters must be a JSON object") }
+    for i in 0..keys.len() {
+        if values[i].is_array() || values[i].is_object() { fail .Input("Parameter :${keys[i]} needs text, number, boolean or null") }
+        out.insert(std.mem.take(mut keys[i]),std.mem.replace(mut values[i],.Null))
+    }
+    out
+}
+
+fn same_parameters(before: str, after: str) -> bool fails { Error } {
+    if before == after { return true }
+    let b = parameter_values(after)?
+    // A corrected draft can replace malformed original input.
+    let a = parameter_values(before) ?? return false
+    if a.len() != b.len() { return false }
+    for key in a.keys_view() {
+        let left = a.get_view(key) ?? return false
+        let right = b.get_view(key) ?? return false
+        // A numeric spelling is part of the text literal sent to SQL.
+        if left.encode() != right.encode() { return false }
+    }
+    true
+}
+
+fn SqlTemplate.expand(t: SqlTemplate, sql: str, engine: Engine, values: Map<str,std.json.Value>) -> str fails { Error } {
+    let out = ""
+    let at: u64 = 0
+    let literals = Vec.with_capacity<str>(t.names.len())
+    for name in t.names {
+        let value = values.lookup(name) ?? fail .Input("Missing named parameter :$name")
+        let cell: Cell = match value {
+            .Null => .Null
+            .Str { value: text } => .Text(text.clone())
+            .Number { .. } | .Bool { .. } => .Text(value.encode())
+            _ => fail .Input("Parameter :$name must be a scalar")
+        }
+        let literal = cell.literal(engine)
+        if literal.contains("\0") { fail .Input("PostgreSQL text cannot contain NUL") }
+        literals.push(move literal)
+    }
+    for p in t.positions {
+        let s = p.span
+        if p.slot >= t.names.len() || s.start < at || s.start >= s.end || s.end > sql.len() ||
+            !sql.is_char_boundary(s.end) || sql.byte(s.start) != ':' || sql[s.start+1..s.end] != t.names[p.slot] {
+            fail .Conflict("SQL parameter positions changed")
+        }
+        out.push(sql[at..s.start])
+        if s.start > 0 && ident_byte(sql.byte(s.start-1)) { out.push(" ") }
+        if out.len()+literals[p.slot].len() > 16*MIB { fail .Limit("Expanded query exceeds 16 MiB") }
+        out.push(literals[p.slot])
+        at = s.end
+    }
+    if out.len()+sql.len()-at > 16*MIB { fail .Limit("Expanded query exceeds 16 MiB") }
+    out.push(sql[at..sql.len()])
+    out
+}

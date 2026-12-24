@@ -1,0 +1,249 @@
+namespace rowboat
+
+/// Metadata only. Connection ownership, transactions and file authority
+/// belong to callers. A service consumer can compose several bounded reads
+/// under the same provider (e.g. namespace_page and desktop refresh).
+service Catalog {
+    fn version() -> str fails { Error }
+    fn current_schema() -> str fails { Error }
+    fn namespaces(include_temp: bool,selected: str) -> Vec<str> fails { Error }
+    fn databases() -> Vec<str> fails { Error }
+    fn search_path() -> Vec<str> fails { Error }
+    fn relations(schema: str,include_temp: bool) -> Vec<Relation> fails { Error }
+    fn search() -> Vec<Relation> fails { Error }
+    fn completion(extra: str,purpose: IndexPurpose) -> NameIndex fails { Error }
+    fn browse_source(t: Table) -> (Table,Vec<Column>) fails { Error }
+    fn restore_kind(t: Table) -> str fails { Error }
+    fn columns(t: Table) -> Vec<Column> fails { Error }
+    fn column_names(t: Table) -> Vec<str> fails { Error }
+    fn details(t: Table,move projection: Option<Vec<Column>>) -> TableDetails fails { Error }
+    fn constraints(t: Table) -> Vec<Grid> fails { Error }
+    fn relationships(t: Table) -> Vec<Relationship> fails { Error }
+    fn outgoing(t: Table) -> Vec<str> fails { Error }
+    fn neighborhood(t: Table,limited: bool) -> Neighborhood fails { Error }
+    fn context() -> Explorer fails { Error }
+    fn destination() -> CatalogDestination fails { Error }
+    fn refresh(selected: str) -> CatalogRefresh fails { Error }
+}
+
+enum CatalogDestination { MainFile(Explorer), Server(Explorer) }
+enum CatalogRefresh { Snapshot(CatalogDestination), RetryIdentity(Error), Separate }
+
+/// Blood resolves services where a closure is written. Each branch binds
+/// its provider there, and only the selected branch runs. Both must return R.
+priv fn with_catalog<R>(pragma: || -> R from { pragma } fails E,pg: || -> R from { pg } fails E)
+    -> R needs { Database } fails { E } {
+    dispatch_catalog((),{ move _unit => pragma()? },{ move _unit => pg()? })?
+}
+
+/// Pass owned input once. Capturing a projection in both closures would
+/// require copying it before the provider choice.
+priv fn dispatch_catalog<A,R>(move input: A,pragma: (move A) -> R fails E,
+    pg: (move A) -> R fails E) -> R needs { Database } fails { E } {
+    match Database.engine().descriptor().catalog {
+        .Pragma => pragma(move input)?
+        .PgCatalog => pg(move input)?
+    }
+}
+
+fn catalog_version() -> str needs { Database } fails { Error } {
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.version()? } },
+        { => provide { PgCatalog } { Catalog.version()? } }
+    )?
+}
+
+fn catalog_current_schema() -> str needs { Database } fails { Error } {
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.current_schema()? } },
+        { => provide { PgCatalog } { Catalog.current_schema()? } }
+    )?
+}
+
+fn namespaces(include_temp: bool = false,selected: str = "") -> Vec<str> needs { Database } fails { Error } {
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.namespaces(include_temp,selected)? } },
+        { => provide { PgCatalog } { Catalog.namespaces(include_temp,selected)? } }
+    )?
+}
+
+fn namespace_page(selected: str) -> Explorer needs { Database } fails { Error } {
+    with_catalog(
+        { => provide { PragmaCatalog } { read_namespace_page(selected)? } },
+        { => provide { PgCatalog } { read_namespace_page(selected)? } }
+    )?
+}
+
+fn databases() -> Vec<str> needs { Database } fails { Error } {
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.databases()? } },
+        { => provide { PgCatalog } { Catalog.databases()? } }
+    )?
+}
+
+fn search_path() -> Vec<str> needs { Database } fails { Error } {
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.search_path()? } },
+        { => provide { PgCatalog } { Catalog.search_path()? } }
+    )?
+}
+
+fn search_relations() -> Vec<Relation> needs { Database } fails { Error } {
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.search()? } },
+        { => provide { PgCatalog } { Catalog.search()? } }
+    )?
+}
+
+fn catalog(schema: str = "", include_temp: bool = false) -> Vec<Relation> needs { Database } fails { Error } {
+    if !schema.is_empty() { Database.engine().descriptor().names.validate(schema)? }
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.relations(schema,include_temp)? } },
+        { => provide { PgCatalog } { Catalog.relations(schema,include_temp)? } }
+    )?
+}
+
+@derive(Copy)
+enum IndexPurpose { Suggestions, Definition }
+
+fn Engine.check_completion_schema(e: Engine,extra: str) fails { Error } {
+    if extra.contains("\0") || extra.len() > 1024 { fail .Input("Invalid completion namespace") }
+    if !extra.is_empty() { e.descriptor().names.validate(extra)? }
+}
+
+fn name_index(extra: str = "",purpose: IndexPurpose = .Suggestions) -> NameIndex needs { Database } fails { Error } {
+    Database.engine().check_completion_schema(extra)?
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.completion(extra,purpose)? } },
+        { => provide { PgCatalog } { Catalog.completion(extra,purpose)? } }
+    )?
+}
+
+/// A page and its transfer proof must use the same column evidence.
+fn browse_source(t: Table) -> (Table,Vec<Column>) needs { Database } fails { Error } {
+    t.check_for(Database.engine())?
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.browse_source(t)? } },
+        { => provide { PgCatalog } { Catalog.browse_source(t)? } }
+    )?
+}
+
+fn restore_kind(t: Table) -> str needs { Database } fails { Error } {
+    t.check_for(Database.engine())?
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.restore_kind(t)? } },
+        { => provide { PgCatalog } { Catalog.restore_kind(t)? } }
+    )?
+}
+
+fn catalog_columns(t: Table) -> Vec<Column> needs { Database } fails { Error } {
+    t.check_for(Database.engine())?
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.columns(t)? } },
+        { => provide { PgCatalog } { Catalog.columns(t)? } }
+    )?
+}
+
+fn catalog_column_names(t: Table) -> Vec<str> needs { Database } fails { Error } {
+    t.check_for(Database.engine())?
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.column_names(t)? } },
+        { => provide { PgCatalog } { Catalog.column_names(t)? } }
+    )?
+}
+
+priv fn table_details(t: Table,move projection: Option<Vec<Column>>) -> TableDetails needs { Database } fails { Error } {
+    t.check_for(Database.engine())?
+    dispatch_catalog(move projection,
+        { move cols => provide { PragmaCatalog } { Catalog.details(t,move cols)? } },
+        { move cols => provide { PgCatalog } { Catalog.details(t,move cols)? } }
+    )?
+}
+
+fn catalog_details(t: Table,move columns: Vec<Column>) -> TableDetails needs { Database } fails { Error } {
+    table_details(t,.Some(move columns))?
+}
+
+fn structure(t: Table) -> Structure needs { Database } fails { Error } {
+    let details = table_details(t,.None)?
+    move details.info
+}
+
+fn relationships(t: Table) -> Vec<Relationship> needs { Database } fails { Error } {
+    t.check_for(Database.engine())?
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.relationships(t)? } },
+        { => provide { PgCatalog } { Catalog.relationships(t)? } }
+    )?
+}
+
+fn constraints(t: Table) -> Vec<Grid> needs { Database } fails { Error } {
+    t.check_for(Database.engine())?
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.constraints(t)? } },
+        { => provide { PgCatalog } { Catalog.constraints(t)? } }
+    )?
+}
+
+/// These marks are navigation hints only. Follow always reads the current
+/// relationship and resolves the complete key against the original row.
+/// Fetch only single-column outgoing keys; scanning all SQLite tables for
+/// incoming edges is deferred until the user actually opens Related rows.
+fn outgoing_columns(t: Table) -> Vec<str> needs { Database } fails { Error } {
+    t.check_for(Database.engine())?
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.outgoing(t)? } },
+        { => provide { PgCatalog } { Catalog.outgoing(t)? } }
+    )?
+}
+
+fn catalog_neighborhood(t: Table,limited: bool) -> Neighborhood needs { Database } fails { Error } {
+    t.check_for(Database.engine())?
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.neighborhood(t,limited)? } },
+        { => provide { PgCatalog } { Catalog.neighborhood(t,limited)? } }
+    )?
+}
+
+@derive(Copy)
+enum CatalogSession { Identity, Refresh }
+
+fn catalog_session(profile: Profile,request: CatalogSession,selected: str = "") -> Explorer needs { Database,std.sys.Fs } fails { Error } {
+    with_catalog(
+        { => provide { PragmaCatalog } { read_session(profile,request,selected)? } },
+        { => provide { PgCatalog } { read_session(profile,request,selected)? } }
+    )?
+}
+
+priv fn verify_destination(profile: Profile,move destination: CatalogDestination) -> Explorer needs { Database,std.sys.Fs } fails { Error } {
+    match move destination {
+        .MainFile(info) => verify_main_file(profile,move info)?
+        .Server(info) => verify_server_database(profile,move info)?
+    }
+}
+
+priv fn read_session(profile: Profile,request: CatalogSession,selected: str) -> Explorer needs { Catalog,Database,std.sys.Fs } fails { Error } {
+    if request is .Identity { return verify_destination(profile,Catalog.destination()?)? }
+    let refresh = Catalog.refresh(selected)?
+    match move refresh {
+        .Snapshot(destination) => verify_destination(profile,move destination)?
+        .RetryIdentity(issue) => {
+            let info = with_catalog_read(.Context) { verify_destination(profile,Catalog.destination()?)? }?
+            info.unavailable(selected,issue)
+            info
+        }
+        .Separate => {
+            // Verify the live file before any optional Explorer reads.
+            let info = verify_destination(profile,Catalog.destination()?)?
+            try {
+                info.namespaces = Catalog.namespaces(true,selected)?
+                for name in info.namespaces { if name == selected { info.selected = name.clone() } }
+                if !info.selected.is_empty() { info.tables = Catalog.relations(info.selected,true)? }
+            } catch { e => {
+                if !(e is .Query(_) || e is .Limit(_)) { fail e }
+                info.unavailable(selected,e)
+            } }
+            info
+        }
+    }
+}

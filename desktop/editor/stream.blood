@@ -1,0 +1,392 @@
+namespace rowboat
+
+const SHARED_LIMIT: str = "Workspace result budget exhausted. Close results or raise the limit in Preferences."
+const PROOF_LIMIT: str = "Edit evidence exceeds the workspace budget. Close results or use a smaller LIMIT."
+
+@derive(Copy,Eq,Show)
+enum QueryOutcome { Complete, Cancelled, TimedOut, Failed, NotSubmitted, Previous }
+
+@derive(Copy,Eq,Show)
+enum QueryPhase { Empty, Proving, Running, Verifying, Finished(QueryOutcome) }
+
+struct QueryProgress {
+    phase: QueryPhase = .Empty
+    timing: Option<QueryTiming> = .None
+    first_schema: Option<u64> = .None
+    first_batch: Option<u64> = .None
+    total_ms: u64 = 0
+    fetch_ms: u64 = 0
+    row_limit: u64 = 0
+    byte_limit: u64 = 0
+    location: str = ""
+    // Owned until the terminal receipt. Never store expanded values in History.
+    pending_template: str = ""
+    unverified: bool = false
+    error: Option<Error> = .None
+}
+
+/// Only an explicit editing attempt reserves the last grid. Failed proof
+/// restores its layout and origin, with all write authority retired.
+struct PriorResult {
+    results: Vec<Sheet>
+    index: u64
+    source: Option<RunSource>
+    started: str
+    progress: QueryProgress
+}
+
+fn Tab.streaming(tab: Tab) -> bool {
+    tab.progress.phase is .Proving || tab.progress.phase is .Running || tab.progress.phase is .Verifying
+}
+
+fn Desk.verifying(d: Desk) -> bool {
+    if d.running == 0 || !(d.jobs.kind is .SQL || d.jobs.kind is .EditCapture) { return false }
+    for t in d.tabs { if t.progress.phase is .Verifying { return true } }
+    false
+}
+
+fn Desk.available(d: Desk,prefs: Preferences,replacing: Option<u64> = .None,release_prior: Option<u64> = .None) -> u64 {
+    let bytes = std.u64.saturating_sub(prefs.result_budget(),d.pins.retained())
+    for tab in d.tabs {
+        if replacing == .Some(tab.id) { continue }
+        if tab.structure is .Some(info) { bytes = std.u64.saturating_sub(bytes,info.retained()) }
+        if tab.source is .Some(src) { bytes = std.u64.saturating_sub(bytes,src.retained()) }
+        for sheet in tab.results { bytes = std.u64.saturating_sub(bytes,sheet.retained) }
+        if release_prior != .Some(tab.id) && tab.prior is .Some(older) {
+            if older.source is .Some(src) { bytes = std.u64.saturating_sub(bytes,src.retained()) }
+            for sheet in older.results { bytes = std.u64.saturating_sub(bytes,sheet.retained) }
+        }
+    }
+    bytes
+}
+
+/// An explicit capture holds the previous grid until the terminal handoff.
+/// Write evidence from the earlier execution is retired before the first frame.
+fn Tab.prior_cost(tab: Tab) -> u64 {
+    let keep = false
+    let bytes = if tab.source is .Some(src) { src.retained() } else { 0u64 }
+    for sh in tab.results {
+        keep = keep || !sh.source.columns.is_empty()
+        let proof = if sh.source.edits is .Some(c) { c.retained } else { 0u64 }
+        bytes += std.u64.saturating_sub(sh.retained,proof)
+    }
+    if keep { bytes } else { 0 }
+}
+
+fn Tab.start_stream(mut tab: Tab,options: Options = Options {},move location: str = "") {
+    tab.execution += 1
+    let editing = options.delivery is .EditStream
+    tab.prior = .None
+    if editing {
+        for sheet in mut tab.results {
+            sheet.search("")
+            if sheet.source.edits is .Some(c) {
+                sheet.retained = std.u64.saturating_sub(sheet.retained,c.retained)
+                sheet.source.edits = .None
+            }
+        }
+        for sh in tab.results {
+            if !sh.source.columns.is_empty() {
+                tab.prior = .Some(PriorResult { results: std.mem.take(mut tab.results),index: tab.index,
+                    source: std.mem.replace(mut tab.source,.None),started: std.mem.take(mut tab.result_started),
+                    progress: std.mem.replace(mut tab.progress,QueryProgress {}) })
+                break
+            }
+        }
+    }
+    tab.progress = QueryProgress { phase: if editing { .Proving } else { .Running },location,
+        row_limit: options.limit,byte_limit: options.bytes }
+    tab.results.clear()
+    tab.index = 0
+    tab.source = .None
+    tab.result_started = tab.pending_start.clone()
+    tab.display_plan = false
+    tab.problem = ""
+    tab.position = .None
+    tab.fresh = false
+}
+
+fn Tab.restore_prior(mut tab: Tab) {
+    let .Some(prior) = std.mem.replace(mut tab.prior,.None) else { return }
+    // Retire choices made while the failed capture was still streaming.
+    tab.execution += 1
+    tab.results = move prior.results
+    tab.index = prior.index
+    tab.source = move prior.source
+    tab.result_started = move prior.started
+    tab.progress = move prior.progress
+    tab.progress.phase = .Finished(.Previous)
+    tab.position = .None
+    tab.fresh = false
+}
+
+/// The existing projection is already sorted. Merge just the new matches
+/// into it, keeping a selected rectangle only if its rows remain contiguous.
+priv fn Sheet.merge_matches(mut sh: Sheet,mut rows: Vec<u64>,move incoming: Vec<u64>) {
+    if incoming.is_empty() { return }
+    incoming.sort_unstable_by(|a: u64,b: u64| -> std.Ordering { sh.compare_rows(a,b) })
+    // A captured release belongs to the retired grid, even when its
+    // selection stays contiguous after the merge.
+    sh.drag = .None
+    sh.projection += 1
+    let i = rows.len()
+    if i == 0 || sh.compare_rows(rows[i-1],incoming[0]) is .Less {
+        rows.append_move(move incoming)
+        return
+    }
+    // Extend once and merge backwards. The unread prefix stays in place;
+    // j counts new rows that precede each old row as it moves.
+    let a = sh.anchor.row
+    let b = sh.focus.row
+    let j = incoming.len()
+    rows.append_copy(incoming)
+    while j > 0 {
+        if i > 0 && sh.compare_rows(rows[i-1],incoming[j-1]) is .Greater {
+            i -= 1
+            rows[i+j] = rows[i]
+            if sh.selected && i == a { sh.anchor.row = i+j }
+            if sh.selected && i == b { sh.focus.row = i+j }
+        } else {
+            j -= 1
+            rows[i+j] = incoming[j]
+        }
+    }
+    if sh.selected && sh.anchor.row-a != sh.focus.row-b {
+        sh.selected = false
+        sh.whole_rows = false
+    }
+}
+
+fn Sheet.receive(mut sh: Sheet,move values: Vec<Vec<Cell>>,room: u64) fails { Error } {
+    let bytes = 0u64
+    for row in values {
+        if row.len() != sh.source.columns.len() { fail .Conflict("Result row does not match its schema") }
+        bytes += row_cost(row)
+    }
+    if bytes > room { fail .Limit(SHARED_LIMIT) }
+    sh.retained += bytes
+    let first = sh.source.rows.len()
+    // append_move would adopt a mostly empty producer buffer on the first batch.
+    sh.source.rows.reserve(values.len())
+    for row in move values { sh.source.rows.push(move row) }
+    sh.source.emitted = sh.source.rows.len()
+    sh.source.seen = sh.source.emitted
+    for pos in first..std.num.min(64u64,sh.source.emitted) {
+        let row = sh.source.rows[pos]
+        for c in 0..row.len() {
+            if sh.sized.contains(c) { continue }
+            sh.widths[c] = std.num.max(sh.widths[c],clamp(row[c].bytes().to_f32()*8.25+38.0,112.0,312.0))
+        }
+    }
+    if std.mem.replace(mut sh.visible,.Identity(sh.source.emitted)) is .Indexed(rows) {
+        let needle = search_key(sh.find)
+        let search = RowSearch.new(needle)
+        let incoming: Vec<u64> = []
+        for pos in first..sh.source.emitted {
+            if search.matches(sh.source.rows[pos]) {
+                if sh.sort.is_empty() { rows.push(pos) } else { incoming.push(pos) }
+            }
+        }
+        sh.merge_matches(mut rows,move incoming)
+        sh.visible = .Indexed(move rows)
+    }
+}
+
+fn Tab.receive(mut tab: Tab,move frame: QueryFrame,elapsed_ms: u64,room: u64) fails { Error } {
+    if !(tab.progress.phase is .Running || tab.progress.phase is .Proving) {
+        fail .Conflict("Result arrived outside the current SQL execution")
+    }
+    let n = tab.results.len()
+    let open = n != 0 && !tab.results[n-1].source.complete
+    match move frame {
+        .Verifying => tab.progress.phase = .Verifying
+        .Schema(i,columns) => {
+            if i != n || open { fail .Conflict("Result schema arrived out of order") }
+            if schema_cost(columns) > room { fail .Limit(SHARED_LIMIT.clone()) }
+            tab.progress.phase = .Running
+            if n == 0 { tab.progress.first_schema = .Some(elapsed_ms) }
+            // Result zero stays visible until the user chooses a different
+            // statement. Later frames must never redirect a grid action.
+            tab.results.push(Sheet.new(Grid { columns: move columns }))
+        }
+        .Rows(i,rows) => {
+            if !open || i != n-1 { fail .Conflict("Rows arrived without a matching schema") }
+            let first = !rows.is_empty() && tab.progress.first_batch.is_none()
+            tab.results[i].receive(move rows,room)?
+            if first { tab.progress.first_batch = .Some(elapsed_ms) }
+        }
+        .End(i,seen,affected,truncated,ms) => {
+            if !open || i != n-1 || tab.results[i].source.emitted > seen { fail .Conflict("Unexpected end of result") }
+            tab.progress.fetch_ms = std.u64.saturating_add(tab.progress.fetch_ms,ms)
+            tab.results[i].source.seen = seen
+            tab.results[i].source.affected = affected
+            tab.results[i].source.elapsed_ms = ms
+            tab.results[i].source.truncated = truncated
+            tab.results[i].source.complete = true
+        }
+    }
+}
+
+@derive(Copy)
+enum FrameUpdate { Ignored, Display, Transition }
+
+fn Desk.frame(mut d: Desk,key: TaskKey,move frame: QueryFrame,ms: u64,prefs: Preferences,pool: Workers) -> FrameUpdate needs { Native } {
+    if key.workspace != d.id || key.serial != d.running || d.running == 0 { return .Ignored }
+    let i = d.tab_for(key.document) ?? return .Ignored
+    if !d.tabs[i].streaming() || d.tabs[i].progress.error.is_some() && !(frame is .Verifying) { return .Ignored }
+    let rows = frame is .Rows(_,_)
+    let room = d.available(prefs)
+    let schema = frame is .Schema(_,_)
+    let inspector: Option<InspectorLayout> = if schema { d.sql_inspector(d.tabs[i]) } else { .None }
+    try {
+        d.tabs[i].receive(move frame,ms,room)?
+        if d.tabs[i].progress.phase is .Verifying {
+            d.jobs.cancelling = false
+            d.operation = "Verifying session"
+            d.notice("Verifying session…")
+            return .Transition
+        }
+        // Existing sheets already have their metrics. A new batch should
+        // never walk every retained column in every other tab and pin.
+        if schema {
+            let j = d.tabs[i].results.len()-1
+            d.tabs[i].results[j].size_rows(prefs)
+            // Apply saved presentation once, before any input can target
+            // this result. Verification must not undo a user's dock choice.
+            d.tabs[i].results[j].install_inspector(inspector)
+        }
+        let count = 0u64
+        for sh in d.tabs[i].results { count += sh.source.rows.len() }
+        d.notice("Running SQL  ·  ${row_label(count)}  ·  $ms ms")
+    } catch { e => {
+        d.notice(e.message(),true)
+        d.tabs[i].progress.error = .Some(move e)
+        interrupt(pool.gate,d.running)
+        return .Display
+    } }
+    if rows { .Display } else { .Transition }
+}
+
+/// Attach the evidence only after matching every delivered row. Projection
+/// order, Find and the selection are independent of this comparison.
+fn Sheet.confirm(mut sh: Sheet,move g: Grid,room: u64,success: bool) -> u64 fails { Error } {
+    if g.columns != sh.source.columns || success && (!g.complete || !sh.source.complete) {
+        fail .Conflict("Result metadata changed in transit")
+    }
+    let before = sh.retained
+    let extra = origin_cost(g.origins)
+    if extra > room { fail .Limit(SHARED_LIMIT.clone()) }
+    sh.retained += extra
+    sh.source.origins = move g.origins
+    sh.source.edit_reason = move g.edit_reason
+    if !g.rows.is_empty() { sh.receive(move g.rows,room-extra)? }
+    if success && sh.source.emitted != g.emitted { fail .Conflict("Incomplete result delivery") }
+    if success && move g.edits is .Some(capture) {
+        if !capture.spec.query || capture.spec.columns.len() != sh.source.columns.len() ||
+            capture.spec.origins != sh.source.origins ||
+            capture.spec.target.engine.descriptor().values.needs_storage() && capture.storage.len() != capture.rows.len() ||
+            capture.rows != sh.source.rows || g.elapsed_ms != sh.source.elapsed_ms ||
+            g.seen != sh.source.seen || g.affected != sh.source.affected || g.truncated != sh.source.truncated {
+            fail .Conflict("The editing proof does not match the delivered result")
+        }
+        if capture.retained > room-(sh.retained-before) {
+            sh.source.edit_reason = PROOF_LIMIT
+            return sh.retained-before
+        }
+        sh.source.edit_columns(capture.spec)
+        sh.retained += capture.retained
+        sh.source.edits = .Some(move capture)
+    }
+    sh.retained-before
+}
+
+/// A terminal report contains metadata and, if execution failed between
+/// flushes, the unfinished batch. Do not discard previously delivered rows.
+fn Tab.end_stream(mut tab: Tab,mut report: Report,room: u64) -> u64 {
+    let left = room
+    let count = 0u64
+    let success = report.error.is_none()
+    if success && report.results.len() != tab.results.len() {
+        tab.progress.error = .Some(.Conflict("Incomplete result delivery"))
+    }
+    for i in 0..report.results.len() {
+        if tab.progress.error.is_some() || i >= tab.results.len() { break }
+        let g = std.mem.replace(mut report.results[i],Grid {})
+        try { left -= tab.results[i].confirm(move g,left,success)? }
+        catch { e => tab.progress.error = .Some(move e) }
+    }
+    if tab.progress.error.is_some() {
+        if !tab.results.is_empty() { tab.results[tab.results.len()-1].source.truncated = true }
+        report.error = std.mem.replace(mut tab.progress.error,.None)
+    }
+    let editing = tab.source is .Some(src) && src.intent.kind is .Editing
+    if editing && report.error.is_none() {
+        if tab.results.len() != 1 || tab.results[0].source.edits.is_none() && tab.results[0].source.edit_reason.is_empty() {
+            report.error = .Some(.Conflict("Missing execution proof"))
+        } else if tab.results[0].source.edits.is_none() && tab.prior.is_some() {
+            // An explicit refresh promises to preserve an existing grid
+            // whenever the replacement cannot support edits.
+            report.error = .Some(.Conflict(tab.results[0].source.edit_reason.clone()))
+        }
+    }
+    for sh in tab.results { count += if sh.source.columns.is_empty() { sh.source.affected } else { sh.source.rows.len() } }
+    tab.fresh = report.error.is_none()
+    tab.problem = ""
+    tab.progress.phase = .Finished(.Complete)
+    if report.error is .Some(e) {
+        let rejected = tab.progress.timing is .Some(t) && !(t.submission is .Submitted)
+        let reason: QueryOutcome = if rejected { .NotSubmitted } else if e is .Cancelled(_) { .Cancelled }
+            else if report.server_timeout || e is .Deadline { .TimedOut } else { .Failed }
+        tab.progress.phase = .Finished(reason)
+        tab.problem = if editing && e is .Cancelled(_) { "Editing cancelled. No editable snapshot was retained." }
+            else if reason is .Cancelled { "Earlier statements may already have committed." }
+            else if tab.source is .Some(src) && src.rewritten { "Parameterized query failed · details omitted" }
+            else { e.message() }
+        if editing && tab.prior.is_some() {
+            tab.restore_prior()
+            if rejected { tab.problem = "SQL not submitted · ${tab.problem}" }
+            return count
+        }
+    }
+    tab.prior = .None
+    if report.position is .Some(at) && tab.source is .Some(source) && !editing && report.error.is_some() {
+        tab.position = source.map_position(at)
+    }
+    count
+}
+
+fn Desk.finish_query(mut d: Desk,i: u64,move report: Report,move timing: Option<QueryTiming>,ms: u64,mut state: State) -> bool
+    needs { std.sys.Clock,std.sys.Random } {
+    d.clear_relations()
+    let .Some(source) = d.tabs[i].source else { d.notice("The result has no matching SQL source",true); return false }
+    let expanded = source.rewritten
+    let sql = std.mem.take(mut d.tabs[i].progress.pending_template)
+    let submitted = !(timing is .Some(t) && !(t.submission is .Submitted))
+    d.tabs[i].progress.timing = move timing
+    // While streaming, both grids must fit. A successful capture replaces
+    // its predecessor atomically; a failed one throws the new grid away.
+    let room = d.available(state.preferences,.None,.Some(d.tabs[i].id))
+    let count = d.tabs[i].end_stream(mut report,room)
+    d.size_rows(state.preferences)
+    if d.tabs[i].progress.phase is .Finished(.Previous) {
+        if d.panel is .Picker(f) && f.mode is .Results && f.target.tab == d.tabs[i].id { d.panel = .None }
+    } else {
+        d.tabs[i].progress.total_ms = if d.tabs[i].progress.timing is .Some(t) { elapsed(t.started) } else { ms }
+    }
+    if !d.unverified.is_empty() {
+        d.tabs[i].progress.unverified = true
+        d.tabs[i].fresh = false
+        d.notice(d.unverified.clone(),true)
+    } else { d.document_status = true; d.show_document_status() }
+    if !submitted { return false }
+    let error: Option<str> = if report.error is .Some(e) {
+        .Some(if expanded { "Parameterized query failed · details omitted" } else { e.message() })
+    } else { .None }
+    let id = fresh_id() ?? return false
+    // History counts only successful runs. The grid still owns the completed
+    // prefix and any received rows from an interrupted statement.
+    state.record(HistoryEntry { id,connection_id: d.profile.id.clone(),sql,
+        executed_at: std.time.format_rfc3339(std.sys.Clock.wall()),elapsed_ms: ms,
+        row_count: if error.is_some() { 0 } else { count },error })
+    true
+}

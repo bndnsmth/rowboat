@@ -1,0 +1,169 @@
+namespace rowboat
+
+/// `online` keeps the workspace bound to its session until the user
+/// acknowledges replacement. A retired handle must never appear connected.
+@derive(Copy,Eq,Show)
+enum SessionStatus { Offline, Connected, Unverified, Lost }
+
+fn Desk.session_status(d: Desk) -> SessionStatus {
+    if !d.online { .Offline }
+    else if d.transaction is .Unknown { .Lost }
+    else if !d.unverified.is_empty() { .Unverified }
+    else { .Connected }
+}
+
+fn SessionStatus.connected(status: SessionStatus) -> bool {
+    status is .Connected || status is .Unverified
+}
+
+fn Desk.can_browse_session(d: Desk) -> bool {
+    d.session_status() is .Connected && !(d.transaction is .Failed)
+}
+
+/// A failed Apply preflight can leave the reviewed batch intact. Rechecking
+/// its existing destination is safe; switching to a different one is not.
+fn Desk.retry_staged_context(d: Desk) -> bool {
+    let .Some(st) = d.staged else { return false }
+    !st.submitting && (d.transaction is .Idle || d.transaction is .Active) &&
+        (!d.unverified.is_empty() || !d.explorer.warning.is_empty() ||
+            !st.batch.spec.query && !d.base_table(st.marker.table))
+}
+
+fn SessionStatus.label(status: SessionStatus) -> str {
+    match status {
+        .Offline => "Offline", .Connected => "Connected", .Unverified => "Unverified", .Lost => "Session lost"
+    }
+}
+
+fn SessionStatus.color(status: SessionStatus,p: Palette) -> u32 {
+    match status { .Offline => p.muted, .Connected => p.green, .Unverified => p.amber, .Lost => p.error }
+}
+
+fn Desk.accept_context(mut d: Desk,move outcome: ContextCheck) {
+    if d.transaction is .Unknown {
+        d.unverified = "Session unavailable. Verify the outcome before reconnecting."
+        d.explorer_focus = false
+        d.clear_relations()
+        return
+    }
+    match move outcome {
+        .Unchanged => return
+        .Unverified(reason) => {
+            d.unverified = move reason
+            d.explorer_focus = false
+            d.clear_relations()
+        }
+        .Identity(schema,epoch) => {
+            d.unverified = ""
+            d.clear_relations()
+            d.explorer.schema = move schema
+            d.explorer.epoch = epoch
+        }
+        .Verified(info) => {
+            d.unverified = ""
+            d.clear_relations()
+            d.discovery = .Settled
+            d.explorer = move info
+        }
+    }
+}
+
+fn Desk.session_reason(d: Desk) -> str {
+    if d.staged.is_some() { return "Apply or revert staged edits first" }
+    if !d.online { return "Connect this workspace" }
+    if d.transaction is .Unknown { return "Reconnect to verify the session" }
+    if !d.unverified.is_empty() { return "Verify the connection first" }
+    if !(d.transaction is .Idle) { return "Finish the transaction first" }
+    if d.running != 0 { return "Wait for the current operation" }
+    ""
+}
+
+fn Desk.picker_reason(d: Desk,mode: PickerMode) -> str {
+    let reason = if mode is .Databases { d.database_reason(.SwitchDatabase) } else { d.session_reason() }
+    if !reason.is_empty() { return reason }
+    if !(d.discovery is .Settled) { return "Wait for the Explorer to finish loading" }
+    if mode is .Namespaces && d.explorer.namespaces.is_empty() { return "Refresh the Explorer to load available names" }
+    if d.approval.is_some() || d.tab_close.is_some() || !(d.panel is .None || d.panel is .Picker(_)) {
+        return "Close the current dialog first"
+    }
+    ""
+}
+
+/// Selecting a schema changes only the Explorer filter. No search_path,
+/// connection setting or SQLite attachment is changed by this operation.
+fn Desk.select_namespace(mut d: Desk,pool: Workers,name: str) needs { std.sys.Clock } fails { Error } {
+    let reason = d.picker_reason(.Namespaces)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    if !d.explorer.namespaces.contains(name) { fail .Conflict("Refresh the available namespaces first") }
+    d.queue(pool,.SelectNamespace(name.clone()),"Selecting namespace")?
+}
+
+fn Workbench.database(mut s: Workbench,pool: Workers,store: Store,name: str,new_space: bool)
+    needs { std.sys.Random,StatePublication,std.sys.Clock } fails { Error } {
+    let i = s.active
+    if i >= s.spaces.len() || s.browser || s.pending != 0 { fail .Conflict("Wait for the current connection") }
+    let d = s.spaces[i]
+    let reason = d.picker_reason(.Databases)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    if !d.databases.contains(name) { fail .Conflict("Reload the database list") }
+    let p = d.profile.clone()
+    p.database = name.clone()
+    let password = d.session_secret.clone()
+    if new_space {
+        p.id = fresh_id()?
+        p.name = unique_name(s.state,"${d.profile.name} · $name")
+        p.validate()?
+        let next = s.state.clone()
+        next.merge([p.clone()])?
+        s.publish(store,move next)?
+        s.connect(pool,Request { profile: move p,password })?
+        return
+    }
+    if name == d.explorer.database { return }
+    p.validate()?
+    let request = Request { profile: move p,password }
+    s.spaces[i].queue(pool,.Open { request,purpose: .Switch },"Switching database")?
+}
+
+/// A database switch retires physical proofs, table pages and plans. SQL
+/// results remain labelled with the database and schema recorded at Run.
+fn Desk.switched(mut d: Desk,move p: Profile,move info: Explorer,move password: Option<str>) {
+    d.discovery = .Settled
+    d.approval = .None
+    d.pins = Snapshots {}
+    d.monitor = Monitor {}
+    d.drop_table_tabs()
+    d.profile = move p
+    d.explorer = move info
+    d.session_secret = move password
+    d.databases.clear()
+    d.generation += 1
+    d.clear_relations()
+    d.recent_tables.clear()
+    d.search = ""
+    d.show_find = false
+    d.page = 0
+    d.focus_request += 1
+    d.unverified = ""
+    d.suggesting = 0
+    d.panel = .None
+    for tab in mut d.tabs {
+        for sheet in mut tab.results {
+            sheet.search("")
+            sheet.source.edits = .None
+            sheet.retained = sheet.source.retained()
+        }
+        tab.editor.dismiss_suggestions()
+        tab.fresh = false
+        tab.position = .None
+        tab.clear_plan()
+    }
+    d.notice("Connected to ${d.explorer.database} · SQL tabs retained, no SQL replayed")
+}
+
+fn Desk.disconnect(mut d: Desk,state: State) {
+    let profile = d.profile.clone()
+    d.renew(move profile,Explorer {},state,.None)
+    d.online = false
+    d.notice("Disconnected. SQL drafts are available offline.")
+}

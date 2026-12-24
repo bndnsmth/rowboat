@@ -1,0 +1,723 @@
+namespace rowboat
+
+@derive(Copy,Eq)
+enum ConnectionPurpose { Open, Probe, Switch, ReplaceUnknown }
+
+@derive(Copy,Eq)
+enum CompletionMode { Automatic, Manual, Refresh }
+
+/// A window never owns a database pointer. Each serial queue owns several
+/// physical sessions. Independent workspaces can run on different queues.
+enum Work {
+    Open { request: Request, purpose: ConnectionPurpose = .Open }
+    Credential(str,CredentialOp)
+    ChooseFile(bool)
+    Profiles(ProfileTask)
+    Document(DocumentTask)
+    Compare(CompareJob)
+    ExportLoaded(LoadedExport)
+    Transfer(TransferTask)
+    Sample(SampleTask)
+    ObjectList(str,ObjectKind)
+    InspectObject(ObjectIdentity)
+    InspectCatalog(CatalogRequest)
+    Principals(u64,u64)
+    InspectAccess(AccessArgs)
+    LiveSource(ComparisonRequest)
+    LiveDestination(LiveSource)
+    RecheckSource(LivePermit)
+    PrepareChange(ChangeRequest)
+    ApplyChange(ChangeReview)
+    CheckRestore(std.sys.Stat)
+    Close
+    Disconnect
+    Databases
+    Discover(str)
+    Refresh(str)
+    SelectNamespace(str)
+    Run { text: str, options: Options }
+    Capture { text: str, options: Options }
+    ApplyRows(EditBatch)
+    CheckRow(Checkpoint,u64)
+    ValidateRows(Checkpoint)
+    Browse { table: Table, page: Page }
+    Resume(ResumeTable)
+    LoadSaved(TableView,Page)
+    Describe(Table)
+    Neighbors(Table,bool)
+    LookupName(Table)
+    Relations
+    Complete { text: str, caret: u64, schema: str, mode: CompletionMode, local: Option<Engine> = .None }
+    Explain { text: str, intent: PlanIntent }
+    Begin
+    Finish(bool)
+}
+
+@derive(Copy,Eq)
+struct TaskKey { workspace: u64, document: u64 = 0, serial: u64 }
+/// A worker owns the physical connection. Only the workspace knows which
+/// catalog it accepted, including a recovery or a withdrawn Refresh.
+enum ContextRequest { Identity, Catalog(str) }
+struct Job { key: TaskKey, work: Work, queued: u64 = 0,context: ContextRequest = .Identity }
+struct Explorer {
+    database: str = ""
+    schema: str = ""
+    selected: str = ""
+    namespaces: Vec<str> = []
+    tables: Vec<Relation> = []
+    warning: str = ""
+    target: str = ""
+    file: Option<std.sys.Stat> = .None
+    epoch: u64 = 0
+}
+@derive(Copy,Eq)
+enum TransactionReceipt { Begun, Committed, RolledBack }
+enum Answer {
+    Agent(AgentEvent)
+    Open(Profile,Explorer,Option<str>)
+    Credential(Option<str>)
+    Chosen(Option<str>)
+    Profiles(ProfileReply)
+    Document(DocumentReply)
+    Compared(CompareJob,Result<RowComparison,Error>)
+    Published(LoadedExport,Result<TransferStats,Error>)
+    Transferred(TransferResult)
+    Sampled(SampleResult)
+    ObjectList(str,ObjectKind,Vec<ObjectIdentity>)
+    InspectedObject(ObjectSnapshot)
+    InspectedCatalog(CatalogRequest,Vec<Grid>)
+    Principals(u64,PrincipalPage)
+    InspectedAccess(AccessSnapshot)
+    ReadSource(LiveSource)
+    ComparedLive(LiveReview)
+    PreparedChange(ChangeReview)
+    AppliedChange(ChangeOutcome)
+    RestoreReady
+    Tested(str)
+    Closed
+    Databases(Vec<str>)
+    Frame(QueryFrame)
+    Refreshed(Explorer)
+    Executed(Report)
+    Applied(ApplyReport)
+    Checked(CheckedRow)
+    Validated(ValidatedEdits)
+    Browsed(Table,Page,TableData)
+    SavedPage(Table,Page,Grid)
+    TableChecked(CheckedTable)
+    Described(Table,Structure)
+    Neighbors(Neighborhood,bool)
+    Definition(Table,Structure)
+    Relations(Vec<Relation>)
+    Suggestions(Suggestions)
+    Explained(Plan)
+    Changed(TransactionReceipt)
+    Failed(Error)
+}
+struct Finished {
+    key: TaskKey
+    answer: Answer
+    transaction: Transaction = .Idle
+    elapsed_ms: u64 = 0
+    context: ContextCheck = .Unchanged
+    timing: Option<QueryTiming> = .None
+}
+
+/// Verifying only the SQL target must not erase or replace an independently
+/// chosen Explorer scope. Only a catalog snapshot can supply that evidence.
+enum ContextCheck { Unchanged, Identity(str,u64), Verified(Explorer), Unverified(str) }
+
+/// Session identity uses the database observed at connection time. For
+/// SQLite this is the resolved main file, while file.path keeps the user's
+/// spelling. Never write the live copy back over a portable profile.
+fn Explorer.live_profile(info: Explorer,saved: Profile) -> Profile {
+    Profile { database: info.database.clone(),..saved.clone() }
+}
+
+/// Only this small identity check is on the critical path of opening a
+/// workspace. A slow or inaccessible schema must not disable SQL.
+fn identify_target(profile: Profile) -> Explorer needs { Database, std.sys.Fs } fails { Error } {
+    catalog_session(profile,.Identity)?
+}
+
+fn verify_target(profile: Profile) -> Explorer needs { Database, std.sys.Fs } fails { Error } {
+    with_catalog_read(.Context) { identify_target(profile)? }?
+}
+
+/// Neither a partial namespace list nor a tentative fallback proves that
+/// the displayed scope disappeared. Keep the scope until a complete Retry.
+fn Explorer.unavailable(mut info: Explorer,selected: str,issue: Error) {
+    info.namespaces.clear()
+    info.tables.clear()
+    if !selected.is_empty() { info.selected = selected.clone() }
+    info.warning = issue.message()
+}
+
+fn inspect_session(profile: Profile, selected: str) -> Explorer needs { Database, std.sys.Fs } fails { Error } {
+    catalog_session(profile,.Refresh,selected)?
+}
+
+/// A catalog timeout says nothing about the database identity. Give only
+/// that read a fresh budget on the same idle connection. Restarting the
+/// deadline keeps the cancellation registration and any pending Stop.
+fn Ticket.recheck_catalog_identity(t: Ticket,p: Profile,selected: str,target: str,before: Transaction) -> Explorer
+    needs { Database,Native,std.sys.Fs } fails { Error } {
+    if !(before is .Idle && Database.transaction() is .Idle) { fail .Deadline }
+    t.restart(5000)
+    t.check()?
+    let info = verify_target(p)?
+    t.check()?
+    if info.target != target || !(Database.transaction() is .Idle) {
+        fail .Conflict("Database context changed. Verify the database and reconnect.")
+    }
+    info.unavailable(selected,.Query("Catalog read timed out. Retry to load objects."))
+    info
+}
+
+priv struct Lease {
+    workspace: u64
+    profile: Profile
+    target: str
+    conn: Connection
+    completion: CompletionCache = CompletionCache {}
+}
+
+struct CompletionCache {
+    index: Vec<NameIndex> = []
+    unavailable: bool = false
+}
+
+/// Finish a catalog statement already on the wire. Before starting the next
+/// (search path, relation list, attached file or column names), check that
+/// the editor still wants it. Never send a database interrupt for typing.
+layer SuggestionReads(gate: std.sync.Mutex<Interrupts>,serial: u64): Database needs { Database } {
+    fn execute(text: str,params: [sql.Val],options: Options) -> Report {
+        let wanted = gate.with { mut g => !g.quitting && !g.stopped.contains(serial) && g.current.contains(serial) }
+        if !wanted { return Report { error: .Some(.Cancelled(2)) } }
+        Database.execute(text,params,options)
+    }
+    ..
+}
+
+/// Only idle sessions may perform discovery. A failed catalog stays quiet
+/// until an explicit refresh, a session change, or an unrelated operation.
+fn CompletionCache.suggest(mut cache: CompletionCache,text: str, caret: u64, schema: str, refresh: bool) -> Suggestions
+    needs { Database } fails { Error } {
+    let local = local_suggestions(Database.engine(),text,caret)?
+    if local.context == "Suppressed" || !(Database.transaction() is .Idle) { return local }
+    if refresh { cache.index.clear(); cache.unavailable = false }
+    if !cache.unavailable {
+        try {
+            if cache.index.is_empty() {
+                let index = name_index(schema)?
+                index.budget = .Editor
+                cache.index.push(move index)
+            }
+            return provide { CatalogColumns } { complete_at(text,caret,100,mut cache.index[0])? }
+        } catch { err => {
+            if err is .Cancelled(_) || err is .Conflict(_) { fail err }
+            cache.unavailable = true
+            cache.index.clear()
+        } }
+    }
+    local.reason = .Some("Metadata unavailable · refresh SQL suggestions to retry")
+    local
+}
+
+priv fn connect_job(key: TaskKey, r: Request, purpose: ConnectionPurpose, t: Ticket, mut live: Vec<Lease>,
+    gate: std.sync.Mutex<Interrupts>) -> Answer
+    needs { Drivers, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Error } {
+    let probe = purpose is .Probe
+    let replace_unknown = purpose is .ReplaceUnknown
+    if !probe {
+        for lease in live {
+            if lease.workspace != key.workspace { continue }
+            replaceable(lease.conn.session.transaction(),replace_unknown)?
+            lease.conn.session.verify_idle(t)?
+            if purpose is .Switch {
+                let expected = lease.profile.clone()
+                expected.database = r.profile.database.clone()
+                if expected != r.profile || !expected.engine.supports(.SwitchDatabase) {
+                    fail .Conflict("The connection changed. Reopen the database picker.")
+                }
+            }
+            break
+        } else {
+            if purpose is .Switch { fail .Conflict("The previous session is no longer available.") }
+        }
+    }
+    let secret = provide { Keyring(t) } { r.secret(.Workspace)? }
+    t.check()?
+    if !probe { t.restart(20000) }
+    if probe && r.profile.file is .Some(file) && file.mode is .CreateIfMissing {
+        fail .Conflict("Testing cannot create a database file")
+    }
+    let conn = Connection.open(r, secret, t)?
+    errdefer conn.close()
+    conn.session.identify(key.serial)?
+    if probe {
+        let version = provide { Buffered, Connected(conn.session,t) } {
+            let _ = identify_target(r.profile)?
+            catalog_version()?
+        }
+        t.check()?
+        if !claim_delivery(gate,key.serial) { fail .Cancelled(2) }
+        conn.close()
+        return .Tested(move version)
+    }
+    let checked = provide { Buffered, Connected(conn.session,t) } {
+        if purpose is .Switch {
+            // A switch still has the old session to keep on failure. Never
+            // retire it with incomplete evidence from the destination.
+            let info = inspect_session(r.profile,"")?
+            if !info.warning.is_empty() { fail .Conflict("Cannot verify the destination catalog. The previous session was kept.") }
+            info
+        } else { identify_target(r.profile)? }
+    }
+    t.check()?
+    for lease in live {
+        if lease.workspace == key.workspace { replaceable(lease.conn.session.transaction(),replace_unknown)? }
+    }
+    if !claim_delivery(gate,key.serial) { fail .Cancelled(2) }
+    close_session(mut live,key.workspace)
+    let active = checked.live_profile(r.profile)
+    live.push(Lease { workspace: key.workspace, profile: active.clone(), target: checked.target.clone(),conn: move conn })
+    .Open(move active,move checked,if r.profile.engine.supports(.Credentials) { .Some(move secret) } else { .None })
+}
+
+priv fn close_session(mut live: Vec<Lease>, workspace: u64) needs { Drivers, std.sys.Fs, std.sys.Process } {
+    for i in 0..live.len() {
+        if live[i].workspace == workspace {
+            let old = live.swap_remove(i) ?? return
+            old.conn.close()
+            return
+        }
+    }
+}
+
+fn session_work(work: Work, profile: Profile, target: str = "") -> Answer needs { Database, std.sys.Fs } fails { Error } {
+    match work {
+        .ObjectList(schema,kind) => {
+            if !(Database.transaction() is .Idle) { fail .Conflict("End the transaction before loading objects") }
+            .ObjectList(schema.clone(),kind,object_list(schema,kind)?)
+        }
+        .InspectObject(id) => .InspectedObject(read_object(id)?)
+        .InspectCatalog(q) => .InspectedCatalog(q.clone(),q.read()?)
+        .Principals(offset,limit) => {
+            if !Database.engine().descriptor().has_role(.Directory) || !(Database.transaction() is .Idle) {
+                fail .Conflict("Listing roles requires an idle PostgreSQL session")
+            }
+            .Principals(offset,principals(offset,limit)?)
+        }
+        .InspectAccess(args) => .InspectedAccess(read_access(args)?)
+        .LiveSource(spec) => .ReadSource(read_live_source(spec)?)
+        .LiveDestination(source) => .ComparedLive(read_live_destination(source)?)
+        .RecheckSource(permit) => .PreparedChange(recheck_live_source(permit)?)
+        .PrepareChange(request) => .PreparedChange(prepare_change(request)?)
+        .Databases => {
+            Database.engine().require(.SwitchDatabase)?
+            if !(Database.transaction() is .Idle) { fail .Conflict("Finish the transaction before switching databases") }
+            .Databases(databases()?)
+        }
+        .Discover(ns) | .Refresh(ns) | .SelectNamespace(ns) => {
+            if (work is .Discover(_) || work is .SelectNamespace(_)) && !(Database.transaction() is .Idle) {
+                fail .Conflict("Finish the transaction before loading the Explorer")
+            }
+            let info = inspect_session(profile,ns)?
+            if info.target != target { fail .Conflict("File identity changed. Verify the database and reconnect.") }
+            if work is .SelectNamespace(_) && (!info.warning.is_empty() || !info.namespaces.contains(ns) || info.selected != ns) {
+                fail .Conflict("The selected namespace is unavailable. Refresh the explorer.")
+            }
+            .Refreshed(move info)
+        }
+        .CheckRow(c,i) => .Checked(compare_row(c,profile,target,i)?)
+        .ValidateRows(c) => .Validated(validate_edits(c,profile,target)?)
+        .Browse { table, page } => .Browsed(table.clone(),page.clone(),browse_table(table,page)?)
+        .Resume(r) => .TableChecked(r.check(profile,target)?)
+        .LoadSaved(v,page) => .SavedPage(v.table.clone(),page.clone(),v.load_page(page,target)?)
+        .Describe(table) => .Described(table.clone(),with_catalog_read(.Structure) { structure(table)? }?)
+        .Neighbors(table,diagram) => .Neighbors(neighborhood(table,diagram)?,diagram)
+        .Relations => {
+            if !(Database.transaction() is .Idle) { fail .Conflict("Complete the transaction before indexing all names") }
+            .Relations(search_relations()?)
+        }
+        .LookupName(t) => load_definition(t)?
+        .Explain { text,intent } => .Explained(explain_plan(text,intent)?)
+        .Begin => {
+            Database.engine().require(.ManualTransactions)?
+            Database.begin(.Manual)?
+            .Changed(.Begun)
+        }
+        .Finish(commit) => {
+            let before = Database.transaction()
+            if !(before is .Active || !commit && before is .Failed) {
+                fail .Conflict("The transaction changed. Verify the session before continuing.")
+            }
+            Database.finish(commit)?
+            .Changed(if commit { .Committed } else { .RolledBack })
+        }
+        _ => fail .Input("Expected a live operation")
+    }
+}
+
+/// Only discovery and refresh can return an identity without a catalog.
+/// Explicit selection still requires the exact, currently visible namespace.
+fn Ticket.session_reply(t: Ticket,work: Work,profile: Profile,target: str) -> Answer
+    needs { Database,Native,std.sys.Fs } fails { Error } {
+    match work {
+        .Refresh(ns) | .Discover(ns) => {
+            let before = Database.transaction()
+            try { session_work(work,profile,target)? } catch {
+                Error.Deadline => .Refreshed(t.recheck_catalog_identity(profile,ns,target,before)?)
+                _ => ?
+            }
+        }
+        _ => session_work(work,profile,target)?
+    }
+}
+
+fn load_definition(t: Table) -> Answer needs { Database } fails { Error } {
+    if !(Database.transaction() is .Idle) { fail .Conflict("Finish the transaction before inspecting definitions") }
+    let name = resolve_definition(t)?
+    let info = with_catalog_read(.Structure) { structure(name)? }?
+    if info.columns.is_empty() { fail .Input("No visible columns. Check permissions or refresh the catalog.") }
+    .Definition(move name,move info)
+}
+
+priv fn run_job(job: Job, t: Ticket, mut live: Vec<Lease>,out: std.sync.Channel<Finished>,mut timing: QueryTiming,
+    gate: std.sync.Mutex<Interrupts>) -> Answer
+    needs { Drivers, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env,Progress,std.sys.Random } fails { Error } {
+    if job.work is .Open { request,purpose } {
+        t.restart(if purpose is .Probe { 20000 } else { 15000 })
+        return try { connect_job(job.key,request,purpose,t,mut live,gate)? }
+            catch { e => fail connection_issue(e,request.profile) }
+    }
+    if job.work is .Credential(id,op) {
+        t.restart(15000)
+        return provide { Keyring(t) } { .Credential(op.run(id)?) }
+    }
+    if job.work is .ChooseFile(save) { return .Chosen(choose_file(save,t)?) }
+    if job.work is .Profiles(task) {
+        if task is .Export(_,_) && !claim_delivery(gate,job.key.serial) { fail .Cancelled(2) }
+        let reply = task.run()?
+        if task is .Preview(_) && !claim_delivery(gate,job.key.serial) { fail .Cancelled(2) }
+        return .Profiles(move reply)
+    }
+    if job.work is .Document(task) {
+        // Once publication starts, wait for its actual outcome. For a read
+        // Stop can still win while the filesystem is returning the bytes.
+        if task.write() && !claim_delivery(gate,job.key.serial) { fail .Cancelled(2) }
+        let reply = task.run()?
+        if !task.write() && !claim_delivery(gate,job.key.serial) { fail .Cancelled(2) }
+        return .Document(move reply)
+    }
+    if job.work is .Complete { text,caret,local: .Some(engine),.. } {
+        return .Suggestions(local_suggestions(engine,text,caret)?)
+    }
+    if job.work is .Close || job.work is .Disconnect {
+        if job.work is .Disconnect {
+            for l in live { if l.workspace == job.key.workspace { replaceable(l.conn.session.transaction(),false)? } }
+        }
+        close_session(mut live,job.key.workspace)
+        return .Closed
+    }
+    for i in 0..live.len() {
+        if live[i].workspace != job.key.workspace { continue }
+        if job.work is .Complete { text,caret,schema,mode,.. } {
+            t.restart(if mode is .Automatic { 1500 } else { 5000 })
+            let found = provide { Buffered, Connected(live[i].conn.session,t), SuggestionReads(gate,job.key.serial) } {
+                live[i].completion.suggest(text,caret,schema,mode is .Refresh)?
+            }
+            return .Suggestions(move found)
+        }
+        live[i].completion = CompletionCache {}
+        if job.work is .Discover(_) || job.work is .Refresh(_) || job.work is .SelectNamespace(_) || job.work is .Resume(_) { t.restart(15000) }
+        if job.work is .Neighbors(_,_) || job.work is .ObjectList(_,_) || job.work is .InspectObject(_) ||
+            job.work is .InspectCatalog(_) || job.work is .PrepareChange(_) || job.work is .Principals(_,_) ||
+            job.work is .InspectAccess(_) { t.restart(20000) }
+        if job.work is .LiveSource(_) || job.work is .LiveDestination(_) || job.work is .RecheckSource(_) {
+            t.restart(60000)
+        }
+        let l = live[i]
+        if job.work is .ApplyChange(review) {
+            let outcome = provide { Buffered,Connected(l.conn.session,t) } {
+                let info = verify_target(l.profile)?
+                if info.target != l.target { fail .Conflict("The database file was replaced. Verify the new file.") }
+                review.apply()
+            }
+            try {
+                let fresh = Ticket.new(5000)?
+                defer fresh.close()
+                provide { Buffered,Connected(l.conn.session,fresh) } { review.refresh(mut outcome) }
+            } catch { e => outcome.refresh_error = e.message() }
+            return .AppliedChange(move outcome)
+        }
+        if job.work is .Sample(task) {
+            t.restart(10000)
+            let sample = provide { Buffered,Connected(l.conn.session,t) } { task.run(l.profile)? }
+            if !claim_delivery(gate,job.key.serial) { fail .Cancelled(2) }
+            return .Sampled(move sample)
+        }
+        if job.work is .Transfer(task) { return .Transferred(run_transfer(task,l.conn.session,l.profile,l.target,t)?) }
+        if job.work is .CheckRestore(target) {
+            t.restart(5000)
+            if !(l.conn.session.transaction() is .Idle) { fail .Conflict("A same-file session has an open transaction") }
+            let info = provide { Buffered,Connected(l.conn.session,t) } { verify_target(l.profile)? }
+            if info.target != l.target || !(info.file is .Some(file) && file.file_id() == target.file_id()) {
+                fail .Conflict("A same-file session changed. Verify the target before restoring.")
+            }
+            return .RestoreReady
+        }
+        if job.work is .ApplyRows(batch) {
+            return provide { Buffered, Connected(l.conn.session,t) } {
+                let info = verify_target(l.profile)?
+                if info.target != l.target { fail .Conflict("The database file was replaced. Reconnect and verify the new file.") }
+                .Applied(batch.apply(job.key.serial))
+            }
+        }
+        if job.work is .Run { .. } || job.work is .Capture { .. } {
+            timing.queue_ms = elapsed(timing.started)
+            return provide { Progressive(out,job.key,t,timing.started), Connected(l.conn.session,t) } {
+                match job.work {
+                    .Capture { text,options } => {
+                        let report = capture_select(text,options,mut timing)
+                        // Stop can arrive while the independent ROLLBACK is
+                        // draining. Never publish a cancelled edit capability.
+                        if report.error.is_none() && !claim_delivery(gate,job.key.serial) {
+                            for grid in mut report.results { grid.edits = .None }
+                            report.error = .Some(.Cancelled(2))
+                        }
+                        .Executed(move report)
+                    }
+                    .Run { text,options } => {
+                        timing.submission = .Submitted
+                        let report = execute(text,options)
+                        timing.execution_ms = report.elapsed_ms
+                        .Executed(move report)
+                    }
+                    _ => fail Error.Input("Expected SQL")
+                }
+            }
+        }
+        return provide { Buffered, Connected(l.conn.session,t) } { t.session_reply(job.work,l.profile,l.target)? }
+    }
+    fail .Conflict("Connect this workspace first")
+}
+
+/// Cancel and retirement use the same lock. A late cancellation cannot reach
+/// a freed ticket, even if a later query receives the same native address.
+struct Interrupts {
+    last: u64 = 0
+    waiting: Set<u64> = Set.new<u64>()
+    current: Map<u64,u64> = Map.new<u64,u64>()
+    stopped: Set<u64> = Set.new<u64>()
+    progress: Map<u64,ProgressInfo> = Map.new<u64,ProgressInfo>()
+    quitting: bool = false
+}
+fn request_stop(gate: std.sync.Mutex<Interrupts>, serial: u64) -> bool needs { Native } {
+    gate.with { mut g =>
+        if g.current.lookup(serial) is .Some(handle) { Native.cancel(handle) }
+        else if !g.waiting.contains(serial) { return false }
+        let _ = g.stopped.insert(serial)
+        true
+    }
+}
+fn interrupt(gate: std.sync.Mutex<Interrupts>, serial: u64) needs { Native } {
+    let _ = request_stop(gate,serial)
+}
+
+/// Claim a verified connection, edit capture, file result or metric sample.
+/// A successful Stop up to this point must prevent publication. No driver
+/// call runs while the lock is held.
+fn claim_delivery(gate: std.sync.Mutex<Interrupts>,serial: u64) -> bool {
+    gate.with { mut g =>
+        if g.quitting || g.stopped.contains(serial) || g.current.lookup(serial).is_none() { return false }
+        let _ = g.current.remove(serial)
+        true
+    }
+}
+fn interrupt_all(gate: std.sync.Mutex<Interrupts>) needs { Native } {
+    gate.with { mut g =>
+        g.quitting = true
+        for handle in g.current.values_view() { Native.cancel(handle) }
+    }
+}
+fn Ticket.register(t: Ticket, serial: u64, gate: std.sync.Mutex<Interrupts>) needs { Native } {
+    gate.with { mut g =>
+        let _ = g.waiting.remove(serial)
+        let _ = g.current.put(serial,t.token)
+        if g.quitting || g.stopped.contains(serial) { Native.cancel(t.token) }
+    }
+}
+fn retire(serial: u64, gate: std.sync.Mutex<Interrupts>) {
+    gate.with { mut g =>
+        let _ = g.waiting.remove(serial)
+        let _ = g.current.remove(serial)
+        let _ = g.progress.remove(serial)
+        let _ = g.stopped.remove(serial)
+    }
+}
+
+/// A cancelled query still needs an independent bounded context read. The
+/// aborted PostgreSQL transaction permits only rollback, so defer until then.
+priv fn verify_after(l: Lease,tx: Transaction,request: ContextRequest) -> ContextCheck needs { Drivers,std.sys.Clock,std.sys.Fs } fails { Error } {
+    if tx is .Failed { fail .Conflict("Roll back the failed transaction to verify the SQL context") }
+    if tx is .Unknown { fail .Conflict("Session unavailable. Check the outcome before reconnecting.") }
+    let t = Ticket.new(5000)?
+    defer t.close()
+    let result = provide { Buffered, Connected(l.conn.session,t) } {
+        if tx is .Idle && request is .Catalog(selected) {
+            try { inspect_session(l.profile,selected)? } catch {
+                Error.Deadline => t.recheck_catalog_identity(l.profile,selected,l.target,tx)?
+                _ => ?
+            }
+        }
+        else { verify_target(l.profile)? }
+    }
+    if result.target != l.target { fail .Conflict("File identity changed. Verify the database and reconnect.") }
+    if tx is .Idle && request is .Catalog(_) { .Verified(move result) } else { .Identity(move result.schema,result.epoch) }
+}
+
+priv fn perform(job: Job, gate: std.sync.Mutex<Interrupts>, mut live: Vec<Lease>,out: std.sync.Channel<Finished>) -> Finished
+    needs { Drivers, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env,std.sys.Random } {
+    let start = std.sys.Clock.now()
+    let query = job.work is .Run { .. } || job.work is .Capture { .. }
+    let timing = QueryTiming { started: if job.queued != 0 { job.queued } else { start } }
+    let answer = try {
+        let ticket = try { Ticket.new(0)? } catch { e => { retire(job.key.serial,gate); fail e } }
+        defer ticket.close()
+        ticket.register(job.key.serial,gate)
+        defer retire(job.key.serial,gate)
+        ticket.check()?
+        provide { JobProgress(gate,job.key.serial) } { run_job(job,ticket,mut live,out,mut timing,gate)? }
+    } catch { e => Answer.Failed(move e) }
+    let done = Finished { key: job.key, answer, elapsed_ms: elapsed(start) }
+    if query {
+        timing.core_ms = elapsed(timing.started)
+        if timing.submission is .Waiting { timing.queue_ms = timing.core_ms }
+        done.elapsed_ms = timing.core_ms
+        // The operation ticket has retired. The separate verification read
+        // must finish even if Escape is pressed during this handoff.
+        let _ = out.send(Finished { key: job.key,answer: .Frame(.Verifying),elapsed_ms: timing.core_ms })
+    }
+    for i in 0..live.len() {
+        if live[i].workspace != job.key.workspace { continue }
+        if query || job.work is .ApplyRows(_) || job.work is .ApplyChange(_) ||
+            job.work is .Finish(_) || job.work is .Explain { intent: .Analyze,.. } ||
+            job.work is .Transfer(task) && task.check_after() {
+            let before = std.sys.Clock.now()
+            let tx = live[i].conn.session.transaction()
+            timing.transaction_ms = elapsed(before)
+            let verify = std.sys.Clock.now()
+            done.context = try { verify_after(live[i],tx,job.context)? } catch { e => .Unverified(e.message()) }
+            timing.context_ms = elapsed(verify)
+        }
+        let after = std.sys.Clock.now()
+        done.transaction = live[i].conn.session.transaction()
+        timing.transaction_ms += elapsed(after)
+        if done.transaction is .Unknown { live[i].conn.disconnect() }
+        break
+    }
+    if query {
+        timing.worker_ms = elapsed(timing.started)
+        done.timing = .Some(move timing)
+    }
+    done
+}
+
+struct Workers {
+    inputs: Vec<std.sync.Channel<Job>>
+    agents: std.sync.Channel<AgentJob>
+    output: std.sync.Channel<Finished>
+    gate: std.sync.Mutex<Interrupts>
+}
+fn Workers.new() -> Workers {
+    let inputs = Vec.new<std.sync.Channel<Job>>()
+    for _ in 0..3 { inputs.push(std.sync.Channel.new<Job>(32)) }
+    Workers { inputs: move inputs, agents: std.sync.Channel.new<AgentJob>(8),
+        output: std.sync.Channel.new<Finished>(8), gate: std.sync.Mutex.new(Interrupts {}) }
+}
+fn Workers.withdraw_suggestions(pool: Workers,serial: u64) {
+    if serial == 0 { return }
+    pool.gate.with { mut g =>
+        if g.waiting.contains(serial) || g.current.contains(serial) { let _ = g.stopped.insert(serial) }
+    }
+}
+fn Workers.start(pool: Workers, slot: u64)
+    needs { Drivers, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env,std.sys.Random } {
+    let live = Vec.new<Lease>()
+    defer { live.drain_with { move lease => lease.conn.close() } }
+    loop {
+        let job = pool.inputs[slot].recv() ?? break
+        let done = if job.work is .Compare(_) {
+            let .Compare(request) = move job.work else { continue }
+            compare_job(job.key,move request,pool.gate)
+        } else if job.work is .ExportLoaded(_) {
+            let .ExportLoaded(data) = move job.work else { continue }
+            loaded_job(job.key,move data,pool.gate)
+        } else { perform(job,pool.gate,mut live,pool.output) }
+        if pool.output.send(move done) is .Err(_) { break }
+    }
+}
+fn Workers.stop(pool: Workers) needs { Native } {
+    interrupt_all(pool.gate)
+    for input in pool.inputs { input.close() }
+    pool.agents.close()
+    pool.output.close()
+}
+fn Workers.close(move pool: Workers) {
+    let Workers { inputs,agents,output,gate } = move pool
+    inputs.drain_with { move ch => ch.release() }
+    agents.release()
+    output.release()
+    let _ = gate.into_inner()
+}
+fn Workers.queue(pool: Workers, workspace: u64, document: u64, move work: Work,queued: u64 = 0,move context: ContextRequest = .Identity) -> u64 fails { Error } {
+    match pool.enqueue(workspace,document,move work,queued,move context) {
+        .Ok(serial) => serial
+        .Err(_) => fail .Limit("The job queue is full. Try again after another operation finishes.")
+    }
+}
+
+/// The worker temporarily owns the two pinned inputs. Even on rejection,
+/// cancellation or an invalid key it returns both intact to their owner.
+struct CompareJob {
+    left: u64
+    right: u64
+    before: Grid
+    after: Grid
+    mapping: ResultMapping
+    room: u64
+    partial: bool
+}
+
+fn Workers.reserve(pool: Workers,workspace: u64,document: u64) -> TaskKey {
+    let serial = pool.gate.with { mut g => g.last += 1; let _ = g.waiting.insert(g.last); g.last }
+    TaskKey { workspace,document,serial }
+}
+
+fn Workers.enqueue(pool: Workers,workspace: u64,document: u64,move work: Work,queued: u64 = 0,move context: ContextRequest = .Identity) -> Result<u64,Work> {
+    let key = pool.reserve(workspace,document)
+    let serial = key.serial
+    let slot = workspace % pool.inputs.len()
+    match pool.inputs[slot].try_send(Job { key,work: move work,queued,context: move context }) {
+        .Ok(_) => .Ok(serial)
+        .Err(.Closed { item }) => { retire(serial,pool.gate); .Err(move item.work) }
+        .Err(.Full { item }) => { retire(serial,pool.gate); .Err(move item.work) }
+    }
+}
+
+fn compare_job(key: TaskKey,move request: CompareJob,gate: std.sync.Mutex<Interrupts>) -> Finished
+    needs { Native,std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let outcome = try {
+        let t = try { Ticket.new(0)? } catch { e => { retire(key.serial,gate); fail e } }
+        defer t.close()
+        t.register(key.serial,gate)
+        defer retire(key.serial,gate)
+        provide { CheckedCompare(t) } {
+            compare_rows(request.before,request.after,request.mapping,request.room,request.partial)?
+        }
+    }
+    Finished { key,elapsed_ms: elapsed(start),answer: .Compared(move request,move outcome) }
+}

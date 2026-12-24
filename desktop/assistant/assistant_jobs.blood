@@ -1,0 +1,73 @@
+namespace rowboat
+
+/// A late Cancel belongs to the check on screen. Starting a new local
+/// program also requires exactly the executable and options the user saw.
+@derive(Eq)
+enum AgentCheck {
+    Start { provider: AgentProvider,executable: str,model: str,timeout: str }
+    Cancel(u64)
+}
+
+fn Settings.check_action(f: Settings) -> AgentCheck {
+    if f.check != 0 { return .Cancel(f.check) }
+    let p = f.draft.ai
+    .Start { provider: p.provider,executable: p.executable.clone(),model: p.model.clone(),timeout: f.number(.Timeout) }
+}
+
+fn Workbench.check_settings(mut s: Workbench,expected: AgentCheck,pool: Workers) needs { Native } fails { Error } {
+    let i = s.active
+    let f = if s.browser { s.options.clone() ?? return }
+        else if i < s.spaces.len() && s.spaces[i].panel is .Settings(form) { form.clone() }
+        else { return }
+    if !(f.page is .Assistant) || f.consent.is_some() || f.check_action() != expected { return }
+    if f.check != 0 {
+        interrupt(pool.gate,f.check)
+        f.checked = "Check cancelled."
+        f.check = 0
+        s.probing = 0
+    } else {
+        if s.probing != 0 { fail .Conflict("Another window is checking an agent") }
+        let p = f.agent_preferences()?
+        f.check = pool.agent(if s.browser { 0 } else { s.spaces[i].id },move p,.Check)?
+        s.probing = f.check
+        f.checked = ""
+    }
+    if s.browser { s.options = .Some(move f); s.notice("") }
+    else { s.spaces[i].panel = .Settings(move f); s.spaces[i].notice("") }
+}
+
+fn Workbench.sync_agents(mut s: Workbench,pool: Workers) needs { Native } {
+    let found = s.options is .Some(f) && f.check == s.probing
+    for d in mut s.spaces {
+        if d.panel is .Settings(f) && f.check == s.probing { found = true }
+        let replacing = s.pending != 0 && s.target == d.id
+        d.sync_assistant(s.state.preferences.ai,pool,replacing)
+    }
+    if s.probing != 0 && !found { interrupt(pool.gate,s.probing); s.probing = 0 }
+}
+
+fn Workbench.agent_reply(mut s: Workbench,key: TaskKey,move event: AgentEvent,pool: Workers) needs { Native } {
+    if key.serial == 0 { return }
+    if event is .Checked(result) {
+        if s.probing != key.serial { return }
+        let text = match result { .Ok(message) => message.clone(),.Err(e) => operation_error(e) }
+        if key.workspace == 0 && s.options is .Some(old) && old.check == key.serial {
+            s.probing = 0
+            let f = old.clone()
+            f.check = 0
+            f.checked = move text
+            s.options = .Some(move f)
+        } else if s.index(key.workspace) is .Some(i) && s.spaces[i].panel is .Settings(old) && old.check == key.serial {
+            s.probing = 0
+            let f = old.clone()
+            f.check = 0
+            f.checked = move text
+            s.spaces[i].panel = .Settings(move f)
+        }
+        return
+    }
+    let i = s.index(key.workspace) ?? return
+    let replacing = s.pending != 0 && s.target == key.workspace
+    s.spaces[i].sync_assistant(s.state.preferences.ai,pool,replacing)
+    s.spaces[i].assistant.receive(key.serial,move event,pool)
+}

@@ -1,0 +1,181 @@
+namespace rowboat
+
+/// Editing has a deliberately small grammar. A successful parse describes
+/// what the user wrote. Only the database can prove what it resolved to.
+@derive(Eq,Show)
+struct Projection { column: str, label: str }
+
+struct EditSelect {
+    table: Table
+    start: u64
+    stop: u64
+    projections: Vec<Projection> = [] // empty for a single wildcard
+}
+
+priv struct SelectCursor {
+    identifiers: IdentifierRules
+    names: CatalogNames
+    edit_null_order: bool
+    text: str
+    tokens: Vec<Token>
+    at: u64 = 0
+    qualifier: str = ""
+}
+
+priv fn SelectCursor.take(mut p: SelectCursor, key: str) -> bool {
+    if p.at >= p.tokens.len() { return false }
+    let token = p.tokens[p.at]
+    if !token.word(key) && !token.sym(key) { return false }
+    p.at += 1
+    true
+}
+
+priv fn SelectCursor.named(p: SelectCursor) -> bool {
+    if p.at >= p.tokens.len() { return false }
+    let t = p.tokens[p.at]
+    if t.kind is .Quoted { return !t.key.is_empty() }
+    if !(t.kind is .Word) { return false }
+    match t.key {
+        "USER" | "SESSION_USER" | "SYSTEM_USER" | "CURRENT_USER" | "CURRENT_ROLE" |
+        "CURRENT_SCHEMA" | "CURRENT_CATALOG" | "CURRENT_DATE" | "CURRENT_TIME" |
+        "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_DATE" | "UTC_TIME" |
+        "UTC_TIMESTAMP" | "HIGH_PRIORITY" | "SQL_SMALL_RESULT" | "SQL_BIG_RESULT" |
+        "SQL_BUFFER_RESULT" | "SQL_NO_CACHE" | "SQL_CACHE" | "SQL_CALC_FOUND_ROWS" |
+        "SELECT" | "AS" | "FROM" | "DISTINCT" | "DISTINCTROW" | "ALL" | "WHERE" | "ORDER" | "BY" |
+        "GROUP" | "HAVING" | "UNION" | "INTERSECT" | "EXCEPT" | "JOIN" | "NATURAL" |
+        "LEFT" | "RIGHT" | "CROSS" | "FULL" | "INNER" | "USING" |
+        "ON" | "LIMIT" | "OFFSET" | "WINDOW" | "WITH" | "INTO" | "FOR" | "LOCK" |
+        "AND" | "OR" | "NOT" | "NULL" | "TRUE" | "FALSE" | "IS" | "IN" | "LIKE" |
+        "BETWEEN" | "ASC" | "DESC" | "NULLS" | "FIRST" | "LAST" | "FETCH" | "ONLY" |
+        "TABLESAMPLE" | "PARTITION" | "STRAIGHT_JOIN" | "PROCEDURE" => false
+        _ => true
+    }
+}
+
+priv fn SelectCursor.name(mut p: SelectCursor) -> str fails { Error } {
+    if !p.named() { fail .Input("Editing requires a direct table or column identifier") }
+    p.at += 1
+    let name = p.tokens[p.at-1].identifier_name(p.text,p.identifiers)
+    p.names.validate(name)?
+    name
+}
+
+priv fn SelectCursor.reference(mut p: SelectCursor, wildcard: bool = false) -> str fails { Error } {
+    if wildcard && p.take("*") { return "" }
+    let first = p.name()?
+    if !p.take(".") { return first }
+    if !p.identifiers.same(first,p.qualifier) { fail .Input("The qualifier must identify the single source table") }
+    if wildcard && p.take("*") { return "" }
+    p.name()?
+}
+
+priv fn SelectCursor.scalar(mut p: SelectCursor) fails { Error } {
+    let signed = p.take("-") || p.take("+")
+    if p.at < p.tokens.len() && p.tokens[p.at].kind is .Number { p.at += 1; return }
+    if signed { fail .Input("Expected a numeric literal") }
+    if p.at < p.tokens.len() && p.tokens[p.at].kind is .Literal { p.at += 1; return }
+    if p.take("NULL") || p.take("TRUE") || p.take("FALSE") { return }
+    let _ = p.reference()?
+}
+
+priv fn SelectCursor.condition(mut p: SelectCursor, depth: u64) fails { Error } {
+    if depth > 32 { fail .Limit("WHERE nesting exceeds 32 levels") }
+    loop {
+        let _ = p.take("NOT")
+        if p.take("(") {
+            p.condition(depth+1)?
+            if !p.take(")") { fail .Input("Expected the end of this WHERE group") }
+        } else {
+            p.scalar()?
+            if p.take("IS") {
+                let _ = p.take("NOT")
+                if !p.take("NULL") && !p.take("TRUE") && !p.take("FALSE") { fail .Input("Unsupported IS predicate") }
+            } else {
+                let negated = p.take("NOT")
+                if p.take("IN") {
+                    if !p.take("(") { fail .Input("Expected an IN list") }
+                    p.scalar()?
+                    while p.take(",") { p.scalar()? }
+                    if !p.take(")") { fail .Input("Only scalar IN lists are editable") }
+                } else if p.take("BETWEEN") {
+                    p.scalar()?
+                    if !p.take("AND") { fail .Input("Expected both BETWEEN bounds") }
+                    p.scalar()?
+                } else if p.take("LIKE") {
+                    p.scalar()?
+                } else {
+                    if negated { fail .Input("Unsupported NOT predicate") }
+                    if p.take("<") { let _ = p.take("=") || p.take(">") }
+                    else if p.take(">") { let _ = p.take("=") }
+                    else {
+                        let _ = p.take("!")
+                        if !p.take("=") { fail .Input("Editable queries require direct comparisons in WHERE") }
+                    }
+                    p.scalar()?
+                }
+            }
+        }
+        if !p.take("AND") && !p.take("OR") { break }
+    }
+}
+
+priv fn SelectCursor.count(mut p: SelectCursor) fails { Error } {
+    if p.at >= p.tokens.len() || !(p.tokens[p.at].kind is .Number) || p.tokens[p.at].raw(p.text).contains(".") {
+        fail .Input("Expected a nonnegative integer")
+    }
+    p.at += 1
+}
+
+priv fn SelectCursor.tail(mut p: SelectCursor) fails { Error } {
+    if p.take("WHERE") { p.condition(0)? }
+    if p.take("ORDER") {
+        if !p.take("BY") { fail .Input("Expected ORDER BY") }
+        loop {
+            if p.at < p.tokens.len() && p.tokens[p.at].kind is .Number { p.count()? }
+            else { let _ = p.reference()? }
+            let _ = p.take("ASC") || p.take("DESC")
+            if p.edit_null_order && p.take("NULLS") && !p.take("FIRST") && !p.take("LAST") {
+                fail .Input("Expected NULLS FIRST or LAST")
+            }
+            if !p.take(",") { break }
+        }
+    }
+    if p.take("LIMIT") { p.count()? }
+    if p.take("OFFSET") { p.count()? }
+    let _ = p.take(";")
+    if p.at != p.tokens.len() { fail .Input("Joins, expressions, aggregates and multiple statements are read-only") }
+}
+
+fn edit_select(text: str, engine: Engine) -> EditSelect fails { Error } {
+    if text.len() > 262144 { fail .Limit("Run for editing supports up to 256 KiB of SQL") }
+    if text.contains("\0") { fail .Input("NUL in SQL") }
+    let syntax = engine.syntax()?
+    let adapter = engine.descriptor()
+    let p = SelectCursor { identifiers: adapter.identifiers,names: adapter.names,edit_null_order: syntax.select.edit_null_order,
+        text: text.clone(),tokens: syntax.tokens(text,.Edit)? }
+    if !p.take("SELECT") { fail .Input("Run for editing requires one base-table SELECT") }
+    while p.at < p.tokens.len() && !p.tokens[p.at].word("FROM") { p.at += 1 }
+    let from = p.at
+    if !p.take("FROM") || p.at >= p.tokens.len() { fail .Input("SELECT must name a base table") }
+    let start = p.tokens[p.at].start
+    let first = p.name()?
+    let table = if p.take(".") { Table { schema: first,name: p.name()? } } else { Table { schema: "",name: first } }
+    let out = EditSelect { table,start,stop: p.tokens[p.at-1].stop }
+    p.qualifier = if p.take("AS") || p.named() { p.name()? } else { out.table.name.clone() }
+    let tail = p.at
+    p.at = 1
+    loop {
+        let column = p.reference(true)?
+        if column.is_empty() {
+            if !out.projections.is_empty() { fail .Input("Use a wildcard alone or list individual columns") }
+            break
+        }
+        let label = if p.take("AS") || p.named() { p.name()? } else { column.clone() }
+        out.projections.push(Projection { column,label })
+        if !p.take(",") { break }
+    }
+    if p.at != from { fail .Input("Editing only supports direct source columns and aliases") }
+    p.at = tail
+    p.tail()?
+    out
+}

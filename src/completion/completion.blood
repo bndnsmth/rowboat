@@ -1,0 +1,479 @@
+namespace rowboat
+
+@derive(std.Json, Eq, Show)
+struct Candidate {
+    label: str
+    insert_text: str
+    kind: str
+    table: Option<Table> = .None
+    data_type: Option<str> = .None
+}
+
+fn completion_words() -> Vec<str> {
+    ["SELECT","FROM","WHERE","JOIN","LEFT JOIN","RIGHT JOIN","INNER JOIN","ON","GROUP BY","ORDER BY","HAVING",
+        "LIMIT","OFFSET","INSERT INTO","VALUES","UPDATE","SET","DELETE FROM","CREATE TABLE","ALTER TABLE","DROP TABLE",
+        "AS","DISTINCT","UNION","UNION ALL","WITH","RETURNING","NULL","IS NULL","IS NOT NULL","AND","OR","NOT",
+        "EXISTS","CASE","WHEN","THEN","ELSE","END","ASC","DESC","COUNT","SUM","AVG","MIN","MAX","BEGIN","COMMIT",
+        "ROLLBACK","EXPLAIN"]
+}
+
+fn complete_prefix(prefix: str) -> Vec<Candidate> needs { Database } fails { Error } {
+    let out: Vec<Candidate> = []
+    let engine = Database.engine()
+    let query = search_key(prefix)
+    for word in completion_words() {
+        if lower(word).starts_with(query) {
+            out.push(Candidate { label: word.clone(), insert_text: word.clone(), kind: "Keyword" })
+        }
+    }
+    let schemas = Set.new<str>()
+    for r in catalog()? {
+        let t = r.table
+        if !t.schema.is_empty() && schemas.insert(t.schema.clone()) &&
+            (search_key(t.schema).starts_with(query) || search_key(engine.quote(t.schema)).starts_with(query)) {
+            out.push(Candidate { label: t.schema.clone(), insert_text: engine.quote(t.schema), kind: "Schema" })
+        }
+        let name = t.sql_name(engine)
+        if search_key(t.name).starts_with(query) || search_key(name).starts_with(query) || search_key("${t.name}.${t.name}").starts_with(query) {
+            out.push(Candidate { label: t.name.clone(), insert_text: name.clone(), table: .Some(t.clone()),
+                kind: if r.kind.contains("VIEW") { "View" } else { "Table" } })
+        }
+        for c in catalog_columns(t)? {
+            let insert = "$name.${engine.quote(c.name)}"
+            if search_key(c.name).starts_with(query) || search_key(insert).starts_with(query) || search_key("${t.name}.${c.name}").starts_with(query) {
+                out.push(Candidate { label: c.name.clone(), insert_text: move insert, kind: "Column", table: .Some(t.clone()),
+                    data_type: .Some(c.data_type.clone()) })
+            }
+        }
+        if out.len() > 100000 { fail .Limit("Narrow the completion prefix") }
+    }
+    out.sort_by(|a: Candidate, b: Candidate| -> std.Ordering {
+        if a.label == b.label { a.insert_text.cmp(b.insert_text) } else { a.label.cmp(b.label) }
+    })
+    out
+}
+
+@derive(std.Json, Eq, Show)
+struct Suggestion { label: str, insert_text: str, kind: str, detail: str }
+
+@derive(std.Json, Eq, Show)
+struct Suggestions {
+    search_path: Vec<str>
+    replacement: Span
+    items: Vec<Suggestion> = []
+    context: str = "Expression"
+    truncated: bool = false
+    reason: Option<str> = .None
+}
+
+struct NameIndex {
+    engine: Engine
+    path: Vec<str>
+    budget: ColumnBudget = .Request
+    missing_columns: bool = false
+    tables: Vec<Table> = []
+    by_name: Map<str,u64> = Map.new<str,u64>()
+    loaded: Map<u64,Vec<str>> = Map.new<u64,Vec<str>>()
+    unavailable: Set<u64> = Set.new<u64>()
+    bytes: u64 = 0
+    column_count: u64 = 0
+}
+
+/// A CLI request must either read every source or explain the bound. An
+/// editor cache is incremental: reaching its budget must leave previously
+/// loaded columns, aliases and the relation name index intact.
+@derive(Copy,Eq)
+enum ColumnBudget { Request, Editor }
+
+fn unquote(text: str,whole: bool = true) -> str {
+    if text.is_empty() { return "" }
+    let first = text.byte(0)
+    if first != '[' && first != '"' && first != '`' { return text.clone() }
+    let end = text.len()
+    if whole && end > 1 && text.byte(end-1) == (if first == '[' { ']' } else { first }) { end -= 1 }
+    let inner = text[1..end].clone()
+    if first == '"' { inner.replace("\"\"", "\"") }
+    else if first == '`' { inner.replace("``", "`") }
+    else { inner }
+}
+
+fn Token.name(t: Token, sql: str, engine: Engine) -> str {
+    t.identifier_name(sql,engine.descriptor().identifiers)
+}
+
+fn Token.identifier_name(t: Token,sql: str,rules: IdentifierRules) -> str {
+    let name = t.raw(sql)
+    if t.kind is .Quoted { return unquote(name) }
+    match rules { .FoldLower => lower(name), .Insensitive => name }
+}
+
+fn Token.sym(t: Token, symbol: str) -> bool { t.kind is .Symbol && t.key == symbol }
+
+priv fn valid_catalog_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 1024 { return false }
+    for c: u32 in s.chars() { if c < 32 || (c >= 127 && c <= 159) { return false } }
+    true
+}
+
+fn completion_path(path: Vec<str>) fails { Error } {
+    if path.len() > 128 { fail .Limit("Completion search path exceeds 128 schemas") }
+    for name in path { if !valid_catalog_name(name) { fail .Input("Invalid completion search-path schema") } }
+}
+
+fn NameIndex.add(mut index: NameIndex, move t: Table) fails { Error } {
+    if index.tables.len() >= 10000 { fail .Limit("Completion catalog exceeds 10000 tables") }
+    if !valid_catalog_name(t.name) || !valid_catalog_name(t.schema) { fail .Input("Invalid catalog identifier") }
+    let key = catalog_name(t.quoted(), index.engine)
+    if index.by_name.contains(key) { fail .Input("Duplicate catalog table") }
+    index.bytes += t.name.len()+t.schema.len()
+    if index.bytes > 16777216 { fail .Limit("Completion catalog exceeds identifier byte budget") }
+    let _ = index.by_name.put(move key, index.tables.len())
+    index.tables.push(move t)
+}
+
+fn NameIndex.table_id(index: NameIndex, schema: str, name: str) -> Option<u64> {
+    let rules = index.engine.descriptor().identifiers
+    let leaf = quote(name)
+    if !schema.is_empty() {
+        let key = rules.catalog_key("${quote(schema)}.$leaf")
+        return index.by_name.lookup(key)
+    }
+    for scope in index.path {
+        let key = rules.catalog_key("${quote(scope)}.$leaf")
+        if index.by_name.lookup(key) is .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+fn NameIndex.resolve(index: NameIndex,schema: str,name: str) -> Option<Table> {
+    let id = index.table_id(schema,name) ?? return .None
+    .Some(index.tables[id].clone())
+}
+
+/// The scope parser can ask for columns only. Local suggestions (offline,
+/// unverified session, or a caller transaction) have no database capability.
+service ColumnLookup {
+    fn names(t: Table) -> Vec<str> fails { Error }
+}
+
+layer LocalColumns: ColumnLookup {
+    fn names(t: Table) -> Vec<str> fails { Error } { [] }
+}
+
+fn NameIndex.remember(mut index: NameIndex,id: u64,move names: Vec<str>) fails { Error } {
+    let rules = index.engine.descriptor().identifiers
+    let seen = Set.new<str>()
+    let bytes = index.bytes
+    if index.column_count+names.len() > 100000 { fail .Limit("Completion catalog exceeds column budget") }
+    for name in names {
+        if !valid_catalog_name(name) { fail .Input("Invalid catalog identifier") }
+        bytes += name.len()
+        if bytes > 16777216 { fail .Limit("Completion catalog exceeds identifier byte budget") }
+        if !seen.insert(rules.catalog_key(name)) { fail .Input("Duplicate catalog column") }
+    }
+    index.bytes = bytes
+    index.column_count += names.len()
+    let _ = index.loaded.put(id,move names)
+}
+
+/// The first scope pass is pure. Verify the entire request before issuing
+/// column reads, in stable catalog order, once for each resolved relation.
+priv fn NameIndex.prefetch(mut index: NameIndex,needed: Set<u64>) -> bool needs { ColumnLookup } fails { Error } {
+    if index.budget is .Request && needed.len() > 32 {
+        fail .Limit("Completion metadata exceeds the 32 candidate-table bound; narrow the SQL scope")
+    }
+    let changed = false
+    for id in 0..index.tables.len() {
+        if !needed.contains(id) { continue }
+        if index.unavailable.contains(id) { index.missing_columns = true; continue }
+        if index.loaded.contains(id) { continue }
+        if index.loaded.len() >= 32 { index.missing_columns = true; continue }
+        try {
+            let names = ColumnLookup.names(index.tables[id])?
+            index.remember(id,move names)?
+            changed = true
+        } catch { e => {
+            if index.budget is .Request || e is .Cancelled(_) || e is .Deadline || e is .Conflict(_) { fail e }
+            index.missing_columns = true
+            let _ = index.unavailable.insert(id)
+            let _ = index.loaded.put(id,[])
+        } }
+    }
+    changed
+}
+
+priv struct Rank {
+    exact: bool
+    tier: u64
+    length: u64
+    folded: str
+    value: Suggestion
+}
+
+priv fn compare_rank(a: Rank, b: Rank) -> std.Ordering {
+    if a.exact != b.exact { return if a.exact { .Less } else { .Greater } }
+    if a.tier != b.tier { return a.tier.cmp(b.tier) }
+    if a.length != b.length { return a.length.cmp(b.length) }
+    if a.folded != b.folded { return a.folded.cmp(b.folded) }
+    if a.value.label != b.value.label { return a.value.label.cmp(b.value.label) }
+    a.value.insert_text.cmp(b.value.insert_text)
+}
+
+priv struct Matches {
+    engine: Engine
+    prefix: str
+    quoted: bool
+    limit: u64
+    ranked: Vec<Rank> = []
+    seen: Set<str> = Set.new<str>()
+    more: bool = false
+}
+
+@derive(Copy)
+priv enum CandidateKind { Table, Column, Schema, Alias, Keyword }
+
+priv fn CandidateKind.label(kind: CandidateKind) -> str {
+    match kind { .Table => "Table", .Column => "Column", .Schema => "Schema", .Alias => "Alias", .Keyword => "Keyword" }
+}
+
+priv struct QualifiedItem { label: str = "", insert: str = "" }
+
+priv fn Matches.prefix_match(m: Matches,key: str) -> Option<bool> {
+    if key.starts_with(m.prefix) { .Some(key.len() == m.prefix.len()) } else { .None }
+}
+
+priv fn Matches.offer(mut m: Matches,name: str,kind: CandidateKind,detail: str,item: QualifiedItem = QualifiedItem {}) {
+    let folded = search_key(name)
+    // Reuse the Unicode ranking key unless matching requires original
+    // spelling or ASCII-only folding of a non-ASCII identifier.
+    let exact = if m.quoted { m.prefix_match(name) }
+        else if m.engine.descriptor().identifiers is .Insensitive && !std.text.is_ascii(name) { m.prefix_match(lower(name)) }
+        else { m.prefix_match(folded) }
+    let .Some(hit) = exact else { return }
+    let title = if item.label.is_empty() { name.clone() } else { item.label.clone() }
+    let text = if !item.insert.is_empty() { item.insert.clone() } else if kind is .Keyword { name.clone() } else { m.engine.quote(name) }
+    let key = "${kind is .Keyword}:$title\0$text"
+    if m.seen.contains(key) { return }
+    let tier: u64 = match kind { .Table | .Column => 0, .Keyword => 2, .Schema | .Alias => 1 }
+    let rank = Rank { exact: hit, tier, length: if m.prefix.is_empty() { 0 } else { name.char_count() }, folded: move folded,
+        value: Suggestion { label: move title, insert_text: move text, kind: kind.label(), detail: detail.clone() } }
+    if m.ranked.len() >= m.limit {
+        m.more = true
+        let tail = m.ranked[m.limit-1]
+        if !(compare_rank(rank,tail) is .Less) { return }
+        let old = "${tail.value.kind == "Keyword"}:${tail.value.label}\0${tail.value.insert_text}"
+        let _ = m.seen.remove(old)
+    }
+    let _ = m.seen.insert(move key)
+    m.ranked.insert_top_k(move rank, m.limit, |a: Rank, b: Rank| -> bool { compare_rank(a,b) is .Less })
+}
+
+/// Retain the qualifier as well as the declared name. A plan operation
+/// can use either, and one source's alias can shadow another source's name.
+@derive(Eq)
+struct DefinitionReference { table: Table, qualifier: str }
+
+fn DefinitionReference.matches_plan_relation(r: DefinitionReference,name: str) -> bool {
+    r.qualifier == name || r.table.name == name
+}
+
+/// Scope analysis is pure. Only a chosen, unambiguous base relation can
+/// reach a worker with a Database capability.
+fn definition_references(text: str, engine: Engine, caret: Option<u64>) -> Vec<DefinitionReference> fails { Error } {
+    let at = caret ?? 0
+    if text.len() > 262144 || at > text.len() || !text.is_char_boundary(at) { fail .Input("Select a statement up to 256 KiB") }
+    let tokens: Vec<Token> = []
+    let before: u64 = 0
+    let token: Option<u64> = .None
+    let syntax = engine.syntax()?
+    for t in syntax.tokens(text,.Suggest)? {
+        if (t.kind is .Comment || t.kind is .Literal) && at > t.start && (at < t.stop || at == t.stop && t.unfinished) {
+            fail .Input("Choose an identifier outside comments and literals")
+        }
+        if t.kind is .Comment { continue }
+        if t.depth == 0 && t.sym(";") {
+            if t.stop <= at { tokens.clear(); token = .None; before = 0; continue }
+            break
+        }
+        if token.is_none() && t.identifier() && t.start <= at && at <= t.stop { token = .Some(tokens.len()) }
+        if t.stop <= at { before = tokens.len()+1 }
+        tokens.push(t.clone())
+    }
+    if tokens.is_empty() { fail .Input("Choose a statement with a table reference") }
+    let index = NameIndex { engine,path: [] }
+    let analysis = ScopeAnalysis { select: syntax.select }
+    let scope = analysis.query(text,tokens,0,tokens.len(),.Some(token ?? before),[],index)?
+    let rules = engine.descriptor().identifiers
+    let path: Vec<str> = []
+    if caret.is_some() {
+        let i = token ?? fail .Input("Place the caret on a table name or alias")
+        while i >= 2 && tokens[i-1].sym(".") && tokens[i-2].identifier() { i -= 2 }
+        loop {
+            path.push(tokens[i].identifier_name(text,rules))
+            if i+2 >= tokens.len() || !tokens[i+1].sym(".") || !tokens[i+2].identifier() { break }
+            i += 2
+        }
+    }
+    let matches: u64 = 0
+    let out: Vec<DefinitionReference> = []
+    for source in scope.sources {
+        let hit = caret.is_none() || (source.mention.end > source.mention.start && source.mention.start <= at && at <= source.mention.end)
+        for count in [path.len(),std.u64.saturating_sub(path.len(),1)] {
+            if count == 0 || count > 2 || !rules.same(source.alias,path[count-1]) { continue }
+            if count == 1 || rules.same(source.schema,path[0]) { hit = true }
+        }
+        if !hit { continue }
+        matches += 1
+        if source.relation is .Some(t) { out.push(DefinitionReference { table: t.clone(),qualifier: source.alias.clone() }) }
+    }
+    if caret.is_some() && matches != 1 { fail .Input("Choose an unambiguous table name or alias") }
+    if out.is_empty() { fail .Input("No direct base table in this SQL scope") }
+    out
+}
+
+fn resolve_definition(reference: Table) -> Table needs { Database } fails { Error } {
+    let index = name_index(reference.schema,.Definition)?
+    index.resolve(reference.schema,reference.name) ?? fail .Input("Table is not visible in this session's search path")
+}
+
+priv fn relation_items(mut m: Matches, scope: Scope, index: NameIndex, qualifiers: Vec<str>) {
+    if qualifiers.is_empty() {
+        for c in scope.ctes { m.offer(c.alias,.Table,"CTE") }
+        for t in index.tables {
+            m.offer(t.name,.Table,"catalog relation",label: "${t.schema}.${t.name}",insert: t.sql_name(index.engine))
+            m.offer(t.schema,.Schema,"schema")
+        }
+    } else if qualifiers.len() == 1 {
+        for t in index.tables {
+            if m.engine.descriptor().identifiers.same(t.schema,qualifiers[0]) {
+                m.offer(t.name,.Table,t.schema)
+            }
+        }
+    }
+}
+
+priv fn expression_items(mut m: Matches,scope: Scope,qualifiers: Vec<str>,index: NameIndex,analysis: ScopeAnalysis) {
+    if !qualifiers.is_empty() {
+        let i = scope.unique_source(qualifiers,index.engine) ?? return
+        for col in scope.sources[i].cols.names(index,analysis.derived).view_of() {
+            m.offer(col,.Column,"qualified column")
+        }
+        return
+    }
+    for source in scope.sources {
+        let alias = source.alias
+        let short = scope.unique_source([alias.clone()],index.engine).is_some()
+        if !short && (source.schema.is_empty() || scope.unique_source([source.schema.clone(),alias.clone()],index.engine).is_none()) { continue }
+        let local = QualifiedItem { label: if short { alias.clone() } else { "${source.schema}.$alias" },
+            insert: if short { index.engine.quote(alias) } else { "${index.engine.quote(source.schema)}.${index.engine.quote(alias)}" } }
+        m.offer(alias,.Alias,"local relation",local)
+        for col in source.cols.names(index,analysis.derived).view_of() {
+            if scope.sources.len() > 1 {
+                m.offer(col,.Column,local.label,label: "${local.label}.$col",insert: "${local.insert}.${index.engine.quote(col)}")
+            } else { m.offer(col,.Column,local.label) }
+        }
+    }
+    if !m.quoted {
+        for word in ["SELECT","FROM","WHERE","JOIN","ON","GROUP BY","ORDER BY","HAVING","LIMIT","AS","AND","OR","IS NULL","DISTINCT","WITH"] {
+            m.offer(word,.Keyword,"SQL keyword")
+        }
+    }
+}
+
+fn complete_at(sql: str, caret: u64, limit: u64, mut index: NameIndex) -> Suggestions needs { ColumnLookup } fails { Error } {
+    if sql.len() > 262144 || caret > sql.len() || !sql.is_char_boundary(caret) { fail .Input("SQL/caret exceeds completion bounds") }
+    if limit < 1 || limit > 200 { fail .Input("Completion limit must be 1–200") }
+    let answer = Suggestions { search_path: index.path.clone(), replacement: Span { start: caret, end: caret } }
+    let tokens: Vec<Token> = []
+    let syntax = index.engine.syntax()?
+    for t in syntax.tokens(sql,.Suggest)? {
+        if t.kind is .Comment || t.kind is .Literal {
+            if t.start < caret && (caret < t.stop || (caret == t.stop && t.unfinished)) {
+                answer.context = "Suppressed"
+                answer.reason = .Some("Caret is inside a comment or string literal")
+                return answer
+            }
+            if t.kind is .Comment { continue }
+        }
+        if t.depth == 0 && t.sym(";") {
+            if t.stop <= caret { tokens.clear(); continue }
+            break
+        }
+        tokens.push(t.clone())
+    }
+    let before: u64 = 0
+    let identifiers = index.engine.descriptor().identifiers
+    let prefix = ""
+    let quoted = false
+    while before < tokens.len() {
+        let t = tokens[before]
+        if t.identifier() && t.start <= caret && caret <= t.stop {
+            answer.replacement = Span { start: t.start, end: t.stop }
+            quoted = t.kind is .Quoted
+            let fragment = sql[t.start..caret].clone()
+            prefix = if quoted { unquote(fragment,caret == t.stop) }
+                else if identifiers is .Insensitive { lower(fragment) } else { search_key(fragment) }
+            break
+        }
+        if t.stop > caret { break }
+        before += 1
+    }
+    let qualifiers: Vec<str> = []
+    let at = before
+    while at >= 2 && tokens[at-1].sym(".") && tokens[at-2].identifier() {
+        qualifiers.push(tokens[at-2].identifier_name(sql,identifiers))
+        at -= 2
+    }
+    qualifiers.reverse()
+    if tokens.len() > 1 && !(tokens[0].word("SELECT") || tokens[0].word("WITH") || tokens[0].word("UPDATE") ||
+        tokens[0].word("DELETE") || tokens[0].word("INSERT")) {
+        answer.context = "Unsupported"
+        answer.reason = .Some("Completion supports SELECT/WITH and basic DML relation contexts, not this statement type")
+        return answer
+    }
+    if !tokens.is_empty() && tokens[0].word("INSERT") {
+        for i in 0..before {
+            if tokens[i].sym("(") && closing(tokens,i,tokens.len()) >= before {
+                answer.context = "Unsupported"
+                answer.reason = .Some("INSERT column/value lists are not inferred")
+                return answer
+            }
+        }
+    }
+    let m = Matches { engine: index.engine,prefix,quoted,limit }
+    index.missing_columns = false
+    let analysis = ScopeAnalysis { select: syntax.select }
+    let scope = analysis.query(sql,tokens,0,tokens.len(),.Some(at),[],index)?
+    if scope.relation {
+        answer.context = "Relation"
+        relation_items(mut m,scope,index,qualifiers)
+    } else {
+        if !qualifiers.is_empty() && scope.unique_source(qualifiers,index.engine).is_none() {
+            answer.context = "Unsupported"
+            answer.reason = .Some("Qualifier is unknown or ambiguous in the local query scope")
+            return answer
+        }
+        if !analysis.needed.is_empty() && index.prefetch(analysis.needed)? {
+            analysis = ScopeAnalysis { select: syntax.select }
+            scope = analysis.query(sql,tokens,0,tokens.len(),.Some(at),[],index)?
+        }
+        expression_items(mut m,scope,qualifiers,index,analysis)
+    }
+    if scope.partial { answer.reason = .Some("Some relations or projection columns could not be resolved from this catalog/scope") }
+    if analysis.budget.limited { answer.reason = .Some("Projection inference budget exceeded; only independently resolved columns are available") }
+    if index.missing_columns { answer.reason = .Some("Some columns unavailable · refresh SQL suggestions to retry") }
+    answer.items = m.ranked.map { r => r.value.clone() }
+    answer.truncated = m.more
+    answer
+}
+
+fn local_suggestions(engine: Engine, text: str, caret: u64) -> Suggestions fails { Error } {
+    let index = NameIndex { engine,path: [] }
+    provide { LocalColumns } { complete_at(text,caret,100,mut index)? }
+}
+
+fn complete_sql(text: str, caret: u64, schema: str, limit: u64) -> Suggestions needs { Database } fails { Error } {
+    if text.len() > 262144 || caret > text.len() || !text.is_char_boundary(caret) { fail .Input("SQL/caret exceeds completion bounds") }
+    let index = name_index(schema)?
+    provide { CatalogColumns } { complete_at(text,caret,limit,mut index)? }
+}

@@ -1,0 +1,300 @@
+namespace rowboat
+
+/// Secrets are deliberately outside Profile; a connection request is never
+/// serializable. Saved profiles may consult the keyring when password is None.
+struct Request {
+    profile: Profile
+    password: Option<str> = .None
+    known_hosts: Option<std.path.OsPath> = .None
+}
+
+fn Profile.endpoint(p: Profile) -> str {
+    if p.file is .Some(f) { return f.path.clone() }
+    let host = if p.host.contains(":") { "[${p.host}]" } else { p.host.clone() }
+    "$host:${p.port} / ${p.database}"
+}
+
+fn Profile.same_login(a: Profile, b: Profile) -> bool {
+    let e = a.kind() ?? return false
+    e.supports(.NetworkAddress) && a.file.is_none() && b.file.is_none() &&
+        a.engine == b.engine && a.host == b.host && a.port == b.port && a.username == b.username &&
+        a.database == b.database && a.ssh == b.ssh && a.ssl_mode == b.ssl_mode &&
+        a.ssl_ca == b.ssl_ca && a.ssl_cert == b.ssl_cert && a.ssl_key == b.ssl_key
+}
+
+fn fresh_id() -> str needs { std.sys.Random } fails { Error } {
+    let id = std.Uuid.v4() ?? fail .Storage("Unable to allocate an ID")
+    id.text()
+}
+
+fn check_text(value: str, label: str, required: bool = true) fails { Error } {
+    let blank = required
+    for cp: u32 in value.chars() {
+        if cp < 32 || (cp >= 127 && cp < 160) {
+            fail .Input("$label must not contain control characters")
+        }
+        if blank && !std.text.is_whitespace(std.text.Char(cp)) { blank = false }
+    }
+    if blank { fail .Input("$label must not be empty") }
+}
+
+fn has_space(value: str) -> bool {
+    for c in value.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) { return true }
+    }
+    false
+}
+
+fn canonical_host(input: str) -> str fails { Error } {
+    // Only canonical dotted quads pass the strict, allocation-free parser.
+    // Other numeric spellings still need URL semantics (including octal).
+    if (try std.sys.Ipv4Addr.parse(input)).is_ok() { return input.clone() }
+    if input.contains(":") {
+        let addr = std.sys.Ipv6Addr.parse(input) ?? fail .Input("Invalid IPv6 host")
+        return std.sys.format_ipv6(addr.octets())
+    }
+    if has_space(input) { fail .Input("Invalid connection host") }
+    // Normalize domain labels before interpreting any numeric final label as
+    // an IPv4 address. Never pass userinfo, a path, or a password to this URL.
+    let host = dns_ascii(input)?
+    let address = std.url.parse("https://$host/") ?? fail .Input("Invalid IPv4 address")
+    address.host
+}
+
+fn Profile.validate(p: Profile) fails { Error } {
+    validate_profile(p,p.kind()?.descriptor())?
+}
+
+/// Check representability before opening an editor. Invalid values in fields
+/// the adapter does expose can still be repaired there.
+fn Profile.check_adapter(p: Profile,d: EngineDescriptor) -> Engine fails { Error } {
+    let e = p.kind()?
+    if p.engine != d.profile || d.supports(.NetworkAddress) != e.supports(.NetworkAddress) {
+        fail .Input("Profile does not match the connection adapter")
+    }
+    if p.ssh.is_some() && !d.supports(.Ssh) { fail .Input("${e.label()} does not support SSH") }
+    if d.connection is .Network {
+        if p.file.is_some() { fail .Input("${e.label()} profiles cannot contain file options") }
+        if !d.supports(.Tls) && (p.ssl_mode != "disable" || p.ssl_ca.is_some() || p.ssl_cert.is_some() || p.ssl_key.is_some()) {
+            fail .Input("${e.label()} does not support TLS")
+        }
+    }
+    e
+}
+
+priv fn validate_profile(p: Profile,d: EngineDescriptor) fails { Error } {
+    check_text(p.id, "Profile ID")?
+    check_text(p.name, "Profile name")?
+    check_text(p.group, "Profile group", false)?
+    check_text(p.color, "Profile color", false)?
+    let e = p.check_adapter(d)?
+    match d.connection {
+        .File => {
+            let .Some(file) = p.file else { fail .Input("${e.label()} requires typed file options") }
+            d.validate_path(file.path)?
+            let _ = e.file_access(file.mode,p.read_only)?
+        }
+        .Network => p.validate_network(d)?
+    }
+}
+
+priv fn Profile.validate_network(p: Profile,d: EngineDescriptor) fails { Error } {
+    let _ = canonical_host(p.host)?
+    if p.port == 0 { fail .Input("Database port must be between 1 and 65535") }
+    check_text(p.database, "Database")?
+    check_text(p.username, "Username")?
+    if !d.permits_tls(p.ssl_mode) { fail .Input("Unsupported TLS mode") }
+    if p.ssl_ca is .Some(path) { check_text(path, "TLS path")? }
+    if p.ssl_cert is .Some(path) { check_text(path, "TLS path")? }
+    if p.ssl_key is .Some(path) { check_text(path, "TLS path")? }
+    if p.ssh is .Some(ssh) {
+        let _ = canonical_host(ssh.host)?
+        if ssh.port == 0 { fail .Input("SSH port must be between 1 and 65535") }
+        check_text(ssh.username, "SSH username")?
+        if has_space(ssh.username) { fail .Input("Invalid SSH user") }
+        if ssh.identity_file is .Some(identity) { check_text(identity, "SSH identity path")? }
+    }
+}
+
+@derive(Copy,Eq)
+enum FileAccess { Existing, ReadOnly, CreateIfMissing }
+
+/// An existing profile may be narrowed by a read-only worker after it
+/// was created. The effective session policy always removes creation.
+fn FileMode.session_access(mode: FileMode,read_only: bool) -> FileAccess {
+    if read_only { return .ReadOnly }
+    match mode { .OpenExisting => .Existing,.CreateIfMissing => .CreateIfMissing }
+}
+
+fn Engine.file_access(e: Engine,mode: FileMode,read_only: bool) -> FileAccess fails { Error } {
+    if !e.supports(.DatabaseFile) { fail .Unsupported("${e.label()} does not support database files") }
+    if read_only && mode is .CreateIfMissing { fail .Input("Read-only ${e.label()} profiles cannot create missing files") }
+    mode.session_access(read_only)
+}
+
+fn Profile.existing_only(mut p: Profile) {
+    if p.file is .Some(f) && f.mode is .CreateIfMissing {
+        let .Some(file) = std.mem.replace(mut p.file,.None) else { return }
+        file.mode = .OpenExisting
+        p.file = .Some(move file)
+    }
+}
+
+fn existing_profile(p: Profile) -> Profile {
+    let profile = p.clone()
+    profile.existing_only()
+    profile
+}
+
+/// Bind the selected engine even when several registrations accept a path.
+/// The desktop preserves relative paths; CLI operands are made absolute first.
+fn Engine.bind_file(e: Engine,move id: str,move path: str,access: FileAccess) -> Profile fails { Error } {
+    let d = e.descriptor()
+    d.validate_path(path)?
+    let mode = if access is .CreateIfMissing { FileMode.CreateIfMissing } else { FileMode.OpenExisting }
+    Profile { id,engine: d.profile,read_only: access is .ReadOnly,
+        file: .Some(FileOptions { path,mode }),..Profile.offline() }
+}
+
+/// POSIX absolute paths keep `..` (a preceding directory may be a symlink),
+/// an intentional double root, and a trailing separator. Do no filesystem
+/// lookup of the database: add-file also accepts paths to offline volumes.
+fn absolute_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() { fail .Input("Database file path is required") }
+    let result = if !std.path.is_abs(path) {
+        std.sys.Fs.resolve(".") ?? fail .Storage("Cannot determine current directory")
+    } else if path.starts_with("//") && !path.starts_with("///") { "//" } else { "/" }
+    for component in std.text.split_views(path,"/") {
+        if component.is_empty() || component == "." { continue }
+        if !result.ends_with("/") { result.push("/") }
+        result.push(component)
+    }
+    if path.ends_with("/") && !result.ends_with("/") { result.push("/") }
+    result
+}
+
+fn file_profile(path: str,access: FileAccess,engine: Engine = FILE_ENGINE) -> Profile needs { std.sys.Fs,std.sys.Random } fails { Error } {
+    if !engine.supports(.DatabaseFile) { fail .Unsupported("${engine.label()} does not support database files") }
+    let absolute = absolute_file(path)?
+    let name = std.path.file_name(absolute) ?? path.clone()
+    let p = engine.bind_file(fresh_id()?,move absolute,access)?
+    check_text(name,"Profile name")?
+    p.name = move name
+    p
+}
+
+/// The --database-file and profiles add-file commands share one
+/// default. A typed caller can select any other registered file adapter.
+fn Engine.file_argument(e: Engine,path: std.path.OsPath,mode: FileMode,read_only: bool) -> Profile
+    needs { std.sys.Fs,std.sys.Random } fails { Error } {
+    let access = e.file_access(mode,read_only)?
+    file_profile(path.to_str() ?? fail .Input("${e.label()} profile path must be UTF-8"),access,e)?
+}
+
+priv fn decode_url(text: str) -> str fails { Error } {
+    let out = ""
+    std.enc.push_percent_decode(mut out, text) ?? fail .Input("Malformed URL percent encoding")
+    if out.contains("\0") { fail .Input("Connection URL fields must not contain NUL") }
+    out
+}
+
+fn parse_port(input: str) -> u16 fails { Error } {
+    for i in 0..input.len() {
+        if !digit(input.byte(i)) { fail .Input("Port must be a decimal number between 1 and 65535") }
+    }
+    let port = std.num.parse_u64(input) ?? 0
+    if port == 0 || port > 65535 { fail .Input("Port must be between 1 and 65535") }
+    port.to_u16()
+}
+
+priv fn parse_address(address: str,default_port: u16) -> (str, u16) fails { Error } {
+    if address.starts_with("[") {
+        let parts = std.text.split_once(address, "]") ?? fail .Input("Invalid IPv6 host")
+        let host = parts.before[1..parts.before.len()].clone()
+        if !host.contains(":") { fail .Input("Expected an IPv6 address") }
+        if parts.after.is_empty() { return (canonical_host(host)?, default_port) }
+        if !parts.after.starts_with(":") { fail .Input("Invalid URL port") }
+        return (canonical_host(host)?, parse_port(parts.after[1..parts.after.len()].clone())?)
+    }
+    let parts = std.text.split_once(address, ":") ?? return (canonical_host(decode_url(address)?)?, default_port)
+    (canonical_host(decode_url(parts.before)?)?, parse_port(parts.after)?)
+}
+
+priv fn parse_postgres_url(body: str,d: EngineDescriptor) -> Request needs { std.sys.Random } fails { Error } {
+    let route = std.text.split_once(body, "/") ?? fail .Input("Connection URL requires a database path")
+    let auth = std.text.split_once(route.before, "@") ?? fail .Input("Connection URL requires a username and host")
+    if auth.after.contains("@") || route.before.contains("?") { fail .Input("Encode URL user information delimiters") }
+    let (host, port) = parse_address(auth.after,d.default_port() ?? fail .Unsupported("No default port for this connection"))?
+    let username = auth.before.clone()
+    let password: Option<str> = .None
+    if auth.before.contains(":") {
+        if !d.supports(.Credentials) { fail .Input("This connection does not support URL passwords") }
+        let pair = std.text.split_once(auth.before, ":") ?? fail .Input("Invalid URL user information")
+        username = pair.before
+        password = .Some(decode_url(pair.after)?)
+    }
+    let suffix = std.text.split_once(route.after, "?") ?? std.text.Pair { before: route.after.clone(), after: "" }
+    if suffix.before.contains("/") { fail .Input("Expected a single database path component") }
+    let database = decode_url(suffix.before)?
+    let p = Profile { id: fresh_id()?, name: "$database @ $host", group: "", engine: d.profile,
+        username: decode_url(username)?, database, host, port, ssl_mode: d.default_tls_mode(), color: "blue", read_only: false }
+    if route.after.contains("?") {
+        // All options in this grammar are TLS settings, including explicit
+        // sslmode=disable. Never ignore options a registration cannot honor.
+        if !d.supports(.Tls) { fail .Input("This connection does not support URL options") }
+        let seen = Set.new<str>()
+        for item in std.text.split_views(suffix.after, "&") {
+            let pair = std.text.split_once(item, "=") ?? fail .Input("URL options require a key and value")
+            let key = decode_url(pair.before.replace("+", " "))?
+            if !seen.insert(key.clone()) { fail .Input("Duplicate connection URL option") }
+            let value = decode_url(pair.after.replace("+", " "))?
+            match key {
+                "sslmode" => p.ssl_mode = value
+                "sslrootcert" => p.ssl_ca = .Some(value)
+                "sslcert" => p.ssl_cert = .Some(value)
+                "sslkey" => p.ssl_key = .Some(value)
+                _ => fail .Input("Unsupported connection URL option. Supported options: sslmode, sslrootcert, sslcert and sslkey.")
+            }
+        }
+    }
+    validate_profile(p,d)?
+    Request { profile: move p, password }
+}
+
+priv fn encoded_url(value: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, value, .Component)
+    out.replace("-", "%2D").replace(".", "%2E").replace("_", "%5F").replace("~", "%7E")
+}
+
+priv fn postgres_url(p: Profile,d: EngineDescriptor,scheme: str) -> str fails { Error } {
+    if p.ssh.is_some() { fail .Input("A connection URL cannot preserve SSH settings; export connections as JSON instead") }
+    if p.read_only { fail .Input("A connection URL cannot preserve read-only policy; export connections as JSON instead") }
+    let host = canonical_host(p.host)?
+    if host.contains(":") { host = "[$host]" }
+    let url = "$scheme://${encoded_url(p.username)}@$host:${p.port}/${encoded_url(p.database)}"
+    if !d.supports(.Tls) { return url }
+    url.push("?sslmode=${encoded_url(p.ssl_mode)}")
+    if p.ssl_ca is .Some(ca) { url.push("&sslrootcert=${encoded_url(ca)}") }
+    if p.ssl_cert is .Some(cert) { url.push("&sslcert=${encoded_url(cert)}") }
+    if p.ssl_key is .Some(key) { url.push("&sslkey=${encoded_url(key)}") }
+    url
+}
+
+fn select_profile(profiles: Vec<Profile>, key: str, exact: bool = false) -> Profile fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0..profiles.len() {
+        if profiles[i].id != key { continue }
+        if found.is_some() { fail .Input("Saved connection ID is ambiguous") }
+        found = .Some(i)
+    }
+    if found is .Some(i) { return profiles[i].clone() }
+    if exact { fail .Input("Saved connection ID not found") }
+    for i in 0..profiles.len() {
+        if profiles[i].name != key { continue }
+        if found.is_some() { fail .Input("Connection name is ambiguous; select its ID from `rowboatctl connections`") }
+        found = .Some(i)
+    }
+    let i = found ?? fail .Input("Saved connection not found")
+    profiles[i].clone()
+}

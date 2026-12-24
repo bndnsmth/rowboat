@@ -1,0 +1,193 @@
+namespace rowboat
+
+/// Mouse and keyboard menus are bound to a particular presentation. A
+/// worker result, different selection or changed order invalidates the menu.
+@derive(Eq)
+struct GridOrigin {
+    result: ResultTarget
+    focus: Point
+    anchor: Point
+    physical: Option<Point>
+    changes: u64
+    projection: u64
+}
+
+/// A validated selection always has a physical cell. Without a selection
+/// the old anchor is immaterial; focus still participates in equality.
+fn GridOrigin.selection(g: GridOrigin) -> Option<Region> {
+    if g.physical.is_some() { .Some(Region.between(g.anchor,g.focus)) } else { .None }
+}
+
+fn Desk.grid_origin(d: Desk) -> GridOrigin fails { Error } {
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() || d.panel is .Snapshots { fail .Conflict("The grid is no longer visible") }
+    let sh = tab.results[tab.index]
+    if sh.selected { let _ = sh.region()? }
+    GridOrigin { result: d.result_target(),focus: sh.focus,anchor: if sh.selected { sh.anchor } else { sh.focus },physical: sh.selected_point(),
+        changes: sh.changes,projection: sh.projection }
+}
+
+struct GridMenu {
+    serial: u64
+    task: u64
+    origin: GridOrigin
+    x: f32
+    y: f32
+    state: ui.kit.MenuState = ui.kit.MenuState { open: true }
+    entries: Vec<ui.kit.MenuEntry> = []
+    actions: Vec<Destination> = []
+}
+
+fn GridMenu.focus(f: GridMenu) -> ui.Id {
+    let n = f.state.highlighted ?? return ui.Id.none()
+    desk_layers().child("context").child("anchor").child("menu").child("list").child("item$n")
+}
+
+fn GridMenu.item(mut f: GridMenu,move dest: Destination,label: str,disabled: bool = false) {
+    let id = "item${f.entries.len()}"
+    f.actions.push(move dest)
+    f.entries.push(.Action { id,label: label.clone(),disabled })
+}
+
+fn GridMenu.command(mut f: GridMenu,a: CommandAction,label: str,d: Desk) {
+    f.item(.Command(a),label,!a.reason(d).is_empty())
+}
+
+fn GridMenu.split(mut f: GridMenu) {
+    f.entries.push(.Separator)
+    f.actions.push(.ClearSort)
+}
+
+fn Desk.open_grid_menu(mut d: Desk,e: ui.InputEvent) fails { Error } {
+    if !(d.panel is .None) { return }
+    let i = d.active
+    let j = d.tabs[i].index
+    if !d.tabs[i].has_grid() { return }
+    if e.kind is .Key { .. } { let _ = d.tabs[i].results[j].resize_view(e.rect.w,e.rect.h) }
+    let sh = d.tabs[i].results[j]
+    let a = sh.area()
+    let key = e.kind is .Key { .. }
+    let header = !key && e.y < sh.header_h
+    if header && d.running != 0 { return }
+    let k = if key { sh.focus.col } else { sh.column_at(e.x,a) }
+    if !key && (e.x >= a.right || e.y >= a.bottom || e.x < sh.gutter) || k >= sh.columns.len() { return }
+    let c = sh.columns[k]
+    let x = e.rect.x+if key { sh.gutter+20.0 } else { e.x }
+    let y = e.rect.y+if key { sh.header_h+sh.focus.row.to_f32()*sh.row_h-sh.scroll_y } else { e.y }
+    if !header {
+        let r = if key { sh.focus.row } else { positive((e.y-sh.header_h+sh.scroll_y)/sh.row_h) }
+        if r >= sh.visible.len() { return }
+        let inside = (try sh.region()) is .Ok(b) && k >= b.first.col && k <= b.last.col && r >= b.first.row && r <= b.last.row
+        if !inside { d.tabs[i].results[j].select(Point { row: r,col: k },false) }
+    }
+    let f = GridMenu { serial: d.focus_request+1,task: d.running,origin: d.grid_origin()?,x,y }
+    if header {
+        let sheet = d.tabs[i].results[j]
+        f.item(.Fit(c),"Fit column to values")
+        f.item(.Column(c,true),"Hide column",sheet.columns.len() <= 1)
+        f.item(.ResetColumns,"Show all columns",sheet.hidden.is_empty())
+        let keys = for n in sheet.columns { if sheet.key_column(n) { break true } } else { false }
+        f.item(.Freeze,if sheet.freeze { "Unfreeze primary keys" } else { "Freeze primary keys" },!keys)
+        f.item(.ClearSort,"Clear sort",d.staged.is_some() && d.tabs[i].mode is .Data)
+        f.command(.Pick(.Columns),"Columns…",d)
+        if d.tabs[i].mode is .Data { f.command(.Filters,"Edit filters…",d) }
+    } else if d.running != 0 {
+        f.command(.Key(.Copy),"Copy selection",d)
+        f.command(.CopyRow,"Copy row",d)
+        f.command(.InspectValue,"Inspect cell…",d)
+        f.command(.Inspect,"Inspect record",d)
+    } else {
+        f.command(.Copy(.TSV),"Copy selection",d)
+        f.command(.Copy(.Headers),"Copy with headers  ·  TSV",d)
+        f.command(.Copy(.CSV),"Copy as CSV",d)
+        f.command(.Copy(.JSON),"Copy as JSON",d)
+        f.command(.Copy(.Markdown),"Copy as Markdown",d)
+        f.command(.CopyRow,"Copy row",d)
+        f.command(.InspectValue,"Inspect cell…",d)
+        f.command(.Inspect,"Inspect record",d)
+        if d.tabs[i].mode is .Data { f.command(.Related,"Related rows…",d) }
+        if d.tabs[i].mode is .Data && f.origin.selection() is .Some(sel) && sel.first == sel.last {
+            f.split()
+            f.command(.Only(false),"Filter by this value",d)
+            f.command(.Only(true),"Exclude this value",d)
+        }
+        f.command(.Transfer(.Selection),"Export selection…",d)
+        f.split()
+        f.command(.Fill,"Edit / fill selection…",d)
+        f.command(.Paste,"Paste cells…",d)
+        f.command(.Clear,"Stage NULL",d)
+    }
+    let _ = f.state.move_first(f.entries.view_of())
+    d.focus_request = f.serial
+    d.popup = .Some(move f)
+    d.actions = .None
+    d.grid_focus = true
+}
+
+fn Desk.grid_menu(mut d: Desk,msg: ActionMsg,pool: Workers,preferred: u64 = 100) -> Option<Msg> needs { std.sys.Clock } fails { Error } {
+    if !(d.popup is .Some(open) && open.serial == msg.owner()) { return .None }
+    let .Some(f) = std.mem.replace(mut d.popup,.None) else { return .None }
+    if msg is .Dismiss(_) { return .None }
+    if d.running != 0 && f.task != d.running || !(d.panel is .None) || f.origin != d.grid_origin()? {
+        fail .Conflict("The selection changed. Reopen the menu.")
+    }
+    if msg is .Step(_,key) {
+        let _ = menu_step(mut f.state,f.entries.view_of(),key)
+        d.popup = .Some(move f)
+        return .None
+    }
+    let .Choose(_,picked) = msg else { return .None }
+    let i = if picked is .Some(n) { n } else { (f.state.select_highlighted(f.entries.view_of()) ?? return .None).to_u64() }
+    if i >= f.entries.len() || !f.entries[i].is_selectable() { return .None }
+    if f.actions[i] is .Command(a) {
+        let reason = a.reason(d)
+        if !reason.is_empty() { fail .Conflict(reason) }
+        return .Some(a.action(d))
+    }
+    d.column_action(f.actions[i],pool,preferred)?
+    .None
+}
+
+fn grid_menu_view(mut v: ui.View<Msg>,f: GridMenu,p: Palette) {
+    let width = std.num.min(v.width()-12.0,246.0*std.num.max(1.0,p.base_size/13.0))
+    let row = std.num.max(30.0,p.base_size+17.0)
+    let height: f32 = 12.0
+    for item in f.entries { height += if item is .Separator { 9.0 } else { row } }
+    height = std.num.min(height,v.height()-12.0)
+    let x = clamp(f.x,6.0,v.width()-width-6.0)
+    let y = clamp(f.y,6.0,v.height()-height-6.0)
+    let foreground = v.style(ui.Style { overlay: true,blocks_input: true })
+    let backdrop = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let card = v.style(ui.Style { overlay: true,blocks_input: true,bg: .Some(rgb(p.panel)),border: .Some(rgb(p.line)),border_w: 1.0,
+        radius: 8.0,shadow_blur: 14.0,shadow_dy: 5.0,shadow_alpha: 0.28 })
+    v.stack("context",ui.Box { w: .Fill,h: .Fill,style: foreground }) { mut v =>
+        menu_keys(mut v,f.serial)
+        v.rect("outside",ui.Box { w: .Fill,h: .Fill,style: backdrop })
+        v.on_click(.Actions(.Dismiss(f.serial)))
+        v.decorative()
+        v.col("anchor",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { top: y,left: x,right: 0.0,bottom: 0.0 } }) { mut v =>
+            v.col("menu",ui.Box { w: .Fixed(width),h: .Fixed(height),pad: ui.Insets.all(6.0),style: card }) { mut v =>
+                v.describe(ui.EXPANDED,"Grid actions")
+                v.scroll("list",ui.Box { h: .Fill }) { mut v => grid_menu_options(mut v,f,p,row) }
+            }
+        }
+    }
+}
+
+priv fn grid_menu_options(mut v: ui.View<Msg>,f: GridMenu,p: Palette,row: f32) {
+    for i in 0..f.entries.len() {
+        if f.entries[i] is .Action { id,label,disabled,.. } {
+            let active = f.state.highlighted == .Some(i.to_u32())
+            let style = v.style(ui.Style { bg: .Some(rgb(if active { p.active } else { p.panel })),
+                hover_bg: .Some(rgb(p.hover)),font: p.font(13.0),radius: 5.0,pad: ui.Insets.xy(10.0,5.0),
+                text_align: .Some(.Left),color: .Some(rgb(if disabled { p.muted } else if active { p.accent } else { p.text })) })
+            if disabled { v.text_box(id,label,.Fill,.Fixed(row),style); v.describe(ui.DISABLED,label) }
+            else {
+                v.button_box(id,label,.Fill,.Fixed(row),style,.Actions(.Choose(f.serial,.Some(i))))
+                v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },label)
+            }
+        } else {
+            v.col("line$i",ui.Box { h: .Fixed(9.0),justify: .Center }) { mut v => rule(mut v,"line",p) }
+        }
+    }
+}

@@ -1,0 +1,69 @@
+namespace rowboat
+
+/// Review is pure data. No plan is run merely because it was decoded,
+/// formatted, inspected or saved to a file.
+@derive(std.Json,Eq,Show)
+struct PlannedStatement { sql: str, destructive: bool, reason: str }
+
+@derive(std.Json,Eq,Show)
+struct DdlPlan { statements: Vec<PlannedStatement> = [], warnings: Vec<str> = [] }
+
+fn DdlPlan.push(mut p: DdlPlan, text: str, destructive: bool, reason: str) {
+    // Native routine definitions can end in a significant newline.
+    let end = text.len()
+    while end > 0 && text.byte(end-1) == ';' { end -= 1 }
+    p.statements.push(PlannedStatement { sql: "${text[0..end]};",destructive,reason: reason.clone() })
+}
+
+fn DdlPlan.append(mut p: DdlPlan, move next: DdlPlan) {
+    for statement in move next.statements { p.statements.push(move statement) }
+    for warning in move next.warnings { p.warnings.push(move warning) }
+}
+
+fn DdlPlan.sql(p: DdlPlan) -> str {
+    let parts: Vec<str> = [s.sql.clone() for s in p.statements]
+    std.text.join(parts,"\n")
+}
+
+fn DdlPlan.risk(p: DdlPlan) -> u64 {
+    let count: u64 = 0
+    for s in p.statements { if s.destructive { count += 1 } }
+    count
+}
+
+fn DdlPlan.outside(p: DdlPlan) -> bool {
+    for s in p.statements {
+        if s.sql.starts_with("CREATE DATABASE ") || s.sql.starts_with("DROP DATABASE ") { return true }
+    }
+    false
+}
+
+fn DdlPlan.warn(p: DdlPlan) needs { std.sys.Stdio } {
+    for w in p.warnings { std.sys.Stdio.eprintln(w) }
+}
+
+fn validate_name(name: str) fails { Error } {
+    if name.is_empty() || name.contains("\0") { fail .Input("An identifier must be nonempty and contain no NUL") }
+}
+
+fn quoted_name(name: str) -> str fails { Error } { validate_name(name)?; quote(name) }
+
+fn json_of<T: std.Json>(value: T) -> std.json.Value fails { Error } {
+    load_json(std.json.encode(value))?
+}
+
+fn tagged(key: str, move value: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push(key.clone())
+    values.push(move value)
+    .Object { keys: move keys,values: move values }
+}
+
+fn tagged_value(value: std.json.Value) -> (str,std.json.Value) fails { Error } {
+    let .Object { keys,values } = value else { fail .Input("Expected a tagged object") }
+    if keys.len() != 1 { fail .Input("Expected exactly one variant") }
+    (keys[0].clone(),values[0].clone())
+}
+
+fn json_string(s: str) -> std.json.Value { .Str { value: s.clone() } }

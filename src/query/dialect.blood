@@ -1,0 +1,113 @@
+namespace rowboat
+
+/// SQL text rules are independent of the driver, catalog and connection.
+/// Keep the hot region scanner's input small, even for editor-only scans.
+@derive(Copy)
+struct QuoteRules {
+    bare_cr: bool
+    nested_comments: bool
+    alternate_names: bool
+    restricted_read: bool
+    dollar_quotes: bool
+    escape_strings: bool
+    continued_strings: bool
+    unicode_escapes: bool
+    bit_and_national: bool
+}
+
+@derive(Copy)
+struct LayoutRules {
+    pretty: bool
+    custom_operators: bool
+    casts_and_subscripts: bool
+    split_joins: bool
+    skip_bom: bool
+    hex_blobs: bool
+    quoted_strings: bool
+    strict_numbers: bool
+    dollar_params: bool
+}
+
+/// Inference and editing deliberately accept subsets of the server grammar.
+@derive(Copy)
+struct SelectRules {
+    distinct_on: bool
+    partial_output_list: bool
+    source_column_list: bool
+    edit_null_order: bool
+}
+
+@derive(Copy)
+struct SqlSyntax {
+    quotes: QuoteRules
+    layout: LayoutRules
+    select: SelectRules
+    trigger_body: bool
+    dot_commands: bool
+    copy_stdin: bool
+    begin_atomic: bool
+}
+
+@inline
+fn sql_syntax(d: sql.Dialect) -> SqlSyntax fails { Error } {
+    match d {
+        .Sqlite => SqlSyntax {
+            quotes: QuoteRules {
+                bare_cr: false, nested_comments: false, alternate_names: true, restricted_read: true,
+                dollar_quotes: false, escape_strings: false, continued_strings: false,
+                unicode_escapes: false, bit_and_national: false
+            }
+            layout: LayoutRules {
+                pretty: false, custom_operators: false, casts_and_subscripts: false, split_joins: false,
+                skip_bom: true, hex_blobs: true, quoted_strings: true, strict_numbers: true,
+                dollar_params: d.caps().dollar_params
+            }
+            select: SelectRules {
+                distinct_on: false, partial_output_list: false, source_column_list: false, edit_null_order: false
+            }
+            trigger_body: true, dot_commands: true, copy_stdin: false, begin_atomic: false
+        }
+        .Postgres => SqlSyntax {
+            quotes: QuoteRules {
+                bare_cr: true, nested_comments: true, alternate_names: false, restricted_read: false,
+                dollar_quotes: true, escape_strings: true, continued_strings: true,
+                unicode_escapes: true, bit_and_national: true
+            }
+            layout: LayoutRules {
+                pretty: true, custom_operators: true, casts_and_subscripts: true, split_joins: true,
+                skip_bom: false, hex_blobs: false, quoted_strings: false, strict_numbers: false,
+                dollar_params: d.caps().dollar_params
+            }
+            select: SelectRules {
+                distinct_on: true, partial_output_list: true, source_column_list: true, edit_null_order: true
+            }
+            trigger_body: false, dot_commands: false, copy_stdin: true, begin_atomic: true
+        }
+        .Mysql | .Duckdb => fail .Unsupported("No SQL text adapter for this dialect")
+    }
+}
+
+@inline
+fn Engine.syntax(e: Engine) -> SqlSyntax fails { Error } { sql_syntax(e.dialect())? }
+
+/// Catalog spelling has already undergone any unquoted-name folding. A
+/// case-insensitive comparison must fold ASCII only, even for quoted names.
+@inline
+fn IdentifierRules.same(r: IdentifierRules,a: str,b: str) -> bool {
+    match r {
+        .Insensitive => std.text.eq_ignore_ascii_case(a,b)
+        .FoldLower => a == b
+    }
+}
+
+fn IdentifierRules.catalog_key(r: IdentifierRules,name: str) -> str {
+    match r { .Insensitive => lower(name), .FoldLower => name.clone() }
+}
+
+fn same_identifier(engine: Engine,a: str,b: str) -> bool {
+    engine.descriptor().identifiers.same(a,b)
+}
+
+fn catalog_name(name: str,engine: Engine) -> str {
+    engine.descriptor().identifiers.catalog_key(name)
+}

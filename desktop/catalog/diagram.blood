@@ -1,0 +1,302 @@
+namespace rowboat
+
+const CARD_W: f32 = 218.0
+const CARD_H: f32 = 183.0
+const CARD_X: f32 = 274.0
+const CARD_Y: f32 = 238.0
+
+struct DiagramField {
+    name: str
+    kind: str = ""
+    primary: bool = false
+    foreign: bool = false
+}
+
+struct DiagramNode {
+    table: Table
+    fields: Vec<DiagramField> = []
+    inspected: bool = false
+}
+
+struct DiagramGraph {
+    nodes: Vec<DiagramNode> = []
+    edges: Vec<Relationship> = []
+    limited: bool = false
+    warnings: Vec<str> = []
+}
+
+@derive(Copy)
+struct Camera {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    zoom: f32 = 1.0
+    drag: Option<(f32,f32)> = .None
+}
+
+struct Diagram {
+    tab: u64
+    view: RelationView
+    owner: str
+    table: Table
+    graph: DiagramGraph = DiagramGraph {}
+    camera: Camera = Camera {}
+    selected: u64 = 0
+    query: str = ""
+    matches: Vec<Table> = []
+    pending: Option<Table> = .None
+}
+
+enum DiagramMsg {
+    Show
+    Select(u64)
+    Expand(Table)
+    Navigate(Table,bool)
+    Search(str)
+    Add(Table)
+    Zoom(bool)
+    Reset
+    Input(ui.InputEvent)
+}
+
+fn DiagramGraph.index(g: DiagramGraph,t: Table) -> Option<u64> {
+    for i in 0..g.nodes.len() { if g.nodes[i].table == t { return .Some(i) } }
+    .None
+}
+
+fn DiagramGraph.ensure(mut g: DiagramGraph,t: Table) -> Option<u64> {
+    if g.index(t) is .Some(i) { return .Some(i) }
+    if g.nodes.len() >= 24 { g.limited = true; return .None }
+    let i = g.nodes.len()
+    g.nodes.push(DiagramNode { table: t.clone() })
+    .Some(i)
+}
+
+fn same_link(a: Relationship,b: Relationship) -> bool {
+    if a.source != b.source || a.referenced != b.referenced || a.name != b.name || a.columns.len() != b.columns.len() { return false }
+    for i in 0..a.columns.len() {
+        if a.columns[i].source != b.columns[i].source || a.columns[i].referenced != b.columns[i].referenced { return false }
+    }
+    true
+}
+
+fn DiagramNode.key(mut node: DiagramNode,name: str,foreign: bool) {
+    for i in 0..node.fields.len() {
+        if node.fields[i].name != name { continue }
+        if foreign { node.fields[i].foreign = true }
+        return
+    }
+    node.fields.push(DiagramField { name: name.clone(),foreign })
+}
+
+fn DiagramNode.prioritize(mut node: DiagramNode) {
+    let first = Vec.new<DiagramField>()
+    let keys = Vec.new<DiagramField>()
+    let other = Vec.new<DiagramField>()
+    let fields = std.mem.take(mut node.fields)
+    for c in move fields {
+        if c.primary { first.push(move c) }
+        else if c.foreign { keys.push(move c) }
+        else { other.push(move c) }
+    }
+    for k in move keys { first.push(move k) }
+    for c in move other { first.push(move c) }
+    node.fields = move first
+}
+
+/// Identity is the exact pair of catalog identifiers. Nodes mentioned only
+/// by constraints have key names but no inferred types or primary keys.
+fn DiagramGraph.merge(mut g: DiagramGraph,move result: Neighborhood) {
+    let i = g.ensure(result.table) ?? return
+    if g.nodes[i].inspected { return }
+    g.nodes[i].inspected = true
+    g.nodes[i].fields.clear()
+    for c in move result.columns {
+        g.nodes[i].fields.push(DiagramField { name: move c.name,kind: move c.data_type,primary: c.primary_key })
+    }
+    for warning in move result.warnings {
+        if g.warnings.len() < 12 { g.warnings.push(move warning) }
+    }
+    for edge in move result.edges {
+        if edge.columns.is_empty() || edge.source != result.table && edge.referenced != result.table { continue }
+        if (try edge.source.check()).is_err() || (try edge.referenced.check()).is_err() { continue }
+        let exists = for prior in g.edges { if same_link(prior,edge) { break true } } else { false }
+        if exists { continue }
+        if g.edges.len() >= 64 { g.limited = true; break }
+        let _ = g.ensure(edge.source) ?? continue
+        let _ = g.ensure(edge.referenced) ?? continue
+        g.edges.push(move edge)
+    }
+    for edge in g.edges {
+        let left = g.index(edge.source) ?? continue
+        let right = g.index(edge.referenced) ?? continue
+        for pair in edge.columns {
+            g.nodes[left].key(pair.source,true)
+            g.nodes[right].key(pair.referenced,false)
+        }
+    }
+    for node in mut g.nodes { node.prioritize() }
+}
+
+fn Camera.card(cam: Camera,i: u64) -> ui.Rect {
+    ui.Rect.new(cam.x+(26.0+(i%3).to_f32()*CARD_X)*cam.zoom,cam.y+(26.0+(i/3).to_f32()*CARD_Y)*cam.zoom,
+        CARD_W*cam.zoom,CARD_H*cam.zoom)
+}
+
+fn Camera.pan(mut cam: Camera,x: f32,y: f32) {
+    cam.x = clamp(cam.x+x,-10000.0,10000.0)
+    cam.y = clamp(cam.y+y,-10000.0,10000.0)
+}
+
+fn Camera.scale(mut cam: Camera,more: bool) {
+    let next = clamp(if more { cam.zoom*1.2 } else { cam.zoom/1.2 },0.5,1.5)
+    let ratio = next/cam.zoom
+    cam.pan((cam.x-26.0)*(ratio-1.0),(cam.y-26.0)*(ratio-1.0))
+    cam.zoom = next
+}
+
+fn Diagram.select(mut f: Diagram,i: u64,reveal: bool) {
+    if i >= f.graph.nodes.len() { return }
+    f.selected = i
+    if reveal {
+        let rect = f.camera.card(i)
+        f.camera.pan(26.0-rect.x,26.0-rect.y)
+    }
+}
+
+fn Diagram.handle(mut f: Diagram,e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Down { button: .Left,clicks,.. } => {
+            f.camera.drag = .Some((e.x,e.y))
+            for i in 0..f.graph.nodes.len() {
+                let rect = f.camera.card(i)
+                if e.x >= rect.x && e.x < rect.x+rect.w && e.y >= rect.y && e.y < rect.y+rect.h {
+                    f.select(i,false)
+                    return clicks >= 2
+                }
+            }
+        }
+        .Move => if f.camera.drag is .Some(prev) {
+            let (x,y) = prev
+            f.camera.pan(e.x-x,e.y-y)
+            f.camera.drag = .Some((e.x,e.y))
+        }
+        .Up { .. } | .Cancel => f.camera.drag = .None
+        .Wheel { dx,dy,.. } => if e.mods.cmd { f.camera.scale(dy < 0.0) }
+            else if e.mods.shift { f.camera.pan(-dy,0.0) } else { f.camera.pan(-dx,-dy) }
+        .Key { key,.. } => match key {
+            .Left => f.camera.pan(60.0,0.0)
+            .Right => f.camera.pan(-60.0,0.0)
+            .Up => f.camera.pan(0.0,60.0)
+            .Down => f.camera.pan(0.0,-60.0)
+            .Home => f.camera = Camera {}
+            .PageDown => f.select(f.selected+1,true)
+            .PageUp => f.select(std.u64.saturating_sub(f.selected,1),true)
+            .Enter => return true
+            .Char { ch } => {
+                if ch == '+' || ch == '=' { f.camera.scale(true) }
+                if ch == '-' { f.camera.scale(false) }
+            }
+            _ => ()
+        }
+        _ => ()
+    }
+    false
+}
+
+fn Diagram.current(f: Diagram,d: Desk) -> bool {
+    let tab = d.tabs[d.active]
+    d.session_owner() == f.view.session && d.profile.id == f.owner && d.online && tab.id == f.tab &&
+        tab.table == .Some(f.table.clone()) && tab.restore.is_none() && d.staged.is_none() &&
+        !(d.transaction is .Failed || d.transaction is .Unknown) && d.unverified.is_empty()
+}
+
+fn Diagram.search(mut f: Diagram,move text: str,d: Desk) {
+    f.query = move text
+    f.matches.clear()
+    let term = search_key(trim_space(f.query))
+    if term.is_empty() { return }
+    for n in f.graph.nodes {
+        if search_key(n.table.quoted()).contains(term) { f.matches.push(n.table.clone()) }
+        if f.matches.len() >= 12 { return }
+    }
+    let entries = if d.indexed { d.relations.view_of() } else { d.explorer.tables.view_of() }
+    for r in entries {
+        if search_key(r.table.quoted()).contains(term) && !f.matches.contains(r.table) { f.matches.push(r.table.clone()) }
+        if f.matches.len() >= 12 { break }
+    }
+}
+
+fn Desk.expand_node(mut d: Desk,mut f: Diagram,pool: Workers) needs { std.sys.Clock } fails { Error } {
+    if f.selected >= f.graph.nodes.len() || f.graph.nodes[f.selected].inspected { return }
+    if f.pending.is_some() || d.running != 0 { fail .Conflict("Wait for the current metadata read") }
+    let t = f.graph.nodes[f.selected].table.clone()
+    d.queue(pool,.Neighbors(t.clone(),true),"Reading relationship metadata")?
+    f.pending = .Some(move t)
+}
+
+fn Desk.diagram_loaded(mut d: Desk,move result: Option<Neighborhood>) {
+    if !(d.panel is .Diagram(_)) { return }
+    let .Diagram(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if !f.current(d) { return }
+    let expected = std.mem.replace(mut f.pending,.None) ?? return
+    if move result is .Some(n) {
+        if n.table != expected { d.notice("The selected table changed. Reopen the diagram.",true); return }
+        f.graph.merge(move n)
+    }
+    d.panel = .Diagram(move f)
+}
+
+fn Desk.diagram_action(mut d: Desk,move msg: DiagramMsg,pool: Workers,state: State) needs { std.sys.Clock } fails { Error } {
+    if msg is .Show {
+        let reason = d.navigation_reason()
+        if !reason.is_empty() { fail .Conflict(reason) }
+        let table = d.tabs[d.active].table.clone() ?? fail .Conflict("Open a connected table")
+        d.queue(pool,.Neighbors(table.clone(),true),"Reading relationship metadata")?
+        let view = RelationView { session: d.session_owner(),serial: d.running }
+        let f = Diagram { tab: d.tabs[d.active].id,owner: d.profile.id.clone(),view,table: table.clone(),pending: .Some(table.clone()) }
+        let _ = f.graph.ensure(table) ?? return
+        d.panel = .Diagram(move f)
+        d.expect_tool()
+        return
+    }
+    if !(d.panel is .Diagram(_)) { return }
+    let .Diagram(f) = std.mem.replace(mut d.panel,.None) else { return }
+    if !f.current(d) { fail .Conflict("This diagram belongs to a different session") }
+    errdefer d.panel = .Diagram(move f)
+    let expand = false
+    match move msg {
+        .Search(text) => f.search(move text,d)
+        .Select(i) => { f.select(i,true); d.focus_request += 1 }
+        .Add(t) => {
+            if !f.matches.contains(t) { fail .Conflict("The search results changed") }
+            if f.pending.is_some() { fail .Conflict("Wait for the current metadata read") }
+            let i = f.graph.ensure(t) ?? fail .Limit("Diagram limited to 24 tables. Reopen from a different table.")
+            f.query = ""
+            f.matches.clear()
+            f.select(i,true)
+            d.focus_request += 1
+            expand = true
+        }
+        .Expand(t) => {
+            if f.selected >= f.graph.nodes.len() || f.graph.nodes[f.selected].table != t {
+                fail .Conflict("The selected table changed. Choose Expand again.")
+            }
+            expand = true
+        }
+        .Zoom(more) => f.camera.scale(more)
+        .Reset => f.camera = Camera {}
+        .Input(e) => expand = f.handle(e)
+        .Navigate(t,describe) => {
+            if d.running != 0 || f.pending.is_some() { fail .Conflict("Wait for the current metadata read") }
+            if f.selected >= f.graph.nodes.len() || f.graph.nodes[f.selected].table != t {
+                fail .Conflict("The selected table changed. Choose Open again.")
+            }
+            d.open_table(pool,t,describe,state)?
+            return
+        }
+        _ => ()
+    }
+    if expand { d.expand_node(mut f,pool)? }
+    d.panel = .Diagram(move f)
+    if expand && d.running != 0 { d.expect_tool() }
+}

@@ -1,0 +1,753 @@
+namespace rowboat
+
+fn Workbench.focus_targets(s: Workbench) -> Vec<FocusTarget> {
+    let targets: Vec<FocusTarget> = []
+    s.collect_focus(mut targets)
+    targets
+}
+
+/// Drive one real event and all its draft updates without presenting a frame.
+priv fn pump_input(mut s: Workbench,mut scene: ui.Scene<WindowMessage>,ev: ui.Input,pool: Workers,
+    writer: ArchiveWriter,runner: ui.app.Runner<u64,WindowMessage>,mods: ui.Mods = ui.Mods {},button: ui.Button = .Left)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,ui.WindowHost,Native } {
+    let meta = ui.engine.InputMeta { button,time_ns: scene.now_ns,mods: if ev is .Key { mods: keys,.. } { keys } else { mods } }
+    let (driver,pump) = ui.engine.InputDriver.begin_input_with_meta(mut scene,ev,0,meta)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                desktop_draw(0,s,mut scene.draft)
+                pump = driver.after_draw(mut scene)
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut scene)
+                update(mut s,move msg,mut cmds)
+                let _ = s.deliver_input(pool,Store { path: "" },writer,runner)
+                ui.dispatch_commit(mut scene,move cmds)
+                pump = .Draw
+            }
+        }
+    }
+}
+
+test "History footer ignores a replacement selection until presentation" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+        defer runner.close()
+        let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,1280.0,800.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let s = Workbench {}
+        let i = s.space(Profile.offline("Workshop","current"))
+        s.state.history = [HistoryEntry { id: "old",connection_id: "removed",sql: "SELECT 1" }]
+        let store = Store { path: "" }
+        s.library(.Show(.History),store,0,pool)?
+        s.library(.PickConnection,store,0,pool)?
+        assert s.spaces[i].panel is .Library(f) && f.choices is .Some(c) && c.selected() == .Some(.Some("current"))
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let actions = ui.key("window").child("library").child("panel").child("foot").child("actions")
+        let go = scene.rect_of(actions.child("choose")) ?? fail Error.Input("Missing Choose button")
+        let x = go.x+go.w/2.0
+        let y = go.y+go.h/2.0
+        let id = s.spaces[i].initial_key()
+        pump_input(mut s,mut scene,.Focus { id },pool,writer,runner)
+        pump_input(mut s,mut scene,.Commit { text: "removed" },pool,writer,runner)
+        assert s.spaces[i].panel is .Library(f) && f.choices is .Some(c) && c.selected() == .Some(.Some("removed"))
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+        pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+        assert s.spaces[i].panel is .Library(f) && f.choices.is_some() && f.association() == .Some("current")
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+        pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+        assert s.spaces[i].panel is .Library(f) && f.choices.is_none() && f.association() == .Some("removed")
+    }
+}
+
+test "picker footer ignores a replacement selection until presentation" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+        defer runner.close()
+        let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,1280.0,800.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let info = Explorer { selected: "main" }
+        for name in ["accounts","orders"] {
+            info.tables.push(Relation { kind: "TABLE",table: Table { schema: "main",name: name.clone() } })
+        }
+        let d = Desk.new(1,Profile.offline(),move info,true)
+        d.accept_relations(d.explorer.tables.clone())
+        let s = Workbench { browser: false,spaces: [move d] }
+        let _ = s.picker(.Show(.Tables),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.selected == .Some(0) && f.items[0].target is .Relation(t) && t.name == "accounts"
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let actions = ui.key("window").child("picker").child("panel").child("foot").child("actions")
+        let go = scene.rect_of(actions.child("go")) ?? fail Error.Input("Missing Open button")
+        let x = go.x+go.w/2.0
+        let y = go.y+go.h/2.0
+        let id = s.spaces[0].initial_key()
+        pump_input(mut s,mut scene,.Focus { id },pool,writer,runner)
+        pump_input(mut s,mut scene,.Commit { text: "orders" },pool,writer,runner)
+        assert s.spaces[0].panel is .Picker(f) && f.selected == .Some(0) && f.items[0].target is .Relation(t) && t.name == "orders"
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+        pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+        assert s.spaces[0].panel is .Picker(_) && pool.inputs[1].len() == 0
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+        pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+        let job = pool.inputs[1].try_recv()?
+        assert job.work is .Browse { table,.. } && table.name == "orders"
+        retire(job.key.serial,pool.gate)
+    }
+}
+
+test "a catalog preview click cannot cross a same-frame change of search results" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+        defer runner.close()
+        let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,1280.0,800.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let first = Table { schema: "main",name: "accounts" }
+        let second = Table { schema: "main",name: "orders" }
+        let info = Explorer { selected: "main",tables: [Relation { kind: "TABLE",table: first.clone() },
+            Relation { kind: "TABLE",table: second.clone() }] }
+        let d = Desk.new(1,Profile.offline(),move info,true)
+        d.accept_relations(d.explorer.tables.clone())
+        let s = Workbench { browser: false,spaces: [move d] }
+        let _ = s.picker(.Show(.Tables),pool)?
+        assert s.spaces[0].panel is .Picker(f) && f.items[0].target == Destination.Relation(first.clone())
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let list = field_target("picker").child(s.spaces[0].picker_key()).child("list").child("item")
+        let row = scene.rect_of(list.index(relation_index(ui.key("preview").index(0),first))) ?? fail Error.Input("Missing first table")
+        let x = row.x+row.w/2.0
+        let y = row.y+row.h/2.0
+        let id = s.spaces[0].initial_key()
+        pump_input(mut s,mut scene,.Focus { id },pool,writer,runner)
+        pump_input(mut s,mut scene,.Commit { text: "orders" },pool,writer,runner)
+        assert s.spaces[0].panel is .Picker(f) && f.items.len() == 1 && f.items[0].target == Destination.Relation(second.clone())
+        let option = ui.Mods { opt: true }
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner,option)
+        pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner,option)
+        assert s.spaces[0].panel is .Picker(_) && pool.inputs[1].len() == 0
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner,option)
+        let job = pool.inputs[1].try_recv()?
+        assert job.work is .Browse { table,.. } && table == second && s.spaces[0].preview_tab.is_some()
+        retire(job.key.serial,pool.gate)
+    }
+}
+
+/// Present once, then let the toolkit update the live draft between commits.
+/// A test that presents the scene after every character misses batched input.
+priv fn type_burst(mut s: Workbench,id: ui.Id,pool: Workers,writer: ArchiveWriter)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,ui.WindowHost,Native } {
+    let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+    defer runner.close()
+    let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,1280.0,800.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(s,mut shell,text,feedback_draw)
+    let events: Vec<ui.Input> = [.Focus { id }]
+    for part in ["i","m","p","o","r","t"," ","r","o","w","s","雪","λ"] {
+        events.push(.Commit { text: part.clone() })
+    }
+    for ev in events {
+        pump_input(mut s,mut scene,ev,pool,writer,runner)
+        assert scene.focused() == id && s.inbox.is_empty()
+    }
+}
+
+test "Explorer refuses clicks on a row replaced by a filter before presentation" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+        defer runner.close()
+        let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,1280.0,800.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let info = Explorer { selected: "main" }
+        for name in ["accounts","orders"] {
+            info.tables.push(Relation { kind: "TABLE",table: Table { schema: "main",name: name.clone() } })
+        }
+        let s = Workbench { browser: false,spaces: [Desk.new(1,Profile.offline(),move info,true)] }
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let explorer = desk_root().child("work").child("explorer")
+        let header = scene.rect_of(explorer.child("catalog").child("title0")) ?? fail Error.Input("No table group")
+        let x = header.x+header.w/2.0
+        let y = header.y+header.h+16.0
+        pump_input(mut s,mut scene,.Focus { id: explorer.child("search") },pool,writer,runner)
+        pump_input(mut s,mut scene,.Commit { text: "orders" },pool,writer,runner)
+        assert s.spaces[0].search == "orders" && s.spaces[0].tree(0).total == 1
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+        pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+        assert s.spaces[0].running == 0 && pool.inputs[1].len() == 0
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+        let job = pool.inputs[1].try_recv()?
+        assert job.work is .Browse { table,.. } && table.name == "orders"
+        retire(job.key.serial,pool.gate)
+    }
+}
+
+test "Explorer keeps a keyboard reveal until the destination page is presented" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let runner = ui.app.test_windows<WindowMessage>()
+        defer runner.close()
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let info = Explorer { selected: "main" }
+        for n in 0..350 {
+            info.tables.push(Relation { kind: "TABLE",table: Table { schema: "main",name: "table$n" } })
+        }
+        let s = Workbench { browser: false,spaces: [Desk.new(1,Profile.offline(),move info,true)] }
+        let .Some(win) = runner.take_slot(0) else { fail Error.Input("Missing main window") }
+        win.session.scene.prefer(.Instant)
+        let _ = win.session.scene.step_with(s,mut shell,text,feedback_draw)
+        let explorer = desk_root().child("work").child("explorer")
+        pump_input(mut s,mut win.session.scene,.Focus { id: explorer.child("search") },pool,writer,runner)
+        pump_input(mut s,mut win.session.scene,.Key { key: .End },pool,writer,runner)
+        assert s.spaces[0].page == 1 && s.spaces[0].sidebar.cursor == 349
+        runner.restore_slot(0,move win)
+        let _ = s.surface_sizes(mut runner)
+        assert s.spaces[0].sidebar.reveal
+        let .Some(next) = runner.take_slot(0) else { fail Error.Input("Main window closed") }
+        let _ = next.session.scene.step_with(s,mut shell,text,feedback_draw)
+        runner.restore_slot(0,move next)
+        assert s.surface_sizes(mut runner)
+        assert !s.spaces[0].sidebar.reveal
+        let .Some(last) = runner.take_slot(0) else { fail Error.Input("Missing scrolled window") }
+        last.session.scene.invalidate()
+        let _ = last.session.scene.step_with(s,mut shell,text,feedback_draw)
+        let id = explorer.child("catalog")
+        let viewport = last.session.scene.rect_of(id) ?? fail Error.Input("No Explorer")
+        let key = s.spaces[0].tree_index(TreeRow { group: 0,index: 349 },349)
+        let row = last.session.scene.rect_of(id.index(key)) ?? fail Error.Input("No last table")
+        assert row.y >= viewport.y && row.y+row.h <= viewport.y+viewport.h+0.5
+        runner.restore_slot(0,move last)
+    }
+}
+
+test "Find cannot redirect a displayed cell click and Delete to a hidden row before presentation" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-find-delete")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let d = provide { Connected(db,t) } { row_fixture(p)? }
+        d.open_find()
+        let s = Workbench { browser: false,spaces: [move d] }
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+        defer runner.close()
+        let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,1280.0,800.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let grid = scene.rect_of(s.spaces[0].grid_id()) ?? fail Error.Input("Missing initial grid")
+        let sh = s.spaces[0].tabs[1].results[0]
+        let x = grid.x+sh.gutter+sh.widths[0]+15.0
+        let y = grid.y+sh.header_h+sh.row_h*0.5
+        let id = s.spaces[0].initial_key()
+        pump_input(mut s,mut scene,.Focus { id },pool,writer,runner)
+        pump_input(mut s,mut scene,.Commit { text: "green" },pool,writer,runner)
+        assert s.spaces[0].tabs[1].results[0].visible == .Indexed([1u64])
+        assert scene.rect_of(s.spaces[0].grid_id()).is_none()
+        for presented in [false,true] {
+            if presented { let _ = scene.step_with(s,mut shell,text,feedback_draw) }
+            pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+            pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+            pump_input(mut s,mut scene,.Key { key: .Delete },pool,writer,runner)
+            if !presented { assert s.spaces[0].staged.is_none() }
+        }
+        assert s.spaces[0].staged is .Some(st) && st.batch.rows[0].index == .Some(1)
+        assert s.spaces[0].tabs[1].results[0].display_cell(1,1) is .Null
+        provide { Connected(db,t) } {
+            assert scalar("SELECT name FROM items WHERE id=2")? == "green"
+        }
+    }
+}
+
+test "wheel and column drag bursts cannot redirect a displayed grid press before presentation" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+        defer runner.close()
+        let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,1280.0,800.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let d = Desk.new(1,Profile.offline(),Explorer {},true)
+        let g = Grid { columns: [Column { name: "id" },Column { name: "name" }],complete: true }
+        for i in 0..100 { g.rows.push([.Text("$i"),.Text("item $i")]) }
+        d.tabs[0].store(Report { results: [move g] })
+        d.tabs[0].results[0].select(Point { row: 2 },false)
+        let s = Workbench { browser: false,spaces: [move d] }
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let id = s.spaces[0].grid_id()
+        let grid = scene.rect_of(id) ?? fail Error.Input("Missing grid")
+        let _ = s.spaces[0].tabs[0].results[0].resize_view(grid.w,grid.h)
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let sh = s.spaces[0].tabs[0].results[0]
+        let grip = grid.x+sh.gutter+sh.widths[0]
+        let head = grid.y+sh.header_h*0.5
+        let x = grip+15.0
+        let y = grid.y+sh.header_h+sh.row_h*0.5
+        let step = sh.row_h
+        scene.routing.freeze_pointer(scene.latch.routes())
+        for _ in 0..3 { pump_input(mut s,mut scene,.Wheel { x,y,dy: step,precise: true },pool,writer,runner) }
+        assert s.spaces[0].tabs[0].results[0].scroll_y == 3.0*step
+        for resized in [false,true] {
+            if resized {
+                pump_input(mut s,mut scene,.Down { x: grip,y: head },pool,writer,runner)
+                for shift in [20.0f32,40.0,60.0] {
+                    pump_input(mut s,mut scene,.Move { x: grip+shift,y: head },pool,writer,runner)
+                }
+                pump_input(mut s,mut scene,.Up { x: grip+60.0,y: head },pool,writer,runner)
+                assert s.spaces[0].tabs[0].results[0].widths[0] == 172.0 && s.spaces[0].tabs[0].results[0].drag is .None
+            }
+            assert s.spaces[0].grid_id() == id
+            pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+            pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+            assert !s.spaces[0].tabs[0].results[0].selected
+            let _ = scene.step_with(s,mut shell,text,feedback_draw)
+            pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+            pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+            let col = if resized { 0u64 } else { 1u64 }
+            assert s.spaces[0].tabs[0].results[0].selected_point() == .Some(Point { row: 3,col })
+            assert !s.spaces[0].tabs[0].results[0].inspect && s.spaces[0].panel is .None
+            assert scene.focused() == id
+            let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        }
+        pump_input(mut s,mut scene,.Wheel { x,y,dy: step,precise: true },pool,writer,runner)
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner,ui.Mods {},.Right)
+        pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner,ui.Mods {},.Right)
+        assert s.spaces[0].popup.is_none() && !s.spaces[0].tabs[0].results[0].selected
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner,ui.Mods {},.Right)
+        assert s.spaces[0].popup.is_some() && s.spaces[0].tabs[0].results[0].focus == Point { row: 4,col: 0 }
+    }
+}
+
+test "clicking a displayed result cannot select a row in a new document before presentation" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+        defer runner.close()
+        let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,1280.0,800.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let d = Desk.new(1,Profile.offline(),Explorer {},true)
+        d.new_tab("SELECT 2")
+        for t in mut d.tabs {
+            t.store(Report { results: [Grid { columns: [Column { name: "id" }],
+                rows: [[.Text("one")],[.Text("two")]],complete: true }] })
+            t.results[0].select(Point {},false)
+        }
+        let s = Workbench { browser: false,spaces: [move d] }
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let grid = scene.rect_of(s.spaces[0].grid_id()) ?? fail Error.Input("Missing initial grid")
+        let strip = workspace_id(1).child("documents")
+        let tab = scene.rect_of(strip.child("doc1")) ?? fail Error.Input("Missing first tab")
+        let x = tab.x+tab.w/2.0
+        let y = tab.y+tab.h/2.0
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+        pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+        assert s.spaces[0].active == 0
+        let sh = s.spaces[0].tabs[0].results[0]
+        x = grid.x+sh.gutter+15.0
+        y = grid.y+sh.header_h+sh.row_h*1.5
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+        pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+        assert s.spaces[0].tabs[0].results[0].focus.row == 0
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+        assert s.spaces[0].tabs[0].results[0].focus.row == 1
+        assert s.spaces[0].tabs[1].results[0].focus.row == 0
+    }
+}
+
+priv fn switch_readonly_grid(move d: Desk,button: ui.Id,pool: Workers,writer: ArchiveWriter) -> Workbench
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,ui.WindowHost,Native } fails { Error } {
+    let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+    defer runner.close()
+    let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,1280.0,800.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = Workbench { browser: false,spaces: [move d] }
+    let _ = scene.step_with(s,mut shell,text,feedback_draw)
+    let grid = scene.rect_of(s.spaces[0].initial_key()) ?? fail Error.Input("Missing initial grid")
+    let tab = scene.rect_of(button) ?? fail Error.Input("Missing page button")
+    let x = tab.x+tab.w/2.0
+    let y = tab.y+tab.h/2.0
+    pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+    pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+    let sh = s.spaces[0].tabs[1].results[0]
+    x = grid.x+sh.gutter+15.0
+    y = grid.y+sh.header_h+sh.row_h*1.5
+    pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+    pump_input(mut s,mut scene,.Up { x,y },pool,writer,runner)
+    let desk = s.spaces[0]
+    if desk.panel is .Catalog(f) {
+        assert f.active == 1
+        assert f.pages[1].focus.row == 0
+    } else {
+        assert desk.pins.active == 1
+        assert desk.pins.items[0].sheet.focus.row == 0
+    }
+    assert scene.rect_of(desk.grid_id()).is_none()
+    let _ = scene.step_with(s,mut shell,text,feedback_draw)
+    assert desk.initial_key() == desk.grid_id() && scene.rect_of(desk.grid_id()).is_some()
+    pump_input(mut s,mut scene,.Down { x,y },pool,writer,runner)
+    s
+}
+
+test "a displayed read-only grid cannot select a different pin before presentation" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let d = snapshot_fixture()
+        d.pin(Preferences {})?
+        d.panel = .None
+        d.pin(Preferences {})?
+        assert d.pins.active == 2
+        let s = switch_readonly_grid(move d,field_target("pins").child("tabs").child("pin1"),pool,writer)?
+        assert s.spaces[0].pins.items[0].sheet.focus.row == 1
+        assert s.spaces[0].pins.items[1].sheet.focus.row == 0
+    }
+}
+
+test "a displayed read-only grid cannot select a different catalog page before presentation" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let d = snapshot_fixture()
+        let f = CatalogPanel { target: d.management_target(),request: .Account("reader") }
+        let g = d.tabs[1].results[0].source
+        f.load([g.clone(),g.clone(),g.clone()],1000000)?
+        d.open_tool(.Catalog(move f))
+        let s = switch_readonly_grid(move d,field_target("catalog").child("pages").child("p1"),pool,writer)?
+        assert s.spaces[0].panel is .Catalog(c) && c.pages[1].focus.row == 1 && c.pages[0].focus.row == 0
+    }
+}
+
+/// Drive the normal post-presentation focus pass between keystrokes. With
+/// only one input burst, an erroneous request can arrive after all the text.
+priv fn focus_frame(mut s: Workbench,mut runner: ui.app.Runner<u64,WindowMessage>,mut book: FocusBook,
+    pool: Workers,writer: ArchiveWriter,move input: Option<ui.Input> = .None) -> ui.Id
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,ui.WindowHost,Native } fails { Error } {
+    let .Some(win) = runner.take_slot(0) else { fail Error.Input("Missing test window") }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    win.session.scene.prefer(.Instant)
+    win.session.scene.invalidate()
+    let _ = win.session.scene.step_with(s,mut shell,text,feedback_draw)
+    if move input is .Some(ev) { pump_input(mut s,mut win.session.scene,ev,pool,writer,runner) }
+    runner.restore_slot(0,move win)
+    book.restore(mut runner,mut s)
+    let .Some(next) = runner.take_slot(0) else { fail Error.Input("Test window closed") }
+    let focused = next.session.scene.focused()
+    runner.restore_slot(0,move next)
+    focused
+}
+
+priv fn readonly_find(pinned: bool,pool: Workers,writer: ArchiveWriter)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,ui.WindowHost,Native } fails { Error } {
+    let runner = ui.app.test_windows<WindowMessage>()
+    defer runner.close()
+    let book = FocusBook {}
+    let d = snapshot_fixture()
+    let find = if pinned {
+        d.pin(Preferences {})?
+        field_target("pins").child("meta").child("find")
+    } else {
+        let f = CatalogPanel { target: d.management_target(),request: .Account("reader") }
+        let g = d.tabs[1].results[0].source
+        f.load([g.clone(),g.clone(),g.clone()],1000000)?
+        d.open_tool(.Catalog(move f))
+        field_target("catalog").child("find").child("search")
+    }
+    let s = Workbench { browser: false,spaces: [move d] }
+    for _ in 0..3 { let _ = focus_frame(mut s,mut runner,mut book,pool,writer)? }
+    let grid = s.spaces[0].grid_id()
+    assert focus_frame(mut s,mut runner,mut book,pool,writer)? == grid
+    assert focus_frame(mut s,mut runner,mut book,pool,writer,.Some(.Focus { id: find }))? == find
+    for part in ["B","e","f","ore"] {
+        let _ = focus_frame(mut s,mut runner,mut book,pool,writer,.Some(.Commit { text: part.clone() }))?
+        assert s.spaces[0].grid_id() != grid
+        grid = s.spaces[0].grid_id()
+        for _ in 0..2 { assert focus_frame(mut s,mut runner,mut book,pool,writer)? == find }
+    }
+    if pinned {
+        let sh = s.spaces[0].pins.items[0].sheet
+        assert sh.find == "Before" && sh.visible == .Indexed([0u64])
+        let _ = focus_frame(mut s,mut runner,mut book,pool,writer,.Some(.Key { key: .Enter }))?
+    } else {
+        assert s.spaces[0].panel is .Catalog(f) && f.pages[0].find == "Before" && f.pages[0].visible == .Indexed([0u64])
+        s.spaces[0].catalog_action(.Page(1),pool,0)?
+    }
+    for _ in 0..3 { let _ = focus_frame(mut s,mut runner,mut book,pool,writer)? }
+    assert focus_frame(mut s,mut runner,mut book,pool,writer)? == s.spaces[0].grid_id()
+    assert pool.inputs[1].len() == 0 && s.state.history.is_empty()
+}
+
+test "snapshot Find keeps focus across presented projections until Enter requests the grid" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        readonly_find(true,pool,writer)?
+    }
+}
+
+test "catalog Find keeps focus across presented projections until switching pages" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        readonly_find(false,pool,writer)?
+    }
+}
+
+test "sorted streaming restores grid navigation and respects an inspector focused before delivery" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let runner = ui.app.test_windows<WindowMessage>()
+        defer runner.close()
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let book = FocusBook {}
+        let d = snapshot_fixture()
+        d.tabs[1].results[0].order(0,false)
+        d.tabs[1].results[0].show_record(true)
+        let s = Workbench { browser: false,spaces: [move d] }
+        for _ in 0..3 { let _ = focus_frame(mut s,mut runner,mut book,pool,writer)? }
+        let first = s.spaces[0].grid_address()
+        assert focus_frame(mut s,mut runner,mut book,pool,writer)? == first.key
+        s.spaces[0].tabs[1].results[0].receive([[.Text("0"),.Text("Earlier")]],MIB)?
+        let second = s.spaces[0].grid_address()
+        assert first.output == second.output && first.key != second.key
+        let _ = focus_frame(mut s,mut runner,mut book,pool,writer)?
+        assert focus_frame(mut s,mut runner,mut book,pool,writer)? == second.key
+        assert s.spaces[0].tabs[1].results[0].selected_point() == .Some(Point {})
+        let _ = focus_frame(mut s,mut runner,mut book,pool,writer,.Some(.Key { key: .Down }))?
+        assert s.spaces[0].tabs[1].results[0].selected_point() == .Some(Point { row: 1 })
+        let origin = RecordOrigin.Live(s.spaces[0].grid_origin()?)
+        let field = second.output.child("inspector").child(origin.fields_key(0)).child("search").child("term")
+        // A second batch must not turn an automatic restore into an
+        // explicit request. The user can still move to the inspector.
+        for id in ["3","4"] {
+            s.spaces[0].tabs[1].results[0].receive([[.Text(id.clone()),.Text("New")]],MIB)?
+            let _ = focus_frame(mut s,mut runner,mut book,pool,writer)?
+            assert book.frame.pending.len() == 1 && book.frame.pending[0].replaces.is_some()
+        }
+        assert focus_frame(mut s,mut runner,mut book,pool,writer,.Some(.Focus { id: field }))? == field
+        for part in ["t","e","xt"] {
+            s.spaces[0].tabs[1].results[0].receive([[.Text("5"),.Text("Another")]],MIB)?
+            assert focus_frame(mut s,mut runner,mut book,pool,writer,.Some(.Commit { text: part.clone() }))? == field
+            assert focus_frame(mut s,mut runner,mut book,pool,writer)? == field
+        }
+        assert s.spaces[0].tabs[1].results[0].record.search == "text"
+        s.spaces[0].request_grid_focus()
+        let _ = focus_frame(mut s,mut runner,mut book,pool,writer)?
+        // An explicit request still applies if another batch retires its
+        // input key while the request waits for its presentation.
+        for id in ["6","7"] {
+            s.spaces[0].tabs[1].results[0].receive([[.Text(id.clone()),.Text("Last")]],MIB)?
+            let _ = focus_frame(mut s,mut runner,mut book,pool,writer)?
+        }
+        assert focus_frame(mut s,mut runner,mut book,pool,writer)? == s.spaces[0].grid_id()
+        let before = std.perf.heap_allocs()
+        for _ in 0..1000 { book.restore(mut runner,mut s) }
+        assert std.perf.heap_allocs() == before
+    }
+}
+
+test "one input burst preserves manager text, private fields, palette, transfer and SQL" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let s = Workbench {}
+        let expected = "import rows雪λ"
+        let key = s.manager_focus()
+        type_burst(mut s,key,pool,writer)
+        assert s.manager.search == expected
+        s.new_form(URL_ENGINE,.General)
+        s.draft.focus = .Password
+        key = s.manager_focus()
+        type_burst(mut s,key,pool,writer)
+        assert s.draft.net.password.read() == .Some(expected.clone())
+        assert s.draft.net.password.mask.value == "•".repeat(13)
+        s.browser = false
+        s.spaces.push(Desk.new(7,Profile.offline(),Explorer {},false))
+        key = s.spaces[0].initial_key()
+        type_burst(mut s,key,pool,writer)
+        assert s.spaces[0].tabs[0].editor.text == expected
+        let _ = s.picker(.Show(.Commands),pool)?
+        key = s.spaces[0].initial_key()
+        type_burst(mut s,key,pool,writer)
+        assert s.spaces[0].panel is .Picker(f) && f.text == expected
+        s.spaces[0] = snapshot_fixture()
+        s.spaces[0].show_transfer(.Loaded,s.backup_defaults)?
+        key = s.spaces[0].initial_key()
+        type_burst(mut s,key,pool,writer)
+        assert s.spaces[0].panel is .Transfer(f) && f.path == expected
+        assert s.state.history.is_empty() && s.spaces[0].running == 0
+    }
+}
+
+test "ordinary windows start small and keep focus, routes and accessibility through scene growth" {
+    let before = std.perf.heap_bytes()
+    let scene = ui.Scene.open<u64>(INITIAL_SCENE_NODES,1280.0,16000.0)
+    assert std.perf.heap_bytes()-before < 2*1024*1024
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let app = 1u64
+    let _ = scene.step_with(app,mut shell,text,growing_scene)
+    let key = ui.key("root").child("keep")
+    let area = scene.rect_of(key) ?? fail Error.Input("Missing first button")
+    scene.input_with(mut app,.Focus { id: key },growing_scene,growing_update)
+    assert scene.focused() == key
+    for count in [INITIAL_SCENE_NODES*3,1,INITIAL_SCENE_NODES*3] {
+        app = count
+        scene.invalidate()
+        let _ = scene.step_with(app,mut shell,text,growing_scene)
+        assert scene.node_count() > count && scene.a11y_count() >= count
+        assert scene.pointer_routes_len() >= count && scene.focused() == key
+        assert scene.rect_of(key) == .Some(area)
+        scene.input_with(mut app,.Key { key: .Enter },growing_scene,growing_update)
+        assert app == 42
+    }
+}
+
+priv fn growing_scene(count: u64,mut v: ui.View<u64>) {
+    v.col("root",ui.Box { h: .Fill }) { mut v =>
+        v.button("keep","First",42)
+        for i in 0..count { v.button("row$i","Button",i) }
+    }
+}
+
+priv fn growing_update(mut count: u64,move next: u64,move commands: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    count = next
+    move commands
+}
+
+test "post-layout work leaves missing windows alone and defers focus per workspace" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<u64,WindowMessage>()
+        defer runner.close()
+        let s = Workbench { browser: false }
+        s.spaces.push(Desk.new(7,Profile.offline("Main"),Explorer {},false))
+        s.spaces.push(Desk.new(9,Profile.offline("Other"),Explorer {},false))
+        s.spaces[1].separate = true
+        s.spaces[1].sidebar.reveal = true
+        assert !s.surface_sizes(mut runner)
+        assert s.spaces[1].sidebar.reveal
+        let book = FocusBook {}
+        book.restore(mut runner,mut s)
+        assert book.frame.pending.len() == 2
+        assert book.frame.pending[0].target.window == 0 && book.frame.pending[1].target.window == 9
+        book.restore(mut runner,mut s)
+        assert book.frame.pending.is_empty()
+        s.spaces[1].focus_request += 1
+        book.restore(mut runner,mut s)
+        assert book.frame.pending.len() == 1 && book.frame.pending[0].target.window == 9
+    }
+}
+
+test "post-layout work visits both windows in place and preserves slot order" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.test_windows<WindowMessage>()
+        defer runner.close()
+        let s = Workbench { browser: false }
+        s.spaces.push(Desk.new(7,Profile.offline("Main"),Explorer {},false))
+        s.spaces.push(Desk.new(9,Profile.offline("Other"),Explorer {},false))
+        s.spaces[1].separate = true
+        for d in mut s.spaces { d.sidebar.reveal = true }
+        assert !s.surface_sizes(mut runner)
+        assert !s.spaces[0].sidebar.reveal && !s.spaces[1].sidebar.reveal
+        let book = FocusBook {}
+        book.restore(mut runner,mut s)
+        assert book.frame.pending.len() == 2 && runner.open_count() == 2
+        assert runner.slot_id(0) == 0 && runner.slot_id(1) == 9
+    }
+}
+
+test "settled manager and split editor focus and geometry reuse their storage" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.test_windows<WindowMessage>()
+        defer runner.close()
+        let s = Workbench {}
+        let book = FocusBook {}
+        for manager in [true,false] {
+            if !manager {
+                s.browser = false
+                s.spaces.push(Desk.new(7,Profile.offline("Main"),Explorer {},false))
+                s.spaces.push(Desk.new(9,Profile.offline("Other"),Explorer {},false))
+                s.spaces[1].separate = true
+                s.spaces[0].tabs[0].editor.split = true
+                s.spaces[1].split_editors()
+            }
+            for _ in 0..4 {
+                let _ = s.surface_sizes(mut runner)
+                book.restore(mut runner,mut s)
+            }
+            let before = std.perf.heap_allocs()
+            for _ in 0..1000 {
+                let _ = s.surface_sizes(mut runner)
+                book.restore(mut runner,mut s)
+            }
+            assert std.perf.heap_allocs() == before
+        }
+    }
+}

@@ -1,0 +1,344 @@
+namespace rowboat
+
+/// A scripted wire records the statement order and the transaction boundary.
+/// PostgreSQL tests use no credentials, sockets or installed database.
+priv struct CatalogProbe {
+    tx: Transaction = .Idle
+    log: Vec<str> = []
+    deny: bool = false
+    cancel: bool = false
+    timeout: bool = false
+    identity_timeout: bool = false
+    lose: bool = false
+    truncate: bool = false
+    import_kind: str = "r"
+}
+
+priv layer CatalogWire(state: std.sync.Mutex<CatalogProbe>): Database {
+    fn engine() -> Engine { .PostgreSQL }
+    fn session_id() -> u64 { 1 }
+    fn epoch() -> u64 { 7 }
+    fn transaction() -> Transaction { state.with { mut s => s.tx } }
+    fn read_only() -> bool { true }
+    fn verify_file(_schema: str,_check: FileCheck) fails { Error } { fail .Conflict("Unexpected file verification") }
+    fn verifier(_role: str,_password: str) -> str fails { Error } { fail .Conflict("Unexpected role verification") }
+    fn execute(text: str,params: [sql.Val],options: Options) -> Report {
+        state.with { mut s =>
+            let g = Grid { complete: true }
+            if text == "SELECT 1" && options.limit == 1 && params.is_empty() {
+                s.log.push("probe")
+                if s.deny { return Report { error: .Some(.Query("private failure")) } }
+                g.columns = [Column { name: "result" }]
+                g.rows = [[.Text(if s.truncate { "0" } else { "1" })]]
+            } else if text.starts_with("LOCK TABLE ") && text.contains("ROW EXCLUSIVE") {
+                s.log.push("lock")
+            } else if text.contains("c.relhasrules") && text.contains("pg_catalog.pg_trigger") && params.len() == 2 {
+                s.log.push("inspect")
+                g.rows = [[.Text(s.import_kind.clone()),.Text("f"),.Text("f")]]
+            } else if text.contains("WITH visible_names") && options.limit == 20004 {
+                s.log.push("refresh")
+                if s.lose { s.tx = .Unknown }
+                if s.cancel { return Report { error: .Some(.Cancelled(1)) } }
+                if s.timeout { return Report { error: .Some(.Deadline) } }
+                if s.deny { return Report { error: .Some(.Query("catalog denied")) } }
+                g.rows = [[.Text("0"),.Text("shop"),.Text("public"),.Null],
+                    [.Text("1"),.Text("public"),.Null,.Null],[.Text("2"),.Text("public"),.Null,.Null]]
+            } else if text.contains("pg_catalog.current_database()") && options.limit == 1 {
+                s.log.push("identity")
+                if s.identity_timeout { return Report { error: .Some(.Deadline) } }
+                g.rows = [[.Text("shop"),.Text("public")]]
+            } else if text.contains("WITH subject AS") && options.limit == 20001 {
+                s.log.push("details")
+                g.rows = [[.Text("0"),.Null,.Text("CREATE TABLE ...")]]
+            } else if text.contains("pg_catalog.current_schemas(true)") && options.limit == 128 {
+                s.log.push("path")
+                g.rows = [[.Text("pg_catalog")],[.Text("public")]]
+            } else if text.contains("pg_catalog.current_schemas(true)") && options.limit == 10000 && params.len() == 2 {
+                let .Text(schema) = params[0] else { return Report { error: .Some(.Conflict("Expected schema")) } }
+                let .Bool(expand) = params[1] else { return Report { error: .Some(.Conflict("Expected expansion flag")) } }
+                s.log.push(if expand { "expand:$schema" } else { "narrow:$schema" })
+                g.truncated = s.truncate || expand
+                g.rows = [[.Text("public"),.Text("items")],[.Text("archive"),.Text("items")]]
+            } else if text.contains("pg_catalog.to_regclass") && params.len() == 1 && options.limit == 2000 {
+                s.log.push("names")
+                g.rows = [[.Text("id")]]
+                g.truncated = s.truncate
+            } else if text.contains("pg_catalog.format_type") && params.len() == 2 {
+                s.log.push("columns")
+                g.rows = [[.Text("id"),.Text("integer"),.Text("f"),.Text("t"),.Null]]
+            } else if text.contains("pg_catalog.cardinality(f.conkey)") && options.limit == 2000 {
+                s.log.push("hints")
+                return Report { error: .Some(.Query("catalog denied")) }
+            } else {
+                s.log.push("unexpected")
+                return Report { error: .Some(.Conflict("Unexpected catalog statement")) }
+            }
+            Report { results: [move g] }
+        }
+    }
+    fn collect(_text: str,_options: Options) -> Report { Report { error: .Some(.Conflict("Unexpected collection")) } }
+    fn sample(_text: str) -> Grid fails { Error } { fail .Conflict("Unexpected sample") }
+    fn begin(_mode: TransactionMode) fails { Error } { fail .Conflict("Unexpected begin") }
+    fn finish(_commit: bool) fails { Error } { fail .Conflict("Unexpected finish") }
+    fn savepoint(name: str) { state.with { mut s => s.log.push("save $name") } }
+    fn finish_savepoint(name: str,commit: bool) fails { Error } {
+        if commit { fail .Conflict("Unexpected release") }
+        state.with { mut s => s.log.push("rollback $name") }
+    }
+}
+
+test "handshake idle verification probes once and preserves cancellation over recovery" {
+    let state = std.sync.Mutex.new(CatalogProbe {})
+    defer { let _ = state.into_inner() }
+    provide { Native } { check_idle_probe(state)? }
+}
+
+priv fn check_idle_probe(state: std.sync.Mutex<CatalogProbe>) needs { std.test.Asserts,Native } fails { Error } {
+    let t = Ticket.new(0)?
+    defer t.close()
+    provide { CatalogWire(state) } {
+        pg_verify_idle(t)?
+        state.with { mut s => s.truncate = true }
+        assert (try pg_verify_idle(t)) is .Err(.Conflict(_))
+        state.with { mut s => s.deny = true }
+        assert (try pg_verify_idle(t)) is .Err(.Conflict(reason)) && !reason.contains("private")
+        Native.cancel(t.token)
+        assert (try pg_verify_idle(t)) is .Err(.Cancelled(_))
+        assert state.with { mut s => s.log.clone() } == ["probe","probe","probe","probe"]
+    }
+}
+
+test "handshake diagnostics preserve credential and transport priority and hide driver text" {
+    let pg = Profile { engine: .Postgres,..Profile.offline() }
+    let cases = [("PG_HBA",ConnectionIssue.Authentication),("password",.Authentication),
+        ("SSL certificate",.Tls),("private key",.Tls),("could not translate",.Dns),("refused",.Refused),
+        ("database permission denied",.Database),("secret-tool password",.Keyring),
+        ("SSH identity unavailable",.SshIdentity),("SSH host key",.SshTrust),
+        ("SSH authentication",.SshLogin),("SSH forward refused",.SshForward),("SSH",.Ssh),("other",.Unknown)]
+    for (msg,issue) in cases {
+        let err = connection_issue(.Connect("$msg PRIVATE_MARKER"),pg)
+        assert err == .Attention(issue) && !err.message().contains("PRIVATE_MARKER")
+    }
+    let file = Profile.offline()
+    assert connection_issue(.Connect("PG_HBA"),file) == .Attention(.File)
+    assert !ConnectionIssue.File.message().contains("SQLite")
+    assert connection_issue(.Deadline,file) == .Attention(.Timeout)
+    assert connection_issue(.SetupTimeout,pg) == .Attention(.Timeout)
+    assert connection_issue(.Cancelled(2),pg) == .Connect("Connection cancelled.")
+    assert connection_issue(.Conflict("Review recovery"),pg) == .Conflict("Review recovery")
+}
+
+test "completion narrows a truncated catalog once and never publishes a partial index" {
+    let state = std.sync.Mutex.new(CatalogProbe {})
+    defer { let _ = state.into_inner() }
+    check_completion_index(state)?
+}
+
+priv fn check_completion_index(state: std.sync.Mutex<CatalogProbe>) needs { std.test.Asserts } fails { Error } {
+    provide { CatalogWire(state) } {
+        assert (try name_index("a\0b")) is .Err(.Input(_))
+        let index = name_index("archive")?
+        assert index.path == ["pg_catalog","public"]
+        assert index.resolve("","items") == .Some(Table { schema: "public",name: "items" })
+        assert index.resolve("archive","items") == .Some(Table { schema: "archive",name: "items" })
+        assert state.with { mut s => s.log.clone() } == ["path","expand:archive","narrow:archive"]
+        state.with { mut s => s.log.clear(); s.truncate = true }
+        assert (try name_index()) is .Err(.Limit(_))
+        assert state.with { mut s => s.log.clone() } == ["path","expand:","narrow:"]
+    }
+}
+
+test "atomic import rechecks the relation kind under lock before binding columns" {
+    let state = std.sync.Mutex.new(CatalogProbe {})
+    defer { let _ = state.into_inner() }
+    check_import_kind(state)?
+}
+
+priv fn check_import_kind(state: std.sync.Mutex<CatalogProbe>) needs { std.test.Asserts } fails { Error } {
+    provide { CatalogWire(state) } {
+        let table = Table { schema: "public",name: "items" }
+        let provider = Database.engine().descriptor().edits
+        let before = provider.inspect_import(table)?
+        state.with { mut s => s.tx = .Active; s.import_kind = "p" }
+        assert (try provider.reserve_import(table,.Stream,before)) is .Err(.Input(_))
+        assert state.with { mut s => s.log.clone() } == ["inspect","lock","inspect"]
+        state.with { mut s => s.tx = .Idle }
+        assert (try provider.inspect_import(table)) is .Err(.Input(_))
+    }
+}
+
+test "catalog adapter reuses the page projection and bounds PostgreSQL names" {
+    let state = std.sync.Mutex.new(CatalogProbe {})
+    defer { let _ = state.into_inner() }
+    check_catalog_projection(state)?
+}
+
+priv fn check_catalog_projection(state: std.sync.Mutex<CatalogProbe>) needs { std.test.Asserts } fails { Error } {
+    provide { CatalogWire(state) } {
+        let t = Table { schema: "a.b",name: "Order\"" }
+        let projected: Vec<Column> = [Column { name: "quoted" }]
+        assert catalog_details(t,projected.clone())?.info.columns == projected
+        assert structure(t)?.columns == catalog_columns(t)?
+        assert catalog_column_names(t)? == ["id"]
+        state.with { mut s => s.truncate = true }
+        assert (try catalog_column_names(t)) is .Err(.Limit(_))
+        assert state.with { mut s => s.log.clone() } == ["details","columns","details","columns","names","names"]
+        state.with { mut s => s.log.clear(); s.tx = .Active }
+        let grid = Grid { columns: projected }
+        grid.mark_references(t)?
+        assert grid.references.is_empty()
+        assert state.with { mut s => s.log.clone() } == ["save rowboat_link_hints","hints","rollback rowboat_link_hints"]
+    }
+}
+
+test "catalog adapter verifies one snapshot and retries only a recoverable Explorer failure" {
+    let state = std.sync.Mutex.new(CatalogProbe {})
+    defer { let _ = state.into_inner() }
+    provide { std.sys.Host } { check_catalog_refresh(state)? }
+}
+
+priv fn check_catalog_refresh(state: std.sync.Mutex<CatalogProbe>) needs { std.sys.Fs,std.test.Asserts } fails { Error } {
+    let p = Profile { engine: .Postgres,database: "shop",..Profile.offline() }
+    provide { CatalogWire(state) } {
+        let info = inspect_session(p,"public")?
+        assert info.target == target_digest(p,.None)? && info.selected == "public" && info.warning.is_empty()
+        assert state.with { mut s => s.log.clone() } == ["refresh"]
+        let other = Profile { database: "other",..p.clone() }
+        assert (try inspect_session(other,"public")) is .Err(.Conflict(_))
+        state.with { mut s => s.log.clear(); s.deny = true; s.tx = .Active }
+        let fallback = inspect_session(p,"chosen")?
+        assert fallback.epoch == 7 && fallback.target == info.target && fallback.selected == "chosen"
+        assert fallback.warning.contains("catalog denied") && fallback.namespaces.is_empty()
+        assert state.with { mut s => s.log.clone() } == ["save rowboat_context","refresh","rollback rowboat_context",
+            "save rowboat_context","identity","rollback rowboat_context"]
+        state.with { mut s => s.log.clear(); s.tx = .Idle; s.cancel = true }
+        assert (try inspect_session(p,"public")) is .Err(.Cancelled(_))
+        state.with { mut s => s.cancel = false; s.lose = true }
+        assert (try inspect_session(p,"public")) is .Err(.Query(_))
+        assert state.with { mut s => s.log.clone() } == ["refresh","refresh"]
+    }
+}
+
+test "catalog deadline permits one identity check only for an idle refresh on the same target" {
+    let state = std.sync.Mutex.new(CatalogProbe { timeout: true })
+    defer { let _ = state.into_inner() }
+    provide { std.sys.Host,Native } { check_explorer_deadline(state)? }
+}
+
+priv fn check_explorer_deadline(state: std.sync.Mutex<CatalogProbe>)
+    needs { std.sys.Fs,Native,std.test.Asserts } fails { Error } {
+    let profile = Profile { engine: .Postgres,database: "shop",..Profile.offline() }
+    let target = target_digest(profile,.None)?
+    let t = Ticket.new(0)?
+    defer t.close()
+    provide { CatalogWire(state) } {
+        for work in [Work.Refresh("archive"),.Discover("archive")] {
+            let .Refreshed(info) = t.session_reply(work,profile,target)? else { assert false; return }
+            assert info.target == target && info.warning.contains("timed out") && info.selected == "archive"
+            assert info.namespaces.is_empty() && info.tables.is_empty() && info.schema == "public"
+        }
+        assert state.with { mut s => s.log.clone() } == ["refresh","identity","refresh","identity"]
+        state.with { mut s => s.log.clear(); s.identity_timeout = true }
+        assert (try t.session_reply(.Refresh("archive"),profile,target)) is .Err(.Deadline)
+        state.with { mut s => s.identity_timeout = false }
+        assert (try t.session_reply(.Refresh("archive"),profile,"different")) is .Err(.Conflict(_))
+        assert state.with { mut s => s.log.clone() } == ["refresh","identity","refresh","identity"]
+        state.with { mut s => s.log.clear() }
+        assert (try t.session_reply(.SelectNamespace("archive"),profile,target)) is .Err(.Deadline)
+        state.with { mut s => s.cancel = true }
+        assert (try t.session_reply(.Refresh("archive"),profile,target)) is .Err(.Cancelled(_))
+        state.with { mut s => s.cancel = false; s.lose = true }
+        assert (try t.session_reply(.Refresh("archive"),profile,target)) is .Err(.Deadline)
+        state.with { mut s => s.lose = false; s.tx = .Idle }
+        Native.cancel(t.token)
+        assert (try t.session_reply(.Refresh("archive"),profile,target)) is .Err(.Cancelled(_))
+        assert state.with { mut s => s.log.clone() } == ["refresh","refresh","refresh","refresh"]
+    }
+}
+
+/// Keep real main-file verification and connection ownership. Fail only the
+/// optional enumeration, after the tentative fallback from a detached schema.
+priv layer ExpiredExplorer(t: Ticket): Database needs { Database,Native,std.sys.Clock } {
+    fn execute(text: str,params: [sql.Val],options: Options) -> Report {
+        if text.contains("FROM pragma_table_list") {
+            t.restart(1)
+            std.sys.Clock.sleep(std.time.millis(3))
+        }
+        Database.execute(text,params,options)
+    }
+    ..
+}
+
+test "a SQLite Explorer deadline retains the prior scope and SQL session until a complete retry" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-expiry")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE orders(id INTEGER PRIMARY KEY)")?
+            let _ = select_sql("CREATE TEMP TABLE private_marker(value)")?
+            let _ = select_sql("INSERT INTO private_marker VALUES(734)")?
+            let target = identify_target(p)?.target
+            provide { ExpiredExplorer(t) } {
+                let .Refreshed(info) = t.session_reply(.Refresh("archive"),p,target)? else { assert false; return }
+                assert info.selected == "archive" && info.schema == "main" && info.target == target
+                assert info.warning.contains("timed out") && !info.warning.contains("committed")
+                assert info.tables.is_empty() && info.namespaces.is_empty()
+                assert scalar("SELECT value FROM private_marker")? == "734"
+                let _ = select_sql("BEGIN")?
+                assert (try t.session_reply(.Refresh("archive"),p,target)) is .Err(.Deadline)
+                assert Database.transaction() is .Active && (try t.check()) is .Err(.Deadline)
+                t.restart(5000)
+                let _ = select_sql("ROLLBACK")?
+            }
+            let .Refreshed(fresh) = t.session_reply(.Refresh("archive"),p,target)? else { assert false; return }
+            assert fresh.selected == "main" && fresh.tables.len() == 1 && fresh.warning.is_empty()
+            assert fresh.tables[0].table.name == "orders" && scalar("SELECT value FROM private_marker")? == "734"
+        }
+    }
+}
+
+test "catalog adapter keeps SQLite completion, structure and Explorer reads distinct" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-catalog")?
+        defer dir.close_quiet()
+        let profile = file_profile(dir.join("catalog")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(profile,"",ticket)?
+        defer db.close()
+        provide { Connected(db,ticket) } {
+            let _ = select_sql("CREATE TABLE parent(id INTEGER PRIMARY KEY)")?
+            let _ = select_sql("CREATE TABLE child(id INTEGER PRIMARY KEY, ref INTEGER DEFAULT 0 REFERENCES parent)")?
+            let table = Table { schema: "main",name: "child" }
+            assert !catalog_version()?.is_empty()
+            assert catalog_column_names(table)? == ["id","ref"]
+            let cols = catalog_columns(table)?
+            assert !cols[0].primary_key && cols[1].default_value.is_none()
+            let details = catalog_details(table,move cols)?
+            assert details.info.columns[0].primary_key && details.info.columns[1].default_value == .Some("0")
+            assert details.singles == ["ref"] && relationships(table)?.len() == 1
+            assert constraints(table)?.len() == 5 && neighborhood(table)?.edges.len() == 1
+            let info = inspect_session(profile,"main")?
+            assert info.tables.len() == 2 && info.file.is_some() && info.target == identify_target(profile)?.target
+            let wrong = file_profile(dir.join("missing")?,.CreateIfMissing)?
+            assert (try inspect_session(wrong,"main")) is .Err(.Conflict(_))
+            assert namespace_page("main")?.tables == info.tables && search_relations()? == info.tables
+            assert (try namespace_page("missing")) is .Err(.Input(_))
+            assert databases()? == search_path()? && namespaces(true)? == ["temp","main"]
+            let _ = select_sql("CREATE TEMP TABLE child(local_id INTEGER)")?
+            let index = name_index("temp")?
+            assert index.path == ["temp","main"]
+            assert index.resolve("","child") == .Some(Table { schema: "temp",name: "child" })
+            assert resolve_definition(Table { schema: "MAIN",name: "CHILD" })? == table
+            assert (try name_index("missing")) is .Err(.Input(_))
+            let projection = transfer_columns(table)?
+            assert projection[0].primary_key && projection[1].default_value == .Some("0")
+            assert Database.transaction() is .Idle
+        }
+    }
+}

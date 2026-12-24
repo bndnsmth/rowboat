@@ -1,0 +1,96 @@
+namespace rowboat
+
+layer CountingCompare(counter: std.sync.Mutex<u64>): CompareProgress {
+    fn check() fails { Error } {
+        let done = counter.with { mut c => if c == 0 { true } else { c -= 1; false } }
+        if done { fail .Cancelled(2) }
+    }
+}
+
+layer Uninterrupted: CompareProgress { fn check() {} }
+
+test "retained results compare exact scalar bytes, match reordered composite keys and reject stale mappings" {
+    provide { Uninterrupted } {
+        let pk = Column { name: "id",primary_key: true,data_type: "int" }
+        let k = Column { name: "kind",primary_key: true }
+        let col = Column { name: "value",data_type: " text " }
+        let a = Grid { complete: true,columns: [pk.clone(),k.clone(),col],rows: [
+            [.Text("2"),.Text("z"),.Text("1.00")],
+            [.Text("1"),.Binary([23]),.Null],
+            [.Text("2"),.Text("a"),.Text("same")],
+            [.Binary([49]),.Text("a"),.Binary([])]
+        ] }
+        let b = Grid { complete: true,columns: [k.clone(),Column { name: "value",data_type: "TEXT" },pk.clone()],rows: [
+            [.Text("a"),.Text("same"),.Text("2")],
+            [.Text("z"),.Text("1.0"),.Text("2")],
+            [.Text("a"),.Binary([]),.Text("1")],
+            [.Binary([23]),.Text(""),.Text("1")]
+        ] }
+        let m = suggest_mapping(a,b)
+        assert m.keys.len() == 2 && m.columns.len() == 3 && m.keys[0].right == 2
+        let n = comparison_bytes(a.rows.len(),b.rows.len())
+        assert (try compare_rows(a,b,m,n-1)).is_err()
+        let diff = compare_rows(a,b,m,n)?
+        assert diff.rows == [RowDelta.Added(2),.Changed(1,3),.Changed(0,1),.Removed(3)]
+        assert !diff.partial && diff.changed == 2 && diff.added == 1 && diff.removed == 1 && diff.unchanged == 1
+        assert compare_rows(a,b,m,n,true)?.partial
+        assert compare_rows(a,a,suggest_mapping(a,a),n)?.rows.is_empty()
+        let missing = b.clone()
+        missing.columns[0].name = "alias"
+        assert suggest_mapping(a,missing).keys.is_empty()
+        missing.columns[0].name = "id"
+        assert suggest_mapping(a,missing).columns.len() == 1
+        missing.columns[0].data_type = "blob"
+        assert (try m.validate(a,missing)).is_err()
+        let broken = m.clone()
+        broken.keys.push(ColumnPair { left: 2,right: 2 })
+        assert (try broken.validate(a,b)).is_err()
+        broken = m.clone()
+        broken.columns[0].right = 3
+        assert (try broken.validate(a,b)).is_err()
+        b.rows[1][0] = .Text("a")
+        assert (try compare_rows(a,b,m,n)) is .Err(Error.Input(reason)) && reason.contains("duplicate")
+        b.rows[1][0] = .Null
+        assert (try compare_rows(a,b,m,n)) is .Err(Error.Input(reason)) && reason.contains("NULL")
+        b.rows[1] = []
+        assert (try compare_rows(a,b,m,n)) is .Err(Error.Conflict(_))
+    }
+}
+
+priv fn limited_comparison(g: Grid,m: ResultMapping,counter: std.sync.Mutex<u64>) -> RowComparison fails { Error } {
+    provide { CountingCompare(counter) } { compare_rows(g,g,m,MIB)? }
+}
+
+test "id is only suggested for unique non-null values; an interrupt within sorting abandons the comparison" {
+    let g = Grid { columns: [Column { name: "id" }] }
+    assert suggest_mapping(g,g).keys.is_empty()
+    g.rows.push([.Null])
+    assert suggest_mapping(g,g).keys.is_empty()
+    g.rows[0] = [.Text("01")]
+    g.rows.push([.Text("01")])
+    assert suggest_mapping(g,g).keys.is_empty()
+    g.rows[1] = [.Text("1")]
+    let m = suggest_mapping(g,g)
+    assert m.keys.len() == 1
+    for i in 2..1024 { g.rows.push([.Text("$i")]) }
+    let counter = std.sync.Mutex.new(17u64)
+    defer { let _ = counter.into_inner() }
+    assert (try limited_comparison(g,m,counter)) is .Err(Error.Cancelled(2))
+    assert g.rows[8][0] == .Text("8")
+}
+
+test "pin mapping ignores Unicode whitespace around type metadata and keeps original cell bytes" {
+    let a = Grid { columns: [Column { name: "id",data_type: "\u{2003}Int8\u{a0}" }],
+        rows: [[.Text("1")],[.Text(" 1")],[.Binary([49])]],complete: true }
+    let b = a.clone()
+    b.columns[0].data_type = "INT8"
+    b.rows[1][0] = .Text("\u{2002}1")
+    let m = suggest_mapping(a,b)
+    assert m.keys == [ColumnPair { left: 0,right: 0 }] && m.columns == m.keys
+    provide { Uninterrupted } {
+        let diff = compare_rows(a,b,m,MIB)?
+        assert diff.unchanged == 2 && diff.rows == [RowDelta.Removed(1),.Added(1)]
+    }
+    b.columns[0].data_type = "\0Int8"
+    assert suggest_mapping(a,b).columns.is_empty()
+}

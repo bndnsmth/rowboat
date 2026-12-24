@@ -1,0 +1,701 @@
+namespace rowboat
+
+/// Both panes edit one revisioned Blood document. Layout is cached once per
+/// revision and each pane retains its own grapheme selection and scroll.
+struct Editor {
+    read_only: bool = false
+    plain_limit: u64 = 0
+    document: ui.doc.Document = ui.doc.Document.new("",ui.doc.HistoryLimit { edits: 256, bytes: 8388608 })
+    selections: Vec<EditSelection> = []
+    marked: Option<EditSelection> = .None
+    preedit: Option<Composition> = .None
+    text: str = ""
+    blank: bool = true
+    // Computed only for file-backed editors. Keep the fingerprint on the
+    // document itself; replacing an editor can reuse its revision number.
+    file_digest: Option<str> = .None
+    lines: Vec<u64> = [0]
+    widest: u64 = 0
+    positions: Vec<SourcePosition> = []
+    marks: Vec<LineMark> = []
+    tokens: Vec<SyntaxRun> = []
+    left: Pane = Pane { session: ui.doc.EditorSession<u64> { owner: 0 } }
+    right: Pane = Pane { session: ui.doc.EditorSession<u64> { owner: 1 } }
+    second: bool = false
+    split: bool = false
+    linked: Option<Linked> = .None
+    completion: Option<Suggestions> = .None
+    offer: u64 = 0
+    selected: u64 = 0
+    completion_revision: u64 = 0
+    completion_caret: u64 = 0
+    deliberate: bool = false
+    statements: Result<Vec<Span>,BoundaryIssue> = .Ok([])
+}
+
+/// The document owns undo/redo text. Keep only the invoking pane's range
+/// at each step; the range replaced by a transform can be wider than the
+/// SQL the user chose to run. Never infer that choice from the splice.
+@derive(Copy)
+struct EditSelection {
+    before: ui.doc.Selection
+    after: ui.doc.Selection
+    comment: Option<Engine> = .None
+}
+
+/// Marked text belongs to a single input surface. It cannot appear in a
+/// document revision, command, clipboard, archive, parameter or SQL request.
+struct Composition {
+    owner: u64
+    text: str
+    caret: u64
+}
+
+fn Editor.composing(ed: Editor) -> bool { ed.preedit.is_some() }
+
+struct Pane {
+    session: ui.doc.EditorSession<u64>
+    scroll_x: f32 = 0.0
+    focused: bool = false
+    dragging: bool = false
+    width: f32 = 860.0
+    height: f32 = 240.0
+    advance: f32 = 9.0
+    line_h: f32 = 23.0
+    preferred_column: Option<u64> = .None
+}
+
+/// Sparse positions for long lines. Both directions of navigation use the
+/// same grapheme boundaries, including wide characters and expanded tabs.
+@derive(Copy)
+struct LineMark { row: u64, at: u64, column: u64 }
+
+priv const MARK_STEP: u64 = 512
+
+/// Source ranges use LF and Unicode scalar counts. AppKit uses UTF-16 offsets.
+/// Store one checkpoint per 4 KiB, independently of any displayed CR breaks,
+/// tabs, or wide graphemes. A lookup then inspects at most one partial block.
+@derive(Copy,Eq)
+struct SourcePosition { line: u64 = 1, column: u64 = 1, utf16: u32 = 0 }
+
+priv const POSITION_STEP: u64 = 4096
+
+priv fn SourcePosition.advance(mut p: SourcePosition,text: str,appkit: bool) {
+    if std.bytes.rfind_byte(text,'\n') is .Some(last) {
+        p.line += std.bytes.count_byte(text,'\n')
+        p.column = 1+text[last+1..text.len()].char_count()
+    } else { p.column += text.char_count() }
+    if appkit { p.utf16 += ui.edit_utf16(text,0,text.len(),text.len()) }
+}
+
+fn Editor.index_positions(mut ed: Editor,appkit: bool) {
+    ed.positions.clear()
+    let p = SourcePosition {}
+    let start = 0u64
+    for i in 0..ed.text.len()/POSITION_STEP {
+        let end = ed.text.floor_char_boundary((i+1)*POSITION_STEP)
+        p.advance(ed.text[start..end],appkit)
+        ed.positions.push(p)
+        start = end
+    }
+    trim_index(mut ed.positions)
+}
+
+priv fn Editor.source_block(ed: Editor,at: u64) -> (u64,SourcePosition) {
+    let i = at/POSITION_STEP
+    if i == 0 { return (0,SourcePosition {}) }
+    (ed.text.floor_char_boundary(i*POSITION_STEP),ed.positions[i-1])
+}
+
+fn Editor.utf16_offset(ed: Editor,at: u64) -> u32 {
+    let (start,p) = ed.source_block(at)
+    p.utf16+ui.edit_utf16(ed.text,start,at-start,at-start)
+}
+
+priv fn measure_line(text: str,row: u64,start: u64,end: u64,mut marks: Vec<LineMark>) -> u64 {
+    let column = 0u64
+    let at = start
+    while at+MARK_STEP < end {
+        let next = std.num.min(end,ui.doc.boundary(text,at+MARK_STEP,.After))
+        column += cells(text[at..next])
+        marks.push(LineMark { row,at: next,column })
+        at = next
+    }
+    column+cells(text[at..end])
+}
+
+priv fn Editor.line_mark(ed: Editor,row: u64,at: u64,column: u64) -> LineMark {
+    let lo = 0u64
+    let hi = ed.marks.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let m = ed.marks[mid]
+        if m.row < row || m.row == row && m.at <= at && m.column <= column { lo = mid+1 }
+        else { hi = mid }
+    }
+    if lo > 0 && ed.marks[lo-1].row == row { return ed.marks[lo-1] }
+    LineMark { row,at: ed.lines[row],column: 0 }
+}
+
+fn Editor.new(text: str, engine: Engine) -> Editor {
+    Editor.from_text(text.clone(),engine)
+}
+
+fn Editor.from_text(move text: str, engine: Engine) -> Editor {
+    let document = ui.doc.Document.new(text.clone(),ui.doc.HistoryLimit { edits: 256, bytes: 8388608 })
+    let ed = Editor { text: move text,document: move document }
+    ed.index(engine)
+    ed
+}
+
+fn Editor.plain(text: str,limit: u64) -> Editor {
+    let ed = Editor { plain_limit: limit,text: text.clone(),
+        document: ui.doc.Document.new(text.clone(),ui.doc.HistoryLimit { edits: 128,bytes: limit*4 }) }
+    ed.rebuild_lines(false)
+    ed
+}
+
+fn Editor.index_lines(mut ed: Editor, engine: Engine) {
+    let bare_cr = if (try engine.syntax()) is .Ok(s) { ed.plain_limit == 0 && s.quotes.bare_cr } else { false }
+    ed.rebuild_lines(bare_cr)
+}
+
+fn Editor.rebuild_lines(mut ed: Editor,bare_cr: bool) {
+    ed.lines.clear()
+    ed.marks.clear()
+    ed.lines.push(0)
+    let bytes: [u8] = ed.text
+    let at = 0u64
+    while at < bytes.len {
+        let end = if bare_cr { std.bytes.find_byte2(bytes,at,bytes.len,'\n','\r') }
+            else { std.bytes.find_byte(bytes,at,bytes.len,'\n') }
+        if end == bytes.len { break }
+        at = end+1
+        if bytes[end] == '\r' && at < bytes.len && bytes[at] == '\n' { at += 1 }
+        ed.lines.push(at)
+    }
+    ed.widest = 0
+    for i in 0..ed.lines.len() {
+        let end = ed.line_end(i)
+        let width = measure_line(ed.text,i,ed.lines[i],end,mut ed.marks)
+        ed.widest = std.num.max(ed.widest,width)
+    }
+    trim_index(mut ed.lines)
+    trim_index(mut ed.marks)
+    ed.index_positions(std.os.macos())
+    // Replacing a long selection may leave either pane scrolled past EOF.
+    // Reconcile both viewports without disturbing the other pane's caret.
+    ed.left.constrain(ed.lines.len(),ed.widest)
+    ed.right.constrain(ed.lines.len(),ed.widest)
+}
+
+fn Editor.index(mut ed: Editor, engine: Engine) {
+    ed.index_lines(engine)
+    if ed.plain_limit != 0 { return }
+    ed.blank = blank_text(ed.text)
+    highlight_sql(ed.text,engine,mut ed.tokens)
+    let previous = match std.mem.replace(mut ed.statements,.Ok([])) {
+        .Ok(ranges) => move ranges
+        .Err(_) => []
+    }
+    ed.statements = try statement_index(ed.text,engine,move previous)
+    ed.dismiss_suggestions()
+}
+
+fn Editor.pane(ed: Editor) -> view Pane from { ed } { if ed.second { ed.right } else { ed.left } }
+fn Editor.caret(ed: Editor) -> u64 { ed.pane().session.selection.caret }
+
+fn Editor.line(ed: Editor, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = ed.lines.len()
+    while hi > lo+1 {
+        let mid = (lo+hi)/2
+        if ed.lines[mid] > offset { hi = mid } else { lo = mid }
+    }
+    lo
+}
+
+fn Editor.line_end(ed: Editor, line: u64) -> u64 {
+    if line+1 >= ed.lines.len() { return ed.text.len() }
+    let end = ed.lines[line+1]-1
+    if end > ed.lines[line] && ed.text.byte(end) == '\n' && ed.text.byte(end-1) == '\r' { end-1 } else { end }
+}
+
+fn Editor.span(ed: Editor) -> Span {
+    let s = ed.pane().session.selection
+    Span { start: std.num.min(s.anchor,s.caret), end: std.num.max(s.anchor,s.caret) }
+}
+
+fn Editor.selected_text(ed: Editor) -> str {
+    let r = ed.span()
+    ed.text[r.start..r.end].clone()
+}
+
+fn cells(text: str) -> u64 {
+    // str_width counts controls as zero. Avoid allocating a tab-expanded
+    // copy of the entire line for every mouse move or caret update.
+    text.str_width()+4*std.bytes.count_byte(text,9)
+}
+
+fn Editor.column(ed: Editor, at: u64) -> u64 {
+    let row = ed.line(at)
+    if at-ed.lines[row] < MARK_STEP { return cells(ed.text[ed.lines[row]..at]) }
+    let m = ed.line_mark(row,at,std.u64.MAX)
+    m.column+cells(ed.text[m.at..at])
+}
+
+/// SQL ranges use one-based Unicode scalar positions and LF line breaks.
+/// Display columns also account for tabs, grapheme widths and PostgreSQL CR.
+priv fn Editor.coordinates(ed: Editor,at: u64) -> str {
+    let (start,p) = ed.source_block(at)
+    p.advance(ed.text[start..at],false)
+    "L${p.line}:${p.column}"
+}
+
+fn Editor.range_label(ed: Editor,r: Span) -> str {
+    "${ed.coordinates(r.start)}–${ed.coordinates(r.end)}"
+}
+
+fn Editor.run_hint(ed: Editor,scope: RunScope) -> str {
+    let title = match scope { .Selection => "Run selection",.All => "Run all",.Current => "Run current" }
+    try {
+        let span = ed.run_span(scope)?
+        "$title · ${ed.range_label(span)}"
+    } catch { e => if ed.composing() || ed.text.is_empty() { e.message() } else { "${e.message()} · select SQL or use Run all" } }
+}
+
+fn Editor.offset(ed: Editor, row: u64, column: u64) -> u64 {
+    let i = std.num.min(row,ed.lines.len()-1)
+    let end = ed.line_end(i)
+    let m = ed.line_mark(i,end,column)
+    let at = m.at
+    let n = m.column
+    while at < end {
+        let cluster = std.text.cluster_bounded(ed.text,at,end)
+        n += if ed.text.byte(at) == '\t' { 4 } else { cluster.width }
+        if n > column { break }
+        at = cluster.end
+    }
+    at
+}
+
+/// Clip before copying or submitting a text run to the native painter.
+/// Never start inside a grapheme, or let half a wide glyph cover the gutter.
+fn Editor.visible_line(ed: Editor,row: u64,first: u64,columns: u64) -> Span {
+    let end = ed.line_end(row)
+    let at = if first == 0 { ed.lines[row] } else { ed.offset(row,first) }
+    if first > 0 && at < end && ed.column(at) < first { at = ui.next_utf8_cluster(ed.text,at,end) }
+    if at == end { return Span { start: end,end } }
+    let stop = if end-at <= columns && !ed.text[at..end].contains("\t") { end }
+        else { ed.offset(row,first+columns) }
+    Span { start: at,end: std.num.max(at,stop) }
+}
+
+fn clamp(x: f32, low: f32, high: f32) -> f32 { std.num.max(low,std.num.min(high,x)) }
+fn positive(x: f32) -> u64 { clamp(x,0.0,2147483647.0).to_i64().to_u64() }
+
+priv fn Pane.reveal(mut p: Pane,row: u64,column: u64) {
+    let r = row.to_f32() * p.line_h
+    let c = column.to_f32() * p.advance
+    p.session.scroll_y = clamp(p.session.scroll_y,std.num.max(0.0,r+2.0*p.line_h-p.height),r)
+    let context = clamp(p.width-84.0,0.0,8.0*p.advance)
+    p.scroll_x = clamp(p.scroll_x,std.num.max(0.0,c+84.0-p.width),std.num.max(0.0,c-context))
+}
+
+priv fn Pane.constrain(mut p: Pane,lines: u64,widest: u64) {
+    p.scroll_x = clamp(p.scroll_x,0.0,widest.to_f32()*p.advance+84.0-p.width)
+    p.session.scroll_y = clamp(p.session.scroll_y,0.0,lines.to_f32()*p.line_h+24.0-p.height)
+}
+
+fn Editor.reveal(mut ed: Editor) {
+    let at = ed.caret()
+    let row = ed.line(at)
+    let column = ed.column(at)
+    if ed.second { ed.right.reveal(row,column) } else { ed.left.reveal(row,column) }
+}
+
+/// Marked text is a temporary replacement at the beginning of a selection.
+/// Scroll its display copy only. Cancelling composition restores the exact
+/// document viewport, even in a mirror showing a different part of the line.
+fn Editor.display_pane(ed: Editor,source: Pane,advance: f32,line_h: f32) -> Pane {
+    let p = source.clone()
+    let .Some(mark) = ed.preedit else { return p }
+    if mark.owner != p.session.owner { return p }
+    p.advance = advance
+    p.line_h = line_h
+    let selection = p.session.selection
+    let start = std.num.min(selection.caret,selection.anchor)
+    let row = ed.line(start)
+    let column = ed.column(start)
+    let width = cells(mark.text)
+    if width.to_f32()*advance+84.0 <= p.width {
+        p.reveal(row,column)
+        p.reveal(row,column+width)
+    } else {
+        p.reveal(row,column+cells(mark.text[0..mark.caret]))
+    }
+    p
+}
+
+/// A result frame or font change can move the caret without an input
+/// event. Reconcile once per geometry change, never on ordinary scroll.
+fn Editor.resize_pane(mut ed: Editor,second: bool,rect: ui.Rect,line_h: f32,advance: f32 = 9.0) -> bool {
+    if rect.w <= 0.0 || rect.h <= 0.0 { return false }
+    let pane = if second { ed.right } else { ed.left }
+    if pane.width == rect.w && pane.height == rect.h && pane.line_h == line_h && pane.advance == advance { return false }
+    let caret = pane.session.selection.caret
+    let row = ed.line(caret)
+    let column = ed.column(caret)
+    if second {
+        ed.right.resize(rect,line_h,advance,row,column)
+        ed.right.constrain(ed.lines.len(),ed.widest)
+    } else {
+        ed.left.resize(rect,line_h,advance,row,column)
+        ed.left.constrain(ed.lines.len(),ed.widest)
+    }
+    true
+}
+
+priv fn Pane.resize(mut p: Pane,rect: ui.Rect,line_h: f32,advance: f32,row: u64,column: u64) {
+    p.width = rect.w
+    p.height = rect.h
+    p.line_h = line_h
+    p.advance = advance
+    p.reveal(row,column)
+}
+
+priv fn Pane.select(mut p: Pane,range: ui.doc.Selection) {
+    p.session.selection = range
+    p.preferred_column = .None
+}
+
+fn Editor.select(mut ed: Editor, anchor: u64, caret: u64) {
+    ed.preedit = .None
+    let range = ui.doc.Selection { anchor: ui.doc.boundary(ed.text,anchor,.Before), caret: ui.doc.boundary(ed.text,caret,.Before) }
+    if ed.second { ed.right.select(range) } else { ed.left.select(range) }
+    ed.dismiss_suggestions()
+    ed.reveal()
+}
+
+/// Invalidate any worker reply too. Moving back to the same byte must never
+/// re-enable Tab/Enter on a previously dismissed list.
+fn Editor.dismiss_suggestions(mut ed: Editor) {
+    ed.completion = .None
+    ed.offer = 0
+    ed.completion_caret = std.u32.MAX_U64
+    ed.deliberate = false
+}
+
+fn suggestion_trigger(text: str) -> bool {
+    if text == "." || text == "_" { return true }
+    if text.is_empty() || text.len() > 4 || text.char_count() != 1 { return false }
+    for c: u32 in text.chars() { return word_alphanumeric(std.text.Char(c)) }
+    false
+}
+
+fn Editor.splice(mut ed: Editor, edit: ui.doc.Edit, engine: Engine,
+    result: Option<ui.doc.Selection> = .None,comment: Option<Engine> = .None) {
+    if edit is .Replace { text,.. } {
+        if ed.plain_limit != 0 && (try ed.accept_size(text.len())).is_err() { return }
+    }
+    let before = ed.pane().session.selection
+    let cursor = ed.document.undo_len()
+    let .Some(d) = ed.document.apply(ed.document.rev(),edit) else { return }
+    ed.linked = .None
+    let _ = ed.left.session.remap(ed.document,d)
+    let _ = ed.right.session.remap(ed.document,d)
+    ed.text = ed.document.to_str()
+    if ed.file_digest.is_some() { ed.file_digest = .Some(digest_text(ed.text)) }
+    ed.index(engine)
+    let end = d.at+d.inserted_len
+    let next = result ?? ui.doc.Selection { anchor: end,caret: end }
+    let kept = ed.document.undo_len()
+    match edit {
+        .Undo => if kept < ed.selections.len() { next = ed.selections[kept].before }
+        .Redo => if cursor < ed.selections.len() { next = ed.selections[cursor].after }
+        .Replace { .. } => {
+            ed.selections.truncate(cursor)
+            ed.selections.push(EditSelection { before,after: next,comment })
+            ed.selections.drop_front(ed.selections.len()-kept)
+        }
+    }
+    ed.select(next.anchor,next.caret)
+    // Even a single replacement larger than the document history budget
+    // can be toggled back immediately without broadening the selection.
+    ed.marked = if comment.is_some() { .Some(EditSelection { before,after: ed.pane().session.selection,comment }) }
+        else if kept > 0 && kept <= ed.selections.len() && ed.selections[kept-1].comment.is_some() { .Some(ed.selections[kept-1]) }
+        else { .None }
+}
+
+fn Editor.replace(mut ed: Editor, text: str, engine: Engine) {
+    if text.contains("\0") { return }
+    if ed.linked_replace(text,engine) { return }
+    let selection = ed.pane().session.selection
+    ed.splice(.Replace { selection,text: text.clone() },engine)
+}
+
+fn Editor.step(ed: Editor, unit: ui.CaretUnit, right: bool) -> u64 {
+    let at = ed.caret()
+    if unit is .Line {
+        let row = ed.line(at)
+        return if right { ed.line_end(row) } else { ed.lines[row] }
+    }
+    ui.edit_step(ed.text,0,ed.text.len(),at,right,unit)
+}
+
+fn Editor.edit_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, engine: Engine) {
+    if ed.composing() {
+        if key is .Escape { ed.preedit = .None }
+        return
+    }
+    if ed.linked.is_some() {
+        if key is .Tab { ed.navigate(mods.shift); return }
+        if key is .Escape { ed.linked = .None }
+    }
+    let s = ed.span()
+    let sel = ed.pane().session.selection
+    // Blood's shared edit_key uses Home/End for a single-line field. The
+    // document shortcuts span all lines, even with a reversed selection.
+    if mods.cmd && (key is .Home || key is .End || std.os.macos() && (key is .Up || key is .Down)) {
+        let to = if key is .Home || key is .Up { 0u64 } else { ed.text.len() }
+        ed.select(if mods.shift { sel.anchor } else { to },to)
+        return
+    }
+    if key is .Up || key is .Down || key is .PageUp || key is .PageDown {
+        let row = ed.line(sel.caret)
+        let n: u64 = if key is .PageUp || key is .PageDown { std.num.max(2u64,positive(ed.pane().height / ed.pane().line_h))-1 } else { 1 }
+        let dest = if key is .Down || key is .PageDown { row+n } else { std.num.max(row,n)-n }
+        let target = ed.pane().preferred_column ?? ed.column(sel.caret)
+        let offset = ed.offset(dest,target)
+        ed.select(if mods.shift { sel.anchor } else { offset },offset)
+        if ed.second { ed.right.preferred_column = .Some(target) } else { ed.left.preferred_column = .Some(target) }
+        return
+    }
+    if key is .Enter {
+        if ed.plain_limit != 0 { ed.replace("\n",engine); return }
+        let start = ed.lines[ed.line(s.start)]
+        let end = start
+        while end < s.start && (ed.text.byte(end) == ' ' || ed.text.byte(end) == '\t') { end += 1 }
+        ed.replace("\n${ed.text[start..end]}",engine)
+        return
+    }
+    if key is .Tab { ed.replace("    ",engine); return }
+    if key is .Space && !mods.cmd && !mods.opt && !mods.ctrl { ed.replace(" ",engine); return }
+    if key is .Escape { ed.select(sel.caret,sel.caret); return }
+    match ui.edit_key(key,mods) {
+        .SelectAll => ed.select(0,ed.text.len())
+        .Move { unit,right,extend } => {
+            let at = if !extend && s.start != s.end && unit is .Grapheme { if right { s.end } else { s.start } }
+                else { ed.step(unit,right) }
+            ed.select(if extend { sel.anchor } else { at },at)
+        }
+        .Delete { unit,right } => {
+            if s.start == s.end && ed.linked.is_none() {
+                let selection = ui.doc.Selection { anchor: sel.anchor,caret: ed.step(unit,right) }
+                ed.splice(.Replace { selection,text: "" },engine)
+                return
+            }
+            if s.start == s.end { ed.select(sel.anchor,ed.step(unit,right)) }
+            ed.replace("",engine)
+        }
+        .Undo => ed.splice(.Undo,engine)
+        .Redo => ed.splice(.Redo,engine)
+        _ => ()
+    }
+}
+
+fn Editor.toggle_comments(mut ed: Editor, engine: Engine) {
+    if ed.composing() { return }
+    let s = ed.span()
+    let first = ed.line(s.start)
+    let last = ed.line(s.end)
+    if last > first && s.end == ed.lines[last] { last -= 1 }
+    let uncomment = for i in first..last+1 {
+        let pos = ed.indent_end(i)
+        if pos < ed.line_end(i) && !ed.text[pos..ed.line_end(i)].starts_with("--") { break false }
+    } else { true }
+    let text = ""
+    let original = ed.pane().session.selection
+    let mapped = ui.doc.Selection { anchor: s.start,caret: s.end }
+    for i in first..last+1 {
+        let start = ed.lines[i]
+        let end = ed.line_end(i)
+        let pos = ed.indent_end(i)
+        text.push(ed.text[start..pos])
+        if pos != end {
+            let at = ed.lines[first]+text.len()
+            let body = pos
+            if uncomment {
+                pos += 2
+                if pos < end && ed.text.byte(pos) == ' ' { pos += 1 }
+            } else { text.push("-- ") }
+            mapped = ui.doc.remap_selection(mapped,ui.doc.EditDelta { at,deleted_len: pos-body,
+                inserted_len: if uncomment { 0 } else { 3 },rev: ed.document.rev()+1 })
+            // Running a newly commented selection must include the first
+            // marker, even when the original selection began mid-line.
+            if !uncomment && s.start != s.end { mapped.anchor = std.num.min(mapped.anchor,at) }
+            text.push(ed.text[pos..end])
+        }
+        if i < last { text.push(ed.text[end..ed.lines[i+1]]) }
+    }
+    if original.anchor > original.caret { mapped = ui.doc.Selection { anchor: mapped.caret,caret: mapped.anchor } }
+    if uncomment && ed.marked is .Some(prior) && prior.comment == .Some(engine) && prior.after == original {
+        mapped = prior.before
+    }
+    let selection = ui.doc.Selection { anchor: ed.lines[first],caret: ed.line_end(last) }
+    if text == ed.text[selection.anchor..selection.caret] { return }
+    ed.splice(.Replace { selection,text: move text },engine,.Some(mapped),if uncomment { .None } else { .Some(engine) })
+}
+
+fn Editor.indent_end(ed: Editor,i: u64) -> u64 {
+    let pos = ed.lines[i]
+    let end = ed.line_end(i)
+    while pos < end && (ed.text.byte(pos) == ' ' || ed.text.byte(pos) == '\t') { pos += 1 }
+    pos
+}
+
+fn Editor.scope(ed: Editor) -> RunScope {
+    let s = ed.span()
+    if s.start < s.end { .Selection } else { .Current }
+}
+
+fn Editor.current_issue(ed: Editor) -> Option<BoundaryIssue> {
+    match ed.statements {
+        .Err(issue) => .Some(issue.clone())
+        .Ok(ranges) => if ranges.is_empty() {
+            .Some(BoundaryIssue { offset: ed.caret(),cause: .Input("No statement at the caret") })
+        } else { .None }
+    }
+}
+
+fn Editor.run_span(ed: Editor, scope: RunScope) -> Span fails { Error } {
+    if ed.composing() { fail .Conflict("Finish composing text before running SQL") }
+    let s = ed.span()
+    if s.end > ed.text.len() || !ed.text.is_char_boundary(s.start) || !ed.text.is_char_boundary(s.end) {
+        fail .Conflict("Editor range is no longer valid")
+    }
+    match scope {
+        .All => Span { end: ed.text.len() }
+        .Selection => if s.start == s.end { fail .Input("Select SQL to run") } else { s }
+        .Current => match ed.statements {
+            .Ok(ranges) => current_span(ranges,ed.caret())?
+            .Err(issue) => fail issue.cause.clone()
+        }
+    }
+}
+
+fn Editor.select_statement(mut ed: Editor) fails { Error } {
+    if ed.composing() { return }
+    if ed.current_issue() is .Some(issue) {
+        let at = issue.offset
+        ed.select(at,at)
+        return
+    }
+    let span = ed.run_span(.Current)?
+    ed.select(span.start,span.end)
+}
+
+fn Editor.format(mut ed: Editor, engine: Engine) fails { Error } {
+    if ed.composing() { return }
+    let s = ed.span()
+    let at = ed.caret()
+    if s.start == s.end {
+        if ed.blank { return }
+        let formatted = format_edit(ed.text,engine)?
+        let selection = ui.doc.Selection { caret: ed.text.len() }
+        ed.splice(.Replace { selection,text: move formatted },engine,.Some(ui.doc.Selection { anchor: at,caret: at }))
+    } else {
+        // Preserve delimiters at both ends. Removing just one selected
+        // newline could turn the following SQL into part of a line comment.
+        let inner = trim_space_span(ed.text,s.start,s.end)
+        if inner.start == inner.end { return }
+        let selection = ui.doc.Selection { anchor: inner.start,caret: inner.end }
+        let formatted = format_edit(ed.text[inner.start..inner.end],engine)?
+        let end = s.end-(inner.end-inner.start)+formatted.len()
+        let next = if at == s.end { ui.doc.Selection { anchor: s.start,caret: end } }
+            else { ui.doc.Selection { anchor: end,caret: s.start } }
+        ed.splice(.Replace { selection,text: move formatted },engine,.Some(next))
+    }
+}
+
+fn Editor.accept(mut ed: Editor, i: u64, engine: Engine) {
+    if ed.composing() { return }
+    let .Some(found) = ed.completion else { return }
+    if i >= found.items.len() || ed.completion_revision != ed.document.rev() || ed.caret() != ed.completion_caret ||
+        ed.span().start != ed.span().end { return }
+    let text = found.items[i].insert_text.clone()
+    let span = found.replacement
+    ed.splice(.Replace { selection: ui.doc.Selection { anchor: span.start,caret: span.end },text: move text },engine)
+}
+
+priv fn Pane.observe(mut p: Pane,e: ui.InputEvent,advance: f32,line_h: f32,lines: u64,widest: u64) {
+    p.advance = advance
+    p.line_h = line_h
+    if e.rect.w > 0.0 && e.rect.h > 0.0 { p.width = e.rect.w; p.height = e.rect.h }
+    match e.kind {
+        .Wheel { dx,dy,.. } => {
+            p.session.scroll_y += dy
+            p.scroll_x += dx
+        }
+        .Down { .. } => { p.dragging = true; p.focused = true }
+        .Focus => p.focused = true
+        .Cancel | .Blur | .Up { .. } => p.dragging = false
+        _ => ()
+    }
+    p.constrain(lines,widest)
+}
+
+fn Editor.input(mut ed: Editor, second: bool, e: ui.InputEvent, advance: f32, line_h: f32, engine: Engine) {
+    if e.kind is .Blur {
+        if second == ed.second { ed.preedit = .None }
+        if second { ed.right.focused = false; ed.right.dragging = false }
+        else { ed.left.focused = false; ed.left.dragging = false }
+        return
+    }
+    let prev = ed.second
+    ed.second = second
+    if prev != second && !(e.kind is .Wheel { .. } || e.kind is .Move) { ed.dismiss_suggestions(); ed.preedit = .None }
+    if second { ed.right.observe(e,advance,line_h,ed.lines.len(),ed.widest) }
+    else { ed.left.observe(e,advance,line_h,ed.lines.len(),ed.widest) }
+    if e.kind is .Wheel { .. } {
+        ed.dismiss_suggestions()
+        ed.second = prev
+        return
+    }
+    match e.kind {
+        .Key { key,.. } => {
+            if ed.completion is .Some(box) && !box.items.is_empty() {
+                let plain = e.mods == ui.Mods {}
+                if plain && (key is .Enter && ed.deliberate || key is .Tab) { ed.accept(ed.selected,engine); return }
+                if plain && key is .Down { ed.selected = if ed.deliberate { (ed.selected+1)%box.items.len() } else { 0 }; ed.deliberate = true; return }
+                if plain && key is .Up { ed.selected = (ed.selected+box.items.len()-1)%box.items.len(); ed.deliberate = true; return }
+                if key is .Escape { ed.dismiss_suggestions(); return }
+            }
+            ed.edit_key(key,e.mods,engine)
+        }
+        .Composing { text,caret } => {
+            ed.dismiss_suggestions()
+            ed.preedit = if text.is_empty() || ed.read_only { .None }
+                else { .Some(Composition { owner: ed.pane().session.owner,text: text.clone(),caret: ui.doc.boundary(text,caret,.Before) }) }
+        }
+        .Text { text } => { ed.preedit = .None; if !ed.read_only { ed.replace(text,engine) } }
+        .Cancel => ed.preedit = .None
+        .Move | .Down { .. } => {
+            let p = ed.pane()
+            let click = e.kind is .Down { .. }
+            if !click && !p.dragging { ed.second = prev; return }
+            let row = std.num.min(ed.lines.len()-1,positive((e.y-12.0+p.session.scroll_y)/line_h))
+            let at = ed.offset(row,positive((e.x-58.0+p.scroll_x)/advance+0.5))
+            let anchor = if click && !e.mods.shift { at } else { p.session.selection.anchor }
+            if e.kind is .Down { clicks,.. } && clicks >= 2 {
+                if clicks == 2 {
+                    let (a,b) = ui.edit_run(ed.text,0,ed.text.len(),at)
+                    ed.select(a,b)
+                } else { ed.select(ed.lines[row],ed.line_end(row)) }
+                return
+            }
+            ed.select(anchor,at)
+        }
+        _ => ()
+    }
+}

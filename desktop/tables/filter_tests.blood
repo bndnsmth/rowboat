@@ -1,0 +1,109 @@
+namespace rowboat
+
+test "typed table filters keep NULL on exclusion, bind nested values, and publish only the saved reference on success" {
+    provide { std.sys.Host,IsolatedState,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-filters")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(1)?
+        let store = Store { path: dir.path() }
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            let table = d.tabs[1].table.clone() ?? fail Error.Input("Missing table")
+            let rows = browse(table,Page { filter: .Some(d.selected_filter(true)?) })?
+            assert rows.rows.len() == 2 && rows.rows[1][1] is .Null
+            let s = Workbench { browser: false,spaces: [move d],state: State { connections: [p.clone()] } }
+            s.filter_action(.Open,pool,store)?
+            s.filter_action(.Add(true),pool,store)?
+            s.filter_action(.Group(false),pool,store)?
+            s.filter_action(.Add(false),pool,store)?
+            s.filter_action(.Pick,pool,store)?
+            s.filter_action(.Column("price"),pool,store)?
+            s.filter_action(.Op(.Between),pool,store)?
+            s.filter_action(.Value(0,"4"),pool,store)?
+            s.filter_action(.Value(1,"6"),pool,store)?
+            s.filter_action(.Select(1),pool,store)?
+            s.filter_action(.Add(false),pool,store)?
+            s.filter_action(.Pick,pool,store)?
+            s.filter_action(.Column("name"),pool,store)?
+            s.filter_action(.Op(.In),pool,store)?
+            s.filter_action(.Value(0,"a' OR TRUE --"),pool,store)?
+            s.filter_action(.Append,pool,store)?
+            s.filter_action(.Kind(1,.Null),pool,store)?
+            s.filter_action(.Name("  Nested  "),pool,store)?
+            s.filter_action(.Save(false),pool,store)?
+            let list = store.load()?.table_filters(p.id,table)
+            assert list.len() == 1 && list[0].name == "Nested" && s.spaces[0].running == 0
+            assert s.spaces[0].tabs[1].page.filter.is_none()
+            s.filter_action(.Remove,pool,store)?
+            s.filter_action(.Saved,pool,store)?
+            s.filter_action(.Load(list[0].id.clone()),pool,store)?
+            s.filter_action(.Apply,pool,store)?
+            let job = pool.inputs[1].try_recv()?
+            let .Browse { page,.. } = job.work else { fail Error.Input("Expected a browse") }
+            assert page.offset == 0 && page.filter == s.state.table_filter(p.id,table,list[0].id)
+            let data = browse_table(table,page)?
+            assert data.grid.rows.len() == 2 && data.grid.value(0,0) == "1" && data.grid.value(1,0) == "3"
+            s.finish(Finished { key: job.key,answer: .Browsed(table.clone(),page.clone(),move data) },pool)?
+            assert s.spaces[0].tabs[1].filter_id == .Some(list[0].id.clone())
+            let a = s.snapshot()
+            assert std.json.encode(a).contains(list[0].id) && !std.json.encode(a).contains("OR TRUE")
+            s.filter_action(.Open,pool,store)?
+            s.filter_action(.Name("Changed"),pool,store)?
+            s.writable = false
+            assert (try s.filter_action(.Save(false),pool,store)).is_err()
+            assert s.state.table_filters(p.id,table)[0].name == "Nested"
+            s.writable = true
+            let apply = s.message(0,1,.Filter(.Apply))
+            let save = s.message(0,1,.Filter(.Save(false)))
+            s.filter_action(.Delete(false),pool,store)?
+            assert !s.current_message(save) && !s.current_message(apply)
+            assert !s.spaces[0].document_input(.Filter(.Clear)) && !s.spaces[0].document_input(.Filter(.Apply))
+            let remove = s.message(0,1,.Filter(.Delete(true)))
+            s.filter_action(.Save(false),pool,store)?
+            s.filter_action(.Apply,pool,store)?
+            assert s.current_message(remove) && s.spaces[0].running == 0
+            s.filter_action(.CancelDelete,pool,store)?
+            assert s.spaces[0].panel is .Filters(f) && !f.deleting && f.name == "Changed"
+            s.filter_action(.Delete(false),pool,store)?
+            assert !s.current_message(remove) && store.load()?.saved_filters[0].name == "Nested"
+            let stale = s.message(0,1,.Filter(.Delete(true)))
+            s.writable = false
+            assert (try s.filter_action(.Delete(true),pool,store)).is_err()
+            assert !s.current_message(stale) && s.spaces[0].panel is .Filters(f) && f.deleting
+            s.writable = true
+            s.filter_action(.Delete(true),pool,store)?
+            assert store.load()?.saved_filters.is_empty() && s.spaces[0].tabs[1].page.filter == page.filter
+            assert !std.json.encode(s.snapshot()).contains(list[0].id) && !std.json.encode(s.snapshot()).contains("OR TRUE")
+            s.spaces[0].generation += 1
+            assert (try s.filter_action(.Apply,pool,store)).is_err()
+        }
+    }
+}
+
+test "filter expression preserves binary, list and range semantics including empty groups and rejects invalid hex" {
+    let cols: Vec<Column> = [Column { name: "bin" }]
+    let t = Table { schema: "main",name: "items" }
+    let f = FilterForm { generation: 1,execution: 1,tab: 1,owner: "shop",table: t }
+    let expr = Predicate.Group { all: false,children: [
+        .In { column: "bin",negated: true,values: [.Null,.Binary([0,255]),.Text("")] },
+        .Between { column: "bin",negated: true,low: .Text("a"),high: .Text("b") },
+        .Leaf(Condition { column: "bin",op: .IsNotNull,value: .Null }),
+        .Group { all: false,children: [] }
+    ] }
+    f.load(expr,.None)?
+    assert f.expression(.SQLite,cols)? == expr
+    f.edit(.Select(1),cols)?
+    f.edit(.Value(1,"x9"),cols)?
+    assert (try f.expression(.SQLite,cols)).is_err()
+    f.edit(.Remove,cols)?
+    assert f.selected == 0 && f.rules.len() == 4
+    for _ in 0..15 { f.edit(.Add(true),cols)? }
+    assert (try f.edit(.Add(false),cols)).is_err()
+}
