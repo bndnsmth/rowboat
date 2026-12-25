@@ -139,7 +139,7 @@ class Driver(grid["GridDriver"]):
         self.click(503, 70)  # Keep preview
         wait(lambda: self.view().get("preview") is None, "Preview not kept")
         self.snap("kept")
-        self.click(188, 351 + offset)  # Whitespace in the products row
+        self.click(145, 351 + offset)  # Row whitespace before the SELECT and bookmark buttons
         self.arrive("products")
         assert len(self.view()["tables"]) == 3 and self.view().get("preview") is None
         self.command("relationship diagram")

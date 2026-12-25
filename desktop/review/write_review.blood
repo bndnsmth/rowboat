@@ -1,0 +1,123 @@
+namespace rowboat
+
+/// A conservative desktop prompt, independent of engine read-only enforcement.
+/// Classify the entire expanded batch. Unknown syntax always gets a review.
+fn needs_write_review(text: str,engine: Engine) -> bool {
+    if text.len() > 262144 { return true }
+    let batch = read_statements(text,engine,.Editor) ?? return true
+    for st in batch {
+        match st.kind {
+            .Read(.Select) => {
+                if (try QueryGuard.Tool.check(st.text,engine)).is_err() { return true }
+                // SELECT can call a writing function. Include apparent function
+                // calls, even when a particular function is in fact pure.
+                let tokens = lex(st.text,engine) ?? return true
+                for i in 1..tokens.len() {
+                    if tokens[i].sym("(") && tokens[i-1].identifier() { return true }
+                }
+            }
+            .Read(.Show) | .Begin | .Savepoint(.RollbackTo) | .End { commit: false,.. } => ()
+            _ => return true
+        }
+    }
+    false
+}
+
+enum ProposedWrite { Query(Intent,SqlInputs), Rows(ReviewReturn,Checkpoint), Commit }
+enum WriteMsg { Confirm, Cancel, Text(ui.InputEvent,f32,f32) }
+
+/// Ephemeral, single-use evidence. Never checkpoint a confirmation or the
+/// expanded SQL; a recovered draft must pass through the gate again.
+struct WriteReview {
+    serial: u64
+    session: SessionOwner
+    result: ResultTarget
+    activity: u64
+    transaction: Transaction
+    profile: Profile
+    target: str
+    database: str
+    schema: str
+    proposal: ProposedWrite
+    title: str
+    preview: Editor
+}
+
+fn Desk.confirm_write(mut d: Desk,move proposal: ProposedWrite,move title: str,move text: str) {
+    let f = WriteReview { serial: d.tool_serial+1,session: d.session_owner(),result: d.result_target(),activity: d.activity,
+        transaction: d.transaction,profile: d.profile.clone(),database: d.explorer.database.clone(),schema: d.explorer.schema.clone(),
+        target: d.explorer.target.clone(),proposal,title,preview: approval_text(move text,d.engine) }
+    d.open_tool(.ConfirmWrite(move f))
+    d.focus_request += 1
+    d.notice("")
+}
+
+fn WriteReview.current(f: WriteReview,d: Desk) -> bool {
+    if !d.can_browse_session() || d.running != 0 || !d.profile.confirm_writes() || f.profile != d.profile ||
+        f.serial != d.tool_serial || f.session != d.session_owner() || f.result != d.result_target() ||
+        f.activity != d.activity || f.transaction != d.transaction || f.target != d.explorer.target ||
+        f.database != d.explorer.database || f.schema != d.explorer.schema { return false }
+    match f.proposal {
+        .Query(_,input) => input.unchanged(d) && !d.tabs[d.active].editor.composing() && d.staged.is_none()
+        .Rows(r,marker) => r.current(d) && d.staged is .Some(st) && st.marker == marker && st.preview == f.preview.text
+        .Commit => d.transaction is .Active && d.staged.is_none()
+    }
+}
+
+fn Workbench.write_action(mut s: Workbench,serial: u64,move a: WriteMsg,pool: Workers,host: u64,store: Store,w: ArchiveWriter)
+    needs { std.sys.Clock,std.sys.Fs,ui.WindowHost } fails { Error } {
+    let i = s.active
+    if !(s.spaces[i].panel is .ConfirmWrite(open) && open.serial == serial) { return }
+    let .ConfirmWrite(f) = std.mem.replace(mut s.spaces[i].panel,.None) else { return }
+    let cancel = a is .Cancel
+    if move a is .Text(e,width,height) {
+        defer s.spaces[i].panel = .ConfirmWrite(move f)
+        f.preview.read_input(e,width,height,host)?
+        return
+    }
+    let current = f.current(s.spaces[i])
+    s.spaces[i].tool_serial += 1
+    s.spaces[i].focus_request += 1
+    if cancel {
+        if f.proposal is .Rows(r,_) && r.current(s.spaces[i]) { let _ = s.spaces[i].return_to_review(r,.Resume) }
+        s.spaces[i].notice("Cancelled · nothing submitted")
+        return
+    }
+    if !current { fail .Conflict("The destination or operation changed. Review it again.") }
+    match move f.proposal {
+        .Query(intent,_) => s.spaces[i].checked_run(pool,s.state.preferences,intent,.Some(move f.preview.text))?
+        .Commit => s.spaces[i].queue(pool,.Finish(true),"Committing")?
+        .Rows(r,_) => {
+            let _ = s.spaces[i].return_to_review(r,.Resume)
+            s.send_rows(pool,store,w)?
+        }
+    }
+}
+
+fn write_panel(mut v: ui.View<Msg>,d: Desk,f: WriteReview,p: Palette,frame: DialogFrame) {
+    let env = f.profile.environment()
+    let name = if env is .Unset { "Confirm write" } else { "${environment_label(env)} · Confirm write" }
+    let subtitle = "${f.profile.name}  ·  ${f.database}  ·  ${f.schema}"
+    let current = f.current(d)
+    let note = if current { "" } else { "This review expired. Cancel and review the operation again." }
+    panel(mut v,frame,name,subtitle,p,note) { mut v,footer =>
+        if footer {
+            chip(mut v,"cancel","Cancel",.Dismiss,p)
+            v.space()
+            if current {
+                let label = match f.proposal { .Query(_,_) => "Run SQL",.Rows(_,_) => "Apply changes",.Commit => "Commit" }
+                action(mut v,"confirm",label,.Write(f.serial,.Confirm),p,true)
+            }
+        } else {
+            let room = positive((frame.content.w-44.0)/8.0)
+            let target = f.profile.endpoint()
+            p.label(mut v,"operation",short_text(f.title,room),if env is .Production { p.error } else { p.amber },14.0,ui.FACE_SEMIBOLD)
+            p.label(mut v,"target",short_text(target,room),p.text,13.0,ui.FACE_MONO)
+            v.describe(0,target)
+            p.label(mut v,"tx",if f.transaction is .Active { "Active transaction" } else { "Autocommit · changes may take effect immediately" },p.muted)
+            panel_editor(mut v,"preview",f.preview,p,frame.content.h-314.0) { move e,w,line => .Write(f.serial,.Text(move e,w,line)) }
+        }
+    }
+    v.key(.Enter,ui.Mods { cmd: true },.Handled)
+    v.key(.Enter,ui.Mods { cmd: true,shift: true },.Handled)
+}

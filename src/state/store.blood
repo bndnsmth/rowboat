@@ -83,6 +83,8 @@ struct Preferences {
     page_size: u64 = 100
     query_row_limit: u64 = 10000
     query_result_limit_mib: u64 = 256
+    transaction_warn_minutes: u64 = 5
+    transaction_alert_minutes: u64 = 15
     shortcuts: Map<str, str> = Map.new<str, str>()
     ai: AiPreferences = AiPreferences {}
 }
@@ -99,18 +101,23 @@ struct State {
     saved_filters: Vec<SavedFilter> = []
     dashboards: Vec<Dashboard> = []
     custom_metrics: Vec<CustomMetric> = []
+    @std.Json(omit_empty: true)
+    layouts: Vec<SavedLayout> = []
+    @std.Json(omit_empty: true)
+    favorites: Vec<Favorite> = []
 }
 
 /// Only the persisted suffix crosses the writer channel. Destructure every
 /// field so additions to State require a decision here as well.
 fn State.persistence_snapshot(state: State) -> State {
     let State { connections,history,snippets,query_metadata,snippet_templates,
-        last_connection_id,preferences,saved_filters,dashboards,custom_metrics } = state
+        last_connection_id,preferences,saved_filters,dashboards,custom_metrics,layouts,favorites } = state
     let end = history.len()
     State {
         connections: connections.clone(),history: history.slice(end-std.num.min(end,HISTORY_LIMIT),end),
         snippets: snippets.clone(),query_metadata: query_metadata.clone(),snippet_templates: snippet_templates.clone(),
         last_connection_id: last_connection_id.clone(),preferences: preferences.clone(),
+        layouts: layouts.clone(),favorites: favorites.clone(),
         saved_filters: saved_filters.clone(),dashboards: dashboards.clone(),custom_metrics: custom_metrics.clone()
     }
 }

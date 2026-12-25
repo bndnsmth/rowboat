@@ -73,6 +73,7 @@ struct Options {
     schema: SchemaMode = .Native
     sample: bool = false
     storage_classes: bool = false
+    cell_forms: bool = false
     single: bool = false
 }
 
@@ -212,9 +213,9 @@ fn select_sql(text: str, params: Vec<sql.Val> = [], limit: u64 = 10001) -> Grid 
     Report.single(move result)?
 }
 
-fn select_query(query: sql.Query, limit: u64 = 10001) -> Grid needs { Database } fails { Error } {
+fn select_query(query: sql.Query, limit: u64 = 10001,cell_forms: bool = false) -> Grid needs { Database } fails { Error } {
     let (text, params) = query.build(Database.engine().dialect()) ?? fail .Input("Invalid bound SQL or identifier")
-    select_sql(text, params, limit)?
+    Report.single(Database.execute(text,params,Options { limit,cell_forms }))?
 }
 
 fn Grid.value(g: Grid, row: u64, col: u64) -> str {

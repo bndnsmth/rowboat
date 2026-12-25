@@ -7,7 +7,7 @@ enum DialogKind {
     Connections,Login,Close,Approval,Parameters,Queries,History,Snippets,File,Name,Delete,
     Settings,Picker,Definition,Row,Review,Recovery,Paste,Cell,Filters,Value,
     Snapshots,Links,Diagram,Tools,Jobs,Metrics,Object,Catalog,Design,Role,Access,
-    Live,Share,Plan,Transfer,Execution
+    Live,Share,Plan,Transfer,Execution,Layouts,ConfirmWrite,Study
 }
 
 fn Panel.dialog(panel: Panel) -> Option<DialogKind> {
@@ -39,6 +39,9 @@ fn Panel.dialog(panel: Panel) -> Option<DialogKind> {
         .Tools => .Tools
         .Jobs => .Jobs
         .Execution => .Execution
+        .Layouts(_) => .Layouts
+        .Study(_) => .Study
+        .ConfirmWrite(_) => .ConfirmWrite
         .Metrics(_) => .Metrics
         .Object(_) => .Object
         .Catalog(_) => .Catalog
@@ -78,6 +81,9 @@ fn DialogKind.spec(k: DialogKind) -> (str,f32,f32) {
         .Tools => ("tools",840.0,780.0)
         .Jobs => ("jobs",820.0,780.0)
         .Execution => ("execution",700.0,640.0)
+        .Layouts => ("layouts",640.0,500.0)
+        .Study => ("study",866.0,683.0)
+        .ConfirmWrite => ("confirmWrite",770.0,570.0)
         .Metrics => ("metrics",1140.0,780.0)
         .Object => ("object",1100.0,780.0)
         .Catalog => ("catalog",1150.0,780.0)
@@ -96,8 +102,8 @@ fn DialogKind.spec(k: DialogKind) -> (str,f32,f32) {
 fn DialogKind.minimum(k: DialogKind) -> ui.Size {
     let w = match k {
         .File | .Value | .Plan | .Definition | .Close | .Name | .Delete | .Picker | .Connections | .Login | .Execution => 420.0
-        .Cell | .Share | .Tools | .Jobs | .Links | .Queries | .Snippets | .Settings | .Snapshots => 550.0
-        .Row | .Review | .Recovery | .Parameters | .Paste | .History | .Approval => 620.0
+        .Cell | .Share | .Tools | .Jobs | .Links | .Queries | .Snippets | .Settings | .Snapshots | .Layouts | .ConfirmWrite => 550.0
+        .Row | .Review | .Recovery | .Parameters | .Paste | .History | .Approval | .Study => 620.0
         _ => 700.0
     }
     let h = match k {

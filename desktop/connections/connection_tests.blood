@@ -1051,12 +1051,21 @@ test "profile removal binds additional confirmation to its own exact definitions
         let s = Workbench { draft: ConnectForm.from(p)?,state: State { connections: [p.clone(),other.clone()] } }
         s.state.custom_metrics.push(CustomMetric { id: "x",connection_id: p.id.clone(),name: "Server one",sql: "SELECT 1" })
         s.state.custom_metrics.push(CustomMetric { id: "y",connection_id: other.id.clone(),name: "Server two",sql: "SELECT 2" })
+        let fav = Favorite { owner: p.id.clone(),table: Table { schema: "public",name: "products" },target: target_digest(p,.None)? }
+        s.state.favorites.push(fav.clone())
+        let grid = Sheet.new(Grid { columns: [Column { name: "id" }] })
+        let key = LayoutKey { owner: p.id.clone(),table: .Some(fav.table.clone()),target: fav.target.clone(),shape: column_digest(grid.source.columns) }
+        s.state.layouts.push(grid.saved_layout(key,"Compact"))
         s.state.preferences.ai.investigation_connections = ConnectionIds.from([p.id.clone(),other.id.clone()])
         store.save(s.state)?
         s.manage(.Remove,pool,0,store,writer)?
         assert s.manager.definitions.metrics.len() == 1 && s.manager.forget
+        assert s.manager.definitions.layouts.len() == 1 && s.manager.definitions.favorites.len() == 1
         assert (try s.manage(.ConfirmRemove,pool,0,store,writer)).is_err() && s.manager.job == 0
         s.manage(.RemoveDefinitions,pool,0,store,writer)?
+        s.state.layouts[0].name = "Wide"
+        assert (try s.manage(.ConfirmRemove,pool,0,store,writer)).is_err() && s.manager.job == 0
+        s.state.layouts[0].name = "Compact"
         s.state.custom_metrics[0].sql = "SELECT 3"
         assert (try s.manage(.ConfirmRemove,pool,0,store,writer)).is_err() && s.manager.job == 0
         assert store.load()?.connections.len() == 2
@@ -1066,6 +1075,7 @@ test "profile removal binds additional confirmation to its own exact definitions
         s.manage(.ConfirmRemove,pool,0,store,writer)?
         let result = store.load()?
         assert result.connections == [other.clone()] && result.custom_metrics.len() == 1
+        assert result.layouts.is_empty() && result.favorites.is_empty()
         assert result.custom_metrics[0].id == "y" && result.preferences.ai.investigation_connections.ids == [other.id.clone()]
     }
 }

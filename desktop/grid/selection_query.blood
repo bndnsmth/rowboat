@@ -1,0 +1,124 @@
+namespace rowboat
+
+/// Resolve ordinals against the original result, even for hidden keys. An
+/// editable SELECT has verified base names independent of its display aliases.
+struct SelectionTarget {
+    table: Table
+    fields: Vec<(u64,str)> = []
+    keys: bool = false
+}
+
+fn Tab.selection_target(tab: Tab) -> Option<SelectionTarget> fails { Error } {
+    let sh = tab.results[tab.index]
+    let g = sh.source
+    if g.edits is .Some(e) {
+        if e.spec.columns.len() != g.columns.len() { fail .Conflict("Result columns changed") }
+        let target = SelectionTarget { table: e.spec.target.table.clone(),keys: true }
+        for c in e.spec.key_indices() { target.fields.push((c,e.spec.columns[c].name.clone())) }
+        return .Some(move target)
+    }
+    let .Some(t) = tab.table else { return .None }
+    let target = SelectionTarget { table: t.clone(),keys: true }
+    for c in 0..g.columns.len() {
+        if g.columns[c].primary_key { target.fields.push((c,g.columns[c].name.clone())) }
+    }
+    if target.fields.is_empty() {
+        target.keys = false
+        let bounds = sh.region()?
+        for k in bounds.first.col..bounds.last.col+1 {
+            let c = sh.columns[k]
+            target.fields.push((c,g.columns[c].name.clone()))
+        }
+    }
+    .Some(move target)
+}
+
+fn relationship_target(link: Relationship,from: Table,direction: Direction,g: Grid) -> SelectionTarget fails { Error } {
+    let parent = direction is .Parent
+    if parent && link.source != from || !parent && link.referenced != from { fail .Conflict("Relationship changed") }
+    let target = SelectionTarget { table: if parent { link.referenced.clone() } else { link.source.clone() },keys: true }
+    let names = Map.new<str,u64>()
+    for i in 0..g.columns.len() {
+        if names.lookup(g.columns[i].name).is_some() { fail .Conflict("Ambiguous source column") }
+        let _ = names.put(g.columns[i].name.clone(),i)
+    }
+    let used = Set.new<u64>()
+    for pair in link.columns {
+        let name = if parent { pair.source.clone() } else { pair.referenced.clone() }
+        let c = names.lookup(name) ?? fail .Conflict("Missing relationship column")
+        if !used.insert(c) { fail .Conflict("Repeated relationship column") }
+        target.fields.push((c,if parent { pair.referenced.clone() } else { pair.source.clone() }))
+    }
+    target
+}
+
+fn SelectionTarget.query(target: SelectionTarget,sh: Sheet,engine: Engine) -> str fails { Error } {
+    target.table.check_for(engine)?
+    let bounds = sh.region()?
+    let g = sh.source
+    if target.fields.is_empty() { fail .Input("No columns to match") }
+    let projected = Grid {}
+    let bytes = 0u64
+    for (c,name) in target.fields {
+        if c >= g.columns.len() { fail .Conflict("Result columns changed") }
+        bytes += name.len()+g.columns[c].data_type.len()
+        if bytes > MIB { fail .Limit("Selection exceeds 1 MiB") }
+        projected.columns.push(Column { name: name.clone(),data_type: g.columns[c].data_type.clone() })
+    }
+    for i in bounds.first.row..bounds.last.row+1 {
+        let r = sh.visible.at(i)
+        if r >= g.rows.len() || g.rows[r].len() != g.columns.len() { fail .Conflict("Result rows changed") }
+        let row = Vec.new<Cell>()
+        for (c,name) in target.fields {
+            let value = g.rows[r][c]
+            if target.keys && value is .Null { fail .Input("Select rows with non-NULL keys") }
+            bytes += value.bytes()+name.len()+16
+            if bytes > MIB { fail .Limit("Selection exceeds 1 MiB") }
+            row.push(value.clone())
+            projected.forms.push(g.cell_form(r,c))
+        }
+        projected.rows.push(move row)
+    }
+    let clause = sql_clipboard(projected,.Where,engine,.None)?
+    "SELECT *\nFROM ${target.table.sql_name(engine)}\n$clause;"
+}
+
+/// An arbitrary query can contain writes or ambiguous joins. Materialize
+/// only the selected values, with unique names, without embedding that SQL.
+fn Sheet.values_query(sh: Sheet,engine: Engine) -> str fails { Error } {
+    let g = sh.project(.Selection,true)?
+    let names = Set.new<str>()
+    let labels = Vec.new<str>()
+    for i in 0..g.columns.len() {
+        let name = g.columns[i].name.clone()
+        if (try engine.descriptor().names.validate(name)).is_err() ||
+            !names.insert(engine.descriptor().identifiers.catalog_key(name)) {
+            name = "column_${i+1}"
+            while !names.insert(engine.descriptor().identifiers.catalog_key(name)) { name.push("_") }
+        }
+        labels.push(engine.quote(name))
+    }
+    let values = sql_clipboard(g,.Values,engine,.None)?
+    let alias = engine.quote("selection")
+    "WITH $alias (${std.text.join(labels,", ")}) AS (\n$values\n)\nSELECT * FROM $alias;"
+}
+
+fn Sheet.selection_size(sh: Sheet) fails { Error } {
+    let bounds = sh.region()?
+    if bounds.last.row-bounds.first.row >= 500 { fail .Limit("Select up to 500 rows") }
+}
+
+fn Desk.selection_draft(mut d: Desk,move target: Option<SelectionTarget>) fails { Error } {
+    let tab = d.tabs[d.active]
+    let sh = tab.results[tab.index]
+    sh.selection_size()?
+    let text = if target is .Some(t) { t.query(sh,d.engine)? } else { sh.values_query(d.engine)? }
+    if text.len() > MIB { fail .Limit("Generated SQL exceeds 1 MiB") }
+    let note = if target is .Some(t) {
+        if t.keys { "Matched by key" } else { "Matching values may include other rows" }
+    } else { "Selected values only" }
+    d.panel = .None
+    d.new_tab(text)
+    d.focus_request += 1
+    d.notice("$note · Review the SQL draft before running")
+}

@@ -1,0 +1,92 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum SqlClip { List, Where, Insert, Values }
+
+fn SqlClip.title(kind: SqlClip) -> str {
+    match kind {
+        .List => "Copy as IN list"
+        .Where => "Copy as WHERE clause"
+        .Insert => "Copy as INSERT"
+        .Values => "Copy as VALUES"
+    }
+}
+
+/// Keep numeric-looking text (postal codes, references) quoted. Only a
+/// complete numeric token from a numeric column can become bare SQL.
+fn clip_literal(cell: Cell,form: u8,kind: str,engine: Engine) -> str fails { Error } {
+    if form == FORM_TEXT && cell is .Binary(_) { return "CAST(${cell.literal(engine)} AS TEXT)" }
+    if cell is .Text(value) {
+        if form == FORM_REAL && value == "inf" { return "9e999" }
+        if form == FORM_REAL && value == "-inf" { return "-9e999" }
+        let numeric = form == FORM_INTEGER || form == FORM_REAL || form == FORM_DECLARED && kind == "number"
+        if numeric && finite_decimal(value) {
+            if form == FORM_REAL && !value.contains(".") && !value.contains("e") && !value.contains("E") { return "$value.0" }
+            return value.clone()
+        }
+        if form == FORM_DECLARED && kind == "boolean" {
+            match lower(value) { "t" | "true" => return "TRUE", "f" | "false" => return "FALSE", _ => () }
+        }
+        engine.descriptor().literals.check_text_value(value)?
+    }
+    cell.literal(engine)
+}
+
+fn sql_clipboard(g: Grid,kind: SqlClip,engine: Engine,table: Option<Table>) -> str fails { Error } {
+    if g.rows.is_empty() || g.columns.is_empty() { fail .Input("Select grid cells") }
+    if kind is .List && g.columns.len() != 1 { fail .Input("Select one column for an IN list") }
+    let seen = Set.new<str>()
+    let names: Vec<str> = []
+    let kinds: Vec<str> = []
+    for col in g.columns {
+        if kind is .Where || kind is .Insert {
+            engine.descriptor().names.validate(col.name)?
+            if !seen.insert(engine.descriptor().identifiers.catalog_key(col.name)) { fail .Input("Use distinct column names for SQL") }
+            names.push(engine.quote(col.name))
+        }
+        let typ = lower(col.data_type)
+        kinds.push(if numeric_type(typ) { "number" } else if typ == "bool" || typ == "boolean" { "boolean" } else { "" })
+    }
+    let out = match kind {
+        .List => "IN ("
+        .Values => "VALUES "
+        .Where => "WHERE ("
+        .Insert => {
+            let target = if table is .Some(t) { t.check_for(engine)?; t.sql_name(engine) } else { engine.quote("target_table") }
+            "INSERT INTO $target (${std.text.join(names,", ")}) VALUES\n"
+        }
+    }
+    for i in 0..g.rows.len() {
+        let row = g.rows[i]
+        if row.len() != g.columns.len() { fail .Conflict("The result shape changed") }
+        if i != 0 { out.push(if kind is .Where { "\n    OR " } else if kind is .List { ", " } else { ",\n" }) }
+        if !(kind is .List) { out.push("(") }
+        for j in 0..row.len() {
+            if j != 0 { out.push(if kind is .Where { " AND " } else { ", " }) }
+            if kind is .Where {
+                out.push(names[j])
+                out.push(if row[j] is .Null { " IS " } else { " = " })
+            }
+            if out.len()+row[j].bytes() > CLIPBOARD_BYTES { fail .Limit("SQL exceeds 16 MiB") }
+            out.push(clip_literal(row[j],g.cell_form(i,j),kinds[j],engine)?)
+            if out.len() > CLIPBOARD_BYTES { fail .Limit("SQL exceeds 16 MiB") }
+        }
+        if !(kind is .List) { out.push(")") }
+    }
+    if kind is .List || kind is .Where { out.push(")") }
+    if kind is .Insert { out.push(";") }
+    if out.len() > CLIPBOARD_BYTES { fail .Limit("SQL exceeds 16 MiB") }
+    out
+}
+
+fn Desk.copy_sql(mut d: Desk,host: u64,kind: SqlClip) needs { ui.WindowHost } fails { Error } {
+    let tab = d.tabs[d.active]
+    if !tab.has_grid() || !(d.panel is .None) || d.running != 0 { fail .Conflict("Select cells in an idle grid") }
+    let g = tab.results[tab.index].project(.Selection,true)?
+    let text = sql_clipboard(g,kind,d.engine,tab.table)?
+    clip_write(host,text)?
+    if kind is .Insert && tab.table.is_none() { d.notice("Copied INSERT · replace the target_table placeholder") }
+    else if kind is .List && (for row in g.rows { if row[0] is .Null { break true } } else { false }) {
+        d.notice("Copied IN list · use Copy as WHERE to match NULL")
+    } else { d.notice("Copied SQL · ${grid_size(g.rows.len(),g.columns.len())}") }
+}

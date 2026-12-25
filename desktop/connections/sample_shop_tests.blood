@@ -1,0 +1,140 @@
+namespace rowboat
+
+test "Try Rowboat belongs only to an empty writable connection list, even after search or a stale click" {
+    provide { std.sys.Host,IsolatedState,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let writer = ArchiveWriter.new()
+        defer writer.close()
+        let dir = std.r#test.TempDir.with_prefix("rowboat-welcome")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let s = Workbench {}
+        let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,760.0,540.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let body = ui.key("window").child("manager").child("body").child("center").child("card").child("body")
+        s.project_profiles()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let view = scene.rect_of(body) ?? fail Error.Input("Missing connection choices")
+        let tile = scene.rect_of(body.child("sample")) ?? fail Error.Input("Missing Try Rowboat")
+        // Additional engine registrations can extend the scrollable list.
+        if connection_choices().len() > 3 && tile.y+tile.h > view.y+view.h {
+            let by = tile.y+tile.h-view.y-view.h
+            assert scene.eph.scroll_by(body,by,by,scene.now_ns)
+            scene.invalidate()
+            let _ = scene.step_with(s,mut shell,text,feedback_draw)
+            tile = scene.rect_of(body.child("sample")) ?? fail Error.Input("Missing scrolled sample")
+        }
+        assert tile.y >= view.y && tile.y+tile.h <= view.y+view.h+0.5 && tile.h >= 60.0
+        assert s.accepts_connection(.TryRowboat)
+        s.writable = false
+        assert !s.offer_sample()
+        s.writable = true
+        s.assign = .Some(SessionOwner { id: 1,generation: 0,host_epoch: 0 })
+        assert !s.offer_sample()
+        s.assign = .None
+        let p = file_profile(dir.join("offline.sqlite")?,.Existing)?
+        s.state.connections.push(p.clone())
+        s.manage(.Search("never-match-this"),pool,0,store,writer)?
+        s.project_profiles()
+        assert s.profiles is .Some(f) && f.items.is_empty()
+        assert !s.offer_sample()
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        assert scene.rect_of(body.child("sample")).is_none()
+        s.manage(.TryRowboat,pool,0,store,writer)?
+        assert s.manager.job == 0 && pool.inputs[0].len() == 0 && s.state.connections == [p.clone()]
+        s.state.connections.clear()
+        s.manage(.TryRowboat,pool,0,store,writer)?
+        s.manage(.TryRowboat,pool,0,store,writer)?
+        assert pool.inputs[0].len() == 1 && s.manager.writing()
+        assert (try s.request_close(0,pool,writer)).is_err()
+        let job = pool.inputs[0].try_recv()?
+        assert job.work is .CreateSample(path) && path == store.path
+        retire(job.key.serial,pool.gate)
+        assert (try s.finish_manager(Finished { key: job.key,answer: .Failed(.Storage("disk full")) },pool,store,writer)).is_err()
+        assert s.accepts_connection(.TryRowboat) && s.spaces.is_empty() && store.load()?.connections.is_empty()
+    }
+}
+
+test "Try Rowboat creates a private linked shop and opens saved examples without adopting offline drafts" {
+    provide { std.sys.Host,Drivers,Buffered,IsolatedState } {
+        let pool = Workers.new()
+        defer pool.close()
+        let dir = std.r#test.TempDir.with_prefix("rowboat-sample")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let ticket = Ticket.new(10000)?
+        defer ticket.close()
+        let shop = SampleShop.create(store.path,ticket)?
+        let p = shop.profile.clone()
+        let .Some(file) = p.file else { fail Error.Input("Missing sample path") }
+        assert file.mode is .OpenExisting && file.path.starts_with(store.path) && !p.read_only
+        assert (std.sys.Fs.stat(file.path)?.mode & 511) == 384
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        let examples = shop.examples()
+        let info = provide { Connected(db,ticket) } {
+            assert Database.transaction() is .Idle && select_sql("PRAGMA foreign_key_check")?.rows.is_empty()
+            assert scalar("SELECT COUNT(*) FROM orders")? == "80" && scalar("SELECT COUNT(*) FROM open_orders")? == "12"
+            assert scalar("SELECT SUM(total_cents) FROM orders")? ==
+                scalar("SELECT SUM(i.quantity * p.price_cents) FROM order_items i JOIN products p ON p.id = i.product_id")?
+            for (index,count) in [(0u64,30u64),(1,8),(2,4)] {
+                assert select_sql(examples[index].snippet.sql)?.rows.len() == count
+            }
+            verify_target(p)?
+        }
+        assert info.target == shop.target
+        let s = Workbench {}
+        let old = s.new_space(Profile.offline())
+        s.spaces[old].tabs[0].editor.replace("SELECT 17",.SQLite)
+        s.browser = true
+        s.state.snippets.push(SavedQuery { id: "mine",name: "Recent orders",sql: "SELECT 42" })
+        s.open_sample(move shop,pool,store)?
+        let saved = store.load()?
+        assert saved.connections == [p.clone()] && saved.snippets.len() == 4 && saved.snippets[0].sql == "SELECT 42"
+        assert s.spaces.len() == 2 && s.spaces[old].tabs[0].editor.text == "SELECT 17"
+        let i = s.active
+        assert i != old && s.spaces[i].tabs.len() == 3 && s.spaces[i].active == 0
+        for n in 0..3 {
+            assert saved.saved_copy(examples[n].snippet.id) == .Some(examples[n].clone())
+            assert examples[n].metadata.connection_id == .Some(p.id.clone()) && !s.spaces[i].tabs[n].dirty()
+        }
+        let slot = s.target % pool.inputs.len()
+        let job = pool.inputs[slot].try_recv()?
+        assert job.work is .Open { request,.. } && request.profile == p
+        retire(job.key.serial,pool.gate)
+        // A replaced file must never inherit the first query.
+        info.target = "replaced"
+        s.finish(Finished { key: job.key,answer: .Open(p.clone(),move info,.None) },pool)?
+        assert s.autorun.is_none() && pool.inputs[slot].len() == 0 && s.spaces[i].running == 0
+        assert s.spaces[i].status.contains("destination changed")
+    }
+}
+
+test "Try Rowboat drops an unpublished sample without replacing existing files or saved SQL" {
+    provide { std.sys.Host,Drivers,IsolatedState } {
+        let pool = Workers.new()
+        defer pool.close()
+        let dir = std.r#test.TempDir.with_prefix("rowboat-unpublished")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let ticket = Ticket.new(10000)?
+        defer ticket.close()
+        let original = SampleShop.create(store.path,ticket)?
+        let shop = SampleShop.create(store.path,ticket)?
+        let .Some(first) = original.profile.file else { fail Error.Input("Missing first sample") }
+        let .Some(second) = shop.profile.file else { fail Error.Input("Missing second sample") }
+        assert first.path != second.path
+        let name = second.path.clone()
+        let s = Workbench {}
+        s.state.snippets.push(SavedQuery { id: shop.examples()[0].snippet.id.clone(),name: "Keep",sql: "SELECT 7" })
+        store.save(s.state)?
+        assert (try s.open_sample(move shop,pool,store)) is .Err(.Conflict(_))
+        assert !present(name)? && present(first.path)? && s.spaces.is_empty() && s.offer_sample()
+        let state = store.load()?
+        assert state.connections.is_empty() && state.snippets.len() == 1 && state.snippets[0].sql == "SELECT 7"
+    }
+}

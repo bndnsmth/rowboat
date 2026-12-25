@@ -155,6 +155,9 @@ fn validate_settings(p: Preferences) fails { Error } {
     if p.page_size < 1 || p.page_size > 10000 { fail .Input("Rows per page must be 1–10000") }
     if p.query_row_limit < 1 || p.query_row_limit > 100000 { fail .Input("Query row limit must be 1–100000") }
     if p.query_result_limit_mib < 16 || p.query_result_limit_mib > 512 { fail .Input("Result budget must be 16–512 MiB") }
+    if p.transaction_warn_minutes < 1 || p.transaction_warn_minutes >= p.transaction_alert_minutes || p.transaction_alert_minutes > 1440 {
+        fail .Input("Use 1–1,440 minutes for transactions, with the warning before the alert")
+    }
     // Only overrides introduce user input. Check the built-in bindings in
     // tests instead of rebuilding the desktop keymap on every state read.
     if !p.shortcuts.is_empty() { let _ = effective_shortcuts(p)? }
@@ -167,7 +170,7 @@ fn validate_settings(p: Preferences) fails { Error } {
 fn State.validate(s: State) fails { Error } {
     validate_templates(s.snippet_templates)?
     validate_settings(s.preferences)?
-    if s.saved_filters.is_empty() && s.dashboards.is_empty() && s.custom_metrics.is_empty() { return }
+    if s.saved_filters.is_empty() && s.dashboards.is_empty() && s.custom_metrics.is_empty() && s.layouts.is_empty() && s.favorites.is_empty() { return }
     if s.saved_filters.len() > 512 || s.dashboards.len() > 128 || s.custom_metrics.len() > 512 {
         fail .Limit("Saved metadata limit exceeded")
     }
@@ -176,6 +179,7 @@ fn State.validate(s: State) fails { Error } {
         if owners.contains(p.id) { fail .Conflict("Saved metadata requires unambiguous connection IDs") }
         let _ = owners.put(p.id.clone(),p.engine)
     }
+    s.validate_workspace_options(owners)?
     let metrics = Set.new<str>()
     let counts = Map.new<str,u64>()
     for m in s.custom_metrics {

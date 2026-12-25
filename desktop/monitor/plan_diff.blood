@@ -1,0 +1,151 @@
+namespace rowboat
+
+/// Match tree positions, never operator names (self joins can repeat both
+/// the operation and relation). Exclude native JSON, SQL and parameter inputs.
+@derive(Eq)
+struct PlanStep {
+    path: str
+    operation: str
+    relation: Option<str>
+    access: Option<str>
+    estimates: str
+    actual: str
+    conditions: Vec<(str,str)> = []
+}
+
+struct PlanSnapshot {
+    serial: u64
+    target: ManagementTarget
+    schema: str
+    mode: str
+    timing: str
+    kept: bool = false
+    steps: Vec<PlanStep> = []
+}
+
+fn PlanSnapshot.append(mut snapshot: PlanSnapshot,nodes: Vec<PlanNode>,parent: str,mut bytes: u64) fails { Error } {
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let path = "$parent${i+1}"
+        let step = PlanStep { path: path.clone(),operation: node.operation.clone(),relation: node.relation.clone(),
+            access: node.access.clone(),estimates: plan_metrics(node.estimates),actual: plan_metrics(node.actual,true) }
+        bytes += 192+path.len()+step.operation.len()+step.estimates.len()+step.actual.len()
+        if step.relation is .Some(name) { bytes += name.len() }
+        if step.access is .Some(name) { bytes += name.len() }
+        let fields = node.predicates.keys()
+        fields.sort()
+        for key in fields {
+            let value = node.predicates.get(key) ?? continue
+            bytes += 48+key.len()+value.len()
+            step.conditions.push((key.clone(),value))
+        }
+        if bytes > 2*MIB { fail .Limit("Plan comparison exceeds 2 MiB per plan") }
+        snapshot.steps.push(move step)
+        snapshot.append(node.children,"$path.",mut bytes)?
+    }
+}
+
+fn Tab.plan_snapshot(tab: Tab) -> PlanSnapshot fails { Error } {
+    let .Some(plan) = tab.plan else { fail .Input("Capture a plan first") }
+    let .Some(source) = tab.plan_source else { fail .Conflict("No plan source") }
+    let snapshot = PlanSnapshot { serial: tab.outline.serial,target: source.target.clone(),schema: source.sql_schema.clone(),
+        mode: plan.mode.clone(),timing: plan_metrics(plan.timing,true) }
+    let bytes = snapshot.timing.len()
+    if bytes > 2*MIB { fail .Limit("Plan timing exceeds 2 MiB") }
+    snapshot.append(plan.roots,"",mut bytes)?
+    snapshot
+}
+
+fn Tab.remember_plan(mut tab: Tab,next: CapturedSql) {
+    if tab.baseline is .Some(base) && (base.target != next.target || base.schema != next.sql_schema) { tab.baseline = .None }
+    if tab.baseline is .Some(base) && base.kept { return }
+    if tab.plan_source is .Some(source) && source.target == next.target && source.sql_schema == next.sql_schema && tab.plan.is_some() {
+        tab.baseline = try tab.plan_snapshot()
+    }
+}
+
+fn Tab.can_compare_plans(tab: Tab) -> bool {
+    tab.display_plan && tab.plan.is_some() && tab.baseline is .Some(base) && base.serial != tab.outline.serial &&
+        tab.plan_source is .Some(src) && base.target == src.target && base.schema == src.sql_schema
+}
+
+@derive(Copy)
+struct PlanPair { before: Option<u64>,after: Option<u64> }
+struct PlanDiff {
+    current: PlanSnapshot
+    changes: Vec<PlanPair> = []
+    added: u64 = 0
+    removed: u64 = 0
+    changed: u64 = 0
+    same: u64 = 0
+}
+
+fn PlanDiff.between(old: PlanSnapshot,move current: PlanSnapshot) -> PlanDiff fails { Error } {
+    if old.target != current.target || old.schema != current.schema || old.serial == current.serial {
+        fail .Conflict("Capture two plans in the same tab and database context")
+    }
+    let positions = Map.new<str,u64>()
+    for i in 0..old.steps.len() { let _ = positions.put(old.steps[i].path.clone(),i) }
+    let diff = PlanDiff { current }
+    let matched = Set.new<u64>()
+    for i in 0..diff.current.steps.len() {
+        let after = diff.current.steps[i]
+        let before = positions.lookup(after.path)
+        if before is .Some(j) {
+            let _ = matched.insert(j)
+            if old.steps[j] == after { diff.same += 1; continue }
+            diff.changed += 1
+        } else { diff.added += 1 }
+        diff.changes.push(PlanPair { before,after: .Some(i) })
+    }
+    for i in 0..old.steps.len() {
+        if matched.contains(i) { continue }
+        diff.removed += 1
+        diff.changes.push(PlanPair { before: .Some(i),after: .None })
+    }
+    diff
+}
+
+fn PlanStep.title(step: PlanStep) -> str {
+    let name = step.operation.clone()
+    if step.relation is .Some(table) { name.push(" · $table") }
+    if step.access is .Some(access) && !step.operation.starts_with(access) { name.push(" · $access") }
+    display_safe(name)
+}
+
+fn plan_side(mut v: ui.View<Msg>,key: str,label: str,step: PlanStep,p: Palette,width: f32,color: u32) {
+    v.col(key,ui.Box { gap: 6.0 }) { mut v =>
+        let name = step.title()
+        p.single(mut v,"name","$label   $name",color,.Fill,14.0,ui.FACE_SEMIBOLD)
+        v.describe(0,"$label   $name")
+        if !step.estimates.is_empty() { plan_numbers(mut v,"estimate","Estimated",step.estimates,p,p.muted,width) }
+        if !step.actual.is_empty() { plan_numbers(mut v,"actual","Observed",step.actual,p,p.muted,width) }
+    }
+}
+
+fn plan_diff_view(mut v: ui.View<Msg>,old: PlanSnapshot,diff: PlanDiff,p: Palette,width: f32,offset: u64) {
+    let now = diff.current
+    p.single(mut v,"counts","${diff.changed} changed   ·   ${diff.added} added   ·   ${diff.removed} removed   ·   ${diff.same} unchanged",p.text,.Fill,14.0,ui.FACE_SEMIBOLD)
+    v.scroll("diff$offset",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+        p.single(mut v,"before","Before   ·   ${old.mode}   ·   ${quantity(old.steps.len(),"operation")}",p.body,.Fill,13.0)
+        if !old.timing.is_empty() { plan_numbers(mut v,"first","Timing",old.timing,p,p.muted,width) }
+        p.single(mut v,"after","After   ·   ${now.mode}   ·   ${quantity(now.steps.len(),"operation")}",p.accent,.Fill,13.0)
+        if !now.timing.is_empty() { plan_numbers(mut v,"last","Timing",now.timing,p,p.accent,width) }
+        if diff.changes.is_empty() { p.label(mut v,"same","No changes to the compared operations.",p.green,14.0) }
+        for i in offset..std.num.min(diff.changes.len(),offset+STUDY_PAGE) {
+            let pair = diff.changes[i]
+            let style = box_style(mut v,p.panel,p.line,8.0)
+            v.col("change$i",ui.Box { style,gap: 9.0,pad: ui.Insets.all(12.0) }) { mut v =>
+                let path = if pair.before is .Some(j) { old.steps[j].path.clone() }
+                    else if pair.after is .Some(j) { now.steps[j].path.clone() } else { "" }
+                let kind = if pair.before.is_none() { "Added" } else if pair.after.is_none() { "Removed" } else { "Changed" }
+                p.single(mut v,"path","$kind   ·   $path",p.muted,.Fill,12.0,ui.FACE_MEDIUM)
+                if pair.before is .Some(j) { plan_side(mut v,"old","Before",old.steps[j],p,width-32.0,p.body) }
+                if pair.after is .Some(j) { plan_side(mut v,"new","After",now.steps[j],p,width-32.0,p.accent) }
+                if pair.before is .Some(a) && pair.after is .Some(b) && old.steps[a].conditions != now.steps[b].conditions {
+                    p.label(mut v,"predicates","Predicate changed",p.amber,13.0)
+                }
+            }
+        }
+    }
+}

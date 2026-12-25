@@ -20,6 +20,7 @@ service Catalog {
     fn constraints(t: Table) -> Vec<Grid> fails { Error }
     fn relationships(t: Table) -> Vec<Relationship> fails { Error }
     fn outgoing(t: Table) -> Vec<str> fails { Error }
+    fn parents(t: Table) -> Vec<Relationship> fails { Error }
     fn neighborhood(t: Table,limited: bool) -> Neighborhood fails { Error }
     fn context() -> Explorer fails { Error }
     fn destination() -> CatalogDestination fails { Error }
@@ -174,6 +175,16 @@ fn relationships(t: Table) -> Vec<Relationship> needs { Database } fails { Error
     with_catalog(
         { => provide { PragmaCatalog } { Catalog.relationships(t)? } },
         { => provide { PgCatalog } { Catalog.relationships(t)? } }
+    )?
+}
+
+/// Hover and draft inspection need only outgoing keys. Never scan every
+/// table in an attached database to find possible incoming references.
+fn parent_links(t: Table) -> Vec<Relationship> needs { Database } fails { Error } {
+    t.check_for(Database.engine())?
+    with_catalog(
+        { => provide { PragmaCatalog } { Catalog.parents(t)? } },
+        { => provide { PgCatalog } { Catalog.parents(t)? } }
     )?
 }
 

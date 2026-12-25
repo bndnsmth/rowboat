@@ -26,6 +26,10 @@ fn LiteralSyntax.literal(syntax: LiteralSyntax,cell: Cell) -> str {
 
 fn Cell.literal(cell: Cell,engine: Engine) -> str { engine.descriptor().literals.literal(cell) }
 
+fn LiteralSyntax.check_text_value(s: LiteralSyntax,value: str) fails { Error } {
+    if s is .EscapeString && value.contains("\0") { fail .Input("This destination cannot represent a NUL in text") }
+}
+
 fn LiteralSyntax.append(syntax: LiteralSyntax,mut b: std.bytes.Bytes,cell: Cell) {
     // A common unescaped field can be copied directly into the batch.
     let escape = syntax is .EscapeString
@@ -85,6 +89,37 @@ fn ValueBinding.push(binding: ValueBinding,mut b: sql.QueryBuilder,value: Cell) 
     b.push_val(value.bound())
     if cast { b.lit(binding.cast) }
     else if binding.model is .DeclaredTypes && value is .Binary(_) { b.lit("::bytea") }
+}
+
+/// Only canonical cell representations can carry a storage hint. Never
+/// turn numeric-looking text into a number without a tag from the source.
+fn FilterStorage.resolve(kind: FilterStorage,value: Cell) -> StorageClass fails { Error } {
+    if kind is .TextBytes && value is .Binary(_) { return .Text }
+    if value is .Text(text) && text.len() <= 384 {
+        if kind is .Integer {
+            let parsed: Option<i64> = try std.num.parse_i64(text)
+            if parsed is .Some(n) && "$n" == text { return .Integer(n) }
+        } else if kind is .Real {
+            if text == "inf" { return .Real(0x7ff0000000000000u64) }
+            if text == "-inf" { return .Real(0xfff0000000000000u64) }
+            let parsed: Option<f64> = try std.num.parse_f64(text)
+            if parsed is .Some(x) && std.f64.is_finite(x) && plain_f64(x) == text {
+                return .Real(x.to_bits())
+            }
+        }
+    }
+    fail .Input("Filter value does not match its storage class")
+}
+
+fn ValueBinding.push_filter(binding: ValueBinding,mut b: sql.QueryBuilder,value: Cell,storage: Option<FilterStorage>) fails { Error } {
+    let .Some(kind) = storage else { binding.push(mut b,value); return }
+    if !binding.model.needs_storage() { fail .Input("This connection does not use stored filter types") }
+    match kind.resolve(value)? {
+        .Integer(n) => b.push_val(.Int(n))
+        .Real(bits) => b.push_val(.Real(std.f64.from_bits(bits)))
+        .Text => { b.lit("CAST("); b.push_val(value.bound()); b.lit(" AS TEXT)") }
+        _ => fail .Input("Unexpected filter storage class")
+    }
 }
 
 fn bind_value(mut b: sql.QueryBuilder,value: Cell,engine: Engine,data_type: str = "") {

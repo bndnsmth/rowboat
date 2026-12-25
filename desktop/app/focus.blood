@@ -36,6 +36,9 @@ fn Desk.panel_key(d: Desk) -> ui.Id {
     match d.panel {
         .None | .Links(_) | .Jobs | .Tools => ui.Id.none()
         .Snapshots => d.pin_focus()
+        .Layouts(_) => field_target("layouts").child("name")
+        .Study(_) => ui.key("window").child("study").child("panel").child("foot").child("actions").child("close")
+        .ConfirmWrite(_) => ui.key("window").child("confirmWrite").child("panel").child("foot").child("actions").child("cancel")
         .Execution => ui.key("window").child("execution").child("panel").child("foot").child("actions").child("close")
         .Catalog(f) => if f.pages.is_empty() { ui.Id.none() }
             else if f.value.is_some() { field_target("catalog").child("value") }

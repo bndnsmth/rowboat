@@ -30,6 +30,8 @@ struct Editor {
     completion_revision: u64 = 0
     completion_caret: u64 = 0
     deliberate: bool = false
+    inspection: Option<DraftInspection> = .None
+    insights: SqlInsights = SqlInsights {}
     statements: Result<Vec<Span>,BoundaryIssue> = .Ok([])
 }
 
@@ -199,6 +201,7 @@ fn Editor.index(mut ed: Editor, engine: Engine) {
         .Err(_) => []
     }
     ed.statements = try statement_index(ed.text,engine,move previous)
+    ed.reset_insights()
     ed.dismiss_suggestions()
 }
 

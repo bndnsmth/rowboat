@@ -271,6 +271,7 @@ fn Desk.finish_file(mut d: Desk,move done: Finished,pool: Workers,state: State,c
 fn Desk.close_reason(d: Desk,slot: Option<u64> = .None) -> str {
     if d.running != 0 || d.file.is_some() { return "Finish or cancel the active job first" }
     let tab = d.tabs[slot ?? d.active]
+    if tab.pinned { return "Unpin this tab before closing it" }
     if tab.editor.composing() || d.tabs[d.active].editor.composing() { return "Finish composing text" }
     if d.staged is .Some(st) && (tab.table.is_some() || st.target.tab == tab.id) {
         return "Apply or revert these staged edits before closing the tab"

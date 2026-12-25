@@ -172,6 +172,8 @@ struct ConnectForm {
     name: str = ""
     automatic: bool = true
     group: str = "Development"
+    environment: Environment = .Unset
+    confirm_writes: bool = false
     path: str = ""
     create: bool = false
     read_only: bool = false
@@ -224,6 +226,7 @@ fn ConnectForm.from_adapter(p: Profile,d: EngineDescriptor) -> ConnectForm fails
     let engine = p.check_adapter(d)?
     let f = ConnectForm { engine,name: p.name.clone(),automatic: false,group: p.group.clone(),
         read_only: p.read_only,original: .Some(p.clone()) }
+    if p.safety is .Some(s) { f.environment = s.environment; f.confirm_writes = s.confirm_writes }
     if ConnectionEditor.for_adapter(d) is .FilePath {
         let .Some(file) = p.file else { fail .Input("${f.engine.label()} requires typed file options") }
         // Creation is a one-time opt-in, even when editing a saved profile.
@@ -346,6 +349,11 @@ fn ConnectForm.fill_url(mut f: ConnectForm, state: State, text: str) needs { std
     f.show(.General)
 }
 
+fn ConnectForm.safety(f: ConnectForm) -> Option<WorkspaceSafety> {
+    if !f.confirm_writes && f.environment is .Unset { return .None }
+    .Some(WorkspaceSafety { environment: f.environment,confirm_writes: f.confirm_writes })
+}
+
 /// Copy only the fields already presented for review. The source URL,
 /// password and keyring preference never participate in this projection.
 fn ConnectForm.share_url(f: ConnectForm) -> str fails { Error } {
@@ -357,6 +365,7 @@ fn ConnectForm.share_url(f: ConnectForm) -> str fails { Error } {
     p.name = trim_space(f.name)
     p.group = trim_space(f.group)
     p.read_only = f.read_only
+    p.safety = f.safety()
     p.url()?
 }
 
@@ -474,6 +483,7 @@ fn ConnectForm.request(mut f: ConnectForm, state: State, probe: bool = false) ->
     r.profile.name = trim_space(f.name)
     r.profile.group = trim_space(f.group)
     r.profile.read_only = f.read_only
+    r.profile.safety = f.safety()
     r.profile.validate()?
     r
 }

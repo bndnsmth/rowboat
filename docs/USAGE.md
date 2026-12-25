@@ -10,11 +10,49 @@ doesn't connect. Each saved profile has at most one open workspace. **Switch
 to workspace** brings that workspace and its window forward, including an
 offline workspace. Use two profiles for independent sessions on one database.
 
+**Try Rowboat** appears when there are no saved connections and Rowboat can
+save local data. It creates a new SQLite file in the Rowboat data directory,
+saves a **Sample shop** connection and opens three editable queries.
+**Recent orders** runs once on creation. Try **Best sellers** or **Sales by
+region**, or open `orders` and hover over a customer link. The sample uses
+fictional data and needs no server or credentials.
+
+The shop is a regular writable database. Your changes survive a restart.
+Closing the workspace and removing its connection keeps the database file
+and saved queries. If you choose **Try Rowboat** again after removing the
+last connection, Rowboat creates a separate shop.
+
 **Test connection** uses a temporary session and never creates a SQLite
 file. Changing the tested settings invalidates the result. **Save** updates
 the profile. **Save & Connect** also opens the destination. Choosing a SQLite
 file suggests a name based on the filename. You can change that name and
 switch between PostgreSQL and SQLite without losing the other form's draft.
+
+### Environment and write confirmations
+
+In **Connection settings**, choose **None**, **Dev**, **Test**, **Staging**
+or **Production**. The workspace shows a short label, such as **STG** or
+**PROD**. Production also adds a colored line below the tabs and turns on
+**Confirm writes in the desktop app**. On a writable profile you can clear
+the checkbox or enable it independently in any environment. Existing
+profiles start with no label or additional prompts.
+
+With confirmation enabled, **Run** checks the whole selection, statement or
+batch after expanding parameters. Review the connection, database, transaction
+state and SQL, including any sensitive parameter values, before choosing
+**Run SQL**. Some reads also prompt: a `SELECT` can call a function that
+writes, and Rowboat asks when it cannot classify a statement confidently.
+**Apply changes** and **Commit** each require their own confirmation.
+**Rollback** stays available without one.
+
+**Cancel** or Escape submits nothing and leaves staged edits in Review.
+Changing the operation or destination invalidates the confirmation. The
+prompt is a precaution: SQL can have effects that a text check cannot
+predict. Use **Read only** and restricted credentials to limit access.
+Imports, schema changes, restores and EXPLAIN ANALYZE retain their own
+review steps. The desktop preference has no effect on `rowboatctl`.
+
+### Connection details and storage
 
 Use an existing SQLite file or deliberately create one. Saved files have
 UTF-8 paths. A relative path starts in the process's working directory.
@@ -32,8 +70,9 @@ rowboatctl --connection Reports --read-only tables
 
 Choose an exact ID if names collide. `ROWBOAT_URL` is an alternative to
 `--url`. Clear it before selecting another source. **Copy password-free
-URL** includes any configured TLS file paths. A URL cannot carry SSH
-settings or enforce a read-only profile; use a portable JSON export for those.
+URL** includes any configured TLS file paths. Use portable JSON to preserve
+SSH settings, read-only policy, environment labels and write confirmations.
+Rowboat refuses to copy a URL that would drop those settings.
 
 **Share profiles.** Use **Export** on a profile to share one, or export
 all supported profiles from Connections. Choose a new file. The export
@@ -74,8 +113,9 @@ engine definitions are kept inactive.
 
 Use a dedicated local directory. Rowboat sets directory permissions to
 0700 and private state files to 0600. `state.json` includes profiles,
-preferences, filters, saved SQL, snippets, dashboards and up to 1,000 history
-entries. `session.json` holds recovery data, including SQL drafts
+preferences, favorites, named grid layouts, filters, saved SQL, snippets,
+dashboards and up to 1,000 history entries. `session.json` holds recovery
+data, including SQL drafts
 and staged edit intent. These files can contain sensitive text or row values.
 Share only what you have inspected. The desktop holds `session.lock` while
 writing; close it before changing profiles through another process.
@@ -89,8 +129,9 @@ can succeed even if its History entry could not be saved.
 
 **Restart.** Open workspaces return offline in their saved order. Archived
 workspaces stay closed until requested. SQL text, cursors, split panes,
-table views and pane sizes can return. Passwords, parameter values, query
-results, temporary filter values, row selections and transactions do not.
+tab order and pins, table views and pane sizes can return. Passwords,
+parameter values, query results, temporary filter values, row selections
+and transactions do not.
 **Connect workspace** verifies the destination. The SQL editor becomes
 usable while the Explorer loads. If the catalog is inaccessible or too
 large, retry the Explorer separately.
@@ -191,11 +232,19 @@ the tab. Closing a clean background tab leaves your current document in view.
 When a draft needs review, Rowboat brings it forward first. On macOS the
 window buttons sit in the native title bar above these controls.
 
+**Arrange tabs.** Drag a SQL or table tab onto another tab to move it.
+Right-click a tab to pin or unpin it. Pinning a preview keeps it. Pinned
+tabs stay together on the left; drag within either group or use **Move tab
+left** and **Move tab right** in the Command Palette. Click the pin to
+unpin before closing. Pinning a tab preserves its place; **Pin result**
+keeps a separate snapshot in memory for comparison.
+
 | Action | Default Linux shortcut |
 | --- | --- |
 | Quick Open / Command Palette | Ctrl+P / Ctrl+Shift+P |
 | New connection / SQL tab | Ctrl+N / Ctrl+T |
 | Show or hide Explorer | Ctrl+B |
+| Toggle favorite in the Explorer filter | Ctrl+D |
 | Find in loaded rows | Ctrl+F |
 | Run selection or current statement | Ctrl+Enter |
 | Run all in the focused SQL document | Ctrl+Shift+Enter |
@@ -220,6 +269,20 @@ The sidebar button beside the workspace name toggles Explorer. It remembers
 your filter and width while hidden. **Search explorer** in the Command
 Palette reopens the sidebar and focuses its filter. Saved queries, History,
 Tools and Preferences are at the bottom of Explorer.
+
+**Favorites.** Hover over a table or view and click its bookmark, or
+right-click the row. With the Explorer filter focused, use the arrows to
+choose a row and Ctrl+D to toggle it. The table menu also has **Add to
+Favorites**. The group above Tables follows the current schema and filter.
+Quick Open lists favorites before other equally ranked tables. Bookmarks
+belong to one saved connection and database target. For SQLite, bookmark
+objects in `main`.
+
+**Generate SELECT.** Hover over a table or view and choose the code icon
+beside the bookmark. You can also choose **Generate SELECT** from an open
+table's menu. Rowboat opens an editable SQL tab with the qualified name
+and a `LIMIT` matching **Rows per page**. Review the draft and press Run
+when ready.
 
 **Quick Open.** Search SQL tabs, table and view names, saved SQL, snippets
 and connections. Type `>` to switch to commands. Search shows up to 80
@@ -272,6 +335,17 @@ releases its table rows, even if the same batch starts another transaction.
 Rolling back to a savepoint also releases the rows and leaves the transaction
 open. Returning to the table reads the page again.
 
+**Foreign-key peek.** Pause over the arrow in a foreign-key cell to see
+the first six fields of its parent. Click the card to open the filtered
+parent table; Alt+Left returns to the referring row. Clicking the arrow
+itself still opens **Related rows**. Use that menu for composite keys.
+The card needs a fresh table page, a verified idle session, a non-NULL
+single-column key and one readable parent. It stays hidden during staged
+edits and transactions, for ambiguous links and when a lookup exceeds
+the time or size limits. In SQLite, a numeric key and a text key such as
+`42` and `'42'` can point to different rows. The preview and the filter
+that opens the parent keep the original key type.
+
 **Query.** The Run button below the editor uses your selection or the
 current statement in the focused pane. Its arrow opens **Run options**,
 including **Run all**, **Run for editing** and **Parameters**. Check the
@@ -311,8 +385,9 @@ History keeps the submitted template independently.
 
 `rowboat --query path.sql` opens an offline draft. In a recovered workspace
 it gets a separate unsplit tab.
-With `--connection` it runs the entire supplied file once after a successful
-initial connection. Changing the draft during login cancels that automatic
+With `--connection` it requests a run of the entire supplied file once after
+a successful initial connection. The same write confirmation applies.
+Changing the draft during login cancels that automatic
 run, even if you undo the edit. A failed connection leaves the file for
 manual review. Recovered SQL never runs automatically.
 
@@ -335,10 +410,37 @@ batches. While rows arrive you can Find, inspect and copy cells or a row
 as text. Wait for completion before formatted range copy, editing, pinning
 or exporting.
 
-**Suggestions.** Ctrl+Space uses the current session's cached names and
-requests missing metadata as needed. Use **Refresh SQL suggestions** after
-external schema changes. Run withdraws obsolete reads; an in-flight metadata
-read may need to drain first.
+**Suggestions and hover.** In `SELECT c.name FROM customers AS c`, place
+the caret after `c.` and press Ctrl+Space for columns of `customers`. Aliases
+in correlated subqueries resolve to the nearest matching source. Hover over
+an alias or table for its source and column summary, or a column for its
+type, primary key and nullability when available.
+
+**Live diagnostics.** Hover over an amber underline or gutter dot to see a
+possible mistake, such as `c.nmae` or a missing expression. After a short
+pause, Rowboat checks drafts up to 256 KiB. It can read catalog metadata
+on a verified idle session. Offline and inside transactions, checks stay
+local. Draft inspection never prepares or runs the draft. It can miss
+errors or flag valid dialect-specific SQL, and never blocks Run.
+
+Use **Refresh SQL suggestions** after external schema changes. Inspection
+and completion share a bounded cache. Run withdraws obsolete reads; an
+in-flight metadata read may need to drain first.
+
+**Smart SQL actions.** When an edit is available, open the code icon below
+the editor or search for the action in the Command Palette. For example:
+
+- **Expand SELECT \*** replaces `*` or `o.*` with quoted column names.
+  Rowboat skips an unqualified `*` when `USING` or `NATURAL` merges fields.
+- **Suggest JOIN** fills in the missing condition in
+  `SELECT o.* FROM orders o JOIN customers c` if a declared foreign key
+  connects the tables. Choose the path you want if several are listed.
+  A composite key includes all its column pairs.
+- **Correct** offers a close column name when there's one clear match.
+
+Each action edits the inspected draft. Use Undo to reverse it. No SQL
+runs until you ask. If the draft or session changes, reopen the actions
+for the new text.
 
 **Table definitions.** Place the caret on a table name or alias and press
 Ctrl+F12. In an execution plan, choose **Structure…** to search the tables
@@ -347,6 +449,31 @@ identifies one source. The lookup uses the current session's search path
 and visible catalog, even if the Explorer shows a different schema. It
 requires an idle session and reads metadata only. Search columns, indexes
 and keys, then press Escape to return to the editor or plan.
+
+**Compare plans.** Choose **Explain**, edit the SQL in the same tab and
+choose **Explain** again. **Compare plans…** shows added, removed and
+changed operations. Use **Keep baseline** before trying several variations.
+**Release baseline** returns to comparing consecutive plans. A failed
+estimate leaves the last successful baseline available.
+
+Matching uses the position in the tree: `1.2` is the second child of the
+first root. Moving a subtree can change many positions. PostgreSQL costs
+are estimates. Only plans from an explicit **Execute ANALYZE** can include
+actual times, which can overlap across nodes. SQLite reports strategies
+such as scans and index searches. Comparing plans never executes either
+query. Summaries stay in memory and are limited to 2 MiB per plan.
+
+**Query timeline.** Open **Query actions → Query timeline…** to see this
+tab’s most recent runs, including durations, result counts and errors.
+**Restore in new tab** opens the SQL as it was when you ran it, selecting
+the executed portion of a longer document. The current draft stays intact.
+Provide parameter values again before running.
+
+Each timeline keeps up to 40 submitted runs and 2 MiB of unexpanded SQL in
+memory. If the original editor snapshot was unavailable, **Open statement**
+restores just the submitted template. An entry over 1 MiB keeps the timing
+and outcome alone. Closing the tab, disconnecting or switching databases
+clears the timeline. Saved History is separate.
 
 **Saved SQL.** Save a named query with an optional folder and association,
 or use the separate SQL file actions. Saved queries and History show
@@ -373,11 +500,74 @@ focus to the grid. Right-click a cell and choose **Filter by this value**. Table
 filters and sorts run on the database. Click a heading to sort, Shift-click
 to add a term, Ctrl-click to clear. Table order includes missing primary
 key columns as tie-breakers. SQL results sort the loaded rows locally,
-which can differ from database collation. Find, hide/show, frozen keys and
+which can differ from database collation. Find, hide/show, frozen columns and
 selection operate on retained rows. The inspector shows multiline, binary
 and JSON values with exact copy and JSON Pointer support. Search can match
 a decoded field name and its value together. Pointer array indices are
 zero-based.
+
+SQLite filters created from a cell retain its storage type when saved.
+In **Table filters**, editing a stored number switches the input to text.
+Editing the hex bytes of a text value switches it to binary.
+
+**Arrange columns.** Drag the center of a heading to move it, or drag its
+edge to resize. A click still sorts. Right-click the heading for **Move
+column left**, **Move column right** or **Freeze column**. Frozen columns
+appear on the left. Reorder within the frozen or scrolling group and
+unfreeze a column to move it back. If the frozen area would leave too
+little room, all columns scroll together until the grid is wider.
+
+Open **Grid layouts…** from a header or the Command Palette. Enter a
+unique name and choose **Save current layout**. **Apply** restores widths,
+order, visibility and freezing. **Reset columns** restores the defaults
+and keeps saved layouts. Choose **Delete…** and confirm to remove one.
+These actions leave row filters, sorting and database values alone.
+
+**Quick charts.** Right-click a result or use **Query actions → Quick
+charts…**. Try the sample shop’s **Best sellers** query. The bar chart
+shows sales by product. Switch to **Scatter** to plot sales against units.
+Use the X and Y controls to change columns. Line charts follow grid order
+and leave a gap when a numeric value is missing. Sort the grid first to
+control the order. Each plotted point represents one row.
+
+The chart uses the first 500 visible rows. Numeric axes skip SQL NULL,
+text and values outside the floating-point range. Geometry and tick labels
+are approximate. Check the grid for exact values. The row list below a
+line or scatter plot pages independently of the plot.
+
+**Profile column.** Right-click a header and select **Profile column…**.
+See the NULL rate, distinct non-NULL count and most frequent values.
+Frequencies distinguish bytes and storage types, including SQLite text
+`'42'` and the number `42`. The range uses finite numbers when present,
+otherwise storage type and byte order. For varying numeric data, the
+histogram groups plottable values into eight equal intervals from minimum
+to maximum. Profiling stops at 20,000 visible rows or 8 MiB of values.
+
+Both tools follow the grid’s sort and Find results and use the loaded
+values before staged changes. Check the row count above the chart or
+profile. A table page or partial result covers only part of the database.
+Neither tool fetches more rows.
+
+![Column profile of 30 recent orders with 28 distinct amounts](captures/column-profile.png)
+
+**Query this selection.** Select cells across one or more rows and
+right-click **Query this selection**. A fresh table grid or verified
+editing result uses all primary-key components, even hidden ones. A
+keyless table or view matches the selected values, which can return
+additional rows. For other query results, Rowboat puts the selected
+rectangle in a `WITH` clause using `VALUES`. This avoids repeating the
+original query. Ambiguous headings receive unique column names.
+
+To query a related table, open **Related rows…** and choose **Query
+parents** or **Query children**. Each selected row must have a complete,
+non-NULL key for the relationship. Finish staged changes first. These
+commands open an editable SQL tab without executing anything. Select up
+to 500 rows and keep the generated SQL under 1 MiB. The draft contains
+literal data and follows the usual draft recovery and History rules.
+Layouts are specific to the saved connection and verified target. A table
+or view also needs the same qualified name and columns. SQL results can
+share layouts when their ordered column definitions match. Saving a layout
+stores no SQL or cell values.
 SQL tabs share the inspector's open state and dock position; each result
 keeps its own selected record and inspector search in memory. Table and
 pinned inspectors have independent layouts. With the grid focused, Escape
@@ -394,6 +584,26 @@ prove a deletion. In **Pinned results**, type into **Find in snapshot** to
 filter the pin independently. Press Enter or F6 to move from Find to the
 filtered grid. The live result keeps its own search.
 
+**Run & Compare.** Run a query, then change its text or the underlying
+data. Choose **Run options → Run & Compare**. Rowboat saves the selected
+result, executes the current statement or selection once, and compares
+the new result with the saved one. The same parameter and write prompts
+apply as for Run. Review any SQL that could write before rerunning it.
+
+The comparison shows SQL/fetch times, added rows in green, removed rows
+in red and changed cells in amber. Click a row to inspect both versions.
+Rowboat tries matching primary keys or a unique `id`. If it needs help,
+choose corresponding columns and a unique, non-NULL key on each side.
+SQLite comparisons distinguish a number from text with the same digits.
+The comparison shows `42`, `42.0` and `"42"` for integer, real and text
+values. Clicking a value copies its original contents.
+
+**Partial inputs** means a row may simply be outside the retained range.
+The command needs one statement and space for two snapshots. Each
+workspace holds up to eight snapshots of 32 MiB each, subject to the
+shared result budget. If execution fails after dispatch, find the previous
+result under **Pinned snapshots**. Disconnecting clears the snapshots.
+
 If a click lands while the grid is still updating, Rowboat can clear the
 selection. Click the fully visible cell again once the rows have settled.
 Check the selection before pasting or staging a change.
@@ -407,6 +617,32 @@ headings. Clipboard limits are 10,000 rows, 1,000 columns, one million cells
 and 16 MiB. Multi-cell paste previews the destination and any detected
 header row. Show hidden columns and restore source order before pasting
 across gaps. Staging the preview leaves the database unchanged.
+
+**Selection statistics.** Select two or more cells in a live grid. Click
+**Selected**, **Sum**, **Avg** or **NULL** in the status bar to copy that
+number. Selected counts all cells. Sum and average use finite numeric
+values, including staged numbers, and exclude text and NULL. Numeric-looking
+text such as a postal code stays text. The ≈ symbol marks a rounded
+average; copying gives you the number alone. Hover for a longer preview
+of a clipped total. Large selections update in batches. If a
+number exceeds the supported decimal range, the bar reports that limit.
+
+**Copy as SQL.** Select cells or rows and use the clipboard menu, the grid
+context menu or the Command Palette. Each command writes SQL to the
+clipboard and leaves the database unchanged.
+
+- **Copy as IN list** accepts a single column. SQL `IN (1, NULL)` does
+  not match a NULL value. Use **Copy as WHERE clause** for that case.
+- **Copy as WHERE clause** combines cells in a row with `AND` and rows
+  with `OR`. NULL becomes `IS NULL`.
+- **Copy as INSERT** uses the qualified table or view name. For a SQL
+  result, replace `"target_table"` with your intended destination.
+- **Copy as VALUES** produces tuples in the displayed row and column order.
+
+Check the destination and column list before using the SQL, especially
+for generated columns, views and staged values. INSERT and WHERE need
+distinct column names. Strings, binary values and identifiers use the
+workspace's SQL dialect.
 
 **Edit.** Stage changes from a table, including paste/fill, NULL and binary
 values. Use an explicit editing run for updates through a single-table SQL
@@ -427,6 +663,16 @@ undo the write. If Apply started but its outcome is uncertain, recovery
 retains the evidence and blocks blind replay.
 
 ![Reviewing the change from open to paid for order 4019 in SQLite. The SQL preview appears beside the grid.](captures/changes.png)
+
+**Transaction age.** The status bar counts from when Rowboat first sees
+the transaction open. The timer turns amber at five minutes and red at
+fifteen. Failed transactions turn red immediately. Background workspaces
+show a **TX** indicator. The workspace switcher shows the color of the
+oldest background transaction, with failed transactions taking priority.
+Open its menu to check individual times. In **Preferences → Results**,
+set warning and alert times from
+1 to 1,440 minutes, with the warning first. The colors are reminders.
+Only you or the database can end the transaction.
 
 **Jobs and diagnostics.** Open Jobs from Tools or the Command Palette.
 **Not submitted** means Rowboat sent no row changes. If the connection

@@ -1,0 +1,51 @@
+namespace rowboat
+
+/// Monotonic time since this physical session reported an open transaction.
+/// A failed statement and a rollback to a savepoint keep the original age.
+@derive(Copy)
+struct TransactionTimer { since: Option<u64> = .None, generation: u64 = 0, seconds: u64 = 0 }
+
+fn Desk.transaction_open(d: Desk) -> bool { d.online && (d.transaction is .Active || d.transaction is .Failed) }
+
+fn Desk.tick_transaction(mut d: Desk,now: u64) -> bool {
+    if !d.transaction_open() {
+        if d.timer.since.is_none() { return false }
+        d.timer = TransactionTimer {}
+        return true
+    }
+    if d.timer.since.is_none() || d.timer.generation != d.generation {
+        d.timer = TransactionTimer { since: .Some(now),generation: d.generation }
+        return true
+    }
+    let seconds = std.u64.saturating_sub(now,d.timer.since ?? now)/1000000000
+    if seconds == d.timer.seconds { return false }
+    d.timer.seconds = seconds
+    true
+}
+
+priv fn clock_part(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn TransactionTimer.time(t: TransactionTimer) -> str {
+    let hours = if t.seconds >= 3600 { "${t.seconds/3600}:" } else { "" }
+    "$hours${clock_part(t.seconds/60%60)}:${clock_part(t.seconds%60)}"
+}
+
+fn Desk.timer_color(d: Desk,p: Palette,prefs: Preferences) -> u32 {
+    if d.transaction is .Failed || d.timer.seconds/60 >= prefs.transaction_alert_minutes { p.error }
+    else if d.timer.seconds/60 >= prefs.transaction_warn_minutes { p.amber }
+    else { p.accent }
+}
+
+/// The workspace switcher stays visible when individual tabs no longer fit.
+/// Show the oldest open transaction, with a failed transaction taking priority.
+fn Workbench.background_timer(s: Workbench,owner: u64) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    for i in 0..s.spaces.len() {
+        let other = s.spaces[i]
+        if other.id == owner || !other.transaction_open() { continue }
+        if other.transaction is .Failed { return .Some(i) }
+        if oldest is .Some(n) && other.timer.seconds <= s.spaces[n].timer.seconds { continue }
+        oldest = .Some(i)
+    }
+    oldest
+}

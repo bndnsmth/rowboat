@@ -40,6 +40,7 @@ fn SessionStatus.color(status: SessionStatus,p: Palette) -> u32 {
 }
 
 fn Desk.accept_context(mut d: Desk,move outcome: ContextCheck) {
+    if d.transaction is .Unknown || !(outcome is .Unchanged) { d.invalidate_insights() }
     if d.transaction is .Unknown {
         d.unverified = "Session unavailable. Verify the outcome before reconnecting."
         d.explorer_focus = false
@@ -146,6 +147,10 @@ fn Desk.switched(mut d: Desk,move p: Profile,move info: Explorer,move password: 
     d.focus_request += 1
     d.unverified = ""
     d.suggesting = 0
+    d.inspecting = 0
+    d.peeking = 0
+    d.peek = .None
+    d.invalidate_insights()
     d.panel = .None
     for tab in mut d.tabs {
         for sheet in mut tab.results {
@@ -157,6 +162,8 @@ fn Desk.switched(mut d: Desk,move p: Profile,move info: Explorer,move password: 
         tab.fresh = false
         tab.position = .None
         tab.clear_plan()
+        tab.baseline = .None
+        tab.timeline.clear()
     }
     d.notice("Connected to ${d.explorer.database} · SQL tabs retained, no SQL replayed")
 }

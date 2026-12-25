@@ -56,6 +56,8 @@ struct Sheet {
     whole_rows: bool = false
     bottom: bool = false
     freeze: bool = false
+    column_order: Vec<u64> = []
+    frozen: Set<u64> = Set.new<u64>()
     hidden: Set<u64> = Set.new<u64>()
     assigned: Map<u64,Cell> = Map.new<u64,Cell>()
     deleting: Set<u64> = Set.new<u64>()
@@ -136,6 +138,15 @@ fn grid_preview(cell: Cell,cap: u64) -> str {
 
 fn Sheet.new(move source: Grid) -> Sheet {
     let sh = Sheet { retained: source.retained(),source: move source }
+    sh.default_widths()
+    for j in 0..sh.source.columns.len() { sh.columns.push(j) }
+    sh.visible = .Identity(sh.source.rows.len())
+    sh
+}
+
+fn Sheet.default_widths(mut sh: Sheet) {
+    sh.sized.clear()
+    sh.widths.clear()
     for j in 0..sh.source.columns.len() {
         let col = sh.source.columns[j]
         let n = std.num.max(col.name.len(),col.data_type.len())
@@ -143,10 +154,7 @@ fn Sheet.new(move source: Grid) -> Sheet {
             n = std.num.max(n,sh.source.rows[i][j].bytes())
         }
         sh.widths.push(clamp(n.to_f32()*8.25+38.0,112.0,312.0))
-        sh.columns.push(j)
     }
-    sh.visible = .Identity(sh.source.rows.len())
-    sh
 }
 
 fn Region.between(anchor: Point,focus: Point) -> Region {
@@ -166,7 +174,7 @@ fn Sheet.selected_point(sh: Sheet) -> Option<Point> {
     .Some(Point { row: sh.visible.at(sh.focus.row),col: sh.columns[sh.focus.col] })
 }
 
-fn Sheet.project(sh: Sheet,scope: CopyScope) -> Grid fails { Error } {
+fn Sheet.project(sh: Sheet,scope: CopyScope,forms: bool = false) -> Grid fails { Error } {
     let first = Point {}
     let rows = sh.visible.len()
     let cols = sh.columns.len()
@@ -207,6 +215,13 @@ fn Sheet.project(sh: Sheet,scope: CopyScope) -> Grid fails { Error } {
     for r in first.row..rows {
         let row = Vec.with_capacity<Cell>(cols-first.col)
         for c in first.col..cols {
+            if forms && !sh.source.forms.is_empty() {
+                let i = sh.visible.at(r)
+                let j = sh.columns[c]
+                grid.forms.push(if !(scope is .Visible) && sh.assigned.contains(sh.cell_index(i,j)) {
+                    FORM_DECLARED
+                } else { sh.source.cell_form(i,j) })
+            }
             let value = if !(scope is .Visible) { sh.display_cell(sh.visible.at(r),sh.columns[c]) }
                 else { sh.source.rows[sh.visible.at(r)][sh.columns[c]].clone() }
             row.push(move value)
@@ -488,6 +503,17 @@ fn Sheet.handle(mut sh: Sheet, e: ui.InputEvent) -> Option<u64> {
         // Some hosts already normalize Shift+wheel into a horizontal delta.
         .Wheel { dx,dy,.. } => if e.mods.shift { sh.scroll(if dx != 0.0 { dx } else { dy },0.0) }
             else { sh.scroll(dx,dy) }
+        .Up { button: .Left } => {
+            let drag = sh.drag
+            sh.drag = .None
+            if drag is .Header { from,start,moved,.. } && from < sh.columns.len() && e.y >= 0.0 && e.y < sh.header_h {
+                let a = sh.area()
+                if e.x < sh.gutter || e.x >= a.right { return .None }
+                let to = std.num.min(sh.column_at(e.x,a),sh.columns.len()-1)
+                if moved || e.x > start+5.0 || e.x < start-5.0 { sh.move_column(from,to) }
+                else if from == to { return .Some(sh.columns[from]) }
+            }
+        }
         .Up { .. } | .Cancel | .Blur => sh.drag = .None
         .Move => sh.drag_grid(e.x,e.y)
         .Down { button: .Left,clicks,.. } => {
@@ -503,7 +529,9 @@ fn Sheet.handle(mut sh: Sheet, e: ui.InputEvent) -> Option<u64> {
             }
             let col = sh.column_at(e.x,a)
             if e.y < sh.header_h {
-                if col < sh.columns.len() && e.x >= sh.gutter { return .Some(sh.columns[col]) }
+                if col < sh.columns.len() && e.x >= sh.gutter {
+                    sh.drag = .Header { from: col,start: e.x,moved: false,to: col }
+                }
                 return .None
             }
             let row = positive((e.y-sh.header_h+sh.scroll_y)/sh.row_h)

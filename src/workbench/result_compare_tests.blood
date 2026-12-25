@@ -9,6 +9,24 @@ layer CountingCompare(counter: std.sync.Mutex<u64>): CompareProgress {
 
 layer Uninterrupted: CompareProgress { fn check() {} }
 
+test "dynamic integer, text and real values with identical bytes keep distinct keys and changes" {
+    provide { Uninterrupted } {
+        let a = Grid { columns: [Column { name: "id" },Column { name: "n" }],complete: true,
+            rows: [[.Text("1"),.Text("42")],[.Text("1"),.Text("42")]],
+            forms: [FORM_INTEGER,FORM_INTEGER,FORM_TEXT,FORM_TEXT] }
+        let b = a.clone()
+        b.forms = [FORM_TEXT,FORM_TEXT,FORM_INTEGER,FORM_REAL]
+        let m = suggest_mapping(a,b)
+        assert m.keys.len() == 1
+        let diff = compare_rows(a,b,m,MIB)?
+        assert diff.unchanged == 1 && diff.rows == [RowDelta.Changed(0,1)]
+        b.forms[2] = FORM_TEXT
+        assert suggest_mapping(a,b).keys.is_empty() && (try compare_rows(a,b,m,MIB)).is_err()
+        b.forms.clear()
+        assert suggest_mapping(a,b).keys.is_empty()
+    }
+}
+
 test "retained results compare exact scalar bytes, match reordered composite keys and reject stale mappings" {
     provide { Uninterrupted } {
         let pk = Column { name: "id",primary_key: true,data_type: "int" }

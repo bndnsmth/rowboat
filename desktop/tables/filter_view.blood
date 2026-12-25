@@ -14,7 +14,10 @@ fn describe_predicate(expr: Predicate) -> str {
         .Leaf(c) => {
             let op = rule_op(c.op)
             let label = rule_labels()[ui.Choice.index(op)]
-            let value = if op.arity() == 0 { "" } else { " ${filter_value(c.value)}" }
+            let value = if op.arity() == 0 { "" }
+                else if c.value_storage.is_some() && c.value is .Text(text) { " ${short_text(text,64)}" }
+                else if c.value_storage is .Some(.TextBytes) { " Text ${filter_value(c.value)}" }
+                else { " ${filter_value(c.value)}" }
             "${short_text(c.column,48)} $label$value"
         }
         .Group { all,children } => {
@@ -227,13 +230,24 @@ fn filter_inputs(mut v: ui.View<Msg>,r: FilterRule,first: u64,p: Palette) {
     for j in first..std.num.min(r.values.len(),first+8) {
         let value = r.values[j]
         v.row("kind$j",ui.Box.row(6.0)) { mut v =>
-            let title = if r.op.list() { "${j+1}" } else if r.values.len() < 2 { "Value" } else if j == 0 { "From" } else { "To" }
-            p.label(mut v,"position",title,p.muted,12.0)
-            ui.kit.segments(mut v,"type",["Text","NULL","Hex"],ui.Choice.index(value.kind)-1,204.0,p.theme()) { i =>
-                .Filter(.Kind(j,ui.Choice.from_index<ValueKind>(i+1) ?? .Text))
+            if r.value_storage is .Some(kind) {
+                let name = match kind { .Integer => "Integer",.Real => "Real",.TextBytes => "Text bytes" }
+                ui.kit.segments(mut v,"stored",[name,"Text","NULL","Hex"],0,272.0,p.theme()) { i =>
+                    if i == 0 { .Handled } else { .Filter(.Kind(j,ui.Choice.from_index<ValueKind>(i) ?? .Text)) }
+                }
+            } else {
+                let title = if r.op.list() { "${j+1}" } else if r.values.len() < 2 { "Value" } else if j == 0 { "From" } else { "To" }
+                p.label(mut v,"position",title,p.muted,12.0)
+                ui.kit.segments(mut v,"type",["Text","NULL","Hex"],ui.Choice.index(value.kind)-1,204.0,p.theme()) { i =>
+                    .Filter(.Kind(j,ui.Choice.from_index<ValueKind>(i+1) ?? .Text))
+                }
             }
             v.space()
             if r.op.list() { chip(mut v,"drop","Remove",.Filter(.Drop(j)),p) }
+        }
+        if r.value_storage.is_some() {
+            let hint = if value.kind is .Hex { "Editing the hex value uses binary storage." } else { "Editing the number switches to text." }
+            p.label(mut v,"storage",hint,p.muted,12.0)
         }
         if !(value.kind is .Null) {
             light_field(mut v,"input$j",if value.kind is .Hex { "Hex bytes" } else { "Empty text" },value.text,p,.Fill) { move text =>

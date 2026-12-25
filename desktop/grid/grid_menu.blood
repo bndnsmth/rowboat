@@ -93,6 +93,13 @@ fn Desk.open_grid_menu(mut d: Desk,e: ui.InputEvent) fails { Error } {
         f.item(.ClearSort,"Clear sort",if d.staged.is_some() && d.tabs[i].mode is .Data { "Review staged edits first" } else { "" })
         f.command(.Pick(.Columns),"Columns…",d)
         if d.tabs[i].mode is .Data { f.command(.Filters,"Edit filters…",d) }
+        f.split()
+        f.item(.FreezeColumn(c),if sheet.fixed_column(c) { "Unfreeze column" } else { "Freeze column" })
+        f.item(.MoveColumn(c,false),"Move column left",if k == 0 || sheet.fixed_column(sheet.columns[k-1]) != sheet.fixed_column(c) { "At left edge" } else { "" })
+        f.item(.MoveColumn(c,true),"Move column right",if k+1 >= sheet.columns.len() || sheet.fixed_column(sheet.columns[k+1]) != sheet.fixed_column(c) { "At right edge" } else { "" })
+        f.command(.Layouts,"Grid layouts…",d)
+        f.command(.Study(.Profile(.Some(c))),"Profile column…",d)
+        f.command(.Study(.Chart),"Quick charts…",d)
     } else if d.running != 0 {
         f.command(.Key(.Copy),"Copy selection",d)
         f.command(.CopyRow,"Copy row",d)
@@ -118,6 +125,12 @@ fn Desk.open_grid_menu(mut d: Desk,e: ui.InputEvent) fails { Error } {
         f.command(.Fill,"Edit / fill selection…",d)
         f.command(.Paste,"Paste cells…",d)
         f.command(.Clear,"Stage NULL",d)
+        f.split()
+        for kind in [SqlClip.List,.Where,.Insert,.Values] { f.command(.CopySql(kind),kind.title(),d) }
+        f.split()
+        f.command(.Study(.Selection),"Query this selection",d)
+        f.command(.Study(.Profile(.Some(c))),"Profile column…",d)
+        f.command(.Study(.Chart),"Quick charts…",d)
     }
     let _ = f.state.move_first(f.entries.view_of())
     d.focus_request = f.serial

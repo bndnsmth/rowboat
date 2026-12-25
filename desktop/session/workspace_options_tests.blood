@@ -1,0 +1,166 @@
+namespace rowboat
+
+test "mixed document drags preserve the active id, group boundaries, pinned tables and SQL recovery order" {
+    let d = Desk.new(1,Profile.offline("Shop","shop"),Explorer {},false)
+    d.tabs[0].editor = Editor.new("SELECT 1",.SQLite)
+    let view = TableView.new("a".repeat(64),Table { schema: "main",name: "sales" },3,"b".repeat(64))
+    view.column_order = [2,0,1]
+    view.frozen = [2]
+    d.saved_table(view,100)
+    d.new_tab("SELECT 2")
+    d.new_tab("SELECT 3")
+    let table = d.tabs[1].target()
+    let last = d.tabs[3].target()
+    d.preview_tab = .Some(table.tab)
+    d.arrange_tab(table,.Pin(true))
+    assert d.tabs[0].target() == table && d.preview_tab.is_none() && !d.close_reason(.Some(0)).is_empty()
+    d.arrange_tab(last,.Pin(true))
+    assert d.active == 1 && d.tabs[d.active].target() == last
+    d.arrange_tab(last,.Step(true))
+    assert d.active == 1
+    d.arrange_tab(last,.Step(false))
+    assert d.active == 0 && d.pinned_count() == 2
+    let start = d.tabs[3].target()
+    for i in 0..4 {
+        d.tab_boxes.push(TabBox { index: i,id: d.tabs[i].id,rect: ui.Rect.new(100.0*i.to_f32(),0.0,98.0,32.0) })
+    }
+    let drag = ui.DragEvent { kind: .Start,x: 330.0,y: 12.0,start_x: 330.0,start_y: 12.0,dx: 0.0,dy: 0.0,rect: d.tab_boxes[3].rect }
+    assert !d.drag_tab(start,drag)
+    drag.kind = .End
+    drag.x = 25.0
+    drag.dx = -305.0
+    assert !d.drag_tab(start,drag) && d.tabs[2].target() == start && d.tabs[0].target() == last
+    d.active = 1
+    let s = Workbench { browser: false,spaces: [move d] }
+    let saved = s.snapshot()
+    assert saved.workspaces[0].view.table_slots == [1] && saved.workspaces[0].view.pinned == 2
+    let next = Workbench {}
+    next.restore(saved.clone())?
+    let restored = next.spaces[0]
+    assert restored.active == 1 && restored.pinned_count() == 2
+    assert restored.tabs[0].editor.text == "SELECT 3" && restored.tabs[2].editor.text == "SELECT 2" && restored.tabs[3].editor.text == "SELECT 1"
+    assert restored.tabs[1].restore == .Some(view.clone())
+    let bad = saved.clone()
+    bad.workspaces[0].view.table_slots = [4]
+    assert (try bad.validate()).is_err()
+    bad.workspaces[0].view.table_slots = [1]
+    bad.workspaces[0].view.pinned = 5
+    assert (try bad.validate()).is_err()
+    next.spaces[0].arrange_tab(next.spaces[0].tabs[0].target(),.Pin(false))
+    assert next.spaces[0].active == 0 && next.spaces[0].pinned_count() == 1 && next.spaces[0].tabs[0].table.is_some()
+}
+
+test "dragging headers changes display ordinals only; frozen columns stay fixed and sort emits the physical column" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "id" },Column { name: "label" },Column { name: "cost" },Column { name: "price" }],
+        rows: [[.Text("1"),.Text("red"),.Text("8"),.Text("4")]] })
+    let _ = sh.resize_view(400.0,300.0)
+    let down = sh.press_at(sh.gutter+12.0,12.0)
+    let x = sh.gutter+242.0
+    assert sh.handle(down).is_none()
+    assert sh.handle(input_at(.Move,x,12.0)).is_none()
+    assert sh.handle(input_at(.Up { button: .Left },x,12.0)).is_none()
+    assert sh.columns == [1,2,0,3] && sh.sort.is_empty()
+    assert sh.project(.Visible)?.rows[0] == [Cell.Text("red"),.Text("8"),.Text("1"),.Text("4")]
+    sh.column_action(.FreezeColumn(2))?
+    assert sh.columns == [2,1,0,3] && sh.area().frozen == 1
+    sh.scroll(200.0,0.0)
+    assert sh.column_at(sh.gutter+24.0,sh.area()) == 0
+    sh.move_column(0,3)
+    assert sh.columns == [2,1,0,3]
+    sh.select(Point {},false)
+    assert sh.selected_point() == .Some(Point { col: 2 }) && sh.display_cell(0,2) == .Text("8")
+    let click = sh.press_at(sh.gutter+25.0,12.0)
+    assert sh.handle(click).is_none()
+    assert sh.handle(input_at(.Up { button: .Left },sh.gutter+25.0,12.0)) == .Some(2)
+    sh.column_action(.Column(1,true))?
+    sh.move_column(1,2)
+    assert sh.columns == [2,3,0] && sh.source.columns[0].name == "id"
+    sh.column_action(.ResetColumns)?
+    assert sh.columns == [2,1,3,0]
+    let _ = sh.resize_view(190.0,300.0)
+    assert sh.area().frozen == 0 && sh.frozen.contains(2)
+    assert (try validate_columns(4,[],[],[0,2,3,2],[])).is_err()
+    assert (try validate_columns(4,[],[],[0,2,3],[])).is_err()
+    assert (try validate_columns(4,[],[],[],[4])).is_err()
+}
+
+test "query layouts match the result shape and never follow a retained result to another database" {
+    let p = Profile.offline("Reports","reports")
+    let d = Desk.new(1,p,Explorer { database: "shop",target: "a".repeat(64) },true)
+    let sql = "SELECT 1 AS customer_id"
+    d.tabs[0].editor = Editor.new(sql,.SQLite)
+    let src = d.capture_run(Intent { scope: .All },Span { start: 0,end: sql.len() },sql,MIB)
+    d.tabs[0].source = .Some(move src)
+    d.tabs[0].results.push(Sheet.new(Grid { columns: [Column { name: "customer_id" }] }))
+    let key = d.layout_key()?
+    assert key.table.is_none() && key.owner == "reports"
+    d.tabs[0].editor = Editor.new("SELECT 2",.SQLite)
+    assert d.layout_key()? == key
+    d.explorer.database = "other"
+    d.explorer.target = "b".repeat(64)
+    assert (try d.layout_key()).is_err()
+}
+
+test "saved layouts and favorites use real connection, target, shape and qualified table identities" {
+    provide { std.sys.Host,IsolatedState,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-layouts")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let store = Store { path: dir.path() }
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            let _ = select_sql("CREATE VIEW deals AS SELECT name FROM items")?
+            d.explorer = inspect_session(p,"")?
+            d.tabs[1].results[0].move_column(2,0)
+            d.tabs[1].results[0].toggle_frozen(1)
+            d.tabs[1].results[0].column_action(.Column(3,true))?
+            let item = Favorite { owner: p.id.clone(),target: d.explorer.target.clone(),table: Table { schema: "main",name: "deals" } }
+            let s = Workbench { browser: false,spaces: [move d],state: State { connections: [p.clone()] } }
+            s.favorite_action(item,true,store)?
+            let page = s.spaces[0].tree(0)
+            assert page.counts[FAVORITES] == 1 && page.items[0].group == FAVORITES && page.counts[1] == 1
+            assert !s.spaces[0].favorite(Table { schema: "other",name: "deals" })
+            s.layout_action(.Open,store)?
+            s.layout_action(.Name("Price review"),store)?
+            s.layout_action(.Save,store)?
+            let disk = store.load()?
+            assert disk.favorites == [item.clone()] && disk.layouts.len() == 1 && disk.layouts[0].frozen == [1]
+            s.layout_action(.Open,store)?
+            s.layout_action(.Reset,store)?
+            assert s.spaces[0].tabs[1].results[0].columns == [0,1,2,3]
+            s.layout_action(.Open,store)?
+            s.layout_action(.Apply("Price review"),store)?
+            assert s.spaces[0].tabs[1].results[0].columns == [1,2,0]
+            s.spaces[0].tabs[1].results[0].select(Point {},false)
+            s.spaces[0].paste_text("ruby")?
+            assert s.spaces[0].tabs[1].results[0].display_cell(0,1) == .Text("ruby")
+            assert scalar("SELECT name FROM items WHERE id=1")? == "red"
+            let diff = Sheet.new(Grid { columns: [Column { name: "other" }] })
+            assert (try diff.apply_layout(disk.layouts[0])).is_err()
+            s.spaces[0].explorer.target = "b".repeat(64)
+            assert !s.spaces[0].favorite(item.table) && s.spaces[0].layout_key()? != disk.layouts[0].key
+            s.favorite_action(item,false,store)?
+            assert s.state.favorites.len() == 1
+            s.spaces[0].explorer.target = item.target.clone()
+            s.spaces[0].profile.id = "unrelated"
+            s.spaces[0].load_favorites(disk)
+            assert !s.spaces[0].favorite(item.table)
+            s.spaces[0].profile.id = item.owner.clone()
+            s.spaces[0].load_favorites(disk)
+            s.writable = false
+            assert (try s.favorite_action(item,false,store)).is_err() && s.spaces[0].favorite(item.table)
+            s.writable = true
+            s.favorite_action(item,false,store)?
+            s.layout_action(.Open,store)?
+            s.layout_action(.Delete("Price review"),store)?
+            assert s.state.layouts.len() == 1
+            s.layout_action(.Delete("Price review"),store)?
+            assert store.load()?.layouts.is_empty() && store.load()?.favorites.is_empty()
+        }
+    }
+}

@@ -100,7 +100,7 @@ priv fn expression_word(t: Token) -> bool {
     }
 }
 
-priv fn column_word(t: Token) -> bool {
+fn column_word(t: Token) -> bool {
     t.identifier() && !reserved(t) && !expression_word(t) && !(t.kind is .Word && !t.key.is_empty() && digit(t.key.byte(0)))
 }
 

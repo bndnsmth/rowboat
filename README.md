@@ -9,19 +9,26 @@
 
 ![Rowboat showing a SQL join and 30 recent orders from the sample SQLite shop](docs/captures/query.png)
 
-Use **Quick Open** to jump from a query to a table, follow a foreign key to
-the customer behind an order, then return to the same cell. Pin the result
-before changing your query and compare the two sets side by side.
+Use **Quick Open** to jump to an orders table. Hover over a foreign key
+to see the customer behind an order. Choose **Run & Compare** after
+editing a query to see which rows changed and how long each run took.
 
-- **Write SQL.** Split the editor, complete names across schemas, bind named
-  parameters, inspect query plans and run a selection, statement or file.
-- **Explore results.** Search while rows arrive, sort on multiple columns,
-  inspect JSON, copy a rectangle or stream a table to disk.
-- **Review changes.** Stage edits, check the original values and generated SQL,
-  then apply. Rowboat checks for conflicts before it updates or deletes a row.
-  SQL you run directly executes immediately.
-- **Pick up where you left off.** Reopen workspaces, SQL drafts and table tabs
-  offline. Reconnect when you're ready. Recovery never reruns your SQL.
+- **Write SQL.** Generate a SELECT from Explorer, expand `*`, or insert a
+  JOIN condition based on a foreign key. Hover over a column for its type
+  and keys. Review and undo suggested corrections before you run anything.
+- **Organize a workspace.** Bookmark tables and views in Explorer. Drag SQL
+  and table tabs into place and pin the ones you use most. Their order
+  returns when you reopen the workspace offline.
+- **Explore results.** Drag headers, freeze any column and save named layouts.
+  Chart loaded rows, profile a column or turn a selection into an editable
+  query. Select a range to copy its sum, average or SQL.
+- **Revisit a query.** Restore an earlier version from the tab’s timeline.
+  Compare execution plans to see how an edit changed the database’s approach.
+- **Review changes.** Stage edits and check the original values and generated
+  SQL before applying them. Mark a connection **Production** for a visible
+  warning and [optional write confirmations](docs/USAGE.md#environment-and-write-confirmations).
+  Track open transactions across workspaces with adjustable time warnings.
+  Direct SQL can take effect immediately.
 - **Make it yours.** Choose from 22 palettes, follow your desktop or Omarchy
   theme, and set separate interface and editor fonts.
 
@@ -74,9 +81,18 @@ uses a separate compilation step on Linux.
 
 ## Try a small database
 
-From an extracted archive or a built source tree, run the following to
-create a SQLite shop and a fresh profile store in a temporary directory.
-The last command opens the desktop and **runs** the sample query.
+With no saved connections, choose **Try Rowboat** in Connections. Rowboat
+creates a private SQLite **Sample shop**, opens three example queries and
+runs **Recent orders**. You can explore the shop without a server or login.
+Right-click the `amount` header and choose **Profile column…**. Then run
+**Best sellers** and choose **Query actions → Quick charts…**. Switch to
+**Scatter** to compare units sold with sales for each product.
+
+![Quick charts showing sales for eight products in the sample shop](docs/captures/quick-charts.png)
+
+If you already have connections, you can try the walkthrough in a temporary
+directory. Run these commands from an extracted archive or a built source
+tree. The last command opens the desktop and **runs** the sample query.
 
 ```sh
 (
@@ -106,7 +122,7 @@ table to change the status of one order:
    replace it with `paid` and press **Ctrl+Enter** or **⌘Return**.
 3. Check the key, original value and proposed change. **Undo** leaves the
    database untouched. **Apply change** saves the edit in the default autocommit mode.
-4. Return to `orders.sql` and run it again to see the updated status.
+4. Return to **Recent orders** (or `orders.sql`) and run it again to see the updated status.
 
 ![Review changes shows the original status, proposed status and SQL for order 4019](docs/captures/changes.png)
 

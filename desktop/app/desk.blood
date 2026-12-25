@@ -5,6 +5,7 @@ enum DocumentMode { SQL, Data, Structure }
 
 struct Tab {
     id: u64
+    pinned: bool = false
     title: str
     editor: Editor = Editor {}
     mode: DocumentMode = .SQL
@@ -15,12 +16,14 @@ struct Tab {
     results: Vec<Sheet> = []
     index: u64 = 0
     progress: QueryProgress = QueryProgress {}
+    timeline: Vec<TimelineRun> = []
     prior: Option<PriorResult> = .None
     problem: str = ""
     position: Option<u64> = .None
     plan: Option<Plan> = .None
     plan_source: Option<CapturedSql> = .None
     outline: PlanOutline = PlanOutline {}
+    baseline: Option<PlanSnapshot> = .None
     display_plan: bool = false
     parameters: str = "{}"
     source: Option<RunSource> = .None
@@ -53,6 +56,8 @@ struct Desk {
     partial: bool = false
     relations: Vec<Relation> = []
     recent_tables: Vec<Table> = []
+    favorite_target: str = ""
+    favorites: Set<str> = Set.new<str>()
     explorer_focus: bool = false
     explorer_hidden: bool = false
     sidebar: Sidebar = Sidebar {}
@@ -66,6 +71,8 @@ struct Desk {
     preview_tab: Option<u64> = .None
     table_id: u64 = 0
     strip: StripPosition = StripPosition {}
+    tab_boxes: Vec<TabBox> = []
+    tab_drag: Option<TabDrag> = .None
     sql_id: u64 = 0
     other_sql: Option<u64> = .None
     right_pane: bool = false
@@ -82,6 +89,10 @@ struct Desk {
     last: u64 = 0
     running: u64 = 0
     suggesting: u64 = 0
+    inspecting: u64 = 0
+    inspect_at: u64 = 0
+    peek: Option<ForeignPeek> = .None
+    peeking: u64 = 0
     suggest_at: u64 = 0
     editor_rect: ui.Rect = ui.Rect.zero()
     tool_anchor: Option<(ui.Id,ui.Rect)> = .None
@@ -89,11 +100,14 @@ struct Desk {
     viewport_width: f32 = 0.0
     grid_rect: ui.Rect = ui.Rect.zero()
     grid_focused: bool = false
+    stats: Option<SelectionStats> = .None
+    stats_serial: u64 = 0
     suggestion_note: str = ""
     operation: str = ""
     jobs: ActivityLog = ActivityLog {}
     started: u64 = 0
     transaction: Transaction = .Idle
+    timer: TransactionTimer = TransactionTimer {}
     search: str = ""
     status: str = ""
     problem: bool = false
@@ -128,6 +142,8 @@ enum DeskMsg {
     New
     Tab(TabTarget)
     ScrollTabs(StripPosition)
+    ArrangeTab(TabTarget,TabChange)
+    DragTab(TabTarget,ui.DragEvent)
     Close
     CloseTab(TabTarget)
     Reopen
@@ -139,12 +155,15 @@ enum DeskMsg {
     TreeOpen(bool)
     Refresh(str)
     Relation(Table,bool)
+    GenerateSelect(Table)
+    Smart(u64,u64)
     KeepPreview
     Data
     Structure
     RefreshPage
     Page(ResultTarget,PageTurn)
     Run(bool)
+    RunCompare
     RunKey { tab: u64,second: bool,all: bool }
     Scope(RunScope)
     Capture(Option<ResultTarget>)
@@ -180,6 +199,9 @@ enum DeskMsg {
     CopyDefinition
     Inspect
     Copy(CopyAs)
+    CopySql(SqlClip)
+    Statistic(u64,u64)
+    OpenPeek(u64)
     CopyRow
     SelectRow
     Resize(ui.DragEvent,Divider)
@@ -302,6 +324,8 @@ fn Desk.queue(mut d: Desk, pool: Workers, move job: Work, label: str,document: O
         else { .Catalog(d.explorer.selected.clone()) }
     let queued = std.sys.Clock.now()
     pool.withdraw_suggestions(d.suggesting)
+    pool.withdraw_suggestions(d.inspecting)
+    pool.withdraw_suggestions(d.peeking)
     let serial = pool.queue(d.id,d.tabs[slot].id,move job,queued,move context)?
     d.begin_job(serial,kind,label,queued)
     d.jobs.table = move reading
@@ -337,6 +361,8 @@ fn Desk.completions(mut d: Desk, pool: Workers, mode: CompletionMode) fails { Er
     let automatic = mode is .Automatic
     if !d.suggestions_allowed() || automatic && d.suggesting != 0 { return }
     pool.withdraw_suggestions(d.suggesting)
+    if mode is .Refresh { d.invalidate_insights() }
+    pool.withdraw_suggestions(d.inspecting)
     d.tabs[i].editor.dismiss_suggestions()
     let caret = d.tabs[i].editor.caret()
     if d.tabs[i].editor.text.len() > 262144 { if !automatic { fail .Limit("Suggestions support up to 256 KiB of SQL") }; return }
@@ -412,6 +438,11 @@ fn Desk.show_structure(mut d: Desk, pool: Workers) needs { std.sys.Clock } fails
 
 fn Desk.run(mut d: Desk, pool: Workers, prefs: Preferences, intent: Intent)
     needs { std.sys.Clock } fails { Error } {
+    d.checked_run(pool,prefs,intent,.None)?
+}
+
+fn Desk.checked_run(mut d: Desk,pool: Workers,prefs: Preferences,intent: Intent,reviewed: Option<str>)
+    needs { std.sys.Clock } fails { Error } {
     let i = d.active
     if !(d.tabs[i].mode is .SQL) { fail .Input("Switch to a SQL document first") }
     if !(d.panel is .None) || d.approval.is_some() || d.actions.is_some() || d.popup.is_some() || d.tab_close.is_some() {
@@ -437,15 +468,30 @@ fn Desk.run(mut d: Desk, pool: Workers, prefs: Preferences, intent: Intent)
     } catch {
         e => { d.ask_parameters(intent)?; d.notice(e.message(),true); return }
     }
+    if intent.compare {
+        let reason = d.compare_reason()
+        if !reason.is_empty() { fail .Conflict(move reason) }
+        if !(intent.kind is .Query) || !((try statement_index(text,d.engine,[])) is .Ok(parts) && parts.len() == 1) {
+            fail .Input("Run & Compare needs a single SQL statement")
+        }
+    }
     d.dismiss_suggestions()
     d.focus_request += 1
+    if reviewed is .Some(expected) {
+        if expected != text { fail .Conflict("SQL changed since confirmation. Run again to review it.") }
+    } else if d.profile.confirm_writes() && intent.kind is .Query && needs_write_review(text,d.engine) {
+        d.confirm_write(.Query(intent,d.sql_inputs()),"Run ${intent.scope.label()}",move text)
+        return
+    }
     if intent.kind is .Estimate || intent.kind is .Analyze {
         let source = d.plan_capture(move sql,move text)
         if intent.kind is .Analyze { d.request_analysis(move source)? }
         else { d.start_plan(pool,move source,.Estimate)? }
     } else {
         let editing = intent.kind is .Editing
-        let available = d.available(prefs,.Some(d.tabs[i].id))
+        let baseline: Option<ResultPin> = if intent.compare { .Some(d.make_pin(prefs)?) } else { .None }
+        let cost = if baseline is .Some(pin) { pin.bytes } else { 0u64 }
+        let available = std.u64.saturating_sub(d.available(prefs,.Some(d.tabs[i].id)),cost)
         let prior = if editing { d.tabs[i].prior_cost() } else { 0u64 }
         let room = std.u64.saturating_sub(available,prior+512)
         let source = d.capture_run(intent,span,text,room)
@@ -453,9 +499,14 @@ fn Desk.run(mut d: Desk, pool: Workers, prefs: Preferences, intent: Intent)
         if bytes < 512 || source.retained() > room { fail .Limit(SHARED_LIMIT) }
         let options = Options { limit: std.num.min(100000u64,prefs.query_row_limit),bytes,collector: bytes,
             delivery: if editing { .EditStream } else { .Stream }, schema: .BeforeRead,
-            first_immediately: true,batch_rows: 512,max_cell: MIB,max_batch: MIB }
+            first_immediately: true,batch_rows: 512,max_cell: MIB,max_batch: MIB,cell_forms: true,single: intent.compare }
         if editing { d.queue(pool,.Capture { text: move text,options },"Verifying editable SELECT")? }
         else { d.queue(pool,.Run { text: move text,options },"Running SQL")? }
+        if move baseline is .Some(pin) {
+            pin.name = "Before ${pin.id}"
+            d.pins.rerun = .Some(Rerun { job: d.running,tab: d.tabs[i].id,before: pin.id,generation: d.generation })
+            d.pins.add(move pin)
+        }
         d.query_inspector = d.sql_inspector(d.tabs[i])
         let location = if source.capture is .Linked(_) { d.tabs[i].editor.range_label(span) } else { "" }
         d.tabs[i].start_stream(options,move location)
@@ -545,7 +596,7 @@ fn Desk.reopen(mut d: Desk, pool: Workers, state: State) needs { std.sys.Clock }
         d.tabs[d.active].editor.select(entry.cursor,entry.cursor)
     }
     let tab = d.tabs.pop() ?? return
-    d.active = std.num.min(entry.index,d.tabs.len())
+    d.active = std.num.clamp(entry.index,d.pinned_count(),d.tabs.len())
     d.tabs.insert(d.active,move tab) ?? fail .Conflict("Unable to restore closed tab")
     d.strip = StripPosition {}
     if d.tabs[d.active].restore.is_some() { d.resume(pool,state)? }
@@ -644,7 +695,7 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
     if d.tabs[i].editor.composing() {
         match action {
             .Comment | .Format | .Complete(_) | .Definition | .Expand | .SelectStatement | .Accept(_,_) |
-            .Run(_) | .RunKey { .. } | .Scope(_) | .Plan(_) | .Capture(_) => return
+            .Run(_) | .RunCompare | .RunKey { .. } | .Scope(_) | .Plan(_) | .Capture(_) => return
             _ => ()
         }
     }
@@ -667,6 +718,8 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
         .Reopen => d.reopen(pool,state)?
         .Resume(reset) => if d.can_navigate() { d.resume(pool,state,reset)? }
         .Tab(target) => d.select_tab(target,pool,state)?
+        .ArrangeTab(target,change) => d.arrange_tab(target,change)
+        .DragTab(target,e) => if d.drag_tab(target,e) { d.select_tab(target,pool,state)? }
         .ScrollTabs(position) => if d.can_navigate() && position.owner == d.tabs[i].id && position.count == d.tabs.len() {
             d.strip = position
         }
@@ -726,6 +779,8 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
         }
         .Refresh(ns) => if ns == d.explorer.selected { d.queue(pool,.Refresh(move ns),"Refreshing catalog")? }
         .Relation(t,preview) => d.pick_table(pool,t,preview,state)?
+        .GenerateSelect(t) => d.generate_select(t,prefs)?
+        .Smart(serial,k) => d.apply_sql_fix(serial,k)?
         .KeepPreview => if d.preview_tab == .Some(d.tabs[i].id) { d.preview_tab = .None }
         .Data => d.table_view_page(.Data,pool,state)?
         .Structure => d.table_view_page(.Structure,pool,state)?
@@ -747,6 +802,7 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
             d.run(pool,prefs,Intent { scope })?
         }
         .Scope(scope) => d.run(pool,prefs,Intent { scope })?
+        .RunCompare => d.run(pool,prefs,Intent { scope: d.tabs[i].editor.scope(),compare: true })?
         .Capture(rerun) => {
             let scope = d.tabs[i].editor.scope()
             if rerun is .Some(target) {
@@ -783,6 +839,13 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
             d.focus_request += 1
         }
         .Finish(commit) => {
+            if commit && d.profile.confirm_writes() {
+                if !(d.transaction is .Active) || !d.can_browse_session() || d.running != 0 || d.staged.is_some() || !d.can_navigate() {
+                    fail .Conflict("An active, verified transaction is required to review a commit")
+                }
+                d.confirm_write(.Commit,"Commit transaction","COMMIT;\n\n-- This commits all changes in the active transaction.")
+                return
+            }
             d.queue(pool,.Finish(commit),if commit { "Committing" } else { "Rolling back" })?
             d.focus_request += 1
         }
@@ -905,6 +968,9 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
             d.request_grid_focus()
         }
         .Copy(format) => if has_grid { d.copy_selection(host,format)? }
+        .CopySql(kind) => if has_grid { d.copy_sql(host,kind)? }
+        .Statistic(serial,k) => if has_grid { d.copy_statistic(serial,k,host)? }
+        .OpenPeek(serial) => if has_grid { d.follow_peek(serial,pool,state)? }
         .Resize(e,divider) => {
             if e.kind is .Start { d.drag = match divider { .Explorer(w) => w, .Editor(h) => h } }
             if divider is .Explorer(_) { d.sidebar_w = clamp(d.drag+e.dx,182.0,560.0) }
@@ -945,11 +1011,21 @@ fn Desk.finish(mut d: Desk, move done: Finished, mut state: State) -> bool needs
     // Catalog lookups have no foreground slot. If one loses the physical
     // session, stop offering Run even when completion fell back to keywords.
     if d.online && done.key.workspace == d.id && done.key.serial != 0 && done.transaction is .Unknown &&
-        (done.key.serial == d.indexing || done.key.serial == d.suggesting) {
+        (done.key.serial == d.indexing || done.key.serial == d.suggesting || done.key.serial == d.inspecting || done.key.serial == d.peeking) {
+        if done.key.serial == d.peeking { d.peeking = 0; d.peek = .None }
         if done.key.serial == d.suggesting { d.suggesting = 0 }
+        if done.key.serial == d.inspecting { d.inspecting = 0 }
         d.transaction = .Unknown
         d.accept_context(.Unchanged)
         if d.running == 0 { d.notice(d.unverified.clone(),true) }
+        return false
+    }
+    if done.key.serial == d.peeking && d.peeking != 0 {
+        d.finish_peek(move done)
+        return false
+    }
+    if done.key.serial == d.inspecting && d.inspecting != 0 {
+        d.finish_inspection(move done)
         return false
     }
     if done.key.serial == d.indexing && d.indexing != 0 {
@@ -1016,6 +1092,7 @@ fn Desk.finish(mut d: Desk, move done: Finished, mut state: State) -> bool needs
     if sql && (ended || invalidated) && !changed_scope && d.staged.is_none() {
         for n in 0..d.tabs.len() { d.park_table(n,state) }
     }
+    if done.answer is .Executed(report) && report.transaction_ended { d.timer = TransactionTimer {} }
     d.transaction = done.transaction
     d.accept_context(move done.context)
     if std.mem.replace(mut d.sidebar.loading,.None) is .Some(requested) {
@@ -1048,7 +1125,7 @@ fn Desk.finish(mut d: Desk, move done: Finished, mut state: State) -> bool needs
             d.databases = move names
             d.notice("Choose a database")
         }
-        .Open(p,info,password) => d.switched(move p,move info,move password)
+        .Open(p,info,password) => { d.switched(move p,move info,move password); d.load_favorites(state) }
         .Applied(report) => d.complete_edits(move report)
         .Executed(report) => return d.finish_query(i,move report,move done.timing,done.elapsed_ms,mut state)
         .Browsed(name,page,data) => {
@@ -1148,7 +1225,8 @@ fn Workbench.finish(mut s: Workbench, move done: Finished, pool: Workers)
         match move done.answer {
             .Open(p,info,secret) => {
                 let i = s.index(s.target) ?? s.spaces.len()
-                let launch = auto is .Some(a) && i == s.active && i < s.spaces.len() && !s.browser && a.current(s.spaces[i])
+                let launch = auto is .Some(a) && i == s.active && i < s.spaces.len() && !s.browser && a.current(s.spaces[i]) &&
+                    (a.target.is_none() || a.target is .Some(target) && target == info.target)
                 if i < s.spaces.len() {
                     let search = if s.spaces[i].explorer_focus { s.spaces[i].search.clone() } else { "" }
                     s.spaces[i].renew(move p,move info,s.state,move secret)
@@ -1156,6 +1234,7 @@ fn Workbench.finish(mut s: Workbench, move done: Finished, pool: Workers)
                 }
                 else {
                     let d = Desk.new(s.target,move p,move info,true)
+                    d.load_favorites(s.state)
                     d.generation = 1
                     d.session_secret = move secret
                     s.spaces.push(move d)
@@ -1181,7 +1260,7 @@ fn Workbench.finish(mut s: Workbench, move done: Finished, pool: Workers)
                     s.spaces[i].run(pool,s.state.preferences,Intent { scope: .All })?
                 } else if launch { s.spaces[i].run(pool,s.state.preferences,Intent { scope: .All })? }
                 else if auto.is_none() { s.spaces[i].resume(pool,s.state)? }
-                else { s.spaces[i].notice("Startup draft changed. Review it before running.") }
+                else { s.spaces[i].notice("Startup draft or destination changed. Review it before running.") }
             }
             .Tested(version) => if testing == .Some(s.revision) {
                 s.draft.verified = true
@@ -1237,12 +1316,19 @@ fn Workbench.finish(mut s: Workbench, move done: Finished, pool: Workers)
             let current = done.key.serial != 0 && done.key.serial == s.spaces[i].running &&
                 !(s.spaces[i].jobs.tool is .Some(request) && (request.document != tab || !request.current(s.spaces[i])))
             let transaction = current && s.spaces[i].jobs.kind is .Transaction
+            let rerun = current && s.spaces[i].pins.rerun is .Some(r) && r.job == done.key.serial
+            let completed = done.answer is .Executed(report) && report.error.is_none()
             let changed = done.answer is .Changed(_)
             if s.spaces[i].finish(move done,mut s.state) {
                 s.dirty = true
                 s.refresh_libraries(true)
             }
             if transaction { s.spaces[i].after_transaction(changed,pool,s.state) }
+            if rerun && !completed { s.spaces[i].pins.rerun = .None }
+            else if rerun {
+                try { s.spaces[i].after_rerun(tab,covered,pool,s.state.preferences)? }
+                catch { e => s.spaces[i].notice("Previous result pinned · ${e.message()}",true) }
+            }
             if conflict && current && !covered && s.spaces[i].panel is .Recovery(_) && s.spaces[i].transaction is .Idle &&
                 s.spaces[i].unverified.is_empty() {
                 let cause = s.spaces[i].status.clone()

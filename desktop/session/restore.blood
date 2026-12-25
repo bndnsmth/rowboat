@@ -91,6 +91,8 @@ fn Workbench.start_restore(mut s: Workbench,pool: Workers,move task: TransferTas
     gate.submit(pool)?
     for d in mut s.spaces {
         pool.withdraw_suggestions(d.suggesting)
+        pool.withdraw_suggestions(d.inspecting)
+        pool.withdraw_suggestions(d.peeking)
         d.dismiss_suggestions()
     }
     s.spaces[s.active].begin_job(gate.serial,.Restore,"Checking same-file sessions")
@@ -125,6 +127,10 @@ fn Desk.invalidate_restored(mut d: Desk) {
     d.clear_relations()
     d.panel = .None
     d.suggesting = 0
+    d.inspecting = 0
+    d.peeking = 0
+    d.peek = .None
+    d.invalidate_insights()
     d.suggest_at = 0
     for tab in mut d.tabs { tab.clear_session_results() }
     d.notice("${d.engine.label()} restore attempted · live results cleared")

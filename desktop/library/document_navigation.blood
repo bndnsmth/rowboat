@@ -143,6 +143,7 @@ fn tab_caption(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette,limit: f32) -> (s
         if !tab.trail.back.is_empty() { title = "↳ $title" }
     }
     if preview { label.push(" · Preview") }
+    if tab.pinned { label.push(" · Pinned") }
     if dirty { label.push(" · Unsaved") }
     if staged { label.push(" · Staged edits") }
     let cap = 22u64

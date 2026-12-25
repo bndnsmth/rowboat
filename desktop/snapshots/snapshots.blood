@@ -47,6 +47,7 @@ fn Sheet.pin_text(sh: Sheet,format: CopyAs,lossless: bool) -> str fails { Error 
 }
 
 struct Snapshots {
+    rerun: Option<Rerun> = .None
     items: Vec<ResultPin> = []
     serial: u64 = 0
     next: u64 = 0
@@ -161,7 +162,7 @@ fn Desk.pin_reason(d: Desk) -> str {
     ""
 }
 
-fn Desk.pin(mut d: Desk,prefs: Preferences) needs { std.sys.Clock } fails { Error } {
+fn Desk.make_pin(d: Desk,prefs: Preferences) -> ResultPin needs { std.sys.Clock } fails { Error } {
     let reason = d.pin_reason()
     if !reason.is_empty() { fail .Conflict(reason) }
     if d.pins.items.len() >= 8 { fail .Limit("Close a snapshot first · maximum 8 per workspace") }
@@ -170,7 +171,7 @@ fn Desk.pin(mut d: Desk,prefs: Preferences) needs { std.sys.Clock } fails { Erro
     let sh = tab.results[tab.index]
     let g = sh.source
     let database = if tab.source is .Some(run) { run.database.clone() } else { d.explorer.database.clone() }
-    let bytes = 2048+schema_cost(g.columns)+src.len()+database.len()+d.profile.id.len()+d.profile.name.len()
+    let bytes = 2048+schema_cost(g.columns)+g.forms.len()+src.len()+database.len()+d.profile.id.len()+d.profile.name.len()
     for row in g.rows {
         if row.len() != g.columns.len() { fail .Conflict("Result schema does not match the retained rows") }
         bytes += row_cost(row)
@@ -184,28 +185,86 @@ fn Desk.pin(mut d: Desk,prefs: Preferences) needs { std.sys.Clock } fails { Erro
         else if tab.index+1 == tab.results.len() && !tab.problem.is_empty() { "Execution interrupted" }
         else { "Complete result" }
     let partial = coverage != "Complete result"
-    let grid = Grid { columns: g.columns.clone(),rows: g.rows.clone(),complete: g.complete,truncated: g.truncated,
+    let grid = Grid { columns: g.columns.clone(),rows: g.rows.clone(),forms: g.forms.clone(),complete: g.complete,truncated: g.truncated,
         seen: g.seen,affected: g.affected,elapsed_ms: g.elapsed_ms,emitted: g.emitted }
     for i in 0..grid.columns.len() { grid.columns[i].primary_key = sh.key_column(i) }
     let sheet = Sheet.new(move grid)
     sheet.size_rows(prefs)
     sheet.select(Point {},false)
     let id = d.pins.next+1
-    let item = ResultPin { id,name: "Snapshot $id",connection: d.profile.name.clone(),owner: d.profile.id.clone(),engine: d.engine,
+    ResultPin { id,name: "Snapshot $id",connection: d.profile.name.clone(),owner: d.profile.id.clone(),engine: d.engine,
         database,source: move src,started: tab.result_started.clone(),captured: std.time.format_rfc3339(std.sys.Clock.wall()),
         index: tab.index,coverage,partial,bytes,sheet: move sheet }
-    d.pins.next = id
-    d.pins.items.push(move item)
-    if d.pins.before == 0 { d.pins.before = id }
-    else if d.pins.after == 0 { d.pins.after = id }
-    d.pins.select(id)?
-    d.pins.serial += 1
+}
+
+/// Even if the rerun fails, Show must be able to open the baseline directly.
+fn Snapshots.add(mut pins: Snapshots,move item: ResultPin) {
+    let id = item.id
+    pins.next = id
+    pins.items.push(move item)
+    if pins.before == 0 { pins.before = id }
+    else if pins.after == 0 { pins.after = id }
+    pins.activate(id)
+    pins.serial += 1
+}
+
+fn Desk.pin(mut d: Desk,prefs: Preferences) needs { std.sys.Clock } fails { Error } {
+    let item = d.make_pin(prefs)?
+    let id = item.id
+    d.pins.add(move item)
     d.panel = .Snapshots
     d.notice("Pinned snapshot $id")
 }
 
+@derive(Copy)
+struct Rerun { job: u64,tab: u64,before: u64,generation: u64 }
+
+fn Desk.compare_reason(d: Desk) -> str {
+    let reason = d.pin_reason()
+    if !reason.is_empty() { return reason }
+    let t = d.tabs[d.active]
+    if !(t.mode is .SQL) || !t.fresh || !t.results[t.index].source.complete { return "Run a query successfully first" }
+    if d.pins.items.len() > 6 { return "Free two snapshot slots first" }
+    ""
+}
+
+/// The baseline is published only after dispatch succeeds. A failed or
+/// cancelled query leaves it accessible without hiding the SQL diagnostic.
+fn Desk.after_rerun(mut d: Desk,tab: u64,covered: bool,pool: Workers,prefs: Preferences)
+    needs { std.sys.Clock } fails { Error } {
+    let .Some(r) = std.mem.replace(mut d.pins.rerun,.None) else { return }
+    let t = d.tabs[d.active]
+    if !t.fresh || d.problem { return }
+    if r.tab != tab || tab != t.id || d.generation != r.generation || d.pins.index(r.before).is_none() ||
+        !t.has_grid() || t.results.len() != 1 || !t.results[0].source.complete {
+        fail .Conflict("No matching result to compare")
+    }
+    let item = d.make_pin(prefs)?
+    item.name = "After ${item.id}"
+    d.pins.add(move item)
+    d.pins.before = r.before
+    d.pins.after = d.pins.next
+    d.pins.reset_mapping()
+    if covered || !(d.panel is .None) || d.actions.is_some() || d.popup.is_some() || d.approval.is_some() {
+        d.notice("Before and after pinned · open Snapshots to compare")
+        return
+    }
+    d.panel = .Snapshots
+    let (a,b) = d.pins.sides()?
+    if d.pins.mapping.keys.is_empty() || d.pins.mapping.columns.len() != d.pins.items[a].sheet.source.columns.len() ||
+        d.pins.mapping.columns.len() != d.pins.items[b].sheet.source.columns.len() {
+        d.notice("Review the column mapping and choose a unique, non-NULL key")
+        return
+    }
+    d.compare_pins(pool,prefs)?
+}
+
 fn Snapshots.select(mut pins: Snapshots,id: u64) fails { Error } {
     if pins.index(id).is_none() { fail .Conflict("Snapshot no longer exists") }
+    pins.activate(id)
+}
+
+priv fn Snapshots.activate(mut pins: Snapshots,id: u64) {
     pins.active = id
     pins.renaming = .None
     pins.page = .Grid

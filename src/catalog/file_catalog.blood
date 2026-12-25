@@ -44,6 +44,12 @@ layer PragmaCatalog: Catalog needs { Database } {
     }
     fn constraints(t: Table) -> Vec<Grid> fails { Error } { file_constraints(t)? }
     fn relationships(t: Table) -> Vec<Relationship> fails { Error } { file_relationships(t)? }
+    fn parents(t: Table) -> Vec<Relationship> fails { Error } {
+        let rows = file_foreign_keys(t)?
+        if rows.rows.is_empty() { return [] }
+        if rows.rows.len() > 128 { fail .Limit("Too many foreign keys for a preview") }
+        sqlite_edges(t,file_columns(t,true)?,rows,file_relations(t.schema,true)?)?
+    }
     fn outgoing(t: Table) -> Vec<str> fails { Error } {
         metadata(sql"""
             SELECT DISTINCT x.name

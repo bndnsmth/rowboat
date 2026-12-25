@@ -245,6 +245,10 @@ fn result_settings(mut v: ui.View<Msg>,f: Settings,p: Palette,width: f32) {
         v.describe(ui.READ_ONLY,hint)
         for i in 0..lines.len() { p.label(mut v,"line$i",lines[i],p.muted,12.0) }
     }
+    rule(mut v,"transactionLine",p)
+    p.label(mut v,"transactions","Open transactions",p.text,16.0,ui.FACE_SEMIBOLD)
+    size_field(mut v,f,p,.TxWarn,"Amber warning after · minutes")
+    size_field(mut v,f,p,.TxAlert,"Red alert after · minutes")
 }
 fn shortcut_settings(mut v: ui.View<Msg>,f: Settings,p: Palette,width: f32) {
     let compact = width < 700.0 || p.base_size > 14.0

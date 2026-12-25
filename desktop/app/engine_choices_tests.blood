@@ -10,7 +10,7 @@ test "all object subsets drive editor options, explorer groups and executable co
         let choices = object_choices(d)
         assert choices.contains(.View) == kinds.views && choices.contains(.MaterializedView) == kinds.materialized_views
         assert !choices.contains(.Role)
-        assert tree_group(d,0) && tree_group(d,1) && !tree_group(d,6)
+        assert tree_group(d,0) && tree_group(d,1) && tree_group(d,FAVORITES) && !tree_group(d,7)
         for group in 2..6 {
             assert tree_group(d,group) == kinds.contains(group_kind(group))
             assert tree_group(d,group) == choices.contains(group_kind(group))

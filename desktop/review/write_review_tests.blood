@@ -1,0 +1,142 @@
+namespace rowboat
+
+test "desktop write review checks every statement and treats unknown SQL and functions conservatively" {
+    for engine in [Engine.PostgreSQL,.SQLite] {
+        for sql in ["SELECT 1","SELECT 'delete' AS s /* UPDATE */","SELECT id FROM items WHERE id=7; SELECT 2","ROLLBACK;"] {
+            assert !needs_write_review(sql,engine)
+        }
+        for sql in ["INSERT INTO t VALUES (1)","DROP TABLE t","SELECT 1; DELETE FROM t","COMMIT","UPDATE t SET v='a'",
+            "SELECT * INTO temp_table FROM t","WITH q AS (DELETE FROM t RETURNING id) SELECT * FROM q","SELECT f()",
+            "SELECT 'unfinished","PRAGMA user_version=42","SELECT nextval('n')","SELECT id FROM t FOR UPDATE"] {
+            assert needs_write_review(sql,engine)
+        }
+    }
+}
+
+test "safety options survive connection JSON without changing the target or edit evidence" {
+    provide { std.sys.Host } {
+        let p = parse_url("postgresql://editor@localhost/sandbox?sslmode=disable")?.profile
+        let target = target_digest(p,.None)?
+        let edits = edit_binding(p)?
+        assert !p.confirm_writes() && !std.json.encode(p).contains("safety")
+        p.safety = .Some(WorkspaceSafety { environment: .Production,confirm_writes: true })
+        assert p.confirm_writes() && p.environment() is .Production
+        assert target == target_digest(p,.None)? && edits == edit_binding(p)?
+        assert (try p.url()).is_err()
+        let imported = import_profiles(export_profiles([p.clone()])?)?
+        assert imported[0].safety == p.safety && imported[0].id != p.id
+        p.read_only = true
+        assert !p.confirm_writes()
+    }
+}
+
+test "write review is single use and rejects changed session, SQL, parameter, target and transaction evidence" {
+    provide { std.sys.Host,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let dir = std.r#test.TempDir.with_prefix("rowboat-write-review")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        p.safety = .Some(WorkspaceSafety { environment: .Production,confirm_writes: true })
+        for change in 0..9 {
+            let d = Desk.new(1,p.clone(),Explorer { database: "shop",schema: "main",target: "a".repeat(64) },true)
+            d.tabs[0].editor = Editor.new("UPDATE t SET name=:name",.SQLite)
+            d.run(pool,Preferences {},Intent { scope: .All })?
+            assert d.panel is .Parameters(_)
+            d.param(.Input(0,"O'Brien"),pool,Preferences {},0)?
+            d.param(.Done(true),pool,Preferences {},0)?
+            let .ConfirmWrite(f) = d.panel else { fail Error.Input("Missing SQL review") }
+            assert f.current(d) && f.preview.read_only && f.preview.text.contains("O''Brien") && !f.preview.text.contains(":name")
+            let serial = f.serial
+            assert d.running == 0 && pool.inputs[1].try_recv().is_err()
+            match change {
+                0 => d.generation += 1
+                1 => d.tabs[0].editor = Editor.new("DELETE FROM t",.SQLite)
+                2 => d.tabs[0].parameters = "{}"
+                3 => d.explorer.target = "b".repeat(64)
+                4 => d.transaction = .Active
+                5 => d.profile.safety = .None
+                6 => d.activity += 1
+                _ => ()
+            }
+            let s = Workbench { browser: false,spaces: [move d] }
+            let outcome = try s.write_action(serial,if change == 7 { .Cancel } else { .Confirm },pool,0,store,w)
+            assert outcome.is_err() == (change < 7)
+            assert s.spaces[0].panel is .None
+            s.write_action(serial,.Confirm,pool,0,store,w)?
+            if change == 8 {
+                let job = pool.inputs[1].try_recv()?
+                assert job.work is .Run { text,.. } && text.contains("O''Brien")
+            }
+            assert pool.inputs[1].try_recv().is_err()
+        }
+    }
+}
+
+test "guarded Commit requires review while rollback remains immediate" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let dir = std.r#test.TempDir.with_prefix("rowboat-commit")?
+        defer dir.close_quiet()
+        let store = Store { path: dir.path() }
+        let p = parse_url("postgresql://editor@localhost/sandbox?sslmode=disable")?.profile
+        p.safety = .Some(WorkspaceSafety { environment: .Test,confirm_writes: true })
+        for commit in [false,true] {
+            let d = Desk.new(1,p.clone(),Explorer {},true)
+            d.transaction = .Active
+            d.act(.Finish(true),pool,State {},0)?
+            assert d.panel is .ConfirmWrite(f) && f.current(d) && pool.inputs[1].try_recv().is_err()
+            let serial = d.tool_serial
+            let s = Workbench { browser: false,spaces: [move d] }
+            s.write_action(serial,if commit { .Confirm } else { .Cancel },pool,0,store,w)?
+            if !commit { s.spaces[0].act(.Finish(false),pool,s.state,0)? }
+            assert pool.inputs[1].try_recv()?.work is .Finish(value) && value == commit
+        }
+    }
+}
+
+test "guarded dock and expanded Apply keep edits staged until confirmation then persist ApplyStarted before dispatch" {
+    provide { std.sys.Host,Drivers,Buffered,ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-guarded-rows")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        p.safety = .Some(WorkspaceSafety { environment: .Production,confirm_writes: true })
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(8)?
+        let store = Store { path: dir.path() }
+        let w = ArchiveWriter.new()
+        defer w.close()
+        let pool = Workers.new()
+        defer pool.close()
+        provide { Connected(db,t) } {
+            let d = row_fixture(p)?
+            d.paste_text("new name")?
+            let target = d.review_target(0) ?? fail Error.Input("Missing review")
+            let s = Workbench { browser: false,spaces: [move d],state: State { connections: [p.clone()] } }
+            s.row_action(.Dock(target,.Apply),pool,0,store,w)?
+            let serial = s.spaces[0].tool_serial
+            assert s.spaces[0].panel is .ConfirmWrite(f) && f.current(s.spaces[0])
+            assert s.snapshot().workspaces[0].staged[0].phase is .Staged && pool.inputs[1].try_recv().is_err()
+            s.write_action(serial,.Cancel,pool,0,store,w)?
+            assert s.spaces[0].panel is .Review(_) && s.spaces[0].staged is .Some(st) && !st.submitting
+            s.row_action(.Apply(target),pool,0,store,w)?
+            let current = s.spaces[0].tool_serial
+            assert current != serial && s.spaces[0].panel is .ConfirmWrite(_)
+            s.write_action(serial,.Confirm,pool,0,store,w)?
+            assert pool.inputs[1].try_recv().is_err()
+            s.write_action(current,.Confirm,pool,0,store,w)?
+            assert store.recover()?.workspaces[0].staged[0].phase is .ApplyStarted
+            assert pool.inputs[1].try_recv()?.work is .ApplyRows(_)
+            assert scalar("SELECT name FROM items WHERE id=1")? == "red"
+        }
+    }
+}

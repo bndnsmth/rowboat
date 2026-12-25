@@ -322,7 +322,19 @@ fn pin_mapping(mut v: ui.View<Msg>,pins: Snapshots,p: Palette,width: f32) {
     }
 }
 
-fn diff_label(v: Cell,cap: u64) -> str {
+/// Distinguish SQLite storage changes even when the rendered bytes match.
+/// The copy action still reads the original cell.
+fn diff_label(g: Grid,r: u64,c: u64,cap: u64) -> str {
+    let v = g.rows[r][c]
+    let form = g.cell_form(r,c)
+    if form == FORM_TEXT && v is .Binary(_) { return short_text("Text · ${cell_preview(v,cap)}",cap) }
+    if form != FORM_DECLARED && v is .Text(value) && (finite_decimal(value) || value == "inf" || value == "-inf") {
+        if form == FORM_TEXT { return short_text("\"$value\"",cap) }
+        if value == "inf" || value == "-inf" { return value.clone() }
+        if form == FORM_REAL && !value.contains(".") && !value.contains("e") && !value.contains("E") {
+            return short_text("$value.0",cap)
+        }
+    }
     match v {
         .Null => "SQL NULL"
         .Text("") => "Empty text"
@@ -343,8 +355,8 @@ fn delta_key(delta: RowDelta,left: Grid,right: Grid,keys: Vec<ColumnPair>,cap: u
     let name = ""
     for k in keys {
         if !name.is_empty() { name.push(" · ") }
-        if delta_index(delta,false) is .Some(r) { name.push(diff_label(left.rows[r][k.left],cap)) }
-        else if delta_index(delta,true) is .Some(r) { name.push(diff_label(right.rows[r][k.right],cap)) }
+        if delta_index(delta,false) is .Some(r) { name.push(diff_label(left,r,k.left,cap)) }
+        else if delta_index(delta,true) is .Some(r) { name.push(diff_label(right,r,k.right,cap)) }
         if name.len() >= cap*4 { break }
     }
     short_text(name,cap)
@@ -371,6 +383,8 @@ fn pin_differences(mut v: ui.View<Msg>,pins: Snapshots,p: Palette,size: ui.Size,
             v.describe(ui.ALERT,status)
         } else { p.label(mut v,"coverage",partial,if diff.partial { p.amber } else { p.muted },12.0) }
     }
+    let timing = "Before ${left.sheet.source.elapsed_ms} ms  →  After ${right.sheet.source.elapsed_ms} ms  ·  SQL / fetch"
+    p.single(mut v,"timing",timing,p.body,.Fill)
     rule(mut v,"top",p)
     if n == 0 {
         p.label(mut v,"empty","No differences in the retained rows for these mappings.",p.body,15.0)
@@ -396,7 +410,8 @@ fn pin_differences(mut v: ui.View<Msg>,pins: Snapshots,p: Palette,size: ui.Size,
                 for i in start..std.num.min(n,start+PIN_ROWS) {
                     let delta = diff.rows[i]
                     let key = delta_key(delta,left.sheet.source,right.sheet.source,pins.mapping.keys,cap)
-                    let bg = fill(mut v,if i == pins.row { p.active } else { p.panel })
+                    let shade = if delta is .Changed(_,_) { p.panel } else { blend(p.panel,delta_color(delta,p),9) }
+                    let bg = fill(mut v,if i == pins.row { p.active } else { shade })
                     v.row("r$i",ui.Box { h: .Fixed(33.0),align: .Center,pad: ui.Insets.xy(8.0,0.0),gap: 10.0,style: bg }) { mut v =>
                         v.on_click(.Pins(.Row(i)))
                         v.describe(if i == pins.row { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },
@@ -414,8 +429,10 @@ fn pin_differences(mut v: ui.View<Msg>,pins: Snapshots,p: Palette,size: ui.Size,
             let style = p.ink(mut v,p.muted,12.0,ui.FACE_SEMIBOLD)
             v.row("header",ui.Box.row(6.0)) { mut v =>
                 v.text_box("field","Column",.Fixed(124.0),.Fixed(24.0),style)
-                v.text_box("left",short_text("Before · ${left.name}",value_width),.Fill,.Fixed(24.0),style)
-                v.text_box("right",short_text("After · ${right.name}",value_width),.Fill,.Fixed(24.0),style)
+                let before = if left.name == "Before ${left.id}" { left.name.clone() } else { "Before · ${left.name}" }
+                let after = if right.name == "After ${right.id}" { right.name.clone() } else { "After · ${right.name}" }
+                v.text_box("left",short_text(before,value_width),.Fill,.Fixed(24.0),style)
+                v.text_box("right",short_text(after,value_width),.Fill,.Fixed(24.0),style)
             }
             let page = pins.field/PIN_PAGE*PIN_PAGE
             let end = std.num.min(page+PIN_PAGE,pins.mapping.columns.len())
@@ -448,19 +465,27 @@ fn pin_difference(mut v: ui.View<Msg>,a: Grid,b: Grid,delta: RowDelta,pair: Colu
     let j = at.col
     let before = delta_index(delta,false)
     let after = delta_index(delta,true)
-    let changed = if before is .Some(l) && after is .Some(r) { a.rows[l][pair.left] != b.rows[r][pair.right] } else { true }
+    let changed = if before is .Some(l) && after is .Some(r) { pair.changed(a,l,b,r) } else { true }
     let name = if a.columns[pair.left].name == b.columns[pair.right].name { short_text(a.columns[pair.left].name,13) }
         else { "${short_text(a.columns[pair.left].name,6)} → ${short_text(b.columns[pair.right].name,5)}" }
     v.row("cell$j",ui.Box.row(6.0)) { mut v =>
         chip(mut v,"column",name,.Pins(.Field(j)),p,j == field,.Fixed(124.0),32.0)
         v.describe(if j == field { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"Field ${j+1} · $name")
         if before is .Some(r) {
-            chip(mut v,"before",diff_label(a.rows[r][pair.left],cap),.Pins(.CopySide(false,at)),p,changed,.Fill,32.0)
-            v.describe(0,"Copy original · $name · ${diff_label(a.rows[r][pair.left],96)}")
+            diff_cell(mut v,"before",diff_label(a,r,pair.left,cap),.CopySide(false,at),p,delta,changed)
+            v.describe(0,"Copy original · $name · ${diff_label(a,r,pair.left,96)}")
         } else { v.spacer("before",.Fill,.Fixed(32.0)) }
         if after is .Some(r) {
-            chip(mut v,"after",diff_label(b.rows[r][pair.right],cap),.Pins(.CopySide(true,at)),p,changed,.Fill,32.0)
-            v.describe(0,"Copy replacement · $name · ${diff_label(b.rows[r][pair.right],96)}")
+            diff_cell(mut v,"after",diff_label(b,r,pair.right,cap),.CopySide(true,at),p,delta,changed)
+            v.describe(0,"Copy replacement · $name · ${diff_label(b,r,pair.right,96)}")
         } else { v.spacer("after",.Fill,.Fixed(32.0)) }
     }
+}
+
+priv fn diff_cell(mut v: ui.View<Msg>,key: str,text: str,move msg: PinMsg,p: Palette,delta: RowDelta,changed: bool) {
+    let ink = if changed { delta_color(delta,p) } else { p.body }
+    let style = v.style(ui.Style { bg: .Some(if changed { rgb(blend(p.panel,ink,12)) } else { ui.Color.clear() }),
+        hover_bg: .Some(rgb(p.hover)),color: .Some(rgb(ink)),radius: 5.0,
+        text_align: .Some(.Center),pad: ui.Insets.xy(9.0,3.0),font: p.font(13.0,ui.FACE_MEDIUM) })
+    v.button_box(key,text,.Fill,.Fixed(32.0),style,.Pins(move msg))
 }

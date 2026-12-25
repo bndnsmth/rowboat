@@ -69,15 +69,28 @@ fn exact_order(a: Cell,b: Cell) -> std.Ordering {
     .Greater
 }
 
-priv fn unique_id(g: Grid,c: u64) -> bool {
+/// A SQLite integer, real and text cell can all render as "42". Use the
+/// storage tags for sorting, uniqueness and matching only when both grids
+/// have them, so older or untyped inputs still use one consistent ordering.
+priv fn stored_order(a: Grid,i: u64,c: u64,b: Grid,j: u64,d: u64,typed: bool) -> std.Ordering {
+    let order = exact_order(a.rows[i][c],b.rows[j][d])
+    if typed && order is .Equal { a.cell_form(i,c).cmp(b.cell_form(j,d)) } else { order }
+}
+
+fn ColumnPair.changed(p: ColumnPair,a: Grid,i: u64,b: Grid,j: u64) -> bool {
+    a.rows[i][p.left] != b.rows[j][p.right] ||
+        !a.forms.is_empty() && !b.forms.is_empty() && a.cell_form(i,p.left) != b.cell_form(j,p.right)
+}
+
+priv fn unique_id(g: Grid,c: u64,typed: bool) -> bool {
     if g.rows.is_empty() { return false }
     let order = Vec.with_capacity<u64>(g.rows.len())
     for i in 0..g.rows.len() {
         if c >= g.rows[i].len() || g.rows[i][c] is .Null { return false }
         order.push(i)
     }
-    order.sort_unstable_by(|a: u64,b: u64| -> std.Ordering { exact_order(g.rows[a][c],g.rows[b][c]) })
-    for i in 1..order.len() { if g.rows[order[i-1]][c] == g.rows[order[i]][c] { return false } }
+    order.sort_unstable_by(|a: u64,b: u64| -> std.Ordering { stored_order(g,a,c,g,b,c,typed) })
+    for i in 1..order.len() { if stored_order(g,order[i-1],c,g,order[i],c,typed) is .Equal { return false } }
     true
 }
 
@@ -100,8 +113,9 @@ fn suggest_mapping(a: Grid,b: Grid) -> ResultMapping {
     }
     if map.keys.len() != count_a || map.keys.len() != count_b { map.keys.clear() }
     else if map.keys.is_empty() {
+        let typed = !a.forms.is_empty() && !b.forms.is_empty()
         for pair in map.columns {
-            if a.columns[pair.left].name == "id" && unique_id(a,pair.left) && unique_id(b,pair.right) {
+            if a.columns[pair.left].name == "id" && unique_id(a,pair.left,typed) && unique_id(b,pair.right,typed) {
                 map.keys.push(pair)
                 break
             }
@@ -130,15 +144,15 @@ fn ResultMapping.validate(m: ResultMapping,a: Grid,b: Grid) fails { Error } {
     validate_pairs(a,b,m.columns)?
 }
 
-priv fn key_order(a: Vec<Cell>,b: Vec<Cell>,keys: Vec<ColumnPair>,ar: bool,br: bool) -> std.Ordering {
+priv fn key_order(a: Grid,i: u64,b: Grid,j: u64,keys: Vec<ColumnPair>,ar: bool,br: bool,typed: bool) -> std.Ordering {
     for pair in keys {
-        let cmp = exact_order(a[pair.side(ar)],b[pair.side(br)])
+        let cmp = stored_order(a,i,pair.side(ar),b,j,pair.side(br),typed)
         if !(cmp is .Equal) { return cmp }
     }
     .Equal
 }
 
-priv fn sorted_ordinals(g: Grid,keys: Vec<ColumnPair>,right: bool) -> Vec<u64>
+priv fn sorted_ordinals(g: Grid,keys: Vec<ColumnPair>,right: bool,typed: bool) -> Vec<u64>
     needs { CompareProgress } fails { Error } {
     let side = if right { "After" } else { "Before" }
     let ordinals = Vec.with_capacity<u64>(g.rows.len())
@@ -154,13 +168,13 @@ priv fn sorted_ordinals(g: Grid,keys: Vec<ColumnPair>,right: bool) -> Vec<u64>
     }
     ordinals.sort_by(|a: u64,b: u64| -> std.Ordering {
         CompareProgress.check()?
-        key_order(g.rows[a],g.rows[b],keys,right,right)
+        key_order(g,a,g,b,keys,right,right,typed)
     })?
     for i in 1..ordinals.len() {
         if i % 256 == 0 { CompareProgress.check()? }
         let x = ordinals[i-1]
         let y = ordinals[i]
-        if key_order(g.rows[x],g.rows[y],keys,right,right) is .Equal {
+        if key_order(g,x,g,y,keys,right,right,typed) is .Equal {
             fail .Input("$side rows ${x+1} and ${y+1} have a duplicate key. Choose a unique combination.")
         }
     }
@@ -172,8 +186,9 @@ fn compare_rows(a: Grid,b: Grid,m: ResultMapping,room: u64,partial: bool = false
     CompareProgress.check()?
     m.validate(a,b)?
     if comparison_bytes(a.rows.len(),b.rows.len()) > room { fail .Limit("Comparison exceeds the shared result budget") }
-    let l = sorted_ordinals(a,m.keys,false)?
-    let r = sorted_ordinals(b,m.keys,true)?
+    let typed = !a.forms.is_empty() && !b.forms.is_empty()
+    let l = sorted_ordinals(a,m.keys,false,typed)?
+    let r = sorted_ordinals(b,m.keys,true,typed)?
     let result = RowComparison { rows: Vec.with_capacity<RowDelta>(l.len()+r.len()),
         partial: partial || !a.complete || !b.complete || a.truncated || b.truncated }
     let i = 0u64
@@ -181,13 +196,13 @@ fn compare_rows(a: Grid,b: Grid,m: ResultMapping,room: u64,partial: bool = false
     while i < l.len() || j < r.len() {
         if (i+j)%128 < 2 { CompareProgress.check()? }
         let cmp: std.Ordering = if j == r.len() { .Less } else if i == l.len() { .Greater }
-            else { key_order(a.rows[l[i]],b.rows[r[j]],m.keys,false,true) }
+            else { key_order(a,l[i],b,r[j],m.keys,false,true,typed) }
         match cmp {
             .Less => { result.removed += 1; result.rows.push(.Removed(l[i])); i += 1 }
             .Greater => { result.added += 1; result.rows.push(.Added(r[j])); j += 1 }
             .Equal => {
                 let same = for p in m.columns {
-                    if a.rows[l[i]][p.left] != b.rows[r[j]][p.right] { break false }
+                    if p.changed(a,l[i],b,r[j]) { break false }
                 } else { true }
                 if same { result.unchanged += 1 }
                 else { result.changed += 1; result.rows.push(.Changed(l[i],r[j])) }

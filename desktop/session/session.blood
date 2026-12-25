@@ -71,12 +71,15 @@ fn Sheet.remember(sh: Sheet, mut view: TableView) {
     if sh.widths.len() != view.column_count { return }
     view.widths.clear()
     view.hidden.clear()
+    view.frozen.clear()
     for i in 0..sh.widths.len() {
         view.widths.push(positive(clamp(sh.widths[i]+0.5,64.0,800.0)).to_u16())
         if sh.hidden.contains(i) { view.hidden.push(i) }
+        if sh.frozen.contains(i) { view.frozen.push(i) }
     }
     view.auto_last = sh.auto_last()
     view.freeze = sh.freeze
+    view.column_order = sh.column_order.clone()
     view.inspector = sh.inspector_layout()
 }
 
@@ -84,8 +87,9 @@ fn Sheet.arrange(mut sh: Sheet) {
     sh.projection += 1
     sh.columns.clear()
     for pass in 0..2 {
-        for i in 0..sh.source.columns.len() {
-            if !sh.hidden.contains(i) && (sh.freeze && sh.key_column(i)) == (pass == 0) {
+        for n in 0..sh.source.columns.len() {
+            let i = if sh.column_order.is_empty() { n } else { sh.column_order[n] }
+            if !sh.hidden.contains(i) && sh.fixed_column(i) == (pass == 0) {
                 sh.columns.push(i)
             }
         }
@@ -104,12 +108,17 @@ fn Sheet.arrange(mut sh: Sheet) {
 
 fn Sheet.restore_layout(mut sh: Sheet, view: TableView) {
     if view.column_count != sh.source.columns.len() || view.shape != column_digest(sh.source.columns) { return }
+    if (try validate_columns(view.column_count,view.widths,view.hidden,view.column_order,view.frozen)).is_err() { return }
     if view.widths.len() == view.column_count {
         for i in 0..view.column_count { sh.widths[i] = view.widths[i].to_f32() }
         sh.sized.clear()
         if !view.auto_last && view.column_count > 0 { let _ = sh.sized.insert(view.column_count-1) }
     }
+    sh.hidden.clear()
+    sh.frozen.clear()
+    sh.column_order = view.column_order.clone()
     for i in view.hidden { let _ = sh.hidden.insert(i) }
+    for i in view.frozen { let _ = sh.frozen.insert(i) }
     sh.freeze = view.freeze
     sh.install_inspector(view.inspector)
     sh.arrange()
@@ -193,6 +202,8 @@ fn Tab.table_view(tab: Tab, explorer: Explorer, owner: str, state: State) -> Opt
         v.widths = old.widths.clone()
         v.auto_last = old.auto_last
         v.hidden = old.hidden.clone()
+        v.column_order = old.column_order.clone()
+        v.frozen = old.frozen.clone()
         v.freeze = old.freeze
         v.inspector = old.inspector
     }
@@ -219,6 +230,8 @@ fn Desk.capture(d: Desk, state: State) -> Archived {
         let tab = d.tabs[i]
         if tab.table.is_some() {
             if tab.table_view(d.explorer,d.profile.id,state) is .Some(saved) {
+                view.table_slots.push(archive.tabs.len()+view.tables.len())
+                if tab.pinned { view.pinned += 1 }
                 if d.active == i { view.on_table = true; view.selected = view.tables.len() }
                 else if d.tabs[d.active].table.is_none() && d.table_id == tab.id { view.selected = view.tables.len() }
                 if d.preview_tab == .Some(tab.id) { view.preview = .Some(view.tables.len()) }
@@ -227,6 +240,7 @@ fn Desk.capture(d: Desk, state: State) -> Archived {
             continue
         }
         let id = tab.id
+        if tab.pinned { view.pinned += 1 }
         archive.tabs.push(TabBuffer { id,connection_id: owner.clone(),title: tab.title.clone(),sql: tab.editor.text.clone() })
         if tab.binding is .Some(binding) { let _ = archive.layout.documents.put("$id",binding.clone()) }
         let _ = view.cursors.put("$id",tab.editor.caret())
@@ -325,11 +339,18 @@ fn Workbench.restore_group(mut s: Workbench, move a: Archived) {
     }
     d.right_pane = layout.focused_pane == 1
     if d.tabs.is_empty() { d.new_tab("") }
+    let active_id = d.tabs[d.active].id
     for i in 0..view.tables.len() {
-        if view.on_table && view.selected == i { d.active = d.tabs.len() }
         d.saved_table(view.tables[i],s.state.preferences.page_size)
+        if view.on_table && view.selected == i { active_id = d.last }
         if view.selected == i { d.table_id = d.last }
         if view.preview == .Some(i) { d.preview_tab = .Some(d.last) }
+        if i < view.table_slots.len() { d.move_document(d.tabs.len()-1,view.table_slots[i]) }
+    }
+    d.active = d.tab_for(active_id) ?? 0
+    for i in 0..std.num.min(view.pinned,d.tabs.len()) {
+        d.tabs[i].pinned = true
+        if d.preview_tab == .Some(d.tabs[i].id) { d.preview_tab = .None }
     }
     if d.missing_owner() { d.notice("Restored offline. The original saved connection is unavailable.") }
     else { d.notice("Restored offline. Connect this workspace to load data.") }

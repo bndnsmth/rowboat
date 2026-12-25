@@ -43,6 +43,7 @@ fn draw_manager(s: Workbench, mut v: ui.View<Msg>) {
         else if s.manager.page is .Import { 619.0 }
         else if s.manager.page is .Remove && s.manager.definitions.any() { 525.0 }
         else if editing && !s.manager.session_only { 533.0 }
+        else if s.offer_sample() { 447.0 }
         else if list { 366.0 } else { 410.0 }
     let vp = ui.Size { w: v.width()-rail-1.0,h: v.height()-if back || storage { 40.0 } else { 0.0 } }
     let frame = s.dialogs.frame(0,.Connections,vp,.Some(ui.Size { w: std.num.min(652.0,vp.w-45.0),h: std.num.min(h,vp.h-40.0) }))
@@ -147,6 +148,7 @@ fn manager_heading(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32,frame: Dia
     let (title,hint) = match s.manager.page {
         .List => if s.assign.is_some() { ("Connect this draft","Select a saved connection or create one below.") }
             else if !s.writable { ("Connections","Open a saved connection or write SQL offline.") }
+            else if s.offer_sample() { ("Connections","Connect a database or explore a sample shop.") }
             else { ("Connections","Choose a saved connection or add a new one below.") }
         .Details => {
             let location = ConnectionEditor.for_adapter(s.draft.engine.descriptor()).location()
@@ -234,6 +236,23 @@ fn connection_choices() -> Vec<ConnectionChoice> {
     choices
 }
 
+fn connection_option(mut v: ui.View<Msg>,p: Palette,key: str,title: str,description: str,symbol: Icon,move action: ManageMsg) {
+    let style = tool_style(mut v,p)
+    v.row(key,ui.Box { h: .Fixed(64.0),style,pad: ui.Insets.xy(10.0,8.0),align: .Center,gap: 13.0 }) { mut v =>
+        v.on_click(.Manage(move action))
+        v.describe(0,"$title · $description")
+        let inset = v.style(ui.Style { bg: .Some(rgb(p.active)),radius: 8.0 })
+        v.col("badge",ui.Box { w: .Fixed(36.0),h: .Fixed(36.0),style: inset,align: .Center,justify: .Center }) { mut v =>
+            icon(mut v,symbol,p.accent)
+        }
+        v.col("option",ui.Box { gap: 5.0 }) { mut v =>
+            p.single(mut v,"title",title,p.text,.Fill,14.0,ui.FACE_SEMIBOLD)
+            p.single(mut v,"desc",description,p.muted,.Fill,12.0)
+        }
+        icon(mut v,.Right,p.muted,"open")
+    }
+}
+
 fn manager_body(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
     let f = s.draft
     match s.manager.page {
@@ -243,21 +262,11 @@ fn manager_body(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
                 return
             }
             for choice in connection_choices() {
-                let style = tool_style(mut v,p)
-                v.row(choice.key,ui.Box { h: .Fixed(64.0),style,pad: ui.Insets.xy(10.0,8.0),align: .Center,gap: 13.0 }) { mut v =>
-                    v.on_click(.Manage(choice.action()))
-                    v.describe(0,"${choice.title} · ${choice.description}")
-                    let symbol: Icon = if choice.section is .Url { .Link } else if choice.engine.supports(.DatabaseFile) { .File } else { .Database }
-                    let inset = v.style(ui.Style { bg: .Some(rgb(p.active)),radius: 8.0 })
-                    v.col("badge",ui.Box { w: .Fixed(36.0),h: .Fixed(36.0),style: inset,align: .Center,justify: .Center }) { mut v =>
-                        icon(mut v,symbol,p.accent)
-                    }
-                    v.col("option",ui.Box { gap: 5.0 }) { mut v =>
-                        p.single(mut v,"title",choice.title,p.text,.Fill,14.0,ui.FACE_SEMIBOLD)
-                        p.single(mut v,"desc",choice.description,p.muted,.Fill,12.0)
-                    }
-                    icon(mut v,.Right,p.muted,"open")
-                }
+                let symbol: Icon = if choice.section is .Url { .Link } else if choice.engine.supports(.DatabaseFile) { .File } else { .Database }
+                connection_option(mut v,p,choice.key,choice.title,choice.description,symbol,choice.action())
+            }
+            if s.offer_sample() {
+                connection_option(mut v,p,"sample","Try Rowboat","Create a local SQLite shop with three queries.",.Run,.TryRowboat)
             }
         }
         .Details | .Remove => {
@@ -266,7 +275,12 @@ fn manager_body(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
                 p.label(mut v,"notice","Database files, drafts and history will be kept.",p.amber)
                 let defs = s.manager.definitions
                 if defs.any() {
-                    p.label(mut v,"linked","Filters: ${defs.filters.len()}  ·  Dashboards: ${defs.dashboards.len()}  ·  Custom metrics: ${defs.metrics.len()}",p.body)
+                    if !defs.filters.is_empty() || !defs.dashboards.is_empty() || !defs.metrics.is_empty() {
+                        p.label(mut v,"linked","Filters: ${defs.filters.len()}  ·  Dashboards: ${defs.dashboards.len()}  ·  Custom metrics: ${defs.metrics.len()}",p.body)
+                    }
+                    if !defs.layouts.is_empty() || !defs.favorites.is_empty() {
+                        p.label(mut v,"options","Grid layouts: ${defs.layouts.len()}  ·  Favorites: ${defs.favorites.len()}",p.body)
+                    }
                     check_box(mut v,"definitions","Also delete these saved definitions",s.manager.remove_definitions,.Manage(.RemoveDefinitions),p)
                 }
                 if s.accepts_connection(.Forget) { check_box(mut v,"forget","Forget the system keyring password",s.manager.forget,.Manage(.Forget),p) }
@@ -299,6 +313,11 @@ fn manager_body(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
 }
 
 fn connection_details(mut v: ui.View<Msg>,item: Profile,p: Palette,w: f32) {
+    if item.safety.is_some() {
+        let label = environment_label(item.environment())
+        let checks = if item.confirm_writes() { "Confirm writes" } else { "" }
+        p.label(mut v,"safety","$label  $checks",environment_color(item.environment(),p),13.0,ui.FACE_SEMIBOLD)
+    }
     let policy = if item.read_only { "Read only" } else { "Read / write" }
     let group = if item.group.is_empty() { "Ungrouped" } else { item.group.clone() }
     p.label(mut v,"group",short_text("$group  ·  $policy",positive(w/7.8)),p.body,13.0,ui.FACE_MEDIUM)
@@ -391,18 +410,32 @@ fn connection_fields(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
         if !network { check_box(mut v,"create","Create file if missing",f.create,.Manage(.Create),p) }
         else if credentials && !s.manager.session_only { check_box(mut v,"remember","Remember in system keyring",f.net.remember,.Manage(.Remember),p) }
     }
-    if !network { p.label(mut v,"hint","Test opens existing files only.",p.muted,12.0) }
-    else if credentials {
-        if s.manager.session_only { p.label(mut v,"hint","Changing the destination clears the session password.",p.muted,12.0) }
-        else if f.original.is_some() { check_box(mut v,"forget","Forget the previous password on save",s.manager.forget,.Manage(.Forget),p) }
-        else { p.label(mut v,"hint","Passwords stay in memory unless you choose Remember.",p.muted,12.0) }
+    if network && credentials && !s.manager.session_only && f.original.is_some() {
+        check_box(mut v,"forget","Forget the previous password on save",s.manager.forget,.Manage(.Forget),p)
     }
-    if s.accepts_connection(.CopyUrl) {
-        v.row("share",ui.Box.row(9.0)) { mut v =>
-            chip(mut v,"copy","Copy password-free URL",.Manage(.CopyUrl),p)
-            if d.supports(.Tls) && w >= 468.0 { p.label(mut v,"paths","Includes configured TLS paths.",p.muted,12.0) }
+    let environments = [Environment.Unset,.Development,.Test,.Staging,.Production]
+    let index = for i in 0..environments.len() { if environments[i] == f.environment { break i } } else { 0u64 }
+    v.col("options",ui.Box { gap: 4.0 }) { mut v =>
+        v.row("safety",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            p.label(mut v,"environmentLabel","Environment",p.body,12.5,ui.FACE_MEDIUM)
+            v.space()
+            if !f.read_only {
+                check_box(mut v,"confirmWrites","Confirm writes in the desktop app",f.confirm_writes,.Manage(.ConfirmWrites),p)
+            }
+        }
+        ui.kit.segments(mut v,"environment",["None","Dev","Test","Staging","Production"],index,w,p.theme()) { n =>
+            .Manage(.Environment(environments[n]))
+        }
+        if s.accepts_connection(.CopyUrl) {
+            v.row("share",ui.Box.row(9.0)) { mut v =>
+                chip(mut v,"copy","Copy password-free URL",.Manage(.CopyUrl),p,false,.Hug,26.0)
+                if d.supports(.Tls) && w >= 468.0 { p.label(mut v,"paths","Includes configured TLS paths.",p.muted,12.0) }
+            }
         }
     }
+    if !network { p.label(mut v,"hint","Test opens existing files only.",p.muted,12.0) }
+    else if credentials && s.manager.session_only { p.label(mut v,"hint","Changing the destination clears the session password.",p.muted,12.0) }
+    else if credentials && f.original.is_none() { p.label(mut v,"hint","Passwords stay in memory unless you choose Remember.",p.muted,12.0) }
     if credentials && f.net.password.imported.is_some() {
         p.label(mut v,"exact","Imported line breaks are retained until you edit the password.",p.amber,12.0)
     }
@@ -476,6 +509,7 @@ fn network_fields(mut v: ui.View<Msg>,f: ConnectForm,p: Palette,w: f32,section: 
 fn manager_actions(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
     v.row("actions",ui.Box { h: .Fixed(65.0),align: .Center,gap: 8.0,pad: ui.Insets.xy(18.0,0.0) }) { mut v =>
         if s.pending != 0 { action(mut v,"stop","Cancel",.Stop(s.pending),p); return }
+        if s.manager.task is .CreateSample { p.label(mut v,"busy","Saving the sample database and queries…",p.muted); return }
         if s.manager.task is .Export { p.label(mut v,"busy","Waiting for the file to be saved…",p.muted); return }
         if s.manager.writing() { p.label(mut v,"busy","Updating keyring…",p.muted); return }
         match s.manager.page {

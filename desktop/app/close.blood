@@ -113,6 +113,7 @@ fn Workbench.request_close(mut s: Workbench,id: u64,pool: Workers,w: ArchiveWrit
         let i = s.index(id) ?? return
         if s.spaces[i].separate { window = id }
     }
+    if s.manager.task is .CreateSample { fail .Conflict("Wait for the sample shop to finish before closing.") }
     if s.manager.task is .Export { fail .Conflict("Wait for the connections export to finish before closing.") }
     if s.manager.writing() { fail .Conflict("Finish the keyring operation before closing.") }
     if s.pending != 0 { fail .Conflict("Finish or cancel the connection first.") }

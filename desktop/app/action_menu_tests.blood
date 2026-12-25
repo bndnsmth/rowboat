@@ -21,7 +21,10 @@ test "workspace menu counts all windows and highlights only activity outside its
     assert s.spaces[2].workspace_status() == "Offline"
     s.spaces[1].transaction = .Active
     assert s.other_activity(13) && !s.other_activity(28)
-    assert s.spaces[1].workspace_status() == "Separate window · TX open"
+    assert s.spaces[1].workspace_status() == "TX open 00:00 · Separate window"
+    assert s.spaces[1].tick_transaction(1000)
+    assert s.spaces[1].tick_transaction(62000001000)
+    assert s.spaces[1].workspace_status() == "TX open 01:02 · Separate window"
     s.spaces[1].transaction = .Unknown
     s.spaces[1].running = 4
     s.spaces[1].problem = true
@@ -32,6 +35,53 @@ test "workspace menu counts all windows and highlights only activity outside its
     assert f.position(.Attach(28)) < f.targets.len()
     let other = s.action_list(s.spaces[1],.Workspaces)?
     assert other.position(.Attach(28)) == other.targets.len()
+}
+
+test "the workspace switcher shows the oldest background timer or a failed transaction even in a hidden tab" {
+    let s = menu_fixture()
+    for i in 0..3 {
+        s.spaces[i].online = true
+        s.spaces[i].transaction = .Active
+        s.spaces[i].timer.seconds = 600*i
+    }
+    assert s.background_timer(13) == .Some(2) && s.background_timer(81) == .Some(1)
+    assert s.workspace_hint(13).ends_with("20:00")
+    s.spaces[1].transaction = .Failed
+    assert s.background_timer(13) == .Some(1) && s.workspace_hint(13).contains("Failed transaction")
+    s.spaces[1].online = false
+    s.spaces[2].transaction = .Idle
+    assert s.background_timer(13).is_none()
+}
+
+test "transaction age is monotonic within a physical session and uses the saved warning thresholds" {
+    let d = Desk.new(1,Profile.offline(),Explorer {},true)
+    let p = light_theme()
+    let prefs = Preferences {}
+    assert !d.tick_transaction(0)
+    d.transaction = .Active
+    assert d.tick_transaction(0) && !d.tick_transaction(999999999)
+    assert d.tick_transaction(299000000000) && d.timer.time() == "04:59" && d.timer_color(p,prefs) == p.accent
+    assert d.tick_transaction(300000000000) && d.timer_color(p,prefs) == p.amber
+    assert d.tick_transaction(900000000000) && d.timer_color(p,prefs) == p.error
+    assert d.tick_transaction(3661000000000) && d.timer.time() == "1:01:01"
+    d.generation += 1
+    assert d.tick_transaction(3661000000000) && d.timer.time() == "00:00"
+    d.transaction = .Failed
+    assert d.tick_transaction(3663000000000) && d.timer.time() == "00:02" && d.timer_color(p,prefs) == p.error
+    d.transaction = .Idle
+    assert d.tick_transaction(3664000000000) && d.timer.since.is_none()
+    let f = Settings.new(prefs,.Results)
+    assert f.number(.TxWarn) == "5" && f.number(.TxAlert) == "15"
+    for (warn,alert) in [("0","1"),("2","2"),("7","5"),("5","1441"),("late","15")] {
+        f.change(.Number(.TxWarn,warn.clone()))
+        f.change(.Number(.TxAlert,alert.clone()))
+        assert (try f.value()).is_err()
+    }
+    f.change(.Number(.TxWarn,"1"))
+    f.change(.Number(.TxAlert,"1440"))
+    d.transaction = .Active
+    assert d.tick_transaction(1) && d.tick_transaction(60000000001)
+    assert d.timer_color(p,f.value()?) == p.amber
 }
 
 test "menu shortcuts follow the current Run scope and yield to reassigned keys" {

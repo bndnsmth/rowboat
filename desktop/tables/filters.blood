@@ -36,6 +36,7 @@ struct FilterRule {
     all: bool = true
     column: str = ""
     op: RuleOp = .Equal
+    value_storage: Option<FilterStorage> = .None
     values: Vec<DraftCell> = []
 }
 
@@ -97,6 +98,7 @@ fn FilterForm.push(mut f: FilterForm,expr: Predicate,depth: u64) fails { Error }
         .Leaf(c) => {
             node.column = c.column.clone()
             node.op = rule_op(c.op)
+            node.value_storage = c.value_storage
             if node.op.arity() == 1 { node.values.push(DraftCell.new(c.column,c.value)) }
         }
         .Between { column,low,high,negated } => {
@@ -138,7 +140,7 @@ fn FilterRule.predicate(r: FilterRule) -> Predicate fails { Error } {
     if values.len() == 2 {
         return .Between { column: r.column.clone(),low: values[0].clone(),high: values[1].clone(),negated: r.op is .Outside }
     }
-    .Leaf(Condition { column: r.column.clone(),op: r.op.leaf(),value: values.pop() ?? .Null })
+    .Leaf(Condition { column: r.column.clone(),op: r.op.leaf(),value: values.pop() ?? .Null,value_storage: r.value_storage })
 }
 
 fn FilterForm.read_group(f: FilterForm,mut at: u64,depth: u64) -> Predicate fails { Error } {
@@ -212,19 +214,25 @@ fn FilterForm.edit(mut f: FilterForm,move msg: FilterMsg,columns: Vec<Column>) f
         .Search(text) => f.search = move text
         .Column(name) => {
             let _ = column_position(columns,name)?
+            if f.rules[i].column != name { f.rules[i].value_storage = .None }
             f.rules[i].column = move name
             f.picking = false
         }
         .Op(op) => {
+            if !(op is .Equal || op is .Different) { f.rules[i].value_storage = .None }
             f.rules[i].op = op
             f.first = 0
             if !op.list() { while f.rules[i].values.len() > op.arity() { let _ = f.rules[i].values.pop() ?? break } }
             let name = f.rules[i].column.clone()
             while f.rules[i].values.len() < op.arity() { f.rules[i].values.push(DraftCell.new(name,.Text(""))) }
         }
-        .Kind(j,kind) => if j < f.rules[i].values.len() && !(kind is .Omit) { f.rules[i].values[j].kind = kind }
+        .Kind(j,kind) => if j < f.rules[i].values.len() && !(kind is .Omit) {
+            f.rules[i].value_storage = .None
+            f.rules[i].values[j].kind = kind
+        }
         .Value(j,text) => if j < f.rules[i].values.len() {
             if text.len() > 2*MIB { fail .Limit("Filter input too large") }
+            f.rules[i].value_storage = .None
             f.rules[i].values[j].text = move text
         }
         .Append => if f.rules[i].op.list() {
@@ -274,10 +282,11 @@ fn Desk.selected_filter(d: Desk,exclude: bool) -> Predicate fails { Error } {
     let sh = tab.results[tab.index]
     let c = sh.columns[sh.focus.col]
     let column = sh.source.columns[c].name
-    let value = sh.source.rows[sh.visible.at(sh.focus.row)][c]
+    let r = sh.visible.at(sh.focus.row)
+    let value = sh.source.rows[r][c]
     if value.bytes() > MIB { fail .Limit("Value exceeds the filter size limit") }
     let op: FilterOp = if value is .Null { if exclude { .IsNotNull } else { .IsNull } } else if exclude { .NotEq } else { .Eq }
-    let test_value = Predicate.Leaf(Condition { column: column.clone(),op,value: value.clone() })
+    let test_value = Predicate.Leaf(Condition.from_cell(column.clone(),op,value,sh.source.cell_form(r,c)))
     if exclude && !(value is .Null) {
         let null = Predicate.Leaf(Condition { column: column.clone(),op: .IsNull,value: .Null })
         test_value = .Group { all: false,children: [move test_value,move null] }

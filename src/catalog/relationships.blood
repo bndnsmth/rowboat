@@ -27,13 +27,15 @@ priv fn read_references(mut g: Grid,t: Table,policy: TransactionPolicy) needs { 
 
 /// A link always uses the original row, all key components, and the actual
 /// column names. A NULL link is different from a search for rows with NULL.
-fn Relationship.destination(link: Relationship,from: Table,direction: Direction,cols: Vec<Column>,row: Vec<Cell>)
+fn Relationship.destination(link: Relationship,from: Table,direction: Direction,g: Grid,r: u64)
     -> (Table,Predicate) fails { Error } {
     let parent = direction is .Parent
     if parent && from != link.source || !parent && from != link.referenced {
         fail .Conflict("The relationship does not start at this table")
     }
-    if link.columns.is_empty() || row.len() != cols.len() { fail .Conflict("Missing row or relationship columns") }
+    if link.columns.is_empty() || r >= g.rows.len() || g.rows[r].len() != g.columns.len() { fail .Conflict("Missing row or relationship columns") }
+    let cols = g.columns
+    let row = g.rows[r]
     if link.columns.len() > 255 { fail .Limit("More than 255 foreign key columns") }
     let names = Map.new<str,u64>()
     for i in 0..cols.len() {
@@ -52,7 +54,7 @@ fn Relationship.destination(link: Relationship,from: Table,direction: Direction,
         if row[i] is .Null { missing = true }
         bytes += row[i].bytes()+target.len()
         if bytes > MIB { fail .Limit("The foreign key exceeds the filter size limit") }
-        leaves.push(.Leaf(Condition { column: move target,op: .Eq,value: row[i].clone() }))
+        leaves.push(.Leaf(Condition.from_cell(move target,.Eq,row[i],g.cell_form(r,i))))
     }
     if missing { fail .Input("A key component is SQL NULL. This row has no target for that relationship.") }
     let table = if parent { link.referenced.clone() } else { link.source.clone() }
@@ -65,6 +67,39 @@ struct Neighborhood {
     columns: Vec<Column> = []
     edges: Vec<Relationship> = []
     warnings: Vec<str> = []
+}
+
+struct PeekRequest { table: Table,column: str,value: Cell,form: u8 = FORM_DECLARED }
+struct ParentRecord { edge: Relationship,columns: Vec<Column>,row: Vec<Cell> }
+
+/// Only single-column references have a grid indicator. Resolve the key
+/// and read the parent in one read-only snapshot, using bound filter values.
+fn PeekRequest.read(req: PeekRequest) -> ParentRecord needs { Database } fails { Error } {
+    if !(Database.transaction() is .Idle) || req.value is .Null || req.value.bytes() > 65536 {
+        fail .Input("No preview available")
+    }
+    with_catalog_read(.Relationships) {
+        let found: Option<Relationship> = .None
+        for edge in move parent_links(req.table)? {
+            if edge.source != req.table || edge.columns.len() != 1 || edge.columns[0].source != req.column { continue }
+            if found.is_some() { fail .Input("More than one parent relationship") }
+            found = .Some(move edge)
+        }
+        let edge = move found ?? fail .Conflict("Foreign key unavailable")
+        let source = Grid { columns: [Column { name: req.column.clone() }],rows: [[req.value.clone()]],forms: [req.form] }
+        let (table,filter) = edge.destination(req.table,.Parent,source,0)?
+        let (target,columns) = browse_source(table)?
+        if target != table || columns.len() > 1024 { fail .Limit("Parent record unavailable") }
+        let engine = Database.engine()
+        let query = page_sql(engine,target,columns,Page { limit: 1,filter: .Some(move filter) })?
+        let (text,params) = query.build(engine.dialect()) ?? fail .Input("Invalid parent lookup")
+        let result = Database.execute(text,params,Options { limit: 2,bytes: 262144,collector: 262144,max_cell: 131072 })
+        let g = Report.single(move result)?
+        if g.truncated || g.rows.len() != 1 || g.rows[0].len() != columns.len() { fail .Conflict("No unique parent row") }
+        let row = g.rows.pop() ?? fail .Conflict("Missing parent record")
+        for c in mut columns { c.default_value = .None }
+        ParentRecord { edge: move edge,columns: move columns,row: move row }
+    }?
 }
 
 /// Columns and keys must describe the same catalog snapshot. A caller's

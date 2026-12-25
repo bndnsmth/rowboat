@@ -217,6 +217,126 @@ test "table history has a single byte and count allowance across both directions
     assert trail.forward.is_empty() && trail.back.len() == 1
 }
 
+test "foreign peek binds the original value and discards stale replies, ambiguous keys and active transactions" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-peek")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        db.identify(11)?
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE parent(id TEXT PRIMARY KEY, name TEXT DEFAULT 'hidden')")?
+            let _ = select_sql("INSERT INTO parent VALUES('1'' OR 1=1','right'),('2','other')")?
+            let _ = select_sql("CREATE TABLE child(id INTEGER PRIMARY KEY, ref TEXT REFERENCES parent(id))")?
+            let _ = select_sql("INSERT INTO child VALUES(1,'1'' OR 1=1')")?
+            let _ = select_sql("CREATE TABLE ambiguous(ref TEXT REFERENCES parent(id) REFERENCES parent(id))")?
+            let table = Table { schema: "main",name: "child" }
+            let d = Desk.new(1,p.clone(),inspect_session(p,"")?,true)
+            d.open_table(pool,table,false,state)?
+            complete_fixture(mut d,pool,mut state)?
+            assert d.peek_allowed()
+            let point = Point { col: 1 }
+            for i in 0..3 {
+                d.peek = .Some(ForeignPeek { session: d.session_owner(),origin: d.grid_origin()?,cell: point,physical: point,
+                    anchor: ui.Rect.new(12.0,12.0,20.0,20.0),due: 100 })
+                d.read_peek(pool,99,true)
+                assert pool.inputs[1].try_recv().is_err()
+                d.read_peek(pool,100,true)
+                let job = pool.inputs[1].try_recv()?
+                let .Peek(req) = job.work else { fail Error.Input("Missing peek request") }
+                assert req.value == .Text("1' OR 1=1") && req.column == "ref"
+                let row = req.read()?
+                assert row.row[1] == .Text("right") && row.columns[1].default_value.is_none() && Database.transaction() is .Idle
+                if i == 0 { d.tabs[1].results[0].rebuild() }
+                if i == 1 { d.read_peek(pool,101,false) }
+                let _ = d.finish(Finished { key: job.key,answer: .Peek(move row) },mut state)
+                retire(job.key.serial,pool.gate)
+                assert d.peeking == 0 && d.peek.is_some() == (i == 2)
+                d.follow_peek(job.key.serial+1,pool,state)?
+                assert d.running == 0 && pool.inputs[1].try_recv().is_err()
+                d.follow_peek(job.key.serial,pool,state)?
+                if i != 2 { assert d.running == 0; continue }
+                complete_fixture(mut d,pool,mut state)?
+                assert d.tabs[1].results[0].source.rows == [[Cell.Text("1' OR 1=1"),.Text("right")]]
+            }
+            let req = PeekRequest { table: Table { schema: "main",name: "ambiguous" },column: "ref",value: .Text("2") }
+            assert (try req.read()).is_err() && Database.transaction() is .Idle
+            req.table.name = "child"
+            req.value = .Null
+            assert (try req.read()).is_err()
+            req.value = .Text("2")
+            let _ = select_sql("BEGIN")?
+            assert (try req.read()).is_err() && Database.transaction() is .Active
+            let _ = select_sql("ROLLBACK")?
+        }
+    }
+}
+
+test "SQLite peek, navigation and saved filters distinguish same-looking keys in untyped columns" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-peek-storage")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        provide { Connected(db,t) } {
+            let _ = select_sql("CREATE TABLE parents(id PRIMARY KEY, name TEXT)")?
+            let _ = select_sql("INSERT INTO parents VALUES(42,'integer'),('42','text'),(1.25,'real'),('1.25','postal'),(CAST(X'ff' AS TEXT),'text bytes'),(X'ff','blob'),(9e999,'infinite')")?
+            let _ = select_sql("CREATE TABLE children(id INTEGER PRIMARY KEY, ref REFERENCES parents(id))")?
+            let _ = select_sql("INSERT INTO children VALUES(1,42),(2,'42'),(3,1.25),(4,'1.25'),(5,CAST(X'ff' AS TEXT)),(6,X'ff'),(7,9e999)")?
+            let table = Table { schema: "main",name: "children" }
+            let g = browse(table,Page {})?
+            let expected = ["integer","text","real","postal","text bytes","blob","infinite"]
+            assert g.rows.len() == expected.len()
+            for i in 0..expected.len() {
+                let req = PeekRequest { table: table.clone(),column: "ref",value: g.rows[i][1].clone(),form: g.cell_form(i,1) }
+                let parent = req.read()?
+                assert parent.row[1] == .Text(expected[i].clone())
+                let (target,filter) = parent.edge.destination(table,.Parent,g,i)?
+                let encoded = std.json.encode(filter)
+                let saved = filter_json(encoded)?
+                assert saved == filter
+                let form = FilterForm { tab: 1,generation: 1,execution: 1,owner: "test",table: target.clone() }
+                form.load(saved,.None)?
+                let expr = form.expression(.SQLite,parent.columns)?
+                assert expr == filter
+                let rows = browse(target,Page { filter: .Some(move expr) })?
+                assert rows.rows.len() == 1 && rows.rows[0] == parent.row
+                if i == 0 {
+                    assert describe_predicate(filter) == "id = 42"
+                    form.edit(.Op(.Different),parent.columns)?
+                    form.edit(.Column("id"),parent.columns)?
+                    form.edit(.Op(.Equal),parent.columns)?
+                    assert form.expression(.SQLite,parent.columns)? == filter
+                    form.edit(.Value(0,"42"),parent.columns)?
+                    let edited = form.expression(.SQLite,parent.columns)?
+                    assert describe_predicate(edited) == "id = '42'"
+                    assert browse(target,Page { filter: .Some(move edited) })?.value(0,1) == "text"
+                }
+            }
+            assert Database.transaction() is .Idle
+        }
+    }
+}
+
+test "stored filter hints reject inconsistent numeric values, ambiguous tags and incompatible engines" {
+    let body = r#"{"Leaf":{"column":"k","op":"Eq","value":{"Text":"42"},"value_storage":"Integer"}}"#
+    let expr = filter_json(body)?
+    assert (try filter_json(body.replace("42","42 OR true"))).is_err()
+    assert (try filter_json(body.replace("Eq","Contains"))).is_err()
+    assert (try filter_json(body.replace("\"Integer\"","\"Integer\",\"value_storage\":\"Real\""))).is_err()
+    let page = Page { filter: .Some(expr) }
+    assert (try page_sql(.PostgreSQL,Table { schema: "public",name: "t" },[Column { name: "k" }],page)).is_err()
+}
+
 test "related rows reveals keyboard selection, respects wheel scrolling and binds follow to the displayed relationship" {
     provide { std.sys.Host,Native } {
         let pool = Workers.new()

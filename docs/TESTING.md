@@ -99,6 +99,10 @@ fixture. Accessibility and keyring tests use private buses.
 | Focus | Suites | What to check |
 | --- | --- | --- |
 | Workbench | `workspace-bars`, `menu`, `preference`, `settings` | Check Explorer width, filter and focus across toggles, menu placement and shortcuts, disabled Run, transaction recovery, source warnings with Find open, and Preferences at small sizes. |
+| First run | `sample-shop` | Start with empty private storage, create the sample at 760 × 540, run all three examples and verify rows with `rowboatctl`. Restart, filter to zero matches and remove the last profile. Check visibility, file permissions and that recovery never reruns the query. |
+| Explore results | `exploration` | On both engines check chart axes, skipped values, column distributions, exact selection and related SQL, restoration after a failed run and plan changes with and without a kept baseline. Reopen the workspace and verify no timeline or SQL replay. |
+| Workspace options | `workspace-options` | On SQLite and PostgreSQL, bookmark a table, drag and pin tabs, rearrange and freeze columns, restore a named layout and restart. Check alias hover, a misspelled column, Production prompts, cancellation, Commit and staged Apply against the stored rows. |
+| Query and grid tools | `query-tools` | On both engines, generate and undo SQL edits, insert a JOIN, copy statistics, run copied predicates and values, follow a hover preview, compare changed rows and recover the baseline after an error. Check the Production prompt on a rerun, background transaction age in a narrow window, savepoint rollback, a new transaction and saved thresholds. On SQLite, compare numeric and text cells with the same digits and follow both keys to their distinct parents. |
 | Documents | `navigation`, `library`, `stream` | Hover and middle-click close target the intended draft. Tab reveals saved query actions. Grid focus, timing tips, cancellation and the full Query details agree with delivered rows. |
 | X11 | `x11`, `clipboard` | Moving the pointer outside a focused window dismisses its tooltip. Switching windows and copying or pasting large selections work through Xwayland. |
 | Grid input | `grid-burst`, `result-order`, `invoice` | A click still targets the displayed cell after scrolling, sorting or filtering. Find retains focus as rows arrive. |
@@ -123,11 +127,27 @@ Linux and headless captures cannot verify AppKit placement. In a logged-in
 macOS session, check the main and detached windows, including the title-bar
 drag region, and try ⌘B and Shift+↑/↓ from both ends of a multiline draft.
 Check hover hints, pointer exit, and middle-click close with a three-button mouse.
+For the workspace changes, drag a table tab ahead of a SQL tab, pin it,
+then quit and reopen. Verify the pin, column order and frozen columns.
+Try ⌘D with the Explorer filter focused, inspect a column through a SQL
+alias, and check the Production badge in a narrow window. With a disposable
+writable profile, verify that ⌘Return leaves the write prompt open, Escape
+cancels it and the database remains unchanged. Generate a SELECT, expand
+`*` and undo with ⌘Z. Check the foreign-key card, copy a statistic and a
+WHERE clause, and inspect before/after values in **Run & Compare**. Begin
+a transaction, switch workspaces and verify the **TX** indicator, then
+return and roll back. Profile a column, change chart axes, generate a
+related SELECT and restore an earlier revision. Compare two plans and
+check that switching chart types and resizing dialogs work with Metal.
+These checks still need a logged-in Mac for 0.6.2.
 The package test checks Keychain symbols and dictionary creation without
 reading or writing credentials.
 
 Check VoiceOver, real input methods, interactive Keychain authorization and
-visible presentation in a logged-in session. For a focus check, use the
+visible presentation in a logged-in session. Start with a fresh private data
+directory and choose **Try Rowboat**. Check that Recent orders opens on its
+own and the shortcut disappears from Connections even when a search has no
+matches. For a focus check, use the
 [SQLite sample](../README.md#try-a-small-database), pin the result and enter
 `Saffron Press` in Find one character at a time. Four orders should remain.
 Stage the [sample edit](../README.md#try-an-edit), quit keeping drafts and

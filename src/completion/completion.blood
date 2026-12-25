@@ -74,6 +74,8 @@ struct NameIndex {
     tables: Vec<Table> = []
     by_name: Map<str,u64> = Map.new<str,u64>()
     loaded: Map<u64,Vec<str>> = Map.new<u64,Vec<str>>()
+    details: Map<u64,Vec<Column>> = Map.new<u64,Vec<Column>>()
+    parents: Map<u64,Vec<Relationship>> = Map.new<u64,Vec<Relationship>>()
     unavailable: Set<u64> = Set.new<u64>()
     bytes: u64 = 0
     column_count: u64 = 0
@@ -355,8 +357,14 @@ priv fn relation_items(mut m: Matches, scope: Scope, index: NameIndex, qualifier
 priv fn expression_items(mut m: Matches,scope: Scope,qualifiers: Vec<str>,index: NameIndex,analysis: ScopeAnalysis) {
     if !qualifiers.is_empty() {
         let i = scope.unique_source(qualifiers,index.engine) ?? return
-        for col in scope.sources[i].cols.names(index,analysis.derived).view_of() {
-            m.offer(col,.Column,"qualified column")
+        let source = scope.sources[i]
+        let cols = source.cols.names(index,analysis.derived)
+        let origin = source.origin_label(index)
+        for n in 0..cols.len() {
+            let hint = origin.clone()
+            if source.cols.origin is .Catalog(id) && index.details.get_view(id) is .Some(details) &&
+                n < details.len() && !details[n].data_type.is_empty() { hint = "${details[n].data_type} · $origin" }
+            m.offer(cols[n],.Column,hint)
         }
         return
     }
@@ -366,7 +374,7 @@ priv fn expression_items(mut m: Matches,scope: Scope,qualifiers: Vec<str>,index:
         if !short && (source.schema.is_empty() || scope.unique_source([source.schema.clone(),alias.clone()],index.engine).is_none()) { continue }
         let local = QualifiedItem { label: if short { alias.clone() } else { "${source.schema}.$alias" },
             insert: if short { index.engine.quote(alias) } else { "${index.engine.quote(source.schema)}.${index.engine.quote(alias)}" } }
-        m.offer(alias,.Alias,"local relation",local)
+        m.offer(alias,.Alias,source.origin_label(index),local)
         for col in source.cols.names(index,analysis.derived).view_of() {
             if scope.sources.len() > 1 {
                 m.offer(col,.Column,local.label,label: "${local.label}.$col",insert: "${local.insert}.${index.engine.quote(col)}")

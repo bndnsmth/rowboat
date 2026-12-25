@@ -9,10 +9,13 @@ fn workspace_trigger(mut v: ui.View<Msg>,s: Workbench,d: Desk) {
         icon_button(mut v,"menu",.More,s.workspace_hint(d.id),.Actions(.Show(.Workspaces)),p,open,if open { ui.EXPANDED } else { ui.EXPANDABLE })
         return
     }
+    let tx = s.background_timer(d.id)
+    let color = if tx is .Some(i) { s.spaces[i].timer_color(p,s.state.preferences) }
+        else if alert { p.amber } else if open { p.accent } else { p.body }
     let style = v.style(ui.Style { bg: .Some(if open { rgb(p.active) } else { ui.Color.clear() }),
         hover_bg: .Some(rgb(p.hover)),radius: 5.0,pad: ui.Insets.xy(10.0,3.0),font: p.font(13.0,ui.FACE_SEMIBOLD),
-        text_align: .Some(.Center),color: .Some(rgb(if alert { p.amber } else if open { p.accent } else { p.body })) })
-    let title = if alert { "$count !   •••" } else if count > 1 { "$count   •••" } else { "•••" }
+        text_align: .Some(.Center),color: .Some(rgb(color)) })
+    let title = if tx.is_some() { "$count TX  •••" } else if alert { "$count !   •••" } else { "$count   •••" }
     v.button_box("menu",title,.Hug,.Fixed(31.0),style,.Actions(.Show(.Workspaces)))
     v.describe(if open { ui.EXPANDED } else { ui.EXPANDABLE },s.workspace_hint(d.id))
 }
@@ -22,6 +25,7 @@ fn ActionGroup.label(group: ActionGroup) -> str {
         .Workspaces => "Workspaces and windows"
         .Run => "Run options"
         .Query => "Query actions"
+        .Smart => "Smart SQL actions"
         .Table => "Table actions"
         .Clipboard => "Clipboard actions"
     }
@@ -44,7 +48,7 @@ fn action_menu_view(mut v: ui.View<Msg>,s: Workbench,d: Desk,f: ActionMenu) {
     let p = s.palette
     let row = std.num.max(30.0,p.base_size+17.0)
     let wide = f.group is .Workspaces
-    let w = std.num.min(v.width()-24.0,(if wide { 464.0 } else { 344.0 })*std.num.max(1.0,p.base_size/13.0))
+    let w = std.num.min(v.width()-24.0,(if wide || f.group is .Smart { 464.0 } else { 344.0 })*std.num.max(1.0,p.base_size/13.0))
     let h: f32 = 12.0
     for entry in f.entries { h += if entry is .SectionHeader { .. } { row-2.0 } else { row } }
     let side = if wide { 0.0 } else { d.assistant.panel_width(v.width())+d.review_width(v.width()) }
@@ -153,17 +157,18 @@ fn action_row(mut v: ui.View<Msg>,s: Workbench,d: Desk,f: ActionMenu,i: u64,w: f
     let prefix = if checked == .Some(true) { "✓   " } else if checked.is_some() { "     " } else { "" }
     let detail = shortcut.clone()
     let title = short_text(label,max)
-    let attention = false
+    let attention: Option<u32> = .None
     if target is .Activate(owner) {
         if s.index(owner) is .Some(n) {
             let current = s.spaces[n]
             detail = current.workspace_status()
-            attention = current.id != d.id && current.attention()
+            if current.transaction_open() { attention = .Some(current.timer_color(p,s.state.preferences)) }
+            else if current.id != d.id && current.attention() { attention = .Some(p.amber) }
         } else { detail = "Closed" }
         let room = std.num.max(12u64,std.u64.saturating_sub(max,detail.str_width()+3))
         title = "${short_text(label,room)}   ·   ${short_text(detail,std.u64.saturating_sub(max,room+2))}"
     }
-    let fg = if disabled { p.muted } else if destructive { p.error } else if attention { p.amber }
+    let fg = if disabled { p.muted } else if destructive { p.error } else if attention is .Some(color) { color }
         else if selected || checked == .Some(true) { p.accent } else { p.text }
     let keys = if target is .Command(a) { a.menu_shortcut(s.keys,d) } else { "" }
     let description = if detail.is_empty() { label.clone() } else { "$label · $detail" }

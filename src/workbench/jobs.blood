@@ -4,7 +4,7 @@ namespace rowboat
 enum ConnectionPurpose { Open, Probe, Switch, ReplaceUnknown }
 
 @derive(Copy,Eq)
-enum CompletionMode { Automatic, Manual, Refresh }
+enum CompletionMode { Automatic, Manual, Refresh, Inspect }
 
 /// A window never owns a database pointer. Each serial queue owns several
 /// physical sessions. Independent workspaces can run on different queues.
@@ -13,6 +13,7 @@ enum Work {
     Credential(str,CredentialOp)
     ChooseFile(bool)
     Profiles(ProfileTask)
+    CreateSample(str)
     Document(DocumentTask)
     Compare(CompareJob)
     ExportLoaded(LoadedExport)
@@ -45,6 +46,7 @@ enum Work {
     LoadSaved(TableView,Page)
     Describe(Table)
     Neighbors(Table,bool)
+    Peek(PeekRequest)
     LookupName(Table)
     Relations
     Complete { text: str, caret: u64, schema: str, mode: CompletionMode, local: Option<Engine> = .None }
@@ -78,6 +80,7 @@ enum Answer {
     Credential(Option<str>)
     Chosen(Option<str>)
     Profiles(ProfileReply)
+    SampleCreated(SampleShop)
     Document(DocumentReply)
     Compared(CompareJob,Result<RowComparison,Error>)
     Published(LoadedExport,Result<TransferStats,Error>)
@@ -107,9 +110,11 @@ enum Answer {
     TableChecked(CheckedTable)
     Described(Table,Structure)
     Neighbors(Neighborhood,bool)
+    Peek(ParentRecord)
     Definition(Table,Structure)
     Relations(Vec<Relation>)
     Suggestions(Suggestions)
+    Insights(SqlInsights)
     Explained(Plan)
     Changed(TransactionReceipt)
     Failed(Error)
@@ -237,6 +242,7 @@ priv fn connect_job(key: TaskKey, r: Request, purpose: ConnectionPurpose, t: Tic
             if purpose is .Switch {
                 let expected = lease.profile.clone()
                 expected.database = r.profile.database.clone()
+                expected.safety = r.profile.safety
                 if expected != r.profile || !expected.engine.supports(.SwitchDatabase) {
                     fail .Conflict("The connection changed. Reopen the database picker.")
                 }
@@ -397,6 +403,11 @@ priv fn run_job(job: Job, t: Ticket, mut live: Vec<Lease>,out: std.sync.Channel<
         return provide { Keyring(t) } { .Credential(op.run(id)?) }
     }
     if job.work is .ChooseFile(save) { return .Chosen(choose_file(save,t)?) }
+    if job.work is .CreateSample(directory) {
+        if !claim_delivery(gate,job.key.serial) { fail .Cancelled(2) }
+        t.restart(15000)
+        return .SampleCreated(SampleShop.create(directory,t)?)
+    }
     if job.work is .Profiles(task) {
         if task is .Export(_,_) && !claim_delivery(gate,job.key.serial) { fail .Cancelled(2) }
         let reply = task.run()?
@@ -411,7 +422,8 @@ priv fn run_job(job: Job, t: Ticket, mut live: Vec<Lease>,out: std.sync.Channel<
         if !task.write() && !claim_delivery(gate,job.key.serial) { fail .Cancelled(2) }
         return .Document(move reply)
     }
-    if job.work is .Complete { text,caret,local: .Some(engine),.. } {
+    if job.work is .Complete { text,caret,mode,local: .Some(engine),.. } {
+        if mode is .Inspect { return .Insights(local_insights(text,engine)?) }
         return .Suggestions(local_suggestions(engine,text,caret)?)
     }
     if job.work is .Close || job.work is .Disconnect {
@@ -423,8 +435,25 @@ priv fn run_job(job: Job, t: Ticket, mut live: Vec<Lease>,out: std.sync.Channel<
     }
     for i in 0..live.len() {
         if live[i].workspace != job.key.workspace { continue }
+        if job.work is .Peek(req) {
+            t.restart(1500)
+            let l = live[i]
+            let record = provide { Buffered, Connected(l.conn.session,t), SuggestionReads(gate,job.key.serial) } {
+                if !(Database.transaction() is .Idle) || verify_target(l.profile)?.target != l.target {
+                    fail .Conflict("Verify the connection before previewing records")
+                }
+                req.read()?
+            }
+            return .Peek(move record)
+        }
         if job.work is .Complete { text,caret,schema,mode,.. } {
-            t.restart(if mode is .Automatic { 1500 } else { 5000 })
+            t.restart(if mode is .Automatic || mode is .Inspect { 1500 } else { 5000 })
+            if mode is .Inspect {
+                let notes = provide { Buffered, Connected(live[i].conn.session,t), SuggestionReads(gate,job.key.serial) } {
+                    live[i].completion.inspect_sql(text,schema)?
+                }
+                return .Insights(move notes)
+            }
             let found = provide { Buffered, Connected(live[i].conn.session,t), SuggestionReads(gate,job.key.serial) } {
                 live[i].completion.suggest(text,caret,schema,mode is .Refresh)?
             }

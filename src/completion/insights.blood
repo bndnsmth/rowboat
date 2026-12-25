@@ -1,0 +1,261 @@
+namespace rowboat
+
+/// The worker returns byte ranges and plain display strings only. No draft is
+/// prepared, explained or executed to produce these annotations.
+struct SqlNote { span: Span, title: str, detail: str = "" }
+struct SqlInsights {
+    hints: Vec<SqlNote> = []
+    issues: Vec<SqlNote> = []
+    fixes: Vec<SqlFix> = []
+    fix_bytes: u64 = 0
+    spelling_work: u64 = 0
+    examined: u64 = 0
+}
+
+fn ScopeName.origin_label(s: ScopeName,index: NameIndex) -> str {
+    if s.cols.origin is .Catalog(id) { return index.tables[id].quoted() }
+    if s.relation is .Some(t) { return t.sql_name(index.engine) }
+    "Derived · ${s.alias}"
+}
+
+priv fn SqlInsights.note(mut out: SqlInsights,t: Token,move title: str,move detail: str = "") {
+    if out.hints.len() < 512 {
+        out.hints.push(SqlNote { span: Span { start: t.start,end: t.stop },title,detail })
+    }
+}
+
+priv fn SqlInsights.warn(mut out: SqlInsights,t: Token,move title: str) {
+    if out.issues.len() < 32 { out.issues.push(SqlNote { span: Span { start: t.start,end: t.stop },title }) }
+}
+
+priv fn draft_tokens(text: str,engine: Engine,mut out: SqlInsights) -> Vec<Token> fails { Error } {
+    if text.len() > 262144 { return [] }
+    let tokens: Vec<Token> = []
+    for t in move completion_tokens(text,engine)? {
+        if t.kind is .Comment { continue }
+        if !tokens.is_empty() {
+            let prev = tokens[tokens.len()-1]
+            if t.word("FROM") && (prev.word("SELECT") || prev.sym(",")) { out.warn(prev,"Missing SELECT expression") }
+            if (prev.word("FROM") || prev.word("JOIN")) && (t.word("WHERE") || t.word("ORDER") || t.sym(";")) {
+                out.warn(prev,"Expected a table or subquery")
+            }
+            if prev.word("WHERE") && (t.word("ORDER") || t.word("GROUP") || t.sym(";")) { out.warn(prev,"Missing WHERE condition") }
+        }
+        tokens.push(move t)
+    }
+    if !tokens.is_empty() {
+        let last = tokens[tokens.len()-1]
+        if last.word("FROM") || last.word("JOIN") { out.warn(last,"Expected a table or subquery") }
+        else if last.word("WHERE") { out.warn(last,"Missing WHERE condition") }
+    }
+    tokens
+}
+
+fn local_insights(text: str,engine: Engine) -> SqlInsights fails { Error } {
+    let notes = SqlInsights {}
+    let _ = draft_tokens(text,engine,mut notes)?
+    notes
+}
+
+/// Keep the existing search path and completion budgets. Typed metadata is
+/// bounded independently. Defaults can contain sensitive text; discard them.
+priv fn NameIndex.load_details(mut idx: NameIndex,needed: Set<u64>) needs { Database } fails { Error } {
+    if needed.len() > 8 { return }
+    for id in 0..idx.tables.len() {
+        if !needed.contains(id) || idx.unavailable.contains(id) || idx.details.contains(id) { continue }
+        if idx.details.len() >= 32 || !idx.loaded.contains(id) && idx.loaded.len() >= 32 { return }
+        try {
+            let details = catalog_columns(idx.tables[id])?
+            let bytes: u64 = 0
+            for col in mut details {
+                col.default_value = .None
+                // A declared type can be arbitrarily long in a file database.
+                // A single type may be repeated across hundreds of hints.
+                if col.data_type.len() > 1024 { col.data_type = "" }
+                bytes += col.data_type.len()+col.name.len()
+            }
+            if details.len() > 4096 || bytes > 524288 { continue }
+            let names = [col.name.clone() for col in details]
+            if idx.loaded.get_view(id) is .Some(previous) {
+                if previous != names { continue }
+            } else { idx.remember(id,move names)? }
+            let _ = idx.details.put(id,move details)
+        } catch { err => {
+            if err is .Cancelled(_) || err is .Deadline || err is .Conflict(_) { fail err }
+            let _ = idx.details.put(id,[])
+        } }
+    }
+}
+
+priv fn source_hint(mut notes: SqlInsights,t: Token,s: ScopeName,index: NameIndex,analysis: ScopeAnalysis) {
+    let cols = s.cols.names(index,analysis.derived)
+    let label = s.origin_label(index)
+    let info = if s.cols.known { "${cols.len()} columns" } else { "Column metadata unavailable" }
+    if !s.alias.is_empty() { info.push("  ·  ${s.alias}") }
+    if s.cols.known && !cols.is_empty() {
+        let sample: Vec<str> = []
+        for i in 0..std.num.min(4u64,cols.len()) { sample.push(cols[i].clone()) }
+        info.push("  ·  ${std.text.join(sample,", ")}")
+        if cols.len() > 4 { info.push("…") }
+    }
+    notes.note(t,move label,move info)
+}
+
+/// Only diagnose a bare name where the projection is unambiguous. Expressions,
+/// output aliases in ORDER BY and dialect-specific pseudo-columns need more
+/// information than the portable catalog supplies.
+priv fn simple_projection(tokens: Vec<Token>,at: u64,scope: Scope) -> bool {
+    if scope.partial || scope.sources.len() != 1 || at <= scope.begin || at+1 >= scope.end ||
+        !tokens[scope.begin].word("SELECT") || tokens[scope.begin].depth != tokens[at].depth { return false }
+    let prev = tokens[at-1]
+    let next = tokens[at+1]
+    if !(prev.word("SELECT") || prev.word("DISTINCT") || prev.word("ALL") || prev.sym(",")) ||
+        !(next.word("AS") || next.sym(",") || next.word("FROM")) { return false }
+    match tokens[at].key {
+        "CURRENT_USER" | "SESSION_USER" | "CURRENT_ROLE" | "CURRENT_CATALOG" | "CURRENT_SCHEMA" |
+        "LOCALTIME" | "LOCALTIMESTAMP" | "USER" => false
+        _ => true
+    }
+}
+
+priv fn column_hint(mut notes: SqlInsights,t: Token,name: str,path: Vec<str>,scope: Scope,index: NameIndex,analysis: ScopeAnalysis,bare: bool) {
+    let rules = index.engine.descriptor().identifiers
+    let qualified = !path.is_empty()
+    let only: Option<u64> = if qualified { scope.unique_source(path,index.engine) } else { .None }
+    if qualified && only.is_none() {
+        if path.len() == 1 && !scope.partial && !scope.sources.is_empty() { notes.warn(t,"Unknown or ambiguous qualifier · ${path[0]}") }
+        return
+    }
+    let hit: Option<(u64,u64)> = .None
+    for i in 0..scope.sources.len() {
+        if only.is_some() && only != .Some(i) { continue }
+        let source = scope.sources[i]
+        if !source.cols.known { return }
+        let names = source.cols.names(index,analysis.derived)
+        notes.examined += names.len()
+        if notes.examined > 300000 { return }
+        for j in 0..names.len() {
+            if !rules.same(name,names[j]) { continue }
+            if hit.is_some() { return }
+            hit = .Some((i,j))
+        }
+    }
+    if hit is .Some((i,j)) {
+        let source = scope.sources[i]
+        let column = source.cols.names(index,analysis.derived)[j]
+        let title = "${source.alias}.$column"
+        if source.cols.origin is .Catalog(id) && index.details.get_view(id) is .Some(cols) && j < cols.len() {
+            let col = cols[j]
+            if !col.data_type.is_empty() { title.push("  ·  ${col.data_type}") }
+            if col.primary_key { title.push("  ·  PK") }
+            if !col.nullable { title.push("  ·  NOT NULL") }
+        }
+        notes.note(t,move title,source.origin_label(index))
+    } else {
+        match t.key {
+            "ROWID" | "_ROWID_" | "OID" | "TABLEOID" | "CTID" | "XMIN" | "XMAX" | "CMIN" | "CMAX" => return
+            _ => ()
+        }
+        let source = if only is .Some(i) {
+            notes.warn(t,"Unknown column · ${scope.sources[i].alias}.$name")
+            i
+        } else if bare && !rules.same(name,scope.sources[0].alias) {
+            notes.warn(t,"Unknown column · $name")
+            0u64
+        } else { return }
+        notes.spelling(t,name,scope.sources[source].cols.names(index,analysis.derived),index.engine)
+    }
+}
+
+/// Limit each scan to its own set-operation branch. Nested SELECTs get
+/// separate passes, including CTEs, derived relations and correlated scopes.
+priv fn annotate_scope(mut out: SqlInsights,sql: str,tokens: Vec<Token>,scope: Scope,idx: NameIndex,a: ScopeAnalysis) {
+    let rules = idx.engine.descriptor().identifiers
+    if scope.begin < scope.end && tokens[scope.begin].word("SELECT") {
+        out.projections(sql,tokens,scope,idx,a)
+        out.join_actions(tokens,scope,idx)
+    }
+    let i = scope.begin
+    while i < scope.end {
+        let at = i
+        let t = tokens[i]
+        i += 1
+        if out.examined > 300000 || out.hints.len() >= 512 { return }
+        if t.sym("(") && i < scope.end && (tokens[i].word("SELECT") || tokens[i].word("WITH")) {
+            i = closing(tokens,at,scope.end)+1
+            continue
+        }
+        if !column_word(t) { continue }
+        out.examined += scope.sources.len()+1
+        let declaration = false
+        for source in scope.sources {
+            let mention = t.start >= source.mention.start && t.stop <= source.mention.end
+            if !mention && (source.declaration.start != t.start || source.declaration.end != t.stop) { continue }
+            declaration = true
+            if source.relation is .Some(r) && idx.table_id(r.schema,r.name).is_none() {
+                if mention && t.stop == source.mention.end { out.warn(t,"Relation not found in the current catalog") }
+            } else { source_hint(mut out,t,source,idx,a) }
+            break
+        }
+        if declaration || at > 0 && (tokens[at-1].word("AS") || tokens[at-1].sym(":")) { continue }
+        if i < scope.end && tokens[i].sym("(") { continue }
+        let name = t.identifier_name(sql,rules)
+        if i < scope.end && tokens[i].sym(".") {
+            if scope.unique_source([name.clone()],idx.engine) is .Some(k) { source_hint(mut out,t,scope.sources[k],idx,a) }
+            continue
+        }
+        let path: Vec<str> = []
+        let n = at
+        while n >= scope.begin+2 && tokens[n-1].sym(".") && tokens[n-2].identifier() {
+            path.push(tokens[n-2].identifier_name(sql,rules))
+            n -= 2
+        }
+        path.reverse()
+        column_hint(mut out,t,name,path,scope,idx,a,path.is_empty() && simple_projection(tokens,at,scope))
+    }
+}
+
+priv fn insights_pass(text: str,tokens: Vec<Token>,idx: NameIndex,mut out: SqlInsights,collect: bool) -> Set<u64> fails { Error } {
+    let a = ScopeAnalysis { select: idx.engine.syntax()?.select }
+    let start = 0u64
+    let count = 0u64
+    for i in 0..tokens.len()+1 {
+        if i < tokens.len() && !(tokens[i].depth == 0 && tokens[i].sym(";")) { continue }
+        for j in start..i {
+            if !tokens[j].word("SELECT") && !(j == start && (tokens[j].word("UPDATE") || tokens[j].word("DELETE"))) { continue }
+            if count >= 24 || out.examined > 300000 { return move a.needed }
+            count += 1
+            let scope = a.query(text,tokens,start,i,.Some(j+1),[],idx)?
+            if !collect { annotate_scope(mut out,text,tokens,scope,idx,a) }
+        }
+        start = i+1
+    }
+    move a.needed
+}
+
+fn CompletionCache.inspect_sql(mut cache: CompletionCache,text: str,schema: str) -> SqlInsights needs { Database } fails { Error } {
+    let out = SqlInsights {}
+    let tokens = draft_tokens(text,Database.engine(),mut out)?
+    if !(Database.transaction() is .Idle) || cache.unavailable { return out }
+    let references = for t in tokens { if t.word("FROM") || t.word("JOIN") || t.word("UPDATE") { break true } } else { false }
+    if !references { return out }
+    if cache.index.is_empty() {
+        let idx = try { name_index(schema)? } catch { err => {
+            if err is .Cancelled(_) || err is .Conflict(_) { fail err }
+            cache.unavailable = true
+            return out
+        } }
+        idx.budget = .Editor
+        cache.index.push(move idx)
+    }
+    let needed = insights_pass(text,tokens,cache.index[0],mut out,true)?
+    cache.index[0].load_details(needed)?
+    for t in tokens {
+        if t.word("JOIN") {
+            cache.index[0].load_parents(needed)?
+            break
+        }
+    }
+    let _ = insights_pass(text,tokens,cache.index[0],mut out,false)?
+    out
+}

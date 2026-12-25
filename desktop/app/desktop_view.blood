@@ -292,6 +292,10 @@ fn draw_sql(mut v: ui.View<Msg>, d: Desk, tab: Tab, p: Palette, prefs: Preferenc
             chip(mut v,"format","Format",.Desk(.Format),p)
         }
         if d.running == 0 && !(d.transaction is .Unknown) { v.space() }
+        if d.smart_serial() != 0 {
+            let expanded = d.menu_open(.Smart)
+            icon_button(mut v,"smart",.Code,"Smart SQL actions",.Actions(.Show(.Smart)),p,true,if expanded { ui.EXPANDED } else { ui.EXPANDABLE })
+        }
         if width > 580.0 { icon_button(mut v,"split",.Split,"Split editors",.Desk(.Split),p,d.other_sql.is_some()) }
         icon_button(mut v,"save",.Save,host_hint("Save · Ctrl S"),.Library(.Save),p)
         let open = d.menu_open(.Query)
@@ -461,10 +465,12 @@ fn document_strip(mut v: ui.View<Msg>,d: Desk,p: Palette,width: f32) {
             let changed = staged || tab.dirty()
             let (caption,label) = tab_caption(mut v,d,tab,p,limit-if changed { 13.0 } else { 0.0 })
             let active = i == d.active
-            let style = tool_style(mut v,p,active)
+            let drop = d.tab_drag is .Some(drag) && drag.to == i && drag.from != i
+            let style = if drop { box_style(mut v,p.active,p.accent,5.0) } else { tool_style(mut v,p,active) }
             v.row("doc${tab.id}",ui.Box { w: .Hug,h: .Fixed(32.0),align: .Center,gap: 5.0,style,
                 pad: ui.Insets { left: 8.0,right: 2.0,top: 0.0,bottom: 0.0 } }) { mut v =>
                 v.on_click(.Desk(.Tab(tab.target())))
+                v.on_drag { e => .Some(.Desk(.DragTab(tab.target(),e))) }
                 v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },label)
                 let detail = tab.table.is_some() || caption.contains("…") || changed
                 icon(mut v,if tab.mode is .SQL { .Code } else { .Table },if active { p.accent } else { p.muted },
@@ -476,12 +482,15 @@ fn document_strip(mut v: ui.View<Msg>,d: Desk,p: Palette,width: f32) {
                     v.rect("unsaved",ui.Box { w: .Fixed(7.0),h: .Fixed(7.0),style: dot })
                     v.decorative()
                 }
-                if active || v.hover_within(v.scope_id()) {
+                if tab.pinned {
+                    icon_button(mut v,"unpin",.Pin,"Unpin tab · ${tab.title}",.Desk(.ArrangeTab(tab.target(),.Pin(false))),p,true,0,"",24.0)
+                } else if active || v.hover_within(v.scope_id()) {
                     icon_button(mut v,"close",.Close,"Close document · $label",.Desk(.CloseTab(tab.target())),p,false,0,"",24.0)
                 } else { v.rect("space",ui.Box.fixed(24.0,29.0)) }
             }
             v.on_input { move e =>
                 if e.kind is .Down { button: .Middle,.. } { .Send(.Desk(.CloseTab(tab.target()))) }
+                else if e.kind is .Down { button: .Right,.. } { .Send(.Desk(.ArrangeTab(tab.target(),.Pin(!tab.pinned)))) }
                 else { strip.scroll(e) }
             }
         }
@@ -510,6 +519,7 @@ fn draw_saved_table(mut v: ui.View<Msg>, view: TableView, d: Desk, p: Palette,st
             let detail = "$kind  ·  ${quantity(view.column_count,"column")}"
             if !view.hidden.is_empty() { detail.push("  ·  ${view.hidden.len()} hidden") }
             if view.freeze { detail.push("  ·  Frozen keys") }
+            if !view.frozen.is_empty() { detail.push("  ·  ${view.frozen.len()} frozen") }
             let order = view.order
             if !order.is_empty() {
                 let arrow = if order[0].ascending { "↑" } else { "↓" }
@@ -645,7 +655,9 @@ priv fn connecting_desk(s: Workbench,d: Desk,mut v: ui.View<Msg>) {
 /// workspace button. The accessible name still identifies the full target.
 priv fn workspace_title(mut v: ui.View<Msg>,d: Desk,p: Palette,width: f32,suffix: str) -> str {
     let font = p.font(13.0,ui.FACE_MEDIUM)
-    let room = width-36.0-v.measure_text(suffix,font)
+    let env = d.profile.environment()
+    let badge = if env is .Unset { 0.0 } else { v.measure_text(environment_badge(env),p.font(11.0,ui.FACE_SEMIBOLD)) }
+    let room = width-34.0-v.measure_text(suffix,font)-badge
     let name = fitted_label(mut v,d.profile.name,room,font)
     if d.show_group() {
         let left = room-v.measure_text(" / $name",font)
@@ -695,17 +707,24 @@ fn draw_desk(s: Workbench, d: Desk, mut v: ui.View<Msg>) {
             let slot = if visible == 1 { clamp(sidebar-92.0,126.0,250.0) } else { 162.0 }
             for i in first..first+visible {
                 let other = s.spaces[i]
-                let suffix = if other.separate && other.id != d.id { " ↗" } else if other.attention() && other.id != d.id { " !" } else { "" }
-                let name = workspace_title(mut v,other,p,slot-if visible == 1 { 26.0 } else { 0.0 },suffix)
+                let env = other.profile.environment()
+                let gap = if env is .Unset { 8.0 } else { 4.0 }
+                let background_tx = other.id != d.id && other.transaction_open()
+                let suffix = if background_tx { " TX" } else if other.separate && other.id != d.id { " ↗" } else if other.attention() && other.id != d.id { " !" } else { "" }
+                let name = workspace_title(mut v,other,p,slot-if visible == 1 { 18.0+gap } else { 0.0 },suffix)
                 let chosen = i == active
                 let style = tool_style(mut v,p,chosen && visible > 1)
-                v.row("workspace${other.id}",ui.Box { w: .Fixed(slot),h: .Fixed(32.0),gap: 8.0,align: .Center,style,pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+                v.row("workspace${other.id}",ui.Box { w: .Fixed(slot),h: .Fixed(32.0),gap,align: .Center,style,pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
                     v.on_click(if chosen { .Actions(.ShowAt(.Workspaces,v.scope_id())) } else { .Activate(other.id) })
                     let identity = if other.online { "${other.profile_title()} · ${other.profile.endpoint()}" }
                         else { "${other.caption()} · No active connection" }
                     v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"$identity · ${other.workspace_status()}")
-                    let dot = v.style(ui.Style { bg: .Some(rgb(other.session_status().color(p))),radius: 4.0 })
+                    let dot_color = if background_tx { other.timer_color(p,prefs) } else { other.session_status().color(p) }
+                    let dot = v.style(ui.Style { bg: .Some(rgb(dot_color)),radius: 4.0 })
                     v.rect("identityIcon",ui.Box { w: .Fixed(8.0),h: .Fixed(8.0),style: dot })
+                    if !(env is .Unset) {
+                        p.label(mut v,"environment",environment_badge(env),environment_color(env,p),11.0,ui.FACE_SEMIBOLD)
+                    }
                     p.single(mut v,"target",name,if chosen { p.text } else { p.body },.Fill,13.0,ui.FACE_MEDIUM)
                     v.decorative()
                     if visible == 1 { icon(mut v,.Down,p.muted) }
@@ -726,7 +745,10 @@ fn draw_desk(s: Workbench, d: Desk, mut v: ui.View<Msg>) {
             icon_button(mut v,"ai",.Sparkles,"AI assistant",if d.assistant.open { .Assistant(.Close) } else { .Assistant(.Open(.Workspace)) },p,d.assistant.open)
             workspace_trigger(mut v,s,d)
         }
-        rule(mut v,"barline",p)
+        if d.profile.environment() is .Production {
+            let warning = fill(mut v,p.error)
+            v.rect("barline",ui.Box { w: .Fill,h: .Fixed(3.0),style: warning })
+        } else { rule(mut v,"barline",p) }
         if d.tab_close is .Some(review) {
             let prompt = bar(mut v,p.active,45.0)
             v.row("confirm",prompt) { mut v =>
@@ -786,12 +808,23 @@ fn draw_desk(s: Workbench, d: Desk, mut v: ui.View<Msg>) {
             if d.assistant.open { assistant_panel(mut v,d,prefs.ai,s.writable,p) }
         }
         rule(mut v,"bottom",p)
+        let storage = !s.writable || s.has_storage_error()
+        let show_stats = !d.problem && !storage && d.running == 0 && tab.has_grid() && d.stats.is_some()
+        let extra = show_stats && d.stats is .Some(stats) && stats.needs_line(mut v,p,d.transaction_open(),wide)
+        if extra && d.stats is .Some(stats) {
+            let line = bar(mut v,p.side,26.0)
+            v.row("selection",line) { mut v =>
+                v.space()
+                selection_stats(mut v,stats,p)
+            }
+        }
         let status = bar(mut v,p.side,32.0,if wide { 11.0 } else { 6.0 })
         v.row("status",status) { mut v =>
             if d.missing_owner() { p.label(mut v,"engine","Offline",p.muted) }
             else { chip(mut v,"engine",if d.online { d.engine.label() } else { "Offline" },.ConnectWorkspace(d.online),p) }
             if d.online {
-                p.label(mut v,"policy",if d.profile.read_only { "Read only" } else { "Read / write" },p.body,12.0)
+                let policy = if d.profile.read_only { "Read only" } else if d.profile.confirm_writes() { "Confirm writes" } else { "Read / write" }
+                p.label(mut v,"policy",policy,if d.profile.confirm_writes() { p.amber } else { p.body },12.0)
                 if d.session_status() is .Connected && (d.explorer.selected != d.explorer.schema ||
                     wide && ExplorerScope.for_adapter(d.engine.descriptor()).follows_schema()) {
                     p.single(mut v,"schema","SQL schema: ${short_text(d.explorer.schema,16)}",p.muted)
@@ -800,7 +833,6 @@ fn draw_desk(s: Workbench, d: Desk, mut v: ui.View<Msg>) {
             }
             let sql_bar = tab.mode is .SQL && tab.restore.is_none() && !(d.assistant.open && v.width() < 940.0)
             if d.running != 0 && !sql_bar { activity_signal(mut v,p) }
-            let storage = !s.writable || s.has_storage_error()
             if storage { storage_warning(mut v,s,p) }
             if !d.suggestion_note.is_empty() && !d.problem && d.running == 0 && !storage {
                 p.single(mut v,"suggestions",if wide { d.suggestion_note.clone() } else { "Refresh SQL suggestions" },p.amber,.Fill)
@@ -819,7 +851,9 @@ fn draw_desk(s: Workbench, d: Desk, mut v: ui.View<Msg>) {
                 p.single(mut v,"job",message,if d.problem { p.error } else { p.muted },.Fill)
                 v.describe(0,text_prefix(d.status,4096))
             } else { v.space() }
-            if wide && d.running == 0 && tab.has_grid() && d.cell_focus() && tab.results[tab.index].selected {
+            if show_stats && d.stats is .Some(stats) {
+                if !extra { selection_stats(mut v,stats,p) }
+            } else if wide && d.running == 0 && tab.has_grid() && d.cell_focus() && tab.results[tab.index].selected {
                 let editable = d.editable_cell(tab.results[tab.index])
                 v.row("cell",ui.Box { w: .Hug,align: .Center,gap: 5.0 }) { mut v =>
                     icon(mut v,if editable { .Pencil } else { .Lock },if editable { p.green } else { p.muted })
@@ -828,6 +862,11 @@ fn draw_desk(s: Workbench, d: Desk, mut v: ui.View<Msg>) {
             } else if tab.mode is .SQL && wide && d.running == 0 {
                 let at = tab.editor.caret()
                 p.label(mut v,"pos","Ln ${tab.editor.line(at)+1}   Col ${tab.editor.column(at)+1}",p.muted,12.0,ui.FACE_MONO)
+            }
+            if d.transaction_open() {
+                let label = if wide && d.running == 0 && !d.problem { "Transaction open" } else { "TX" }
+                p.label(mut v,"age","$label · ${d.timer.time()}",d.timer_color(p,prefs),12.0,ui.FACE_MEDIUM)
+                v.describe(0,"Transaction open · ${d.timer.time()}")
             }
             if d.running != 0 {
                 if !sql_bar && d.stop_reason().is_empty() { chip(mut v,"stop","Cancel",.Desk(.Stop),p) }
@@ -859,6 +898,7 @@ fn draw_desk(s: Workbench, d: Desk, mut v: ui.View<Msg>) {
     if d.tab_close is .Some(review) { v.key(.Escape,ui.Mods {},.Desk(.Answer(review.serial,false))); return }
     if d.actions is .Some(f) { action_menu_view(mut v,s,d,f); tool_hint(mut v,d,p); return }
     if d.popup is .Some(f) { grid_menu_view(mut v,f,p,s.keys,d); tool_hint(mut v,d,p); return }
+    if d.peek is .Some(f) && f.current(d) { peek_card(mut v,f,p) }
     if d.assistant.open { assistant_hint(mut v,d,p,prefs.ai) }
     if d.assistant.open && (v.width() < 940.0 || d.assistant.focus || d.assistant.confirm) {
         v.key(.Escape,ui.Mods {},if d.assistant.confirm { .Assistant(.Confirm(false)) }

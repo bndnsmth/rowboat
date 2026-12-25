@@ -38,6 +38,47 @@ fn Desk.finish_discovery(mut d: Desk,move done: Finished) {
 }
 
 const EXPLORER_PAGE: u64 = 200
+const FAVORITES: u64 = 6
+
+fn Desk.load_favorites(mut d: Desk,state: State) {
+    d.favorites.clear()
+    d.favorite_target = d.explorer.target.clone()
+    for item in state.favorites {
+        if item.owner == d.profile.id && item.target == d.favorite_target { let _ = d.favorites.insert(item.table.quoted()) }
+    }
+}
+
+fn Desk.favorite(d: Desk,t: Table) -> bool {
+    !d.favorites.is_empty() && d.favorite_target == d.explorer.target && d.favorites.contains(t.quoted())
+}
+
+fn Desk.can_favorite(d: Desk,t: Table) -> bool {
+    d.can_browse_session() && !d.profile.id.is_empty() && is_digest(d.explorer.target) && d.engine.durable_namespace(t)
+}
+
+fn Desk.favorite_msg(d: Desk,t: Table) -> Msg {
+    .Favorite(Favorite { owner: d.profile.id.clone(),target: d.explorer.target.clone(),table: t.clone() },!d.favorite(t))
+}
+
+fn Workbench.favorite_action(mut s: Workbench,item: Favorite,on: bool,store: Store) needs { StatePublication } fails { Error } {
+    let d = s.spaces[s.active]
+    if !d.can_navigate() || !d.can_favorite(item.table) || item.owner != d.profile.id || item.target != d.explorer.target { return }
+    let visible = for r in d.explorer.tables { if r.table == item.table { break true } } else { false }
+    if !visible && d.tabs[d.active].table != .Some(item.table.clone()) { return }
+    if s.state.favorites.contains(item) == on { return }
+    let next = s.state.clone()
+    if on { next.favorites.push(item.clone()) }
+    else { next.favorites.retain { other => other != item } }
+    s.publish(store,move next)?
+    for desk in mut s.spaces {
+        if desk.profile.id != item.owner || desk.explorer.target != item.target { continue }
+        desk.load_favorites(s.state)
+        if on { desk.sidebar.groups[FAVORITES].expanded = true }
+        desk.tree_reset()
+        desk.follow_relation(item.table)
+    }
+    s.spaces[s.active].notice(if on { "Added to Favorites" } else { "Removed from Favorites" })
+}
 
 struct ObjectGroup {
     expanded: bool = false
@@ -48,12 +89,12 @@ struct ObjectGroup {
 
 struct GroupRead { schema: str, generation: u64, kind: ObjectKind, group: u64 }
 
-/// The two relation groups use Explorer.tables. Only explicitly requested
+/// The relation groups use Explorer.tables. Only explicitly requested
 /// object groups have a second catalog, containing identities only.
 struct Sidebar {
     groups: Vec<ObjectGroup> = [
         ObjectGroup { expanded: true },ObjectGroup { expanded: true },
-        ObjectGroup {},ObjectGroup {},ObjectGroup {},ObjectGroup {}
+        ObjectGroup {},ObjectGroup {},ObjectGroup {},ObjectGroup {},ObjectGroup { expanded: true }
     ]
     loading: Option<GroupRead> = .None
     cursor: u64 = 0
@@ -64,7 +105,7 @@ struct Sidebar {
 struct TreeRow { group: u64, index: u64 }
 struct TreePage {
     items: Vec<TreeRow> = []
-    counts: Vec<u64> = [0,0,0,0,0,0]
+    counts: Vec<u64> = [0,0,0,0,0,0,0]
     total: u64 = 0
     first: u64 = 0
     found: Option<u64> = .None
@@ -75,7 +116,7 @@ fn group_kind(i: u64) -> ObjectKind {
 }
 
 fn group_name(i: u64) -> str {
-    match i { 0 => "Tables",1 => "Views",2 => "Procedures",3 => "Functions",4 => "Triggers",_ => "Sequences" }
+    match i { 0 => "Tables",1 => "Views",2 => "Procedures",3 => "Functions",4 => "Triggers",5 => "Sequences",_ => "Favorites" }
 }
 
 fn object_choices(d: EngineDescriptor) -> Vec<ObjectKind> {
@@ -83,8 +124,10 @@ fn object_choices(d: EngineDescriptor) -> Vec<ObjectKind> {
 }
 
 fn tree_group(d: EngineDescriptor,i: u64) -> bool {
-    i < 2 || i < 6 && d.has_object(group_kind(i))
+    relation_group(i) || i < 6 && d.has_object(group_kind(i))
 }
+
+fn relation_group(i: u64) -> bool { i < 2 || i == FAVORITES }
 
 fn Desk.tree_groups(d: Desk) -> u64 {
     if d.engine.supports(.Objects) && !d.explorer.selected.is_empty() && d.unverified.is_empty() { 6 } else { 2 }
@@ -108,13 +151,17 @@ fn Desk.tree(d: Desk,page: u64,locate: Option<Table> = .None) -> TreePage {
     let out = TreePage { first: page*EXPLORER_PAGE }
     let term = search_key(d.search)
     let label = ""
-    for group in 0..d.tree_groups() {
+    for ordinal in 0..d.tree_groups()+1 {
+        let group = if ordinal == 0 { FAVORITES } else { ordinal-1 }
+        if group == FAVORITES && d.favorites.is_empty() { continue }
         if !tree_group(d.engine.descriptor(),group) { continue }
         let g = d.sidebar.groups[group]
-        if group < 2 {
+        if relation_group(group) {
             for i in 0..d.explorer.tables.len() {
                 let r = d.explorer.tables[i]
-                if r.kind.contains("VIEW") != (group == 1) { continue }
+                if group == FAVORITES {
+                    if !d.favorite(r.table) { continue }
+                } else if r.kind.contains("VIEW") != (group == 1) { continue }
                 if !term.is_empty() {
                     label.clear()
                     label.push(r.table.schema)
@@ -122,7 +169,7 @@ fn Desk.tree(d: Desk,page: u64,locate: Option<Table> = .None) -> TreePage {
                     label.push(r.table.name)
                     if !tree_matches(label,term) { continue }
                 }
-                if g.expanded && locate is .Some(table) && table == r.table { out.found = .Some(out.total) }
+                if g.expanded && out.found.is_none() && locate is .Some(table) && table == r.table { out.found = .Some(out.total) }
                 out.add(g.expanded,group,i)
             }
         } else if g.loaded && term.is_empty() {
@@ -197,7 +244,7 @@ fn Desk.tree_open(mut d: Desk,pool: Workers,state: State,preview: bool) needs { 
     let at = std.u64.saturating_sub(d.sidebar.cursor,rows.first)
     if at >= rows.items.len() { return }
     let row = rows.items[at]
-    if row.group < 2 {
+    if relation_group(row.group) {
         let table = d.explorer.tables[row.index].table.clone()
         d.pick_table(pool,table,preview,state)?
     } else {
@@ -207,10 +254,10 @@ fn Desk.tree_open(mut d: Desk,pool: Workers,state: State,preview: bool) needs { 
 }
 
 fn Desk.toggle_group(mut d: Desk,group: u64,refresh: bool,pool: Workers) needs { std.sys.Clock } fails { Error } {
-    if group >= d.tree_groups() || !tree_group(d.engine.descriptor(),group) || !(d.panel is .None) { return }
+    if group != FAVORITES && group >= d.tree_groups() || !tree_group(d.engine.descriptor(),group) || !(d.panel is .None) { return }
     if d.running != 0 { fail .Conflict("Wait for the current operation") }
     let expand = refresh || !d.sidebar.groups[group].expanded
-    if group >= 2 && expand && (refresh || !d.sidebar.groups[group].loaded) {
+    if !relation_group(group) && expand && (refresh || !d.sidebar.groups[group].loaded) {
         let reason = d.database_reason(.Objects)
         if !reason.is_empty() { fail .Conflict(move reason) }
         let schema = d.explorer.selected.clone()
@@ -251,7 +298,7 @@ fn relation_index(owner: ui.Id,t: Table) -> u64 {
 
 fn Desk.tree_index(d: Desk,row: TreeRow,pos: u64) -> u64 {
     let key = ui.key("entry").index(d.id).index(d.generation).index(row.group).index(pos)
-    if row.group < 2 { return relation_index(key,d.explorer.tables[row.index].table) }
+    if relation_group(row.group) { return relation_index(key,d.explorer.tables[row.index].table) }
     let item = d.sidebar.groups[row.group].names[row.index]
     let object = key.child(item.schema).child(item.name)
     if item.signature is .Some(args) { object = object.child(args) }
@@ -295,7 +342,7 @@ fn tree_header(mut v: ui.View<Msg>,d: Desk,p: Palette,index: u64,count: u64) {
             p.label(mut v,"toggle",if group.expanded { "⌄" } else { "›" },p.muted,14.0)
             p.label(mut v,"heading",title,p.muted,11.0,ui.FACE_SEMIBOLD)
             if busy { p.label(mut v,"busy","…",p.accent,12.0) }
-            else if group.loaded || index < 2 { p.label(mut v,"count","$count",p.muted,11.0) }
+            else if group.loaded || relation_group(index) { p.label(mut v,"count","$count",p.muted,11.0) }
         }
         if index >= 2 && (group.loaded || !group.problem.is_empty()) {
             chip(mut v,"reload","↻",.Desk(.Group(index,true)),p,false,.Fixed(28.0))
@@ -309,7 +356,7 @@ fn tree_header(mut v: ui.View<Msg>,d: Desk,p: Palette,index: u64,count: u64) {
 
 fn tree_entry(mut v: ui.View<Msg>,d: Desk,p: Palette,r: TreeRow,pos: u64,small: u64) {
     let selected = d.explorer_focus && pos == d.sidebar.cursor
-    let relation = r.group < 2
+    let relation = relation_group(r.group)
     let active = relation && d.tabs[d.active].table is .Some(t) && t == d.explorer.tables[r.index].table
     let color = if selected || active { p.accent } else { p.body }
     let style = v.style(ui.Style { bg: if selected { .Some(rgb(p.active)) } else if active { .Some(rgb(p.panel)) }
@@ -318,8 +365,20 @@ fn tree_entry(mut v: ui.View<Msg>,d: Desk,p: Palette,r: TreeRow,pos: u64,small: 
         if relation {
             let item = d.explorer.tables[r.index]
             v.describe(0,item.table.quoted())
-            table_icon(mut v,"icon",if r.group == 0 { p.muted } else { p.purple })
-            p.label(mut v,"name",short_text(item.table.name,small),color,13.0)
+            let favorite = d.favorite(item.table)
+            let hover = selected || v.hover_within(v.scope_id())
+            let control = (favorite || hover) && d.can_favorite(item.table)
+            let generate = hover && d.running == 0 && d.staged.is_none() && d.can_browse_session()
+            table_icon(mut v,"icon",if item.kind.contains("VIEW") { p.purple } else { p.muted })
+            let cap = std.u64.saturating_sub(small,(if control { 5u64 } else { 0 })+(if generate { 5u64 } else { 0 }))
+            p.single(mut v,"name",short_text(item.table.name,cap),color,.Fill,13.0)
+            if generate {
+                icon_button(mut v,"sql",.Code,"Generate SELECT · ${item.table.quoted()}",.Desk(.GenerateSelect(item.table.clone())),p,false,0,"",24.0)
+            }
+            if control {
+                let hint = if favorite { "Remove from Favorites" } else { "Add to Favorites" }
+                icon_button(mut v,"favorite",.Bookmark,"$hint · ${item.table.quoted()}",d.favorite_msg(item.table),p,favorite,0,"",24.0)
+            }
         } else {
             let id = d.sidebar.groups[r.group].names[r.index]
             v.on_click(.Object(.Open(id.clone())))
@@ -336,7 +395,8 @@ fn tree_entry(mut v: ui.View<Msg>,d: Desk,p: Palette,r: TreeRow,pos: u64,small: 
         v.on_input { move e =>
             if e.kind is .Down { button: .Left,.. } || e.kind is .Key { key: .Enter,.. } {
                 .Send(.Desk(.Relation(d.explorer.tables[r.index].table.clone(),e.mods.opt)))
-            } else { .Pass }
+            } else if e.kind is .Down { button: .Right,.. } { .Send(d.favorite_msg(d.explorer.tables[r.index].table)) }
+            else { .Pass }
         }
     }
 }
@@ -347,6 +407,11 @@ fn explorer_tree(mut v: ui.View<Msg>,d: Desk,p: Palette,small: u64) {
     v.on_key(.Enter,ui.Mods {},.Desk(.TreeOpen(false)))
     v.on_key(.Enter,ui.Mods { opt: true },.Desk(.TreeOpen(true)))
     let rows = d.tree(d.page)
+    let at = std.u64.saturating_sub(d.sidebar.cursor,rows.first)
+    if at < rows.items.len() && relation_group(rows.items[at].group) {
+        let t = d.explorer.tables[rows.items[at].index].table
+        if d.can_favorite(t) { v.on_key(.Char { ch: 'd' },ui.Mods { cmd: true },d.favorite_msg(t)) }
+    }
     if rows.total > EXPLORER_PAGE || d.page > 0 {
         v.row("pages",ui.Box.row(5.0)) { mut v =>
             p.label(mut v,"total","${rows.total} · p${d.page+1}",p.muted,12.0)
@@ -364,9 +429,10 @@ fn explorer_tree(mut v: ui.View<Msg>,d: Desk,p: Palette,small: u64) {
         if !d.explorer.warning.is_empty() { p.label(mut v,"warning","Explorer unavailable",p.amber) }
         if rows.total == 0 && !d.search.is_empty() { p.label(mut v,"empty","No matching objects",p.muted) }
         let n: u64 = 0
-        for group in 0..d.tree_groups() {
+        for ordinal in 0..d.tree_groups()+1 {
+            let group = if ordinal == 0 { FAVORITES } else { ordinal-1 }
             if !tree_group(d.engine.descriptor(),group) { continue }
-            if group < 2 && rows.counts[group] == 0 { continue }
+            if relation_group(group) && rows.counts[group] == 0 { continue }
             tree_header(mut v,d,p,group,rows.counts[group])
             while n < rows.items.len() && rows.items[n].group == group {
                 tree_entry(mut v,d,p,rows.items[n],rows.first+n,small)

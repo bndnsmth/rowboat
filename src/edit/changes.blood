@@ -183,7 +183,9 @@ fn read_changes(text: str) -> Vec<RowChange> fails { Error } {
 /// the last entry. Removal order affects the identity. Nested file and
 /// SSH objects keep their field order.
 fn edit_binding(p: Profile) -> str fails { Error } {
-    let fields = std.json.decode<Map<str,std.json.Value>>(std.json.encode(p)) ?? fail .Storage("Invalid edit profile")
+    let binding = p.clone()
+    binding.safety = .None
+    let fields = std.json.decode<Map<str,std.json.Value>>(std.json.encode(binding)) ?? fail .Storage("Invalid edit profile")
     for name in ["name","group","color"] { let _ = fields.remove(name) ?? fail .Storage("Incomplete edit profile") }
     std.json.encode(fields)
 }
@@ -194,7 +196,7 @@ priv fn sorted_binding(v: std.json.Value, root: bool) -> str {
     let names = Vec.new<str>()
     for i in 0..keys.len() {
         let k = keys[i]
-        if root && (k == "name" || k == "group" || k == "color") { continue }
+        if root && (k == "name" || k == "group" || k == "color" || k == "safety") { continue }
         names.push(k.clone())
     }
     names.sort_by(|a: str,b: str| -> std.Ordering { a.cmp(b) })

@@ -448,8 +448,32 @@ priv enum PgReadReceipt { Unchecked, Rows(ReadKind), Complete(u64), Invalid }
 priv enum PgCleanup { Cancel, Retire, Drained }
 
 priv fn Report.pg_command(mut report: Report,tag: str) {
+    if tag == "COMMIT" || tag == "PREPARE TRANSACTION" { report.transaction_ended = true }
     if tag == "COMMIT" || tag == "ROLLBACK" || tag == "PREPARE TRANSACTION" {
         report.invalidate_page = true
+    }
+}
+
+/// PostgreSQL reports ROLLBACK for both ROLLBACK TO and ROLLBACK AND
+/// CHAIN. Both can leave a transaction open. Check only completed commands
+/// and keep the older age if we cannot distinguish them.
+priv fn Report.pg_rollback_boundary(mut report: Report,text: str,engine: Engine) {
+    if !report.invalidate_page || report.transaction_ended { return }
+    let tokens = lex(text,engine) ?? return
+    let n = 0u64
+    let start = 0u64
+    for i in 0..tokens.len()+1 {
+        if i < tokens.len() && !tokens[i].sym(";") { continue }
+        if start == i { start = i+1; continue }
+        if n >= report.results.len() || !report.results[n].complete { return }
+        let op = tokens[start]
+        if op.word("ROLLBACK") || op.word("ABORT") || op.word("COMMIT") || op.word("END") {
+            let k = start+1
+            if k < i && (tokens[k].word("TRANSACTION") || tokens[k].word("WORK")) { k += 1 }
+            if k == i || tokens[k].word("AND") { report.transaction_ended = true; return }
+        }
+        n += 1
+        start = i+1
     }
 }
 
@@ -465,6 +489,17 @@ test "editor continuity follows PostgreSQL completion tags across chained transa
         report.pg_command("SELECT 1")
         assert report.invalidate_page
     }
+    for text in ["ROLLBACK AND CHAIN","ABORT WORK; BEGIN","ROLLBACK TRANSACTION /* end */; START TRANSACTION"] {
+        let report = Report { results: [Grid { complete: true }] }
+        report.pg_command("ROLLBACK")
+        report.pg_rollback_boundary(text,.PostgreSQL)
+        assert report.transaction_ended
+    }
+    let save = Report { results: [Grid { complete: true },Grid { complete: true }] }
+    save.pg_command("ROLLBACK")
+    save.pg_command("BEGIN")
+    save.pg_rollback_boundary("ROLLBACK WORK TO SAVEPOINT s; BEGIN; ROLLBACK AND CHAIN",.PostgreSQL)
+    assert save.invalidate_page && !save.transaction_ended
 }
 
 /// A Parse/Describe response has no public result boundary. Only execution
@@ -726,6 +761,7 @@ priv fn run_postgres(s: Session, t: Ticket, text: str, params: [sql.Val], mut c:
         return
     }
     if !s.readonly && !c.options.export {
+        defer c.report.pg_rollback_boundary(text,s.engine)
         pg_round(s, t, text, params, c.options.plan || c.options.single, mut c)?
         return
     }
@@ -751,6 +787,7 @@ priv fn run_postgres(s: Session, t: Ticket, text: str, params: [sql.Val], mut c:
                 let receipt = statement.kind.pg_receipt()
                 if receipt is .Commit || receipt is .Rollback || receipt is .RollbackTo { c.report.invalidate_page = true }
                 pg_control(s,t,statement.text,receipt)?
+                if receipt is .Commit || receipt is .Rollback { c.report.transaction_ended = true }
                 if statement.kind is .End { chain,.. } {
                     PgSettings.Session.apply(s,t)?
                     if chain { pg_begin(s,t,.Read)? }

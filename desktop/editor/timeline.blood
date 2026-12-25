@@ -1,0 +1,104 @@
+namespace rowboat
+
+/// An in-memory record of submitted SQL. Never retain the parameter editor,
+/// expanded statement, result data or document binding. Long documents can
+/// fall back to the exact submitted template, never a runnable prefix.
+struct TimelineRun {
+    started: str
+    scope: RunScope
+    text: str = ""
+    span: Span = Span {}
+    template_only: bool = false
+    ms: u64 = 0
+    count: str = ""
+    problem: str = ""
+}
+
+fn Tab.timeline_source(tab: Tab,source: RunSource,sql: str,ms: u64) -> TimelineRun {
+    let run = TimelineRun { started: tab.result_started.clone(),scope: source.intent.scope,ms }
+    if source.capture is .Linked(link) && link.editor.len() <= MIB {
+        run.text = link.editor.clone()
+        run.span = link.span
+    } else if sql.len() <= MIB {
+        run.text = sql.clone()
+        run.span.end = sql.len()
+        run.template_only = true
+    }
+    run
+}
+
+fn Tab.record_run(mut tab: Tab,move run: TimelineRun,error: Option<str>,count: u64) {
+    if error is .Some(message) { run.problem = diagnostic_line(message,320) }
+    run.count = if tab.progress.phase is .Finished(.Previous) { "$count retained before error" } else { tab.completed_count() }
+    let bytes = run.text.len()
+    let keep = 0u64
+    let n = tab.timeline.len()
+    while keep < n && keep < 39 {
+        bytes += tab.timeline[n-keep-1].text.len()
+        if bytes > 2*MIB { break }
+        keep += 1
+    }
+    tab.timeline.drop_front(n-keep)
+    tab.timeline.push(move run)
+}
+
+fn Desk.restore_run(mut d: Desk,index: u64) fails { Error } {
+    let tab = d.tabs[d.active]
+    if index >= tab.timeline.len() || d.staged.is_some() || d.running != 0 { fail .Conflict("Finish work in this tab first") }
+    let entry = tab.timeline[index]
+    if entry.text.is_empty() { fail .Limit("SQL was too large to retain") }
+    let span = entry.span
+    let text = entry.text.clone()
+    d.panel = .None
+    d.new_tab(text)
+    if span.start != 0 || span.end != text.len() { d.tabs[d.active].editor.select(span.start,span.end) }
+    d.focus_request += 1
+    d.notice("Restored SQL in a new tab · Review parameters before running")
+}
+
+priv fn timeline_time(ms: u64) -> str { if ms == 0 { "<1 ms" } else { "$ms ms" } }
+
+fn timeline_view(mut v: ui.View<Msg>,tab: Tab,p: Palette,width: f32,blocked: bool) {
+    let n = tab.timeline.len()
+    let longest = 0u64
+    for run in tab.timeline { longest = std.num.max(longest,run.ms) }
+    v.row("heading",ui.Box.row(8.0)) { mut v =>
+        p.label(mut v,"title","Newest first   ·   ${quantity(n,"execution")}",p.text,14.0,ui.FACE_SEMIBOLD)
+        v.space()
+        p.label(mut v,"legend","Longest   ${timeline_time(longest)}",p.muted,12.0)
+    }
+    if blocked { p.label(mut v,"blocked","Review staged edits before opening a revision.",p.amber,13.0) }
+    v.scroll("runs",ui.Box { h: .Fill,gap: 10.0 }) { mut v =>
+        for k in 0..n {
+            let i = n-k-1
+            let run = tab.timeline[i]
+            let style = box_style(mut v,p.panel,p.line,8.0)
+            let color = if run.problem.is_empty() { p.accent } else { p.error }
+            v.col("run$i",ui.Box { style,pad: ui.Insets.all(12.0),gap: 7.0 }) { mut v =>
+                v.row("time",ui.Box.row(8.0)) { mut v =>
+                    p.label(mut v,"ms",timeline_time(run.ms),color,14.0,ui.FACE_SEMIBOLD)
+                    p.single(mut v,"count",run.count,p.body,.Fill,13.0)
+                    if !blocked && !run.text.is_empty() {
+                        chip(mut v,"restore",if run.template_only { "Open statement" } else { "Restore in new tab" },.Study(.Restore(i)),p)
+                    }
+                }
+                let ink = fill(mut v,color)
+                let fraction = run.ms.to_f32()/std.num.max(1u64,longest).to_f32()
+                v.rect("duration",ui.Box { w: .Fixed(std.num.max(3.0,(width-34.0)*fraction)),h: .Fixed(3.0),style: ink })
+                let query = if run.text.is_empty() { "SQL over 1 MiB · not retained" } else {
+                    diagnostic_line(run.text[run.span.start..run.span.end],200)
+                }
+                p.single(mut v,"sql",query,p.text,.Fill,13.0,ui.FACE_MONO)
+                v.describe(0,query)
+                if !run.problem.is_empty() {
+                    p.single(mut v,"failure",run.problem,p.error,.Fill,13.0)
+                    v.describe(0,run.problem)
+                }
+                let stamp = if run.started.len() >= 19 && run.started.ends_with("Z") {
+                    "${run.started[0..10]} ${run.started[11..19]} UTC"
+                } else { run.started.clone() }
+                p.single(mut v,"stamp","$stamp   ·   ${run.scope.label()}",p.muted,.Fill,12.0)
+            }
+        }
+    }
+}
