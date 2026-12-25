@@ -5,6 +5,12 @@ fn Assistant.panel_width(a: Assistant,width: f32) -> f32 {
 }
 
 fn Desk.explorer_width(d: Desk,width: f32) -> f32 {
+    if d.explorer_hidden { 0.0 } else { d.explorer_space(width) }
+}
+
+/// The header keeps its place when the Explorer is collapsed, including
+/// when a narrow window has already limited the user's preferred width.
+fn Desk.explorer_space(d: Desk,width: f32) -> f32 {
     let left = width-d.assistant.panel_width(width)
     // Leave room for a row number, key, foreign key and one edited field
     // beside Review. The user's splitter position survives this adjustment.

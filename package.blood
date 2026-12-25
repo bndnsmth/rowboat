@@ -1,6 +1,6 @@
 Package {
     name: "rowboat_blood"
-    version: "0.6.0"
+    version: "0.6.1"
     deps: [
         Dep { name: "csv", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }

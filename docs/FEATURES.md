@@ -7,13 +7,14 @@ the stdio MCP server share the same [Blood library](ARCHITECTURE.md).
 
 | Task | Available | Limits and safeguards |
 | --- | --- | --- |
-| Connect | Saved and portable profiles, connection testing, password-free URLs, multiple windows, offline SQL | One workspace per saved profile. Use separate profiles for independent sessions. |
+| Connect | Search saved profiles, open a SQLite file, set up PostgreSQL, paste a connection URL or write SQL offline | One workspace per saved profile. Use separate profiles for independent sessions. Testing and portable profile import/export are separate actions. |
+| Navigate | Workspace and document tabs, hover and middle-click close, collapsible Explorer, icon hints and anchored menus with shortcuts | Hiding Explorer preserves the filter and divider position. Unsaved drafts still require review. |
 | Find objects | Quick Open, Command Palette, Explorer, table structure, indexes, constraints, relationships and diagrams | Up to 80 search results. Cross-schema discovery falls back to the current scope when unavailable or over 10,000 names. |
 | Write SQL | Split editors, snippets, formatting, completion, named parameters, error navigation, go to definition | Selection, current statement and Run all have different scopes. Direct SQL can write. |
-| Inspect results | Streaming, per-result grids, sorting, Find, record and JSON inspectors, foreign-key navigation, pinned snapshots and comparison | The grid retains a bounded result. A new streaming export of a query executes it again. |
+| Inspect results | Streaming progress, timing summaries, Query details, per-result grids, sorting, Find, record and JSON inspectors, foreign-key navigation, pinned snapshots and comparison | The results bar flags changed SQL, changed parameters and earlier sessions. The grid retains a bounded result. A new streaming export of a query executes it again. |
 | Edit rows | Stage inserts, updates, deletes and paste. Preview SQL and check for conflicting changes. | Use a base table or an eligible single-table editing run. Updates and deletes require a complete key and unchanged row. Ordinary query grids are read-only. |
 | Manage transactions | Autocommit, explicit transactions, savepoints for guarded operations, cancellation and Jobs | Stopping a request cannot undo earlier commits. Verify uncertain outcomes independently before attempting another change. |
-| Return to work | Saved SQL, History, offline drafts, reopened tabs, layout and staged-edit recovery | Results, passwords, parameter values and transactions are excluded from recovery. Validate recovered intent and explicitly apply it. |
+| Return to work | Searchable Saved queries and History with SQL previews, offline drafts, reopened tabs, layout and staged-edit recovery | Opening a library entry never executes it. Results, passwords, parameter values and transactions are excluded from recovery. Validate recovered intent and explicitly apply it. |
 | Customize | Separate UI and code fonts, 22 palettes, desktop appearance, Omarchy themes and shortcut overrides | Rendering depends on platform fonts and drivers. Complete screen-reader and input-method walkthroughs remain open. |
 
 See [daily work](USAGE.md#daily-work) and [connections and recovery](USAGE.md#connections-and-recovery).

@@ -466,7 +466,11 @@ fn Editor.edit_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods, engine: Engine)
         let n: u64 = if key is .PageUp || key is .PageDown { std.num.max(2u64,positive(ed.pane().height / ed.pane().line_h))-1 } else { 1 }
         let dest = if key is .Down || key is .PageDown { row+n } else { std.num.max(row,n)-n }
         let target = ed.pane().preferred_column ?? ed.column(sel.caret)
-        let offset = ed.offset(dest,target)
+        // One more arrow on the outer line reaches the document boundary.
+        // Keep the anchor and the preferred column when reversing direction.
+        let offset = if key is .Up && row == 0 { 0u64 }
+            else if key is .Down && row+1 == ed.lines.len() { ed.text.len() }
+            else { ed.offset(dest,target) }
         ed.select(if mods.shift { sel.anchor } else { offset },offset)
         if ed.second { ed.right.preferred_column = .Some(target) } else { ed.left.preferred_column = .Some(target) }
         return

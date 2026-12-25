@@ -43,12 +43,15 @@ class Driver(at["Driver"]):
                 raise
 
     def hover(self, name):
+        # The private Sway seat normally hides its cursor (and sends leave)
+        # after 500 ms. Keep hover active during a delayed tip and capture.
+        self.run("swaymsg", "seat", "seat0", "hide_cursor", "0")
         x, y, w, h = self.find(name).bounds()
         assert w > 0 and h > 0
         screen = json.loads(self.run("swaymsg", "-rt", "get_outputs"))[0]["rect"]
         sp.run([self.root / "mouse", "move"], env=self.env, text=True, timeout=5, check=True,
                input=f"{x+w//2} {y+h//2} {screen['width']} {screen['height']}\n")
-        time.sleep(.2)
+        time.sleep(.48)
 
     def editor(self, text):
         self.find("SQL editor", Atspi.Role.ENTRY).focus()
@@ -169,9 +172,13 @@ class SQLite(Driver):
             assert self.entry(3)["sql"] == selected
             self.hover("Query timing")
             self.snap("timing")
-            self.find("ms to first result schema")
+            self.find("ms to first row")
+            assert not any("ms to first result schema" in n.name for n in self.tree())
+            self.hover("Run options")
+            assert not any("ms to first row" in n.name for n in self.tree())
             self.find("Query timing").press()
-            assert f"L2:1–L2:{len(selected)+1}" in self.details()
+            details = self.details()
+            assert f"L2:1–L2:{len(selected)+1}" in details and "ms to first result schema" in details
             self.proof(3)
             assert self.sql("SELECT count(*) FROM items") == [["3"]]
         print("SQLite: affected/empty/partial results, hover, selection, timing and editing failures passed")
@@ -369,7 +376,8 @@ class PostgreSQL(Driver):
                 assert self.first_cell() == "20"
                 self.hover("Query timing")
                 self.snap("postgres-timing")
-                self.find("ms namespace verification")
+                self.find("ms execution")
+                assert not any("ms namespace verification" in n.name for n in self.tree())
                 self.find("Query timing").press()
                 note = self.details("details")
                 assert "Result 2 of 5" in note

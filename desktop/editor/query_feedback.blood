@@ -102,14 +102,27 @@ fn Desk.show_document_status(mut d: Desk) {
     }
 }
 
-fn Tab.result_notice(tab: Tab) -> str {
+fn Tab.result_notice(tab: Tab,inline: bool = false) -> str {
     if !(tab.mode is .SQL) || tab.display_plan || tab.index >= tab.results.len() { return "" }
     let g = tab.results[tab.index].source
     let progress = tab.progress
     let notes: Vec<str> = []
-    if progress.phase is .Finished(.Previous) { notes.push("Previous result · read-only") }
+    if progress.phase is .Finished(.Previous) {
+        if !inline || tab.problem.is_empty() { notes.push("Previous result · read-only") }
+    }
     else if !g.edit_reason.is_empty() { notes.push("Read-only · ${g.edit_reason}") }
-    if !g.complete {
+    if inline && tab.streaming() {
+        // The SQL toolbar reports progress and the count identifies incoming rows.
+    } else if inline && !tab.problem.is_empty() {
+        // The alert already names the outcome and counts complete statements.
+        // Disambiguate the selected result when the batch has mixed outcomes
+        // or Find has replaced the "Incomplete" count with a match count.
+        if g.complete {
+            for sh in tab.results {
+                if !sh.source.complete { notes.push("Selected result complete"); break }
+            }
+        } else if !tab.results[tab.index].find.is_empty() { notes.push("Selected result incomplete") }
+    } else if !g.complete {
         notes.push(match progress.phase {
             .Finished(.Cancelled) => "Incomplete · query cancelled"
             .Finished(.TimedOut) => "Incomplete · query timed out"
@@ -233,37 +246,25 @@ priv fn detail_text(mut v: ui.View<Msg>,tab: Tab,p: Palette,width: f32) {
     }
 }
 
-/// Overlays share the root stack with the completion list. Opening a tip
-/// cannot change grid geometry or capture a click aimed at the control.
+/// Report only milestones we actually observed. The first batch is when
+/// the first row became available to the desktop, not a server-side time.
+fn Tab.timing_summary(tab: Tab) -> Vec<str> {
+    let q = tab.progress
+    let lines = ["${q.total_ms} ms total"]
+    if q.timing is .Some(t) { lines.push("${t.execution_ms} ms execution") }
+    if q.first_batch is .Some(ms) { lines.push("$ms ms to first row") }
+    lines
+}
+
 fn query_hover(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette) {
-    if !(tab.mode is .SQL) || tab.restore.is_some() { return }
+    if d.hint_due != 0 { return }
+    let .Some((id,r)) = d.tool_anchor else { return }
+    if !(tab.mode is .SQL) || tab.restore.is_some() { tool_hint(mut v,d,p); return }
     let key = workspace_id(d.id)
-    let over = v.hovered()
-    let run = over == key.child("sqlbar").child("run")
-    let all = over == key.child("sqlbar").child("all")
-    let docked = tab.has_grid()
-    let timing = over == (if docked { key.child("documents") } else { key }).child("summary").child("time")
-    if !(run || all || timing) { return }
-    let left = d.explorer_width(v.width())+14.0
-    let top: f32 = 136.0+if d.staged.is_some() { 41.0 } else if !d.detached.is_empty() { 37.0 } else { 0.0 }
-    v.col("queryHint",ui.Box { w: .Fill,h: .Fill,style: v.style(ui.Style { overlay: true,blocks_input: false }),
-        justify: if timing && !docked { .End } else { .Start },
-        pad: ui.Insets { top: if timing { if docked { 92.0 } else { 0.0 } } else { top },left,right: 8.0,bottom: 75.0 } }) { mut v =>
-        if run || all {
-            let hint = tab.editor.run_hint(if all { .All } else { tab.editor.scope() })
-            let width = v.width()-left-12.0
-            ui.kit.tooltip_with(mut v,"scope",true,hint,p.theme(),ui.kit.TooltipConfig { max_width: width,side: .Bottom })
-            return
-        }
-        let lines = tab.timing_lines()
-        let style = v.style(ui.Style { overlay: true,blocks_input: false,bg: .Some(rgb(p.panel)),border: .Some(rgb(p.line)),
-            border_w: 1.0,radius: 8.0,shadow_blur: 12.0,shadow_alpha: 0.26,shadow_dy: 4.0 })
-        let cap = positive((v.width()-left-44.0)/(p.base_size*0.58))
-        v.col("timing",ui.Box { w: .Hug,style,gap: 5.0,pad: ui.Insets.xy(15.0,12.0) }) { mut v =>
-            for i in 0..lines.len() {
-                let color = if i == 0 { p.accent } else if i+1 == lines.len() { p.muted } else { p.body }
-                p.label(mut v,"line$i",short_text(lines[i],cap),color,12.5,if i == 0 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
-            }
-        }
-    }
+    let bar = if tab.has_grid() { key.child("resultbar") } else { key }
+    if id == key.child("sqlbar").child("execute").child("run") && v.is_hovered(id) {
+        hint_bubble(mut v,p,r,"queryHint","scope",[tab.editor.run_hint(tab.editor.scope())])
+    } else if id == bar.child("summary").child("time") && v.is_hovered(id) {
+        hint_bubble(mut v,p,r,"queryHint","timing",tab.timing_summary())
+    } else { tool_hint(mut v,d,p) }
 }

@@ -268,14 +268,34 @@ fn Desk.finish_file(mut d: Desk,move done: Finished,pool: Workers,state: State,c
     }
 }
 
-fn Desk.close_reason(d: Desk) -> str {
+fn Desk.close_reason(d: Desk,slot: Option<u64> = .None) -> str {
     if d.running != 0 || d.file.is_some() { return "Finish or cancel the active job first" }
-    let tab = d.tabs[d.active]
-    if tab.editor.composing() { return "Finish composing text" }
+    let tab = d.tabs[slot ?? d.active]
+    if tab.editor.composing() || d.tabs[d.active].editor.composing() { return "Finish composing text" }
     if d.staged is .Some(st) && (tab.table.is_some() || st.target.tab == tab.id) {
         return "Apply or revert these staged edits before closing the tab"
     }
     ""
+}
+
+fn Desk.close_target(mut d: Desk,target: TabTarget,pool: Workers,state: State)
+    needs { std.sys.Clock } fails { Error } {
+    if !d.can_navigate() { return }
+    let n = d.tab_for(target.tab) ?? return
+    if d.tabs[n].table != target.table { return }
+    if n != d.active {
+        let reason = d.close_reason(.Some(n))
+        if !reason.is_empty() { fail .Conflict(move reason) }
+        if d.tabs[n].close_action(state) is .Quiet {
+            d.close_tab(state,.Some(n))
+            return
+        }
+        // A confirmation or a file identity check must visibly belong to
+        // the intended document. Reuse the guarded foreground close path.
+        d.focus_sql(n)
+        d.focus_request += 1
+    }
+    d.close_document(pool,state)?
 }
 
 fn Desk.close_document(mut d: Desk,pool: Workers,state: State,current: Option<bool> = .None)

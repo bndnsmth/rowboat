@@ -226,19 +226,8 @@ fn Workbench.prune_dialogs(mut s: Workbench) {
 }
 
 fn dialog_zoom(mut v: ui.View<Msg>,frame: DialogFrame,p: Palette) {
-    let style = v.style(ui.Style { hover_bg: .Some(rgb(p.hover)),pressed_bg: .Some(rgb(p.active)),radius: 5.0 })
-    v.col("zoom",ui.Box { w: .Fixed(29.0),h: .Fixed(29.0),style }) { mut v =>
-        v.on_click(.Dialog(frame,.Zoom))
-        v.describe(0,if frame.maximized { "Restore dialog size" } else { "Maximize dialog" })
-        if frame.maximized {
-            ink(mut v,11.0,7.0,11.0,1.25,p.body)
-            ink(mut v,20.75,7.0,1.25,11.0,p.body)
-        }
-        let x = if frame.maximized { 7.0 } else { 8.0 }
-        let y = if frame.maximized { 10.0 } else { 8.0 }
-        let w = if frame.maximized { 11.0 } else { 13.0 }
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x,y,w,w),fill: ui.Color.clear(),radius: 1.6,border_w: 1.3,border_color: rgb(p.body) })
-    }
+    icon_button(mut v,"zoom",if frame.maximized { .Restore } else { .Expand },
+        if frame.maximized { "Restore dialog size" } else { "Maximize dialog" },.Dialog(frame,.Zoom),p)
 }
 
 /// A sibling of the action row, so the grip takes no width from the actions.

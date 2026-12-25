@@ -92,7 +92,7 @@ fn SettingChoices.choose(mut c: SettingChoices,clicked: Option<str>) -> Option<s
 }
 
 fn Settings.measure_choices(mut f: Settings,mut scene: ui.Scene<WindowMessage>) -> bool {
-    let scroll = field_target("settings").child(f.choice_key())
+    let scroll = settings_root().child(f.choice_key())
     let selected = f.choices.selected()
     let count = f.choices.entries.len()
     f.choices.view.measure(mut scene,scroll,count,selected)

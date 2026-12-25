@@ -136,7 +136,7 @@ class Driver(grid["GridDriver"]):
         self.arrive("orders")
         assert self.view()["preview"] == 1 and len(self.view()["tables"]) == 2
         self.snap("keep-control")
-        self.click(489, 112)
+        self.click(503, 70)  # Keep preview
         wait(lambda: self.view().get("preview") is None, "Preview not kept")
         self.snap("kept")
         self.click(188, 351 + offset)  # Whitespace in the products row
@@ -162,7 +162,7 @@ class Driver(grid["GridDriver"]):
         self.snap("filtered")
         self.key("Escape")
         assert dialog["crop"](self.env, 266, 220, 440, 154) == original, "Escape did not clear the filter"
-        self.click(742, 152)
+        self.click(742, 113)  # Copy DDL
         ddl = self.run("wl-paste", "-n")
         assert all(s in ddl.lower() for s in ("create table", "order_items", "quantity", "product_id")), ddl
         dialog["resolution"](self, 1280, 800)

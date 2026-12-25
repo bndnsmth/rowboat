@@ -40,6 +40,38 @@ class Driver(stream["Driver"]):
         resize(self, width, height)
         self.width, self.height = width, height
 
+    def explorer(self):
+        focus = Atspi.StateType.FOCUSED
+        self.size(1280, 800)
+        x, y, _, h = self.find("SQL editor", field).bounds()
+        self.drag(x - 2, y + h // 2, x + 65, y + h // 2)
+        wide = self.find("SQL editor", field).bounds()
+        assert wide[0] > x + 40, (x, wide)
+        self.command("search explorer")
+        self.find("Filter objects", field, focus)
+        self.text("cust")
+        self.hit("Hide Explorer")
+        self.find("Show Explorer", button)
+        full = self.find("SQL editor", field, focus).bounds()
+        assert full[0] < 5 and full[2] > wide[2] + 280, (wide, full)
+        assert not any("Filter objects" in n.name for n in self.tree())
+        self.key("b", "ctrl")
+        self.find("Hide Explorer", button)
+        assert self.find("Filter objects", field).text() == "cust"
+        assert self.find("SQL editor", field, focus).bounds() == wide
+        self.command("hide explorer")
+        self.find("Show Explorer", button)
+        self.command("search explorer")
+        assert self.find("Filter objects", field, focus).text() == "cust"
+        self.key("a", "ctrl")
+        self.key("BackSpace")
+        self.hover(GROUP)
+        self.check("identity", "Hide Explorer")
+        self.hit(GROUP)
+        x, _, _, _ = self.find("New workspace", button).bounds()
+        assert x < 100, x
+        self.key("Escape")
+
     def exercise(self):
         self.setup(*self.endpoint)
         self.sql(f'CREATE SCHEMA "{SCHEMA}"')
@@ -50,10 +82,16 @@ class Driver(stream["Driver"]):
         header = ("Connections", "1 open workspace", "Tools", "Query actions")
         selectors = ("Switch database · workbench", "Choose Explorer namespace · public")
         with self.window():
+            self.find("customers")
+            self.explorer()
             self.size(760, 540)
             self.find(GROUP, button, Atspi.StateType.SELECTED)
             self.find("customers")
-            self.check("start", *header, *selectors, "Run current", "Run all", "Begin")
+            self.check("start", *header, *selectors, "Run options", "Begin")
+            for name in ("Run current statement", "Explain"):
+                control = self.find(name + " · Enter SQL")
+                assert not control.has(Atspi.StateType.ENABLED) and not control.has(Atspi.StateType.FOCUSABLE)
+                assert control.bounds()[2] >= 22
             self.hit("Begin")
             self.find("Commit", button)
             self.check("active", *header, "Commit", "Rollback")
@@ -65,7 +103,7 @@ class Driver(stream["Driver"]):
             self.find("1 of 2 · Query details")
             self.check("find", *header, "Previous result", "Next result", "Inspect", "Clipboard actions",
                        "Clear Find", "Commit", "Rollback")
-            for name, minimum in (("Inspect", 70), ("Clipboard actions", 54)):
+            for name, minimum in (("Inspect", 30), ("Clipboard actions", 30)):
                 control = self.find(name, button)
                 assert control.bounds()[2] >= minimum, (name, control.bounds())
             self.hit("Inspect")
@@ -77,6 +115,15 @@ class Driver(stream["Driver"]):
             assert self.run("wl-paste", "-n") == "1"
             self.hit("Close inspector")
             self.hit("Clear Find")
+            self.find("SQL editor", field).focus()
+            self.key("End", "ctrl")
+            self.paste(" -- changed")
+            self.key("f", "ctrl")
+            search = self.find("Find in loaded rows", field, Atspi.StateType.FOCUSED)
+            x, y, w, h = self.find("SQL changed", Atspi.Role.LABEL).bounds()
+            assert w > 60 and x + w <= search.bounds()[0] and h <= 26, (x, y, w, h)
+            self.check("changed", *header, "Inspect", "Clipboard actions", "Clear Find", "Rollback")
+            self.key("Escape")
             self.hit("Next result")
             assert self.first_cell() == "91"
             self.hit("Rollback")

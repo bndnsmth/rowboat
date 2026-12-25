@@ -386,7 +386,7 @@ test "clicking a displayed result cannot select a row in a new document before p
         let s = Workbench { browser: false,spaces: [move d] }
         let _ = scene.step_with(s,mut shell,text,feedback_draw)
         let grid = scene.rect_of(s.spaces[0].grid_id()) ?? fail Error.Input("Missing initial grid")
-        let strip = workspace_id(1).child("documents")
+        let strip = desk_root().child("top").child("documents").index(1)
         let tab = scene.rect_of(strip.child("doc1")) ?? fail Error.Input("Missing first tab")
         let x = tab.x+tab.w/2.0
         let y = tab.y+tab.h/2.0

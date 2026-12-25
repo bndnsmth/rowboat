@@ -3,7 +3,7 @@
 ## Using an archive
 
 Choose a build from [published releases](https://github.com/bndnsmth/rowboat/releases).
-The examples use **0.6.0**. To run the code in this checkout,
+The examples use **0.6.1**. To run the code in this checkout,
 [build from source](#source-build).
 
 Each `rowboat-VERSION-TARGET.tar.gz` has a single matching directory and
@@ -11,9 +11,9 @@ a `.tar.gz.sha256` sidecar. Verify the sidecar against a trusted release
 before running anything. For example, on Linux x86-64:
 
 ```sh
-sha256sum -c rowboat-0.6.0-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar -xzf rowboat-0.6.0-x86_64-unknown-linux-gnu.tar.gz
-cd rowboat-0.6.0-x86_64-unknown-linux-gnu
+sha256sum -c rowboat-0.6.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar -xzf rowboat-0.6.1-x86_64-unknown-linux-gnu.tar.gz
+cd rowboat-0.6.1-x86_64-unknown-linux-gnu
 bin/rowboatctl --version
 bin/rowboat --version
 ```
@@ -43,7 +43,7 @@ For Apple Silicon, run these commands from the folder containing the archive
 and checksum. For Intel, replace `aarch64` with `x86_64`.
 
 ```sh
-name=rowboat-0.6.0-aarch64-apple-darwin
+name=rowboat-0.6.1-aarch64-apple-darwin
 shasum -a 256 -c "$name.tar.gz.sha256" &&
   tar -xzf "$name.tar.gz" &&
   cd "$name" &&
@@ -120,7 +120,7 @@ the IR. Ordinary Linux development uses `--opt s` for both executables.
 
 ## Packaging
 
-`make package-source` writes `rowboat-0.6.0-source.tar.gz` and a SHA-256 sidecar under
+`make package-source` writes `rowboat-0.6.1-source.tar.gz` and a SHA-256 sidecar under
 `dist/source/`. It includes the Blood packages, native host changes, tests,
 fonts and guides. It excludes compiled binaries, local state, download
 caches and extracted dependencies. After unpacking, use the source build
@@ -129,7 +129,7 @@ commands above.
 ```sh
 make package-linux
 ROWBOAT_OFFLINE=1 make package-linux
-ROWBOAT_TEST_LAUNCHER=1 bash scripts/test-package.sh dist/rowboat-0.6.0-x86_64-unknown-linux-gnu.tar.gz
+ROWBOAT_TEST_LAUNCHER=1 bash scripts/test-package.sh dist/rowboat-0.6.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 `make package-linux` uses rootless Podman by default. Select Docker through
@@ -150,7 +150,7 @@ GNU Make 3.81+. On macOS the driver build prefers `gmake` and accepts Xcode's
 GNU `make`.
 `scripts/package.sh` runs checks and tests, strips both executables before
 ad hoc signing on macOS, validates versions and linked libraries, and stages the
-archive and digest under `dist/`. Set `ROWBOAT_RELEASE_TAG=v0.6.0` to check
+archive and digest under `dist/`. Set `ROWBOAT_RELEASE_TAG=v0.6.1` to check
 the tag before packaging. Archive timestamps use `SOURCE_DATE_EPOCH`
 (default zero). Normalizing tar metadata does not guarantee binary identity
 across compiler versions, paths or signing environments.

@@ -32,7 +32,17 @@ class Driver(grid["GridDriver"]):
         self.setup()
         self.sql("CREATE TABLE sentinel(id INTEGER PRIMARY KEY)")
         self.start("--connection", "Workshop")
-        self.paste("SELECT 'λ';\nINSERT INTO sentinel VALUES (1);\nSELECT 42;")
+        draft = "SELECT 'λ';\nINSERT INTO sentinel VALUES (1);\nSELECT 42;"
+        self.paste(draft)
+        for direction, edge in (("Up", "End"), ("Down", "Home")):
+            self.key(edge, "ctrl")
+            for _ in range(2):
+                self.key(direction, "shift")
+            assert self.copy() != draft, "Reached the edge before the last arrow"
+            self.key(direction, "shift")
+            assert self.copy() == draft, "Missed part of the first or last line"
+            self.snap("select-" + direction.lower())
+        assert not self.data("state").get("history")
         self.key("Home", "ctrl")
         self.key("Down")
         self.key("End", "ctrl", "shift")

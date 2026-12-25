@@ -373,14 +373,29 @@ uploads require unified memory, shared storage and exclusive access to all
 in-flight slots. Busy or growing atlases use ordered blits. During complete
 window occlusion, ordinary Metal presentation waits for exposure. Layout,
 input, timers, synchronous draws and offscreen capture retain their own
-scheduling. The native title-bar controls have a reserved corner.
+scheduling. Standard macOS windows use AppKit's title bar and content
+rectangle. The host converts logical content sizes to decorated frame
+sizes. Only windows requesting a unified toolbar extend under its controls.
+
+The workspace header and document strip share one row. Menu triggers use
+scene IDs so the host can measure the presenting control after a resize or
+keyboard activation. A hover starts one 320 ms deadline in the event loop.
+Disabled actions expose their explanation through the accessibility tree;
+the tooltip uses their presented bounds and the menu's visible clip.
+Collapsing Explorer changes the available work area without overwriting the
+stored divider width. A tab close carries the document ID and table identity.
+Closing a clean background document skips activation and any pending table
+reload. File checks and confirmations use the foreground close path.
 
 The SQL libraries and grouped Connections list cache their filtered indices
 and use `ui.VList` inside a native scroll view. Keyboard pickers and portable
 profile previews use `ui.ListAt` for their fixed-height choices. Manual
 scrolling and keyboard reveal are independent. The scene reports actual
 viewport bounds after layout so the UI can reveal a selection accurately
-after a resize or a typography change.
+after a resize or a typography change. Saved query actions keep their hit
+areas and keyboard order while their icons appear on hover or focus. The
+grid tracks actual input focus separately from the focus to restore after
+a dialog. Cell access uses the selected physical column and row-edit guards.
 
 Quick Open and Open table share a search index. The active Explorer and
 the wider catalog are independently bounded. PostgreSQL applies `USAGE`

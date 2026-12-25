@@ -5,11 +5,12 @@ from pathlib import Path
 import runpy
 import time
 
-grid = runpy.run_path(str(Path(__file__).with_name("grid-tests.py")))
+access = runpy.run_path(str(Path(__file__).with_name("accessibility-tests.py")))
+grid, Atspi = access["grid"], access["Atspi"]
 desktop, wait = grid["desktop"], grid["wait"]
 
 
-class Driver(grid["GridDriver"]):
+class Driver(access["Driver"]):
     def app_env(self):
         assert self.env.get("DISPLAY")
         return {k: v for k, v in self.env.items() if k != "WAYLAND_DISPLAY"}
@@ -84,5 +85,31 @@ class Driver(grid["GridDriver"]):
         print("X11: WM_CLASS, SQL, clipboard, two hosts and focus activation passed")
 
 
+class Hover(Driver):
+    def exercise(self):
+        self.setup()
+        with access["accessibility"](self.root, self.env) as registry:
+            self.run("swaymsg", "seat", "seat0", "hide_cursor", "0")
+            self.start("--connection", "Workshop")
+            self.observe(*registry)
+            self.run("swaymsg", "floating enable, resize set 960 640, move position center")
+            wait(lambda: self.hosts()["Rowboat"]["rect"]["width"] == 960, "No floating window")
+            rect = self.hosts()["Rowboat"]["rect"]
+            assert rect["x"] > 10 and rect["y"] > 10
+            x, y, w, h = self.find("Quick Open", Atspi.Role.PUSH_BUTTON).bounds()
+            self.run("swaymsg", "seat", "seat0", "cursor", "set",
+                     str(rect["x"] + x + w//2), str(rect["y"] + y + h//2))
+            self.find("Quick Open", Atspi.Role.LABEL)
+            self.snap("hover")
+            self.run("swaymsg", "seat", "seat0", "cursor", "set", "10", "10")
+            wait(lambda: not any(n.role == Atspi.Role.LABEL and "Quick Open" in n.name for n in self.tree()),
+                 "Tooltip remained after the pointer left the window", timeout=2)
+            assert self.hosts()["Rowboat"]["focused"]
+            self.snap("left")
+            self.quit()
+            print("X11: pointer exit dismissed the tooltip without a change of keyboard focus")
+
+
 if __name__ == "__main__":
+    grid["run"](Hover, x11=True)
     grid["run"](Driver, x11=True)

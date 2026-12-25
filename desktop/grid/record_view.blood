@@ -30,7 +30,15 @@ fn Sheet.grid_height(sh: Sheet,rows: f32) -> f32 { sh.header_h+rows*sh.row_h+TRA
 /// The editor and the inspector must agree on the height available after
 /// fixed toolbars, banners, dividers and notices have taken their space.
 fn Desk.output_height(d: Desk,tab: Tab,window_h: f32) -> f32 {
-    let available = window_h-if tab.mode is .SQL { 208.0 } else { 169.0 }
+    // Header and status including their rules. Empty SQL has only the
+    // execution bar; a result adds the splitter, result bar and grid rule.
+    let available = window_h-49.0-33.0
+    if tab.empty_output() { available -= 44.0 }
+    else if tab.mode is .SQL { available -= 40.0+3.0+37.0+1.0 }
+    else {
+        available -= 42.0+1.0
+        if tab.page.filter.is_some() { available -= 40.0 }
+    }
     if !tab.problem.is_empty() { available -= 54.0 }
     if !d.result_note(tab).is_empty() { available -= 26.0 }
     if d.staged.is_some() { available -= 41.0 } else if !d.detached.is_empty() { available -= 37.0 }
@@ -44,7 +52,7 @@ fn Desk.record_dock(d: Desk,tab: Tab,window: ui.Size) -> RecordDock {
     let compact = window.w < 1000.0 || width < 676.0
     if !compact && !sh.bottom { return .Right }
     let editor = if tab.mode is .SQL { 80.0f32 } else { 0.0f32 }
-    if width >= 452.0 && d.output_height(tab,window.h)-editor < RECORD_MIN+RECORD_GRIP+sh.grid_height(1.0) { return .Short }
+    if width >= 452.0 && d.output_height(tab,window.h)-editor < RECORD_MIN+RECORD_GRIP+sh.grid_height(3.0) { return .Short }
     if compact { .Narrow } else { .Below }
 }
 
@@ -83,6 +91,22 @@ fn RecordOrigin.fields_key(origin: RecordOrigin,scroll: u64) -> str {
     "fields:$owner:${cell.row}:${cell.col}:$scroll"
 }
 
+/// Use the physical column in the captured projection, even after hiding
+/// columns or freezing keys. A writable profile alone grants no edit access.
+fn Desk.editable_cell(d: Desk,sh: Sheet) -> bool {
+    let point = sh.selected_point() ?? return false
+    let .Some(c) = sh.source.edits else { return false }
+    if point.col >= c.spec.writable.len() || !c.spec.writable[point.col] || sh.deleting.contains(point.row) ||
+        !d.row_reason(.Update).is_empty() { return false }
+    if sh.assigned.get_view(sh.cell_index(point.row,point.col)) is .Some(cell) { return cell.bytes() <= MIB }
+    sh.source.rows[point.row][point.col].bytes() <= MIB
+}
+
+fn Desk.cell_focus(d: Desk) -> bool {
+    d.grid_focused && !d.show_find && !d.explorer_focus && !d.assistant.focus && d.panel is .None &&
+        d.actions.is_none() && d.popup.is_none() && d.tab_close.is_none()
+}
+
 fn draw_grid(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette,prefs: Preferences,keys: Vec<Chord>) {
     let sh = tab.results[tab.index]
     let available = d.work_width(v.width())-3.0
@@ -94,7 +118,7 @@ fn draw_grid(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette,prefs: Preferences,
     let key = target.output_index()
     let group = if bottom { v.open_col_at("output",key,ui.Box.fill()) } else { v.open_row_at("output",key,ui.Box.fill()) }
     let links = tab.mode is .Data && tab.fresh && d.navigation_reason().is_empty()
-    sheet_surface(mut v,sh,tab,p,clamp(prefs.grid_font_size,10.0,32.0),.Document { target,links })
+    sheet_surface(mut v,sh,tab,p,clamp(prefs.grid_font_size,10.0,32.0),.Document { target,links },d.cell_focus(),d.editable_cell(sh))
     if d.popup.is_none() && d.actions.is_none() { bind_grid(mut v,keys) }
     if inspecting && (try d.grid_origin()) is .Ok(origin) {
         let room = d.output_height(tab,window.h)

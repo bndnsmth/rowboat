@@ -7,6 +7,8 @@ struct LibraryRows {
     list: ui.VList
     total: u64
     problem: str = ""
+    hovered: Option<u64> = .None
+    focused: Option<u64> = .None
 }
 
 fn Library.list_visible(f: Library) -> bool {
@@ -48,22 +50,23 @@ fn Library.project(mut f: Library,s: State) {
         let body: f32 = if selected is .Some(filter) {
             let h = s.history[i]
             if !filter.matches(h) { continue }
-            excerpt_height(h.sql)+30.0+if h.error.is_some() { 30.0 } else { 0.0 }
+            excerpt_height(h.sql)+if h.error.is_some() { 26.0 } else { 0.0 }
         } else if saved {
             let q = s.snippets[i]
             if !f.search.is_empty() {
                 let meta = s.query_metadata.lookup(q.id) ?? QueryMetadata {}
                 if !q.matches(meta.folder,f.search) { continue }
             }
-            excerpt_height(q.sql)+30.0
+            excerpt_height(q.sql)
         } else {
             let t = s.snippet_templates[i]
             if !f.search.is_empty() && !matches_words("${t.name}\n${t.trigger}\n${t.body}",f.search) { continue }
             excerpt_height(t.body)
         }
         items.push(i)
-        // Two insets, action row, preview gap, then space to the next card.
-        heights.push(ui.engine.height_units(24.0+32.0+9.0+body+11.0))
+        // Keep the virtual row height independent of mouse and keyboard focus.
+        let chrome = if history || saved { 12.0+29.0+4.0+6.0 } else { 24.0+32.0+9.0+11.0 }
+        heights.push(ui.engine.height_units(chrome+body))
     }
     let n = items.len()
     let list = ui.VList.from(n,0,heights,Vec.filled(n,false),540.0,250.0)
@@ -108,6 +111,27 @@ fn Desk.measure_library(mut d: Desk,mut scene: ui.Scene<WindowMessage>) -> bool 
     defer f.rows = .Some(move rows)
     let h = ui.engine.height_units(rect.h)
     let changed = rows.list.view != h
+    if f.page is .Queries {
+        let shown = rows.list.shown()
+        let pointer: Option<u64> = .None
+        let focus: Option<u64> = .None
+        let x = scene.eph.pointer_x
+        let y = scene.eph.pointer_y
+        for k in shown.first..shown.end {
+            let i = rows.items[k]
+            let card = id.child("entries").child("row$i").child("card")
+            if rect.contains(x,y) && scene.rect_of(card) is .Some(r) && r.contains(x,y) { pointer = .Some(i) }
+            let header = card.child("header")
+            for key in ["open","edit","delete"] {
+                if scene.focused() == header.child(key) { focus = .Some(i) }
+            }
+        }
+        if pointer != rows.hovered || focus != rows.focused {
+            rows.hovered = pointer
+            rows.focused = focus
+            changed = true
+        }
+    }
     rows.list.view = h
     let most = std.num.max(0.0,ui.engine.points(rows.list.rows.total())-rect.h)
     let position = scene.scroll_of(id)

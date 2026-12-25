@@ -159,14 +159,16 @@ class Choices(Driver):
         self.expect(True)
         # The fourth item is `name`. The click should also restore keyboard
         # focus, so the next character goes into the same editor.
-        self.click(694, 277)
+        x, y, w, h = self.find("SQL suggestions").bounds()
+        self.click(x + w // 2, y + 106)
         self.expect(False)
         self.text(" = 'River'")
         self.check_text('SELECT * FROM customers c WHERE c."name" = \'River\'')
         self.fill("SELECT * FROM rep")
         self.key("space", "ctrl")
         self.expect(True)
-        self.click(355, 159)
+        x, y, _, _ = self.find("SQL editor", access["Atspi"].Role.ENTRY).bounds()
+        self.click(x + 108, y + 22)
         self.expect(False)
         self.check_text("SELECT * FROM rep")
         self.quit()

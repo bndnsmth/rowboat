@@ -16,14 +16,14 @@ test "the shared document strip reveals new and restored SQL, keeps user scroll 
         scene.prefer(.Instant)
         let shell = ui.FakeShell {}
         let text = ui.OutlineText {}
-        let key = workspace_id(1).child("documents")
+        let key = desk_root().child("top").child("documents").index(1)
         let _ = scene.step_with(restored,mut shell,text,feedback_draw)
         let bar = scene.rect_of(key) ?? fail Error.Input("No document strip")
         let current = scene.rect_of(key.child("doc12")) ?? fail Error.Input("Active tab missing")
         let list = scene.rect_of(key.child("tabs")) ?? fail Error.Input("No overflow picker")
         assert current.x >= bar.x && current.x+current.w <= list.x && list.x+list.w <= bar.x+bar.w
         assert scene.rect_of(key.child("doc1")).is_none()
-        let offset = restored.spaces[0].tab_strip(positive((bar.w-183.0)/(13.0*7.6)))
+        let offset = restored.spaces[0].tab_strip(positive((bar.w-98.0)/(13.0*7.6+20.0)))
         let .Send(.Desk(msg)) = offset.scroll(input_at(.Wheel { dx: -70.0,dy: 0.0,precise: true },0.0,0.0)) else {
             fail Error.Input("Wheel was ignored")
         }
@@ -40,6 +40,42 @@ test "the shared document strip reveals new and restored SQL, keeps user scroll 
         let active = scene.rect_of(key.child("doc2")) ?? fail Error.Input("Second document unavailable")
         assert active.x >= bar.x && active.x+active.w <= bar.x+bar.w
         assert pool.inputs[1].len() == 0 && restored.state.history.is_empty()
+    }
+}
+
+test "background close preserves the active editor, rejects stale targets and guards the right draft" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        let d = snapshot_fixture()
+        d.profile.id = "shop"
+        let table = d.tabs[1].target()
+        d.tabs[1].fresh = false
+        d.tabs[0].editor.replace("SELECT 'unsaved'",.SQLite)
+        d.new_tab("SELECT 'active'")
+        d.other_sql = .Some(1)
+        d.tabs[2].editor.select(3,8)
+        let editor = d.initial_key()
+        d.act(.CloseTab(TabTarget { tab: 2 }),pool,state,0)?
+        assert d.tabs.len() == 3
+        d.act(.CloseTab(table.clone()),pool,state,0)?
+        d.act(.CloseTab(table),pool,state,0)?
+        assert d.tabs.len() == 2 && d.active == 1 && d.sql_id == 3 && d.other_sql == .Some(1)
+        assert d.initial_key() == editor && d.tabs[1].editor.caret() == 8
+        assert d.closed.len() == 1 && d.closed[0].view is .Some(v) && v.table.name == "items"
+        let draft = d.tabs[0].target()
+        d.act(.CloseTab(draft),pool,state,0)?
+        let .Some(review) = d.tab_close else { fail Error.Input("No close review for the unsaved draft") }
+        assert review.tab == 1 && d.active == 0 && d.tabs.len() == 2
+        let serial = review.serial
+        d.act(.Answer(serial,false),pool,state,0)?
+        assert d.tab_close.is_none() && d.tabs[0].editor.text == "SELECT 'unsaved'"
+        assert pool.inputs[0].len() == 0 && state.history.is_empty()
+        let t = snapshot_fixture()
+        t.act(.CloseTab(TabTarget { tab: 1 }),pool,state,0)?
+        assert t.tabs[t.active].id == 2 && t.tabs[t.active].has_grid() && t.tabs.len() == 2
+        assert t.sql_id == 3 && t.tabs[1].editor.text.is_empty() && t.running == 0
     }
 }
 

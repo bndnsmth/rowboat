@@ -2,7 +2,48 @@ namespace rowboat
 
 priv fn secondary_header(s: Workbench,mut v: ui.View<WindowMessage>) { desktop_draw(s.spaces[0].id,s,mut v) }
 
-test "native window buttons have a clear corner in the manager, workspace, connection and detached headers" {
+test "collapsing Explorer preserves the header, width and filter and rejects retired tree input" {
+    provide { std.sys.Host,Native,ui.WindowHost } {
+        let pool = Workers.new()
+        defer pool.close()
+        let s = Workbench { browser: false,spaces: [Desk.new(1,Profile.offline(),Explorer {},true)] }
+        s.spaces[0].sidebar_w = 412.0
+        s.spaces[0].filter_explorer("cust")
+        let search = s.spaces[0].initial_key()
+        let toggle = desk_root().child("top").child("toggleExplorer")
+        let scene = ui.Scene.open<WindowMessage>(INITIAL_SCENE_NODES,760.0,540.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        let button = scene.rect_of(toggle) ?? fail Error.Input("Missing Explorer toggle")
+        assert scene.rect_of(search).is_some()
+        s.spaces[0].act(.ToggleExplorer,pool,s.state,0)?
+        s.spaces[0].act(.Search("retired"),pool,s.state,0)?
+        s.spaces[0].act(.TreeMove(.Down),pool,s.state,0)?
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,text,feedback_draw)
+        assert scene.rect_of(search).is_none() && scene.rect_of(toggle) == .Some(button)
+        assert !s.spaces[0].explorer_focus && s.spaces[0].explorer_width(1280.0) == 0.0
+        assert scene.rect_of(s.spaces[0].initial_key()) is .Some(editor) && editor.w == 760.0
+        s.spaces[0].act(.FocusExplorer,pool,s.state,0)?
+        assert s.spaces[0].initial_key() == search && s.spaces[0].search == "cust"
+        assert s.spaces[0].explorer_width(1280.0) == 412.0
+        for width in [960.0f32,1600.0] {
+            s.spaces[0].viewport_width = width
+            s.spaces[0].explorer_hidden = true
+            s.spaces[0].assistant.open = true
+            s.spaces[0].assistant.focus = true
+            s.spaces[0].assistant.pending = 71
+            s.spaces[0].act(.FocusExplorer,pool,s.state,0)?
+            assert s.spaces[0].initial_key() == search && s.spaces[0].explorer_width(width) >= 180.0
+            assert s.spaces[0].assistant.open == (width == 1600.0)
+            assert !s.spaces[0].assistant.focus && s.spaces[0].assistant.pending == 71
+        }
+    }
+}
+
+test "the manager, workspace, connecting and detached headers share the same content origin on every host" {
     let app = Workbench { browser: true,palette: Palette { base_size: 16.0 } }
     let d = designer_desk(URL_ENGINE)
     d.profile.name = "Sales – central ${"W".repeat(64)}"
@@ -25,12 +66,12 @@ test "native window buttons have a clear corner in the manager, workspace, conne
             else { let _ = scene.step_with(app,mut shell,text,feedback_draw) }
             if mode == 0 {
                 let brand = scene.rect_of(title.child("brand")) ?? fail Error.Input("Missing connection title")
-                assert brand.y >= (if std.os.macos() { 32.0 } else { 16.0 })
+                assert brand.y >= 16.0 && brand.y <= 20.0
                 continue
             }
             let first = scene.rect_of(top.child(if mode == 2 { "brand" } else { "home" })) ?? fail Error.Input("Missing workspace title")
             let last = scene.rect_of(top.child(if mode == 2 { "cancel" } else { "menu" })) ?? fail Error.Input("Missing workspace action")
-            assert first.x >= (if std.os.macos() { 80.0 } else { 10.0 })
+            assert first.x >= 10.0 && first.x <= 14.0
             if last.x+last.w > width || last.w < 25.0 || last.x < first.x+first.w {
                 std.test.fail_msg("Window $width mode $mode: final control at ${last.x}+${last.w}")
             }

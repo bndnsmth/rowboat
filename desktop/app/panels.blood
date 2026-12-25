@@ -44,13 +44,14 @@ fn panel(mut v: ui.View<Msg>, frame: DialogFrame, title: str, subtitle: str, p: 
     let h = frame.size.h
     let narrow = w < frame.content.w
     let text_width = w-if narrow { 207.0 } else { 137.0 }
-    let body_h = frame.content.h-141.0-if problem.is_empty() { 0.0 } else { 36.0 }
+    let heading: f32 = if frame.kind is .Settings && !narrow && subtitle.is_empty() { 57.0 } else { 77.0 }
+    let body_h = frame.content.h-heading-64.0-if problem.is_empty() { 0.0 } else { 36.0 }
     let closing = frame.kind is .Close
     v.col(key,ui.Box { h: .Fill,align: .Center,justify: .Center,style: bg }) { mut v =>
         v.col("panel",ui.Box { w: .Fixed(w),h: .Fixed(h),style: card }) { mut v =>
             v.describe_dialog()
             v.describe(0,title)
-            v.row("heading",ui.Box { h: .Fixed(77.0),pad: ui.Insets.xy(20.0,12.0),align: .Center,gap: 8.0 }) { mut v =>
+            v.row("heading",ui.Box { h: .Fixed(heading),pad: ui.Insets.xy(20.0,12.0),align: .Center,gap: 8.0 }) { mut v =>
                 v.col("text",ui.Box { gap: 5.0 }) { mut v =>
                     p.label(mut v,"title",short_text(title,positive(text_width/11.0)),p.text,21.0,ui.FACE_SEMIBOLD)
                     let hint = if narrow { "Pan with ‹ ›  ·  Scroll for more" } else { subtitle.clone() }
@@ -63,8 +64,7 @@ fn panel(mut v: ui.View<Msg>, frame: DialogFrame, title: str, subtitle: str, p: 
                     v.describe(0,"Scroll form right")
                 }
                 dialog_zoom(mut v,frame,p)
-                chip(mut v,"close","×",if closing { .CloseAnswer(.Cancel) } else { .Dismiss },p,false,.Fixed(31.0))
-                v.describe(0,"Close dialog")
+                icon_button(mut v,"close",.Close,"Close dialog",if closing { .CloseAnswer(.Cancel) } else { .Dismiss },p)
             }
             rule(mut v,"top",p)
             // The outer viewport scrolls vertically. End alignment on the

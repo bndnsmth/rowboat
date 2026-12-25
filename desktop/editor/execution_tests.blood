@@ -488,6 +488,36 @@ test "multiline document shortcuts and vertical selection cross short lines and 
     assert ed.caret() == ed.lines[1]
 }
 
+test "an extra vertical arrow reaches the document edge without dropping the selection anchor" {
+    let shift = ui.Mods { shift: true }
+    for text in ["SELECT '雪';\r\nλ\nFROM orders", "one line", "x\nlonger\n", "", "αβ\n\nγδ"] {
+        let ed = Editor.new(text,.SQLite)
+        for second in [false,true] {
+            ed.second = second
+            ed.select(text.len(),text.len())
+            for _ in 0..ed.lines.len() { ed.edit_key(.Up,shift,.SQLite) }
+            assert ed.caret() == 0 && ed.selected_text() == text
+            ed.edit_key(.Up,shift,.SQLite)
+            assert ed.selected_text() == text
+            ed.select(0,0)
+            for _ in 0..ed.lines.len() { ed.edit_key(.Down,shift,.SQLite) }
+            assert ed.caret() == text.len() && ed.selected_text() == text
+            ed.edit_key(.Down,shift,.SQLite)
+            assert ed.selected_text() == text
+        }
+    }
+    let ed = Editor.new("abcdef\nz\n1234",.SQLite)
+    ed.select(7,7)
+    ed.edit_key(.Down,shift,.SQLite)
+    assert ed.selected_text() == "z\n"
+    ed.edit_key(.Down,shift,.SQLite)
+    assert ed.selected_text() == "z\n1234"
+    ed.edit_key(.Up,shift,.SQLite)
+    assert ed.caret() == 7 && ed.selected_text().is_empty()
+    ed.edit_key(.Up,ui.Mods {},.SQLite)
+    assert ed.caret() == 0
+}
+
 test "comment Toggle and Undo keep the submitted range clear of adjacent writes" {
     provide { std.sys.Host, Drivers, Buffered } {
         let dir = std.r#test.TempDir.with_prefix("rowboat-scope")?

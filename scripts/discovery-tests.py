@@ -76,7 +76,7 @@ class Restricted(Driver):
         self.execute("SELECT value FROM marker;")
         self.check_result("42")
         self.admin("workbench", "GRANT SELECT ON pg_catalog.pg_namespace TO limited")
-        self.click(198, 77)
+        self.click(217, 77)
         time.sleep(.5)
         self.snap("retry")
         self.click(78, 315)

@@ -48,17 +48,17 @@ class GridDriver(edit["Driver"]):
         self.command("inspect record")
         wait(lambda: (self.layout().get("inspector") or {}).get("open"), "Inspector did not open")
         self.snap("inspect")
-        self.click(900, 320)  # expand root and then account
-        self.click(920, 354)
+        self.click(900, 280)  # expand root and then account
+        self.click(920, 314)
         self.snap("expanded")
-        self.click(1044, 188)
+        self.click(1044, 148)
         self.text("1.2300")
         self.snap("tree")
-        self.click(1195, 422)
+        self.click(1195, 382)
         assert self.run("wl-paste", "-n") == "1.23000000000000000000000001"
-        self.click(1242, 422)
+        self.click(1242, 382)
         assert self.run("wl-paste", "-n") == "/5/account/a~1~0/1"
-        self.click(1060, 286)
+        self.click(1060, 246)
         self.snap("raw")
         self.key("a", "ctrl")
         self.text("must stay read only")
@@ -75,8 +75,8 @@ class GridDriver(edit["Driver"]):
         self.click(1024, 735)
         assert self.run("wl-paste", "-n") == "0x0001ff524f57"
         self.key("Escape")
-        self.click(1246, 191)
-        self.click(1177, 155)
+        self.click(1246, 151)
+        self.click(1177, 115)
         wait(lambda: self.layout()["inspector"].get("bottom"), "Inspector did not dock below")
         self.snap("below")
         self.command("inspect record")
@@ -85,14 +85,14 @@ class GridDriver(edit["Driver"]):
         assert "1.2300" not in json.dumps(self.data())
 
     def ordering(self):
-        self.click(596, 148)
+        self.click(596, 108)
         wait(lambda: len(self.layout()["order"]) == 1, "Header did not sort")
-        self.modified_click("shift", 340, 148)
+        self.modified_click("shift", 340, 108)
         wait(lambda: len(self.layout()["order"]) == 2, "Shift did not add a sort column")
         self.snap("ordered")
         self.key("Home", "ctrl")
         assert self.copy() == "3"
-        self.modified_click("ctrl", 340, 148)
+        self.modified_click("ctrl", 340, 108)
         wait(lambda: not self.layout().get("order"), "Ctrl-click did not reset sort")
         self.key("Home", "ctrl")
         assert self.copy() == "1"
@@ -113,21 +113,21 @@ class GridDriver(edit["Driver"]):
         self.start("--connection", "Workshop")
         self.table()
         assert self.copy() == "1"
-        self.drag(335, 183, 335, 747, hold_ms=920)
+        self.drag(335, 143, 335, 747, hold_ms=920)
         ids = self.copy().splitlines()
         assert len(ids) > 24 and ids == [str(i + 1) for i in range(len(ids))], ids
         assert self.copy().splitlines() == ids, "Selection moved after release"
         print(f"Held drag selected {len(ids)} rows")
         self.key("Home", "ctrl")
-        self.drag(426, 183, 576, 210)
+        self.drag(426, 143, 576, 170)
         selected = self.copy()
         assert selected == "North Star\tWest\nSaffron Press\tNorth", repr(selected)
-        self.click(438, 183, "button3")
+        self.click(438, 143, "button3")
         self.snap("menu")
         self.key("Down")
         self.key("Return")
         assert self.run("wl-paste", "-n") == "name\tregion\nNorth Star\tWest\nSaffron Press\tNorth"
-        self.click(565, 237)
+        self.click(565, 197)
         self.command("filter by this value")
         time.sleep(.4)
         self.snap("only")
@@ -157,8 +157,8 @@ class GridDriver(edit["Driver"]):
         assert self.copy() == "1"
         self.inspect()
         self.ordering()
-        self.drag(405, 149, 453, 149)
-        self.click(343, 149, "button3")
+        self.drag(405, 109, 453, 109)
+        self.click(343, 109, "button3")
         self.snap("header")
         for _ in range(2):
             self.key("Down")
@@ -170,9 +170,9 @@ class GridDriver(edit["Driver"]):
         assert self.copy() == "Account 92"
         self.click(335, 690)
         assert int(self.copy()) > 80, "The frozen column did not receive the click"
-        self.drag(1274, 704, 1274, 170)
+        self.drag(1274, 704, 1274, 130)
         self.snap("scrolled")
-        self.click(331, 183)
+        self.click(331, 143)
         assert self.copy() == "1"
         self.quit()
         print("Native grid: rectangle, menus, filters, inspector, exact JSON and binary, multi-sort, resize, frozen keys and scroll passed")

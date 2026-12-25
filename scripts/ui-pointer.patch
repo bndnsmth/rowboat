@@ -43,7 +43,30 @@
  static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
 --- a/linux/x11_linux.c
 +++ b/linux/x11_linux.c
-@@ -1137,10 +1137,20 @@
+@@ -1001,6 +1001,7 @@
+     if (!s->no_key) ev_mask |= XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_FOCUS_CHANGE;
+     if (!s->ignores_mouse) {
+         ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION;
++        ev_mask |= XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW;
+     }
+     bool override_redirect = s->no_key || s->is_overlay;
+     // XCB value list entries must match ascending numeric order of XCB_CW_* bitmasks:
+@@ -1129,6 +1130,14 @@
+             if (!s->no_key && fe->mode == XCB_NOTIFY_MODE_NORMAL && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
+                 set_focus(s, type == XCB_FOCUS_IN);
+             }
++        } else if (type == XCB_ENTER_NOTIFY || type == XCB_LEAVE_NOTIFY) {
++            const xcb_enter_notify_event_t *cross = (const xcb_enter_notify_event_t *)ev;
++            // A window can keep keyboard focus after the pointer leaves. During a
++            // drag, keep the actual coordinates from the implicit pointer grab.
++            if (!s->ignores_mouse && !(cross->state & XCB_BUTTON_MASK_1)) {
++                if (type == XCB_LEAVE_NOTIFY) push_point(s, EV_MOVE, -1.0, -1.0);
++                else push_point(s, EV_MOVE, cross->event_x / effective_scale(s), cross->event_y / effective_scale(s));
++            }
+         } else if (type == XCB_MOTION_NOTIFY) {
+             if (!s->ignores_mouse) {
+                 const xcb_motion_notify_event_t *mn = (const xcb_motion_notify_event_t *)ev;
+@@ -1137,10 +1146,20 @@
          } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
              if (!s->ignores_mouse) {
                  const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
@@ -70,24 +93,36 @@
          } else if (type == XCB_SELECTION_CLEAR) {
 --- a/mac/shell_mac.m
 +++ b/mac/shell_mac.m
-@@ -1405,6 +1405,20 @@
+@@ -1405,6 +1405,22 @@
      [super mouseDown:e];
  }
  
-+- (void)rowboatRightButton:(NSEvent *)e kind:(uint32_t)kind {
++- (void)rowboatButton:(NSEvent *)e kind:(uint32_t)kind {
 +    BORROW_SHELL(s, self.shellHandle);
 +    if (!s || s->is_panel) return;
 +    NSPoint pt = [self convertPoint:e.locationInWindow fromView:nil];
 +    double scale = s->ui_scale > 0.0f ? 16.0 / s->ui_scale : 16.0;
 +    inbox_push(s, (HostEvent){ .kind = kind,
-+        .mods = translate_mods(e.modifierFlags) | (1u << 16),
++        .mods = translate_mods(e.modifierFlags) | ((uint32_t)e.buttonNumber << 16),
 +        .a = (int32_t)lround(pt.x * scale), .b = (int32_t)lround(pt.y * scale),
 +        .t_ns = shell_now_ns(s) });
 +}
 +
-+- (void)rightMouseDown:(NSEvent *)e { [self rowboatRightButton:e kind:4u]; }
-+- (void)rightMouseUp:(NSEvent *)e { [self rowboatRightButton:e kind:5u]; }
++- (void)rightMouseDown:(NSEvent *)e { [self rowboatButton:e kind:4u]; }
++- (void)rightMouseUp:(NSEvent *)e { [self rowboatButton:e kind:5u]; }
++- (void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber == 2) [self rowboatButton:e kind:4u]; else [super otherMouseDown:e]; }
++- (void)otherMouseUp:(NSEvent *)e { if (e.buttonNumber == 2) [self rowboatButton:e kind:5u]; else [super otherMouseUp:e]; }
 +
  - (void)updateTrackingAreas {
      [super updateTrackingAreas];
      if (_trackingArea) {
+@@ -3098,7 +3114,8 @@
+                                 .t_ns = ts,
+                             });
+                         }
+-                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged) {
++                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged ||
++                               t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged) {
+                         bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
+                         if (!over_overlay) {
+                             end_shell_borrow(dst);

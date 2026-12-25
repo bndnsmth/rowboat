@@ -34,6 +34,25 @@ test "workspace menu counts all windows and highlights only activity outside its
     assert other.position(.Attach(28)) == other.targets.len()
 }
 
+test "menu shortcuts follow the current Run scope and yield to reassigned keys" {
+    let d = Desk.new(3,Profile.offline(),Explorer {},true)
+    d.tabs[0].editor = Editor.new("SELECT 1;",.SQLite)
+    let defaults = shortcuts(Preferences {})?
+    assert CommandAction.RunCurrent.menu_shortcut(defaults,d) == host_hint("Ctrl Enter")
+    assert CommandAction.RunSelection.menu_shortcut(defaults,d).is_empty()
+    assert CommandAction.RunAll.menu_shortcut(defaults,d) == host_hint("Ctrl Shift Enter")
+    let prefs = Preferences {}
+    let _ = prefs.shortcuts.insert("run_query","alt-r")
+    let _ = prefs.shortcuts.insert("new_query","ctrl-shift-enter")
+    let _ = prefs.shortcuts.insert("copy_cell","alt-c")
+    let keys = shortcuts(prefs)?
+    d.tabs[0].editor.select(0,8)
+    assert CommandAction.RunCurrent.menu_shortcut(keys,d).is_empty()
+    assert CommandAction.RunSelection.menu_shortcut(keys,d) == host_hint("Alt R")
+    assert CommandAction.RunAll.menu_shortcut(keys,d).is_empty()
+    assert CommandAction.Key(.Copy).menu_shortcut(keys,d) == host_hint("Alt C")
+}
+
 test "menu focus wraps, skips disabled commands and never reuses an earlier menu action" {
     let s = menu_fixture()
     // Compare is present but disabled on an offline PostgreSQL workspace.
@@ -82,11 +101,11 @@ test "menu activation and attachment bind retained ids across closing, moving an
     assert s.menu_input(0,.Choose(current,.Some(attach)))?.is_none() && !s.spaces[1].separate
 }
 
-test "an open query menu cannot run SQL after a change of document or connection" {
+test "an open Run menu cannot run SQL after a change of document or connection" {
     let s = menu_fixture()
     s.spaces[1].new_tab("select 42")
     for change in [true,false] {
-        let _ = s.menu_input(1,.Show(.Query))?
+        let _ = s.menu_input(1,.Show(.Run))?
         let .Some(f) = s.spaces[1].actions else { assert false; return }
         let run = f.position(.Command(.RunAll))
         let serial = f.serial

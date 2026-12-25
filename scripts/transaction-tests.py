@@ -69,7 +69,7 @@ class Driver(grid["GridDriver"]):
         self.key("Return", "ctrl")
         time.sleep(.3)
         self.history(2)
-        self.click(280, 110)
+        self.click(296, 318)  # Roll back from the SQL toolbar
         time.sleep(.4)
         self.snap("rolled-back")
         self.execute("SELECT '五月', missing;", "does not exist")

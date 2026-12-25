@@ -140,7 +140,7 @@ class Driver(grid["GridDriver"]):
         self.run("swaymsg", "seat", "seat0", "cursor", "set", "600", "502")
         time.sleep(.2)
         assert header == crop(self.env, 430, 280, 420, 78), "Header moved during scrolling"
-        self.click(498, 488)
+        self.click(669, 488)  # Cancel beside Save
         self.command("move to separate window")
         wait(lambda: self.windows() == 2, "No independent window")
         self.run("swaymsg", '[title="^Rowboat — Workshop$"]', "focus")

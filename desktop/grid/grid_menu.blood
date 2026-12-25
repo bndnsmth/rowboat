@@ -38,19 +38,21 @@ struct GridMenu {
     actions: Vec<Destination> = []
 }
 
+fn grid_scroll() -> ui.Id { desk_layers().child("context").child("anchor").child("menu").child("list") }
+
 fn GridMenu.focus(f: GridMenu) -> ui.Id {
     let n = f.state.highlighted ?? return ui.Id.none()
-    desk_layers().child("context").child("anchor").child("menu").child("list").child("item$n")
+    grid_scroll().child("item$n")
 }
 
-fn GridMenu.item(mut f: GridMenu,move dest: Destination,label: str,disabled: bool = false) {
+fn GridMenu.item(mut f: GridMenu,move dest: Destination,label: str,reason: str = "") {
     let id = "item${f.entries.len()}"
     f.actions.push(move dest)
-    f.entries.push(.Action { id,label: label.clone(),disabled })
+    f.entries.push(.Action { id,label: label.clone(),disabled: !reason.is_empty(),shortcut: reason.clone() })
 }
 
 fn GridMenu.command(mut f: GridMenu,a: CommandAction,label: str,d: Desk) {
-    f.item(.Command(a),label,!a.reason(d).is_empty())
+    f.item(.Command(a),label,a.reason(d))
 }
 
 fn GridMenu.split(mut f: GridMenu) {
@@ -84,11 +86,11 @@ fn Desk.open_grid_menu(mut d: Desk,e: ui.InputEvent) fails { Error } {
     if header {
         let sheet = d.tabs[i].results[j]
         f.item(.Fit(c),"Fit column to values")
-        f.item(.Column(c,true),"Hide column",sheet.columns.len() <= 1)
-        f.item(.ResetColumns,"Show all columns",sheet.hidden.is_empty())
+        f.item(.Column(c,true),"Hide column",if sheet.columns.len() <= 1 { "Keep one column visible" } else { "" })
+        f.item(.ResetColumns,"Show all columns",if sheet.hidden.is_empty() { "All columns are visible" } else { "" })
         let keys = for n in sheet.columns { if sheet.key_column(n) { break true } } else { false }
-        f.item(.Freeze,if sheet.freeze { "Unfreeze primary keys" } else { "Freeze primary keys" },!keys)
-        f.item(.ClearSort,"Clear sort",d.staged.is_some() && d.tabs[i].mode is .Data)
+        f.item(.Freeze,if sheet.freeze { "Unfreeze primary keys" } else { "Freeze primary keys" },if keys { "" } else { "No visible primary key" })
+        f.item(.ClearSort,"Clear sort",if d.staged.is_some() && d.tabs[i].mode is .Data { "Review staged edits first" } else { "" })
         f.command(.Pick(.Columns),"Columns…",d)
         if d.tabs[i].mode is .Data { f.command(.Filters,"Edit filters…",d) }
     } else if d.running != 0 {
@@ -148,8 +150,8 @@ fn Desk.grid_menu(mut d: Desk,msg: ActionMsg,pool: Workers,preferred: u64 = 100)
     .None
 }
 
-fn grid_menu_view(mut v: ui.View<Msg>,f: GridMenu,p: Palette) {
-    let width = std.num.min(v.width()-12.0,246.0*std.num.max(1.0,p.base_size/13.0))
+fn grid_menu_view(mut v: ui.View<Msg>,f: GridMenu,p: Palette,keys: Vec<Chord>,d: Desk) {
+    let width = std.num.min(v.width()-12.0,268.0*std.num.max(1.0,p.base_size/13.0))
     let row = std.num.max(30.0,p.base_size+17.0)
     let height: f32 = 12.0
     for item in f.entries { height += if item is .Separator { 9.0 } else { row } }
@@ -168,24 +170,20 @@ fn grid_menu_view(mut v: ui.View<Msg>,f: GridMenu,p: Palette) {
         v.col("anchor",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { top: y,left: x,right: 0.0,bottom: 0.0 } }) { mut v =>
             v.col("menu",ui.Box { w: .Fixed(width),h: .Fixed(height),pad: ui.Insets.all(6.0),style: card }) { mut v =>
                 v.describe(ui.EXPANDED,"Grid actions")
-                v.scroll("list",ui.Box { h: .Fill }) { mut v => grid_menu_options(mut v,f,p,row) }
+                v.scroll("list",ui.Box { h: .Fill }) { mut v => grid_menu_options(mut v,f,p,row,keys,d) }
             }
         }
     }
 }
 
-priv fn grid_menu_options(mut v: ui.View<Msg>,f: GridMenu,p: Palette,row: f32) {
+priv fn grid_menu_options(mut v: ui.View<Msg>,f: GridMenu,p: Palette,row: f32,keys: Vec<Chord>,d: Desk) {
     for i in 0..f.entries.len() {
-        if f.entries[i] is .Action { id,label,disabled,.. } {
+        if f.entries[i] is .Action { id,label,disabled,shortcut,.. } {
             let active = f.state.highlighted == .Some(i.to_u32())
-            let style = v.style(ui.Style { bg: .Some(rgb(if active { p.active } else { p.panel })),
-                hover_bg: .Some(rgb(p.hover)),font: p.font(13.0),radius: 5.0,pad: ui.Insets.xy(10.0,5.0),
-                text_align: .Some(.Left),color: .Some(rgb(if disabled { p.muted } else if active { p.accent } else { p.text })) })
-            if disabled { v.text_box(id,label,.Fill,.Fixed(row),style); v.describe(ui.DISABLED,label) }
-            else {
-                v.button_box(id,label,.Fill,.Fixed(row),style,.Actions(.Choose(f.serial,.Some(i))))
-                v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },label)
-            }
+            let fg = if disabled { p.muted } else if active { p.accent } else { p.text }
+            let hint = if f.actions[i] is .Command(a) { a.menu_shortcut(keys,d) } else { "" }
+            let description = if disabled { "$label · $shortcut" } else { label.clone() }
+            menu_option(mut v,p,id,label,description,hint,row,fg,active,disabled,.None,f.serial,i)
         } else {
             v.col("line$i",ui.Box { h: .Fixed(9.0),justify: .Center }) { mut v => rule(mut v,"line",p) }
         }

@@ -98,11 +98,14 @@ fixture. Accessibility and keyring tests use private buses.
 
 | Focus | Suites | What to check |
 | --- | --- | --- |
+| Workbench | `workspace-bars`, `menu`, `preference`, `settings` | Check Explorer width, filter and focus across toggles, menu placement and shortcuts, disabled Run, transaction recovery, source warnings with Find open, and Preferences at small sizes. |
+| Documents | `navigation`, `library`, `stream` | Hover and middle-click close target the intended draft. Tab reveals saved query actions. Grid focus, timing tips, cancellation and the full Query details agree with delivered rows. |
+| X11 | `x11`, `clipboard` | Moving the pointer outside a focused window dismisses its tooltip. Switching windows and copying or pasting large selections work through Xwayland. |
 | Grid input | `grid-burst`, `result-order`, `invoice` | A click still targets the displayed cell after scrolling, sorting or filtering. Find retains focus as rows arrive. |
 | Editing | `pg-edit`, `savepoint`, `transaction`, `context-control` | Concurrent changes block writes. Interrupted acknowledgments never trigger automatic retries. |
 | Recovery | `recovery`, `storage`, `reconnect-edits`, `resume` | Drafts survive interrupted saves, the correct table is restored and SQL runs only on request. |
 | Catalog | `catalog-search`, `table-views`, `schema-sqlite`, `schema-postgres` | Ambiguity, permission failures and changes to the live schema preserve the correct selection and review state. |
-| Editor | `source`, `completion`, `edit-latency`, `large-editor`, `ime` | SQL boundaries, Unicode offsets, input composition, completion requests and editor memory after close. |
+| Editor | `execution`, `source`, `completion`, `edit-latency`, `large-editor`, `ime` | Shift+↑/↓ through the first and last lines, SQL boundaries, Unicode offsets, input composition, completion requests and editor memory after close. |
 | Connection handling | `connection`, `quick-login`, `handshake`, `connection-recovery` | Credential scope, cancellation, temporary probes and reconnecting across windows. |
 
 For a visual smoke test, run `bash scripts/capture.sh`. It creates an
@@ -114,6 +117,12 @@ previews under `.deps/captures/`.
 On macOS, `bash scripts/test-metal.sh` checks ARC compilation, glyph storage,
 atlas growth, exposure, rendering, modal callbacks and keyboard handling.
 With WindowServer available, add `--appkit-wake` to exercise secondary windows.
+The probe checks that the traffic lights clear the content area and that
+programmatic resizing preserves the requested Metal view dimensions.
+Linux and headless captures cannot verify AppKit placement. In a logged-in
+macOS session, check the main and detached windows, including the title-bar
+drag region, and try ⌘B and Shift+↑/↓ from both ends of a multiline draft.
+Check hover hints, pointer exit, and middle-click close with a three-button mouse.
 The package test checks Keychain symbols and dictionary creation without
 reading or writing credentials.
 

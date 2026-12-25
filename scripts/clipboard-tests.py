@@ -233,7 +233,7 @@ class X11Driver(Driver):
             finally:
                 grid["stop"](owner)
         cell = self.find("name: staged", record["table"])
-        assert status == 0 and cell.name.endswith("name: staged fresh-value"), (status, cell.name)
+        assert status == 0 and cell.name.endswith("name: staged fresh-value · Editable cell"), (status, cell.name)
         self.find("Undo", record["button"]).press()
         self.selected(1, 2)
         assert self.shortcut() == "North Star"

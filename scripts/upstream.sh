@@ -16,7 +16,7 @@ tar -xzf "$archive" --strip-components=2 -C "$stage" \
 mv "$stage/ui/app" "$stage/ui-app"
 patch -F 0 -f -d "$stage/ui-app" -p1 < scripts/ui-app-update.patch
 # Some changes build on earlier ones. Require full context on GNU and Apple patch.
-for change in pointer glyphs activation accessibility ime identity clipboard vulkan instance pipelines font-startup text-metrics text-storage frame-storage glyph-storage glyph-atlas occlusion glyph-upload scene-storage input-layout; do
+for change in pointer glyphs activation accessibility ime identity clipboard vulkan instance pipelines font-startup text-metrics text-storage frame-storage glyph-storage glyph-atlas occlusion glyph-upload scene-storage input-layout titlebar; do
   patch -F 0 -f -d "$stage/ui" -p1 < "scripts/ui-$change.patch"
 done
 if [[ $(uname -s) == Linux ]]; then

@@ -41,7 +41,7 @@ class Driver(stream["Driver"]):
             assert "1200.00e+002" in raw and raw.count('"chosen"') == 1
             self.find("Fields").press()
             self.find("Done").press()
-            self.find("Query actions · Rerun this SELECT for editing")
+            self.find("Run options · Rerun this SELECT for editing")
             self.key("p", "ctrl", "shift")
             self.text("run all")
             self.key("Return", "ctrl")

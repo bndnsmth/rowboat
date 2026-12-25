@@ -1,14 +1,16 @@
 namespace rowboat
 
+fn settings_root() -> ui.Id { field_target("settings").child("layout").child("page") }
+
 fn Settings.focus_key(f: Settings) -> ui.Id {
-    let root = field_target("settings")
+    let root = settings_root()
     if f.page is .Shortcuts || !(f.list is .None) { return root.child("search") }
     let body = root.child("preferences")
     if f.consent.is_some() { return body.child("back") }
     match f.return_to {
         .Themes => body.child("theme").child("choose")
-        .Sans => body.child("family").child("ui")
-        .Mono => body.child("family").child("code")
+        .Sans => body.child("families").child("family").child("ui")
+        .Mono => body.child("families").child("family").child("code")
         .None => ui.Id.none()
     }
 }
@@ -17,31 +19,60 @@ fn settings_panel(mut v: ui.View<Msg>,s: Workbench,f: Settings,problem: str,fram
     if !(f.list is .None) { v.key(.Escape,ui.Mods {},.Settings(.List(.None))) }
     else if f.consent.is_some() { v.key(.Escape,ui.Mods {},.Settings(.Page(.Assistant))) }
     let current = s.appearance.resolve(s.state.preferences.theme)
-    let detail = if s.state.preferences.theme == current.id || s.state.preferences.theme == "system" { current.name.clone() }
+    let detail = if s.state.preferences.theme == current.id || s.state.preferences.theme == "system" { "" }
         else { "${s.state.preferences.theme} unavailable · ${current.name}" }
-    panel(mut v,frame,"Preferences","Currently: $detail   ·   Changes apply to all windows when saved.",p,problem) { mut v,footer =>
+    panel(mut v,frame,"Preferences",detail,p,problem) { mut v,footer =>
         if footer {
+            if !s.writable { p.single(mut v,"locked","Preferences are read-only",p.amber,.Fill) }
+            else if frame.size.w > 605.0 { p.single(mut v,"scope","Changes apply to all windows.",p.muted,.Fill) }
+            else { v.space() }
             chip(mut v,"cancel","Cancel",.Dismiss,p)
-            v.space()
-            if !s.writable { p.label(mut v,"locked","Preferences are read-only",p.amber) }
-            else if f.consent.is_none() && f.list is .None { action(mut v,"save","Save changes",.Settings(.Save),p,true) }
-        } else { settings_contents(mut v,s,f,p,frame.content.w) }
+            if s.writable && f.consent.is_none() && f.list is .None { action(mut v,"save","Save changes",.Settings(.Save),p,true) }
+        } else { settings_contents(mut v,s,f,p,frame.content) }
     }
 }
-fn settings_contents(mut v: ui.View<Msg>,s: Workbench,f: Settings,p: Palette,width: f32) {
-    ui.kit.segments(mut v,"sections",["Appearance","Results","Shortcuts","AI assistant"],ui.Choice.index(f.page),
-        width-40.0,p.theme()) { n => .Settings(.Page(ui.Choice.from_index<SettingsPage>(n) ?? .Appearance)) }
+
+priv fn settings_navigation(mut v: ui.View<Msg>,f: Settings,p: Palette,rail: bool) {
+    let group = if rail { v.open_col("sections",ui.Box { w: .Fixed(162.0),gap: 5.0 }) }
+        else { v.open_row("sections",ui.Box.row(4.0)) }
+    for (page,title,symbol) in [(SettingsPage.Appearance,"Appearance",Icon.Palette),(.Results,"Results",.Table),
+        (.Shortcuts,"Shortcuts",.Keyboard),(.Assistant,"AI assistant",.Sparkles)] {
+        let selected = f.page == page
+        let flags = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+        if rail {
+            nav_item(mut v,title,symbol,title,.Settings(.Page(page)),p,selected,36.0,flags)
+        } else {
+            chip(mut v,title,title,.Settings(.Page(page)),p,selected,.Fill)
+            v.describe(flags,title)
+        }
+    }
+    v.end(move group)
+}
+
+fn settings_contents(mut v: ui.View<Msg>,s: Workbench,f: Settings,p: Palette,size: ui.Size) {
+    let width = size.w
+    let short = size.h < 650.0
+    let rail = width >= 785.0
+    let layout = if rail { v.open_row("layout",ui.Box { h: .Fill,gap: 19.0 }) }
+        else { v.open_col("layout",ui.Box { h: .Fill,gap: 13.0 }) }
+    defer v.end(move layout)
+    settings_navigation(mut v,f,p,rail)
+    if rail { rule(mut v,"divider",p,true) }
+    let page = v.open_col("page",ui.Box { h: .Fill,w: .Fill,gap: 12.0 })
+    defer v.end(move page)
+    let room = width-if rail { 201.0 } else { 0.0 }
     if !(f.list is .None) { setting_choices(mut v,s.appearance,f,p); return }
     if f.page is .Shortcuts {
         light_field(mut v,"search","Search action or shortcut…",f.search,p,.Fill) { move t => .Settings(.Search(move t)) }
         v.field_name("Search action or shortcut")
     }
-    v.scroll("preferences",ui.Box { h: .Fill,gap: 15.0,pad: ui.Insets.xy(1.0,3.0) }) { mut v =>
+    let gap = if !(f.page is .Appearance) { 15.0 } else if short { 8.0 } else { 15.0 }
+    v.scroll("preferences",ui.Box { h: .Fill,gap,pad: ui.Insets.xy(1.0,3.0) }) { mut v =>
         match f.page {
-            .Appearance => appearance_settings(mut v,s.appearance,f,p)
-            .Results => result_settings(mut v,f,p,width)
-            .Shortcuts => shortcut_settings(mut v,f,p,width)
-            .Assistant => ai_settings(mut v,s.state,f,p,width)
+            .Appearance => appearance_settings(mut v,s.appearance,f,p,room-42.0,short)
+            .Results => result_settings(mut v,f,p,room)
+            .Shortcuts => shortcut_settings(mut v,f,p,room)
+            .Assistant => ai_settings(mut v,s.state,f,p,room)
         }
     }
 }
@@ -76,9 +107,7 @@ fn setting_choices(mut v: ui.View<Msg>,a: Appearance,f: Settings,p: Palette) {
                     v.on_click(.Settings(.Choose(.Some(id.clone()))))
                     v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },
                         if current == id { "$label · Current" } else { label.clone() })
-                    let title = short_text(label,54)
-                    palette.label(mut v,"name",title,palette.text,14.0,ui.FACE_MEDIUM)
-                    v.space()
+                    palette.single(mut v,"name",short_text(label,84),palette.text,.Fill,14.0,ui.FACE_MEDIUM)
                     if current == id { palette.label(mut v,"saved","Current",palette.accent,12.0) }
                     if themes { swatches(mut v,palette) }
                 }
@@ -105,58 +134,103 @@ fn size_field(mut v: ui.View<Msg>,f: Settings,p: Palette,id: SizeKey,title: str)
     panel_field(mut v,"size${ui.Choice.index(id)}",FieldLabel { title: title.clone() },f.number(id),p) { move text => .Settings(.Number(id,move text)) }
 }
 
-fn appearance_settings(mut v: ui.View<Msg>,a: Appearance,f: Settings,p: Palette) {
-    let selected = f.draft.theme
-    v.row("theme",ui.Box.row(8.0)) { mut v =>
-        for id in ["system","light","dark","omarchy"] {
-            let name = match id { "system" => "System","light" => "Light","dark" => "Dark",_ => "Omarchy" }
-            chip(mut v,id,name,.Settings(.Theme(id.clone())),p,selected == id)
-        }
-        v.space()
-        action(mut v,"choose","Browse palettes…",.Settings(.List(.Themes)),p)
+priv fn choice_style(mut v: ui.View<Msg>,p: Palette,chosen: bool = false) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(if chosen { p.active } else { p.panel })),hover_bg: .Some(rgb(p.hover)),
+        border: .Some(rgb(if chosen { p.accent } else { p.line })),hover_border: .Some(rgb(p.muted)),border_w: 1.0,radius: 7.0 })
+}
+
+priv fn family_button(mut v: ui.View<Msg>,id: str,title: str,name: str,list: SettingsList,p: Palette) {
+    let style = choice_style(mut v,p)
+    v.row(id,ui.Box { w: .Fill,h: .Fixed(35.0),align: .Center,style,gap: 6.0,pad: ui.Insets.xy(11.0,0.0) }) { mut v =>
+        v.on_click(.Settings(.List(list)))
+        v.describe(ui.EXPANDABLE,"$title  ·  $name")
+        p.single(mut v,"name",name,p.text,.Fill,13.0,ui.FACE_MEDIUM)
+        v.decorative()
+        icon(mut v,.Down,p.muted)
     }
+}
+
+fn appearance_settings(mut v: ui.View<Msg>,a: Appearance,f: Settings,p: Palette,width: f32,short: bool) {
+    let selected = f.draft.theme
     let preview = a.resolve(selected)
     let sample = preview.palette
+    p.label(mut v,"themeHeading","Theme",p.text,16.0,ui.FACE_SEMIBOLD)
+    v.row("modes",ui.Box.row(8.0)) { mut v =>
+        for (id,name,symbol) in [("system","System",Icon.Screen),("light","Light",.Sun),("dark","Dark",.Moon),("omarchy","Omarchy",.Palette)] {
+            let chosen = selected == id
+            let style = choice_style(mut v,p,chosen)
+            v.row(id,ui.Box { w: .Fill,h: .Fixed(37.0),style,align: .Center,justify: .Center,gap: 7.0 }) { mut v =>
+                v.on_click(.Settings(.Theme(id.clone())))
+                v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },name)
+                icon(mut v,symbol,if chosen { p.accent } else { p.muted })
+                p.label(mut v,"label",name,if chosen { p.text } else { p.body },13.0,ui.FACE_MEDIUM)
+                v.decorative()
+            }
+        }
+    }
+    v.row("theme",ui.Box.row(12.0)) { mut v =>
+        let style = choice_style(mut v,p)
+        v.row("choose",ui.Box { h: .Fixed(40.0),style,pad: ui.Insets.xy(12.0,0.0),gap: 7.0,align: .Center }) { mut v =>
+            v.on_click(.Settings(.List(.Themes)))
+            v.describe(ui.EXPANDABLE,"Browse palettes · ${preview.name}")
+            p.single(mut v,"palette",preview.name,p.text,.Fill,13.0,ui.FACE_MEDIUM)
+            v.decorative()
+            swatches(mut v,sample)
+            icon(mut v,.Down,p.muted)
+        }
+    }
+    rule(mut v,"separator",p)
+    v.row("typography",ui.Box.row(8.0)) { mut v =>
+        p.label(mut v,"heading","Typography",p.text,16.0,ui.FACE_SEMIBOLD)
+        v.space()
+        chip(mut v,"reset","Reset fonts",.Settings(.ResetFonts),p)
+    }
+    v.col("families",ui.Box { gap: 6.0 }) { mut v =>
+        v.row("titles",ui.Box.row(13.0)) { mut v =>
+            p.single(mut v,"ui","Interface font",p.body,.Fill,13.0,ui.FACE_MEDIUM)
+            p.single(mut v,"code","SQL & grid font",p.body,.Fill,13.0,ui.FACE_MEDIUM)
+        }
+        v.row("family",ui.Box.row(13.0)) { mut v =>
+            let mono = if !f.draft.mono_font.is_empty() { f.draft.mono_font.clone() } else if !a.bundled.is_empty() { "JetBrains Mono" } else { "Default monospace" }
+            let sans = if f.draft.interface_font == SYSTEM_INTERFACE { "System interface" }
+                else if !f.draft.interface_font.is_empty() { f.draft.interface_font.clone() } else if !a.bundled.is_empty() { "Inter" } else { "Default interface" }
+            family_button(mut v,"ui","Interface",sans,.Sans,p)
+            family_button(mut v,"code","SQL & grid",mono,.Mono,p)
+        }
+    }
+    v.row("sizes",ui.Box.row(13.0)) { mut v =>
+        for (key,name,bounds) in [(SizeKey.Interface,"Interface","11–16"),(.Editor,"SQL","10–32"),(.Grid,"Grid","10–32"),(.Height,"Row height","20–64")] {
+            panel_field(mut v,"size${ui.Choice.index(key)}",FieldLabel { title: name.clone(),spoken: "$name · $bounds" },f.number(key),p) { move text =>
+                .Settings(.Number(key,move text))
+            }
+        }
+    }
+    if !f.preview.fixed { p.label(mut v,"hint","Choose a fixed-width font for SQL and grid values.",p.amber,13.0) }
+    else if a.fonts_loaded && ((!f.draft.interface_font.is_empty() && f.draft.interface_font != SYSTEM_INTERFACE && !a.fonts.contains(f.draft.interface_font)) ||
+        (!f.draft.mono_font.is_empty() && !a.fonts.contains(f.draft.mono_font))) {
+        p.single(mut v,"hint","Missing fonts use the default family. Your saved names are kept.",p.muted,.Fill)
+    }
     sample.base_size = clamp(std.num.parse_f32(f.number(.Interface)) ?? 13.0,11.0,16.0)
     sample.sans = f.preview.sans
     sample.mono = f.preview.mono
     let bg = box_style(mut v,sample.bg,sample.line)
-    v.col("preview",ui.Box { style: bg,pad: ui.Insets.all(16.0),gap: 9.0 }) { mut v =>
-        v.row("head",ui.Box.row(8.0)) { mut v =>
-            sample.label(mut v,"name","${preview.name}   ·   Preview",sample.text,14.0,ui.FACE_SEMIBOLD)
-            v.space()
-            swatches(mut v,sample)
-        }
+    v.col("preview",ui.Box { style: bg,pad: ui.Insets.all(if short { 10.0 } else { 16.0 }),gap: if short { 5.0 } else { 9.0 } }) { mut v =>
+        sample.single(mut v,"name","Preview",sample.text,.Fill,13.0,ui.FACE_SEMIBOLD)
+        v.describe(0,"${preview.name}   ·   Preview")
         let pt = clamp(std.num.parse_f32(f.number(.Editor)) ?? 15.0,10.0,32.0)
-        v.row("sql",ui.Box.row(7.0)) { mut v =>
+        v.row("sql",ui.Box.row(pt*0.6)) { mut v =>
             sample.label(mut v,"select","SELECT",sample.accent,pt,ui.FACE_MONO)
-            sample.label(mut v,"col","id, name",sample.text,pt,ui.FACE_MONO)
+            sample.label(mut v,"col",if width < pt*18.0 { "*" } else { "id, name" },sample.text,pt,ui.FACE_MONO)
             sample.label(mut v,"from","FROM",sample.accent,pt,ui.FACE_MONO)
             sample.label(mut v,"table","orders;",sample.text,pt,ui.FACE_MONO)
         }
         rule(mut v,"line",sample)
-        sample.label(mut v,"row","104    Northwind    49.95",sample.body,clamp(std.num.parse_f32(f.number(.Grid)) ?? 13.0,10.0,32.0),ui.FACE_MONO)
+        let grid = clamp(std.num.parse_f32(f.number(.Grid)) ?? 13.0,10.0,32.0)
+        let height = clamp(std.num.parse_f32(f.number(.Height)) ?? 27.0,20.0,64.0)
+        v.row("record",ui.Box { h: .Fixed(std.num.max(grid+6.0,height)),align: .Center }) { mut v =>
+            sample.label(mut v,"row","104    Northwind",sample.body,grid,ui.FACE_MONO)
+        }
     }
-    v.row("typography",ui.Box.row(8.0)) { mut v =>
-        p.label(mut v,"heading","Typography",p.text,15.0,ui.FACE_SEMIBOLD)
-        v.space()
-        chip(mut v,"reset","Reset",.Settings(.ResetFonts),p)
-    }
-    v.row("family",ui.Box.row(13.0)) { mut v =>
-        let mono = if !f.draft.mono_font.is_empty() { f.draft.mono_font.clone() } else if !a.bundled.is_empty() { "JetBrains Mono" } else { "Default monospace" }
-        let sans = if f.draft.interface_font == SYSTEM_INTERFACE { "System interface" }
-            else if !f.draft.interface_font.is_empty() { f.draft.interface_font.clone() } else if !a.bundled.is_empty() { "Inter" } else { "Default interface" }
-        action(mut v,"ui","Interface  ·  ${short_text(sans,26)}…",.Settings(.List(.Sans)),p,false,.Fill)
-        action(mut v,"code","SQL & grid  ·  ${short_text(mono,26)}…",.Settings(.List(.Mono)),p,false,.Fill)
-    }
-    v.row("sizes",ui.Box.row(13.0)) { mut v =>
-        size_field(mut v,f,p,.Interface,"Interface · 11–16")
-        size_field(mut v,f,p,.Editor,"SQL · 10–32")
-        size_field(mut v,f,p,.Grid,"Grid · 10–32")
-        size_field(mut v,f,p,.Height,"Row height · 20–64")
-    }
-    if !f.preview.fixed { p.label(mut v,"hint","Choose a fixed-width font for SQL and grid values.",p.amber,13.0) }
-    else { p.label(mut v,"hint","Missing local fonts use the default family. Your saved names are kept.",p.muted,12.0) }
 }
 fn result_settings(mut v: ui.View<Msg>,f: Settings,p: Palette,width: f32) {
     p.label(mut v,"title","Table browsing",p.text,16.0,ui.FACE_SEMIBOLD)
