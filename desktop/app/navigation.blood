@@ -5,10 +5,17 @@ enum PickerMode { Quick, Commands, Tables, Columns, Workspaces, Themes, Results,
 @derive(Copy,Eq,Show)
 enum CommandAction {
     Key(Shortcut)
+    ArrangeTab(TabChange)
+    Layouts
+    Study(StudyTool)
+    Favorite
+    GenerateSelect
+    Smart(u64,u64)
     Pick(PickerMode)
     RunAll
     RunCurrent
     RunSelection
+    RunCompare
     RunForEditing
     RerunForEditing
     QueryDetails
@@ -66,6 +73,7 @@ enum CommandAction {
     Preset(TransferMode,Format)
     Travel(bool)
     Copy(CopyAs)
+    CopySql(SqlClip)
     CopyRow
     SelectRow
     Reconnect
@@ -95,6 +103,8 @@ enum Destination {
     Relation(Table)
     Column(u64,bool)
     Freeze
+    FreezeColumn(u64)
+    MoveColumn(u64,bool)
     Fit(u64)
     ResetColumns
     ClearSort
@@ -330,6 +340,7 @@ fn Picker.collect(mut f: Picker,s: Workbench,d: Desk,reset: bool) {
             let title = if t.table is .Some(table) { picker_name(table) } else { t.title.clone() }
             let detail = match t.mode { .SQL => "SQL",.Data => "Data",.Structure => "Structure" }
             if d.preview_tab == .Some(t.id) { detail.push(" · Preview") }
+            if t.pinned { detail.push(" · Pinned") }
             if t.dirty() { detail.push(" · Unsaved") }
             if d.staged is .Some(st) && st.target.tab == t.id { detail.push(" · Staged edits") }
             if t.id == current.id { detail.push(" · Active") }
@@ -362,8 +373,8 @@ fn Picker.collect(mut f: Picker,s: Workbench,d: Desk,reset: bool) {
             if d.online {
                 let reason = CommandAction.Pick(.Tables).reason(d)
                 let all = d.indexed && d.transaction is .Idle
-                if all { table_choices(mut rows,d.relations,d.recent_tables,reason,query.is_empty()) }
-                else { table_choices(mut rows,d.explorer.tables,d.recent_tables,reason,query.is_empty()) }
+                if all { table_choices(mut rows,d.relations,d,reason,query.is_empty()) }
+                else { table_choices(mut rows,d.explorer.tables,d,reason,query.is_empty()) }
             }
             if mode is .Quick {
                 let blocked = CommandAction.Expand.reason(d)
@@ -403,7 +414,13 @@ fn Picker.collect(mut f: Picker,s: Workbench,d: Desk,reset: bool) {
                 let hide = !sh.hidden.contains(c)
                 if hide { rows.push(Pick { title: "Hide ${col.name}",detail: "Column ${c+1}",target: .Column(c,true),
                     disabled: if sh.columns.len() <= 1 { "Keep one visible column" } else { "" } }) }
+                if hide {
+                    rows.push(Pick { title: if sh.fixed_column(c) { "Unfreeze ${col.name}" } else { "Freeze ${col.name}" },
+                        detail: "Column ${c+1}",target: .FreezeColumn(c) })
+                }
             }
+            rows.push(Pick { title: "Grid layouts…",detail: "Save, apply or reset",target: .Command(.Layouts),
+                disabled: CommandAction.Layouts.reason(d) })
         }
         .Themes => {
             let current_theme = s.state.preferences.theme
@@ -451,13 +468,23 @@ fn Picker.collect(mut f: Picker,s: Workbench,d: Desk,reset: bool) {
     f.step(.First)
 }
 
-priv fn table_choices(mut rows: Vec<Pick>,list: Vec<Relation>,recent: Vec<Table>,disabled: str,empty: bool) {
-    for t in recent {
+priv fn table_choices(mut rows: Vec<Pick>,list: Vec<Relation>,d: Desk,disabled: str,empty: bool) {
+    if !d.favorites.is_empty() {
+        for r in list {
+            if empty && rows.len() >= 80 { break }
+            if !d.favorite(r.table) { continue }
+            let item = table_choice(r,disabled)
+            item.detail.push(" · Favorite")
+            rows.push(move item)
+        }
+    }
+    for t in d.recent_tables {
+        if d.favorite(t) { continue }
         for r in list { if r.table == t { rows.push(table_choice(r,disabled)); break } }
     }
     for r in list {
         if empty && rows.len() >= 80 { break }
-        if !recent.contains(r.table) { rows.push(table_choice(r,disabled)) }
+        if !d.recent_tables.contains(r.table) && !d.favorite(r.table) { rows.push(table_choice(r,disabled)) }
     }
 }
 /// A dot inside either identifier must be distinguishable from the separator
@@ -531,6 +558,16 @@ fn Sheet.column_action(mut sh: Sheet,target: Destination) fails { Error } {
     match target {
         .Fit(c) => { sh.fit(c); return }
         .Freeze => { sh.freeze = !sh.freeze; sh.scroll_x = 0.0 }
+        .FreezeColumn(c) => { sh.toggle_frozen(c); return }
+        .MoveColumn(c,right) => {
+            for i in 0..sh.columns.len() {
+                if sh.columns[i] == c {
+                    sh.move_column(i,if right { i+1 } else { std.u64.saturating_sub(i,1) })
+                    return
+                }
+            }
+            return
+        }
         .ResetColumns => sh.hidden.clear()
         .ClearSort => { sh.sort.clear(); sh.rebuild(); return }
         .Column(c,hide) => {

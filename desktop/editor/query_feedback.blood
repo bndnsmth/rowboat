@@ -266,5 +266,5 @@ fn query_hover(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette) {
         hint_bubble(mut v,p,r,"queryHint","scope",[tab.editor.run_hint(tab.editor.scope())])
     } else if id == bar.child("summary").child("time") && v.is_hovered(id) {
         hint_bubble(mut v,p,r,"queryHint","timing",tab.timing_summary())
-    } else { tool_hint(mut v,d,p) }
+    } else if !d.sql_hint(mut v,id,r,p) { tool_hint(mut v,d,p) }
 }

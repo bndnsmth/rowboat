@@ -1,0 +1,122 @@
+namespace rowboat
+
+test "column profiles preserve storage, exact extrema, NULLs, projections and frequency ties" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "value",data_type: "NUMERIC" },Column { name: "other" }],
+        rows: [[.Text("42"),.Null],[.Text("42"),.Null],[.Text("42"),.Null],[.Text("42"),.Null],
+            [.Text("9007199254740993.01"),.Null],[.Text("9007199254740993.02"),.Null],[.Null,.Null],[.Text("-23"),.Null]],
+        forms: [FORM_INTEGER,0,FORM_TEXT,0,FORM_REAL,0,FORM_TEXT,0,FORM_DECLARED,0,FORM_DECLARED,0,FORM_OTHER,0,FORM_INTEGER,0] })
+    sh.columns = [1,0]
+    sh.visible = .Indexed([5,4,3,2,1,6,0])
+    let _ = sh.assigned.put(sh.cell_index(0,0),.Text("-1"))
+    let f = sh.profile_column(0)
+    assert f.scanned == 7 && f.nulls == 1 && f.distinct == 5 && f.numeric == 4
+    assert f.minimum == "42.0" && f.maximum == "9007199254740993.02"
+    assert f.common[0].count == 2 && sh.source.cell_form(f.common[0].row,0) == FORM_TEXT
+    assert f.histogram == [2u64,0,0,0,0,0,0,2]
+    assert fraction_label(1,3) == "33.3%" && fraction_label(0,0) == "—"
+    assert fraction_label(1,20000) == "<0.1%" && fraction_label(19999,20000) == ">99.9%"
+    let other = sh.profile_column(1)
+    assert other.nulls == 7 && other.distinct == 0 && other.minimum.is_empty()
+}
+
+test "quick charts infer labels and measures, skip unsuitable axes and keep gaps in grid order" {
+    let sh = Sheet.new(Grid { columns: [
+        Column { name: "id",data_type: "int8",primary_key: true },Column { name: "name",data_type: "text" },
+        Column { name: "amount",data_type: "NUMERIC" },Column { name: "date" }],
+        rows: [[.Text("2"),.Text("0042"),.Text("-3.1"),.Text("2025-01-02")],
+               [.Text("1"),.Text("N"),.Null,.Text("2025-01-01")],
+               [.Text("4"),.Text("E"),.Text("5"),.Text("2025-01-04")],
+               [.Text("3"),.Text("W"),.Text("1e999"),.Text("2025-01-03")]] })
+    assert sh.suggest_plot().kind is .Line
+    sh.columns = [2,1,0]
+    sh.visible = .Indexed([2,3,1,0])
+    let spec = sh.suggest_plot()
+    assert spec.x == .Some(1) && spec.y == 2 && spec.kind is .Bar
+    let plot = sh.plot(spec)
+    assert plot.scanned == 4 && plot.points.len() == 2 && plot.points[1].index == 3
+    assert plot.high == 5.0 && plot.low == -3.1 && plot.x_label(sh,plot.points[1]) == "0042"
+    spec.change(.Scatter)
+    assert spec.x == .Some(0)
+    spec.change(.Bar)
+    assert spec.x == .Some(1)
+    spec.kind = .Scatter
+    assert sh.plot(spec).points.is_empty()
+    spec.x = .Some(0)
+    let scatter = sh.plot(spec)
+    assert scatter.left == 2.0 && scatter.right == 4.0 && scatter.points[0].x == 4.0
+    assert plot_ratio(0.0,-1e308,1e308) == 0.5 && plot_ratio(9.0,9.0,9.0) == 0.5
+    assert plot_ratio(1e308,-1e308,1e308) == 1.0
+}
+
+test "grid tools bind physical columns and reject stale projections and oversized selections" {
+    let d = snapshot_fixture()
+    d.study(.Open(.Profile(.Some(1))))?
+    assert d.panel is .Study(f) && f.page is .Profile(p) && p.column == 1
+    d.study(.Choose(.Column))?
+    d.study(.Field(.Some(0)))?
+    assert d.panel is .Study(f) && f.page is .Profile(p) && p.column == 0
+    d.tabs[1].results[0].projection += 1
+    assert (try d.study(.Choose(.Column))).is_err()
+    d.panel = .None
+    d.tabs[1].results[0].visible = .Indexed(Vec.filled<u64>(20001,0))
+    d.tabs[1].results[0].select(Point {},false)
+    d.tabs[1].results[0].select(Point { row: 500 },true)
+    let sh = d.tabs[1].results[0]
+    assert sh.profile_column(1).scanned == 20000
+    assert sh.plot(PlotSpec { y: 0 }).scanned == 500
+    assert (try sh.selection_size()).is_err()
+    d.running = 1
+    assert (try d.study(.Open(.Chart))).is_err()
+}
+
+test "selection queries use hidden composite keys in visible row order, with related keys and type-safe literals" {
+    let d = snapshot_fixture()
+    let target = Table { schema: "main",name: "order\"s" }
+    d.tabs[1].table = .Some(target.clone())
+    d.tabs[1].store(Report { results: [Grid { complete: true,columns: [
+        Column { name: "sku",primary_key: true },Column { name: "ref",primary_key: true },Column { name: "shown" }],
+        rows: [[.Text("42"),.Text("O'Brien"),.Null],[.Text("42"),.Text("X"),.Text("ignored")],[.Null,.Text("N"),.Null]],
+        forms: [FORM_TEXT,FORM_TEXT,FORM_OTHER,FORM_INTEGER,FORM_TEXT,FORM_TEXT,FORM_OTHER,FORM_TEXT,FORM_OTHER] }] })
+    d.tabs[1].results[0].columns = [2]
+    d.tabs[1].results[0].visible = .Indexed([1,0,2])
+    d.tabs[1].results[0].select(Point {},false)
+    d.tabs[1].results[0].select(Point { row: 1 },true)
+    let sh = d.tabs[1].results[0].clone()
+    let link = Relationship { name: "parent",source: target.clone(),referenced: Table { schema: "main",name: "parent" },
+        columns: [KeyPair { source: "ref",referenced: "tenant",nullable: false },KeyPair { source: "sku",referenced: "item",nullable: false }],
+        on_update: "",on_delete: "" }
+    let related = relationship_target(link,target,.Parent,sh.source)?
+    assert related.query(sh,.SQLite)?.contains("\"tenant\" = 'O''Brien' AND \"item\" = '42'")
+    assert (try relationship_target(link,target,.Children,sh.source)).is_err()
+    sh.select(Point { row: 2 },true)
+    assert (try related.query(sh,.SQLite)).is_err()
+    d.study(.Open(.Selection))?
+    assert d.tabs.len() == 3 && d.active == 2 && d.running == 0
+    assert d.tabs[2].editor.text == "SELECT *\nFROM \"main\".\"order\"\"s\"\nWHERE ((\"sku\" = 42 AND \"ref\" = 'X')\n    OR (\"sku\" = '42' AND \"ref\" = 'O''Brien'));"
+}
+
+test "keyless table predicates match SQL NULL, while arbitrary result drafts round trip selected SQLite cells" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-selection")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        provide { Connected(db,t) } {
+            let o = Options { cell_forms: true }
+            let g = Report.single(Database.execute("SELECT 42 AS x,'42' AS x, X'00FF' AS bytes,NULL AS missing",[],o))?
+            let sh = Sheet.new(g.clone())
+            sh.select(Point {},false)
+            sh.select(Point { col: 3 },true)
+            let draft = sh.values_query(.SQLite)?
+            let result = Report.single(Database.execute(draft,[],o))?
+            assert result.rows == g.rows && result.forms == g.forms && result.columns[1].name == "column_2"
+            sh.select(Point { col: 3 },false)
+            let tab = Tab { id: 2,title: "logs",table: .Some(Table { schema: "main",name: "logs" }),results: [move sh] }
+            let .Some(target) = tab.selection_target()? else { fail Error.Input("Missing table") }
+            assert !target.keys && target.query(tab.results[0],.SQLite)?.contains("\"missing\" IS NULL")
+        }
+    }
+}

@@ -150,6 +150,7 @@ struct PlanPanel {
 }
 
 enum PlanMsg {
+    Baseline
     Toggle(u64)
     Page(bool)
     Show(PlanPage)
@@ -181,6 +182,7 @@ fn Desk.start_plan(mut d: Desk,pool: Workers,move source: CapturedSql,intent: Pl
     else if !source.current(d) { fail .Conflict("Plan target changed. Capture a fresh plan first.") }
     d.queue(pool,.Explain { text: source.execution.clone(),intent },if intent is .Analyze { "Executing captured ANALYZE" } else { "Estimating plan" })?
     let i = d.active
+    d.tabs[i].remember_plan(source)
     d.tabs[i].clear_plan()
     d.tabs[i].plan_source = .Some(move source)
     d.tabs[i].problem = ""
@@ -212,6 +214,18 @@ fn Desk.plan_action(mut d: Desk,serial: u64,move action: PlanMsg,pool: Workers,h
     let .Some(plan) = tab.plan else { return }
     let .Some(source) = tab.plan_source else { return }
     match move action {
+        .Baseline => {
+            if d.running != 0 { return }
+            if tab.baseline is .Some(base) && base.kept {
+                d.tabs[i].baseline = .None
+                d.notice("The next plan will compare with this one")
+            } else {
+                let base = tab.plan_snapshot()?
+                base.kept = true
+                d.tabs[i].baseline = .Some(move base)
+                d.notice("Keeping this baseline · Explain another statement in this tab")
+            }
+        }
         .Toggle(n) => d.tabs[i].outline.toggle(n)
         .Page(next) => {
             let pos = tab.outline.offset

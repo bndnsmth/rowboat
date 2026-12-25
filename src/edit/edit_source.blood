@@ -241,7 +241,7 @@ fn edit_page(table: Table,page: Page,move spec: EditSpec) -> Grid needs { Databa
     let query = page_sql(engine,table,spec.columns,page)?
     let (text,params) = query.build(engine.dialect()) ?? fail .Input("Invalid page query")
     let g = Report.single(Database.execute(text,params,Options { limit: page_limit(page.limit),
-        storage_classes: engine.descriptor().values.needs_storage() && !spec.insert_only(),single: true }))?
+        storage_classes: engine.descriptor().values.needs_storage() && !spec.insert_only(),cell_forms: true,single: true }))?
     if g.columns.len() != spec.columns.len() || edit_target(table)? != spec.target {
         fail .Conflict("The table definition changed while fetching this page")
     }

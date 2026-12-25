@@ -1,6 +1,6 @@
 Package {
     name: "rowboatctl"
-    version: "0.6.1"
+    version: "0.6.2"
     entry: "rowboatctl.main"
     // This root wires std.os.Libc for the driver's SSH sockets. All user
     // extern symbols are declared by the shared package.

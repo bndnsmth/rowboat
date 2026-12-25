@@ -4,7 +4,7 @@ namespace rowboat
 enum RunKind { Query, Editing, Estimate, Analyze }
 
 @derive(Copy,Eq,Show)
-struct Intent { scope: RunScope, kind: RunKind = .Query }
+struct Intent { scope: RunScope, kind: RunKind = .Query, compare: bool = false }
 
 /// A command can stay open while the underlying document or session changes.
 /// A revision alone cannot identify a replacement document.

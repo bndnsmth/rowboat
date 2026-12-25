@@ -58,6 +58,12 @@ fn CommandAction.reason(a: CommandAction,d: Desk) -> str {
     let results = if !grid { "Show a result grid" } else { busy.clone() }
     match a {
         .Key(.Run) | .RunAll | .RunCurrent | .Explain => run
+        .RunCompare => if !run.is_empty() { run } else { d.compare_reason() }
+        .Smart(serial,k) => if serial != 0 && serial == d.smart_serial() && k < tab.editor.insights.fixes.len() { "" }
+            else { "SQL suggestions changed" }
+        .GenerateSelect => if tab.table.is_none() { "Open a table or view" } else if !online.is_empty() { online }
+            else if d.transaction is .Failed { "Roll back the failed transaction" }
+            else if d.staged.is_some() { "Review staged edits first" } else { "" }
         .RunForEditing | .RerunForEditing => {
             if !run.is_empty() { return run }
             let reason = d.edit_capture_reason()
@@ -87,6 +93,10 @@ fn CommandAction.reason(a: CommandAction,d: Desk) -> str {
         .Expand | .Save | .SaveNamed | .SaveFile | .SaveAs | .FileAs => if !sql.is_empty() { sql } else { d.library_reason() }
         .OpenFile | .Saved | .History | .Templates => d.library_reason()
         .Key(.Close) => d.close_reason()
+        .ArrangeTab(.Step(right)) => {
+            let to = if right { d.active+1 } else { std.u64.saturating_sub(d.active,1) }
+            if d.drop_index(d.active,to) == d.active { "End of this tab group" } else { "" }
+        }
         .Key(.Reopen) => d.reopen_reason()
         .Key(.New) => if d.staged.is_some() { "Review staged edits first" } else { busy }
         .Pick(.Tables) => if d.staged.is_some() { "Review staged edits first" }
@@ -101,6 +111,14 @@ fn CommandAction.reason(a: CommandAction,d: Desk) -> str {
         .Find => if tab.mode is .Structure && tab.structure.is_some() || tab.mode is .SQL && grid { "" } else { results }
         .Grid | .Inspect => if grid { "" } else { results }
         .Pick(.Columns) => results
+        .Study(tool) => tool.reason(d)
+        .Favorite => if tab.table is .Some(t) && d.can_favorite(t) { "" } else { "Open a table or view on a saved connection" }
+        .Layouts => if !results.is_empty() { results } else if !d.can_browse_session() || d.profile.id.is_empty() || !is_digest(d.explorer.target) {
+            "Connect to a saved profile"
+        } else if tab.mode is .SQL && !(tab.source is .Some(src) && src.belongs_to(d)) {
+            "Run the query again on this connection"
+        } else if tab.table is .Some(t) && !d.engine.durable_namespace(t) { "Use a persistent table or view" }
+        else if tab.results[tab.index].columns.is_empty() { "No columns to arrange" } else { "" }
         .Pin => d.pin_reason()
         .Pins | .Compare => if d.pins.items.is_empty() { "Pin a result first" } else { "" }
         .Related => d.links_reason()
@@ -119,6 +137,11 @@ fn CommandAction.reason(a: CommandAction,d: Desk) -> str {
             else if tab.results.is_empty() { "Run a query first" } else if d.staged.is_some() { "Review staged edits first" } else { "" }
         .QueryDetails => if tab.progress.phase is .Empty { "Run a query first" } else { "" }
         .GoError => if tab.error_position(d.generation).is_none() { "No current error position" } else { "" }
+        .CopySql(kind) => {
+            if !results.is_empty() { return results }
+            let r = tab.results[tab.index].region() ?? return "Select grid cells"
+            if kind is .List && r.first.col != r.last.col { "Select one column" } else { "" }
+        }
         .Key(.Copy) | .Copy(_) | .CopyRow | .SelectRow | .InspectValue => {
             // Plain copy and inspection read only the delivered cells. Range
             // formats, selection commands and exports require an idle grid.
@@ -160,10 +183,17 @@ fn shortcut_action(key: Shortcut) -> Msg {
 fn CommandAction.action(a: CommandAction,d: Desk) -> Msg {
     match a {
         .Key(key) => shortcut_action(key)
+        .ArrangeTab(change) => .Desk(.ArrangeTab(d.tabs[d.active].target(),change))
+        .Layouts => .Layout(.Open)
+        .Study(tool) => .Study(.Open(tool))
+        .Favorite => if d.tabs[d.active].table is .Some(t) { d.favorite_msg(t) } else { .Handled }
+        .GenerateSelect => if d.tabs[d.active].table is .Some(t) { .Desk(.GenerateSelect(t.clone())) } else { .Handled }
+        .Smart(serial,k) => .Desk(.Smart(serial,k))
         .Pick(mode) => .Picker(.Show(mode))
         .RunAll => .Desk(.Run(false))
         .RunCurrent => .Desk(.Scope(.Current))
         .RunSelection => .Desk(.Scope(.Selection))
+        .RunCompare => .Desk(.RunCompare)
         .RunForEditing => .Desk(.Capture(.None))
         .RerunForEditing => .Desk(.Capture(.Some(d.result_target())))
         .QueryDetails => .Desk(.Details(d.tabs[d.active].id,d.tabs[d.active].execution))
@@ -224,6 +254,7 @@ fn CommandAction.action(a: CommandAction,d: Desk) -> Msg {
         .Preset(mode,format) => .Transfer(.Preset(mode,format))
         .Travel(forward) => .Links(.History(forward))
         .Copy(format) => .Desk(.Copy(format))
+        .CopySql(kind) => .Desk(.CopySql(kind))
         .CopyRow => .Desk(.CopyRow)
         .SelectRow => .Desk(.SelectRow)
         .ConnectionSettings => .Manage(.Settings)
@@ -246,8 +277,9 @@ fn CommandAction.action(a: CommandAction,d: Desk) -> Msg {
 /// them. A result number by itself does not identify a filtered selection.
 fn CommandAction.uses_grid(a: CommandAction) -> bool {
     match a {
-        .Key(.Copy) | .Copy(_) | .CopyRow | .SelectRow | .InspectValue | .Inspect | .Related |
-        .Only(_) | .EditRow(_) | .Fill | .Paste | .Clear | .Pick(.Columns) | .Pick(.Export) |
+        .Study(tool) => tool.grid()
+        .Key(.Copy) | .Copy(_) | .CopySql(_) | .CopyRow | .SelectRow | .InspectValue | .Inspect | .Related |
+        .Only(_) | .EditRow(_) | .Fill | .Paste | .Clear | .Pick(.Columns) | .Pick(.Export) | .Layouts |
         .Preset(_,_) => true
         .Transfer(mode) => !mode.database()
         _ => false
@@ -332,6 +364,9 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
     let list: Vec<(CommandAction,str,str)> = [
         (.Pick(.Tables),"Open table…","table|open view|browse table|find table|search objects"),
         (.Pick(.Documents),"All documents…","open tabs|list tabs|switch tab|switch document"),
+        (.ArrangeTab(.Pin(!d.tabs[d.active].pinned)),if d.tabs[d.active].pinned { "Unpin tab" } else { "Pin tab" },"keep document|pin document"),
+        (.ArrangeTab(.Step(false)),"Move tab left","reorder tab left"),
+        (.ArrangeTab(.Step(true)),"Move tab right","reorder tab right"),
         (.ShowEditor,"Show SQL editor","back to sql|show query|focus editor|query editor"),
         (.ShowDatabase,"Show database","back to table|show table|database view|database"),
         (.Pick(.Workspaces),"Switch workspace…",if d.online && d.engine.supports(.SwitchDatabase) {
@@ -341,11 +376,20 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
         (.Pick(.Namespaces),ExplorerScope.for_adapter(d.engine.descriptor()).command(),
             "switch schema|change schema|switch namespace|explorer filter|attached databases"),
         (.Pick(.Columns),"Columns…","grid columns|hide column|show columns|freeze primary keys|jump field|clear sort"),
+        (.Layouts,"Grid layouts…","save layout|apply layout|reset columns|manage layouts"),
+        (.Study(.Chart),"Quick charts…","plot results|bar chart|scatter plot|line chart"),
+        (.Study(.Profile(.None)),"Profile column…","column profiling|distribution|distinct|frequencies|histogram"),
+        (.Study(.Selection),"Query this selection","select rows|selection to sql|selected records"),
+        (.Study(.Timeline),"Query timeline…","tab history|restore execution|previous sql"),
+        (.Study(.Plans),"Compare plans…","explain comparison|execution plan changes"),
+        (.Favorite,if d.tabs[d.active].table is .Some(t) && d.favorite(t) { "Remove from Favorites" } else { "Add to Favorites" },"favorite table|favorite view|bookmark"),
+        (.GenerateSelect,"Generate SELECT","smart sql|select from table|select from view"),
         (.Pick(.Results),"Switch result…","next result|previous result"),
         (.QueryDetails,"Query details…","query timing|execution timing|time to first row|show query error"),
         (.GoError,"Go to error","locate sql error|jump to error"),
         (.Pick(.Themes),"Change theme…","theme|color scheme|appearance|dark mode|light mode|palette"),
         (.RunAll,"Run all","execute all|run script|entire buffer"),
+        (.RunCompare,"Run & Compare","run and compare|rerun|compare results|diff query"),
         (if selection { CommandAction.RunCurrent } else { .RunSelection },
             if selection { "Run current statement" } else { "Run selection" },
             if selection { "execute statement" } else { "execute selected sql" }),
@@ -428,6 +472,10 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
         (.Copy(.CSV),"Copy as CSV",""),
         (.Copy(.JSON),"Copy as JSON",""),
         (.Copy(.Markdown),"Copy as Markdown",""),
+        (.CopySql(.List),SqlClip.List.title(),"copy as sql|in clause"),
+        (.CopySql(.Where),SqlClip.Where.title(),"copy as sql|predicate"),
+        (.CopySql(.Insert),SqlClip.Insert.title(),"copy as sql|insert into"),
+        (.CopySql(.Values),SqlClip.Values.title(),"copy as sql|values list"),
         (.Connections,"Connections…","connection manager|open connection|manage saved connections"),
         (.ConnectionSettings,"Connection settings…","edit connection"),
         (.ConnectionUrl,"Connect from URL…","paste url|connection string"),
@@ -478,6 +526,16 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
         }
         out.push(Pick { target: .Command(.Role(op)),title: "${op.label()}…",aliases,detail: "${d.engine.label()} access" })
     }
+    let ticket = d.smart_serial()
+    if ticket != 0 {
+        let fixes = d.tabs[d.active].editor.insights.fixes
+        for k in 0..fixes.len() {
+            let edit = fixes[k]
+            let line = d.tabs[d.active].editor.line(edit.span.start)+1
+            out.push(Pick { title: short_text(edit.title,120),target: .Command(.Smart(ticket,k)),
+                aliases: "smart sql|sql actions|fix sql",detail: "Line $line · Edit SQL" })
+        }
+    }
     for i in 0..out.len() {
         if out[i].target is .Command(a) {
             out[i].disabled = s.command_reason(d,a)
@@ -510,7 +568,7 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
 
 fn CommandAction.executes(a: CommandAction) -> bool {
     match a {
-        .Key(.Run) | .RunCurrent | .RunAll | .RunSelection | .RunForEditing | .RerunForEditing | .Explain | .Analyze | .Metrics(true) => true
+        .Key(.Run) | .RunCurrent | .RunAll | .RunCompare | .RunSelection | .RunForEditing | .RerunForEditing | .Explain | .Analyze | .Metrics(true) => true
         _ => false
     }
 }
@@ -518,13 +576,14 @@ fn CommandAction.executes(a: CommandAction) -> bool {
 fn CommandAction.uses_editor(a: CommandAction) -> bool {
     match a {
         .Key(.Format) | .Key(.Comment) | .Key(.Complete) | .RefreshSuggestions | .SelectStatement |
-        .Expand | .Key(.Definition) => true
+        .Expand | .Key(.Definition) | .Smart(_,_) => true
         .Metrics(_) => false
         _ => a.executes()
     }
 }
 
 fn Workbench.remember(mut s: Workbench, a: CommandAction) {
+    if a is .Smart(_,_) { return }
     s.recent.retain { prior => prior != a }
     s.recent.insert(0,a) ?? return
     s.recent.truncate(6)

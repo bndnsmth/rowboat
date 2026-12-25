@@ -295,12 +295,14 @@ class Driver(stream["Driver"]):
         assert self.first_cell() == "42"
 
     def completion_queue(self, number, owner):
-        # FROM has a two-read budget. The next explicit request reuses
-        # the cache, and Run lets just one issued read finish.
-        self.editor("SELECT * FROM completion_")
+        # A quiet draft can warm the shared catalog for hover. A foreground
+        # run without relations starts this measurement with a cold cache.
+        assert not self.run_all("SELECT 1", number).get("error")
+        number += 1
         for action, expected in [("automatic", 2), ("manual", 0), ("refresh", 2)]:
             with self.fault.measure(verification=False) as probe:
                 if action == "automatic":
+                    self.editor("SELECT * FROM completion_")
                     self.text("f")
                 elif action == "manual":
                     self.key("space", "ctrl")
@@ -346,7 +348,7 @@ class Driver(stream["Driver"]):
             self.editor("SELECT * FROM completion_first c WHERE c.")
             with self.fault.measure(verification=False) as probe:
                 self.key("space", "ctrl")
-                self.find(f"{name} · qualified column")
+                self.find(f'{name} · "{schema}"."completion_first"', stream["Atspi"].Role.PUSH_BUTTON)
                 self.key("Tab")
             assert probe.catalog == 2 and probe.columns == 1, (schema, probe)
             assert self.find("SQL editor", stream["Atspi"].Role.ENTRY).text().endswith(f'c."{name}"')

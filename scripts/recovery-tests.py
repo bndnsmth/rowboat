@@ -25,7 +25,7 @@ class Driver(close["Driver"]):
             view["tables"][0].update(order=[["id", False]], widths=[130, 237, 148, 120, 160],
                                       freeze=True, hidden=[4], auto_last=False)
         else:
-            view.update(tables=[], selected=0, preview=None, on_table=False)
+            view.update(tables=[], table_slots=[], selected=0, preview=None, on_table=False)
         self.archive.write_text(json.dumps(session, ensure_ascii=False))
 
     def guard(self):

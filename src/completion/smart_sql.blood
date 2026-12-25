@@ -1,0 +1,171 @@
+namespace rowboat
+
+/// Byte positions in the inspected draft. The desktop binds these to the
+/// originating session, inspection ticket and document revision.
+struct SqlFix { title: str,span: Span,text: str }
+
+priv fn SqlInsights.offer_fix(mut out: SqlInsights,move title: str,span: Span,move text: str) {
+    if out.fixes.len() >= 24 || out.fix_bytes+text.len()+title.len() > 65536 || text.contains("\0") { return }
+    for old in out.fixes { if old.span == span && old.text == text { return } }
+    out.fix_bytes += title.len()+text.len()
+    out.fixes.push(SqlFix { title,span,text })
+}
+
+/// A single insertion, deletion, substitution or adjacent transposition.
+/// Never choose between equally plausible spellings.
+priv fn one_typo(a: str,b: str) -> bool {
+    if a.len() > b.len() { return one_typo(b,a) }
+    if b.len()-a.len() > 1 { return false }
+    let i = 0u64
+    while i < a.len() && a.byte(i) == b.byte(i) { i += 1 }
+    if i == a.len() { return true }
+    let j = i+1
+    if a.len() == b.len() {
+        if j < a.len() && a.byte(i) == b.byte(j) && a.byte(j) == b.byte(i) { j += 1 }
+        i = j
+    }
+    while i < a.len() {
+        if a.byte(i) != b.byte(j) { return false }
+        i += 1
+        j += 1
+    }
+    true
+}
+
+fn SqlInsights.spelling(mut out: SqlInsights,t: Token,name: str,names: Vec<str>,engine: Engine) {
+    if name.len() < 2 || name.len() > 128 || out.fixes.len() >= 24 { return }
+    let key = lower(name)
+    let best: Option<u64> = .None
+    for i in 0..names.len() {
+        out.spelling_work += names[i].len()+1
+        if out.spelling_work > 262144 { return }
+        if names[i].len() > 129 || !one_typo(key,lower(names[i])) { continue }
+        if best.is_some() { return }
+        best = .Some(i)
+    }
+    if best is .Some(i) {
+        let quoted = engine.quote(names[i])
+        out.offer_fix("Correct $name → $quoted",Span { start: t.start,end: t.stop },move quoted)
+    }
+}
+
+/// An unqualified star expands only local FROM sources. USING/NATURAL
+/// merge output columns, so leave their unqualified projections alone.
+fn SqlInsights.projections(mut out: SqlInsights,sql: str,tokens: Vec<Token>,s: Scope,idx: NameIndex,a: ScopeAnalysis) {
+    if s.sources.is_empty() || s.partial || s.sources.len() > 8 { return }
+    let depth = tokens[s.begin].depth
+    let merged = false
+    let stop = s.end
+    for i in s.begin+1..s.end {
+        if tokens[i].depth != depth { continue }
+        if tokens[i].word("USING") || tokens[i].word("NATURAL") { merged = true }
+        if tokens[i].word("FROM") && stop == s.end { stop = i }
+    }
+    if stop == s.end { return }
+    for i in s.begin+1..stop {
+        let star = tokens[i]
+        if !star.sym("*") || star.depth != depth || !(tokens[i+1].sym(",") || i+1 == stop) { continue }
+        let qualified = i >= s.begin+3 && tokens[i-1].sym(".") && tokens[i-2].identifier()
+        let prev = tokens[if qualified { i-3 } else { i-1 }]
+        if !(prev.word("SELECT") || prev.word("DISTINCT") || prev.word("ALL") || prev.sym(",")) { continue }
+        if !qualified && merged { continue }
+        // A wide projection may not fit another time. Bound attempted
+        // expansions as well as the number of accepted replacements.
+        if out.fixes.len() >= 24 || out.fix_bytes >= 65536 { return }
+        let chosen: Option<u64> = if qualified {
+            let name = tokens[i-2].identifier_name(sql,idx.engine.descriptor().identifiers)
+            .Some(s.unique_source([name.clone()],idx.engine) ?? continue)
+        } else { .None }
+        let fields: Vec<str> = []
+        let bytes = 0u64
+        for k in 0..s.sources.len() {
+            if chosen.is_some() && chosen != .Some(k) { continue }
+            let src = s.sources[k]
+            let end = std.num.max(src.declaration.end,src.mention.end)
+            if end <= tokens[stop].stop || end > tokens[s.end-1].stop { continue }
+            if s.unique_source([src.alias.clone()],idx.engine) != .Some(k) { return }
+            let prefix = idx.engine.quote(src.alias)
+            let used = Set.new<str>()
+            let names = src.cols.names(idx,a.derived)
+            if names.is_empty() { return }
+            for n in 0..names.len() {
+                let name = names[n]
+                bytes += prefix.len()+name.len()+5
+                if bytes+out.fix_bytes > 65536 || name.is_empty() || !used.insert(name.clone()) { return }
+                let q = idx.engine.quote(name)
+                fields.push(if qualified && fields.is_empty() { q.clone() } else { "$prefix.$q" })
+            }
+        }
+        if fields.is_empty() { continue }
+        let label = if chosen is .Some(k) { "${s.sources[k].alias}.*" } else { "*" }
+        let prior = out.fixes.len()
+        out.offer_fix("Expand SELECT $label · ${fields.len()} columns",Span { start: star.start,end: star.stop },std.text.join(fields,", "))
+        if out.fixes.len() == prior { return }
+    }
+}
+
+fn NameIndex.load_parents(mut idx: NameIndex,needed: Set<u64>) needs { Database } fails { Error } {
+    if needed.len() > 8 { return }
+    for id in 0..idx.tables.len() {
+        if !needed.contains(id) || idx.parents.contains(id) || !idx.details.contains(id) { continue }
+        if idx.parents.len() >= 32 { return }
+        let edges = try { parent_links(idx.tables[id])? } catch { e => {
+            if e is .Cancelled(_) || e is .Deadline || e is .Conflict(_) { fail e }
+            []
+        } }
+        if edges.len() > 128 || std.json.encode(edges).len() > 65536 { edges.clear() }
+        let _ = idx.parents.put(id,move edges)
+    }
+}
+
+priv fn SqlInsights.join_pair(mut out: SqlInsights,idx: NameIndex,child: ScopeName,parent: ScopeName,at: u64,on: bool) {
+    let .Catalog(left) = child.cols.origin else { return }
+    let .Catalog(right) = parent.cols.origin else { return }
+    let .Some(keys) = idx.parents.get_view(left) else { return }
+    let l = idx.engine.quote(child.alias)
+    let r = idx.engine.quote(parent.alias)
+    for k in 0..keys.len() {
+        if out.fixes.len() >= 24 { return }
+        let key = keys[k]
+        if key.source != idx.tables[left] || key.referenced != idx.tables[right] || key.columns.is_empty() { continue }
+        let parts: Vec<str> = []
+        let bytes = out.fix_bytes
+        for pair in key.columns {
+            if pair.source.is_empty() || pair.referenced.is_empty() { return }
+            bytes += l.len()+r.len()+pair.source.len()+pair.referenced.len()+9
+            if bytes > 65536 { return }
+            parts.push("$l.${idx.engine.quote(pair.source)} = $r.${idx.engine.quote(pair.referenced)}")
+        }
+        let prefix = if on { " " } else { " ON " }
+        let text = std.text.join(parts," AND ")
+        out.offer_fix("Suggest JOIN · $text",Span { start: at,end: at },"$prefix$text")
+    }
+}
+
+/// Insert only into an empty ON slot, never replace a hand-written
+/// condition. Offer every declared path separately, with all key pairs.
+fn SqlInsights.join_actions(mut out: SqlInsights,tokens: Vec<Token>,s: Scope,idx: NameIndex) {
+    if s.sources.len() < 2 || s.sources.len() > 8 || s.partial { return }
+    for i in s.begin+1..s.end {
+        if !tokens[i].word("JOIN") || tokens[i].depth != tokens[s.begin].depth || i+1 >= s.end { continue }
+        if tokens[i-1].word("CROSS") || tokens[i-1].word("NATURAL") ||
+            i >= 2 && tokens[i-2].word("NATURAL") || i >= 3 && tokens[i-3].word("NATURAL") { continue }
+        for k in 1..s.sources.len() {
+            let src = s.sources[k]
+            if src.mention.start != tokens[i+1].start || s.unique_source([src.alias.clone()],idx.engine) != .Some(k) { continue }
+            let at = std.num.max(src.mention.end,src.declaration.end)
+            let n = i+1
+            while n < s.end && tokens[n].stop <= at { n += 1 }
+            let on = n < s.end && tokens[n].word("ON")
+            if on { at = tokens[n].stop; n += 1 }
+            if n < s.end && !(tokens[n].word("WHERE") || tokens[n].word("ORDER") || tokens[n].word("GROUP") ||
+                tokens[n].word("LIMIT") || tokens[n].word("HAVING") || tokens[n].word("JOIN")) { continue }
+            for j in 0..k {
+                let prev = s.sources[j]
+                if prev.mention.start <= tokens[s.begin].start || s.unique_source([prev.alias.clone()],idx.engine) != .Some(j) { continue }
+                out.join_pair(idx,prev,src,at,on)
+                out.join_pair(idx,src,prev,at,on)
+            }
+        }
+    }
+}

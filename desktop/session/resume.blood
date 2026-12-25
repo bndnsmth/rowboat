@@ -75,7 +75,7 @@ priv fn Desk.resume_catalog(mut d: Desk,move info: Explorer,table: Table) {
             let rows = d.tree(d.page)
             if d.sidebar.cursor >= rows.first && d.sidebar.cursor-rows.first < rows.items.len() {
                 let row = rows.items[d.sidebar.cursor-rows.first]
-                if row.group < 2 { selected = .Some(d.explorer.tables[row.index].table.clone()) }
+                if relation_group(row.group) { selected = .Some(d.explorer.tables[row.index].table.clone()) }
             }
         }
         let tables = d.sidebar.groups[0].expanded

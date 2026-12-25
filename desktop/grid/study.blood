@@ -1,0 +1,209 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum StudyTool { Chart,Profile(Option<u64>),Selection,Timeline,Plans }
+
+fn StudyTool.grid(tool: StudyTool) -> bool { tool is .Chart || tool is .Profile(_) || tool is .Selection }
+
+fn StudyTool.reason(tool: StudyTool,d: Desk) -> str {
+    let tab = d.tabs[d.active]
+    if d.running != 0 { return "Wait for the active job" }
+    if tool is .Timeline {
+        return if !(tab.mode is .SQL) { "Open a SQL tab" } else if tab.timeline.is_empty() { "Run a query first" } else { "" }
+    }
+    if tool is .Plans { return if tab.can_compare_plans() { "" } else { "Explain twice in this tab" } }
+    if !tab.has_grid() || d.panel is .Snapshots { return "Show a result grid" }
+    let sh = tab.results[tab.index]
+    if sh.columns.is_empty() { return "Show a column" }
+    if tool is .Profile(.Some(c)) && !sh.columns.contains(c) { return "Choose a visible column" }
+    if tool is .Selection {
+        if !d.can_browse_session() || !tab.fresh || tab.mode is .SQL && !(tab.source is .Some(src) && src.belongs_to(d)) {
+            return "Load fresh rows on this connection"
+        }
+        if d.staged.is_some() { return "Review staged edits first" }
+        if (try sh.selection_size()) is .Err(e) { return e.message() }
+    }
+    ""
+}
+
+const STUDY_PAGE: u64 = 16
+
+@derive(Copy,Eq)
+enum StudyField { Column,X,Y }
+@derive(Copy)
+enum StudyMsg {
+    Open(StudyTool)
+    Page(bool)
+    Choose(StudyField)
+    Cancel
+    Field(Option<u64>)
+    Kind(PlotKind)
+    Restore(u64)
+}
+
+enum StudyPage { Plot(Plot),Profile(ColumnProfile),Timeline,Plans(PlanDiff) }
+struct StudyPanel {
+    page: StudyPage
+    origin: Option<GridOrigin> = .None
+    choosing: Option<StudyField> = .None
+    offset: u64 = 0
+}
+
+fn StudyPanel.count(f: StudyPanel,tab: Tab) -> u64 {
+    if f.choosing.is_some() && tab.has_grid() { return tab.results[tab.index].columns.len() }
+    match f.page {
+        .Plot(plot) => plot.points.len()
+        .Profile(report) => report.common.len()
+        .Timeline => 0
+        .Plans(diff) => diff.changes.len()
+    }
+}
+
+fn Desk.open_study(mut d: Desk,tool: StudyTool) fails { Error } {
+    if !d.can_navigate() { return }
+    let reason = tool.reason(d)
+    if !reason.is_empty() { fail .Conflict(reason) }
+    let tab = d.tabs[d.active]
+    if tool is .Selection {
+        let target = tab.selection_target()?
+        d.selection_draft(move target)?
+        return
+    }
+    let origin: Option<GridOrigin> = if tool.grid() { .Some(d.grid_origin()?) } else { .None }
+    let page: StudyPage = match tool {
+        .Chart => {
+            let sh = tab.results[tab.index]
+            .Plot(sh.plot(sh.suggest_plot()))
+        }
+        .Profile(column) => {
+            let sh = tab.results[tab.index]
+            let c = column ?? sh.columns[std.num.min(sh.focus.col,sh.columns.len()-1)]
+            .Profile(sh.profile_column(c))
+        }
+        .Timeline => .Timeline
+        .Plans => {
+            let .Some(base) = tab.baseline else { return }
+            .Plans(PlanDiff.between(base,tab.plan_snapshot()?)?)
+        }
+        .Selection => return
+    }
+    d.open_tool(.Study(StudyPanel { page,origin }))
+    d.focus_request += 1
+    d.notice("")
+}
+
+fn Desk.study(mut d: Desk,msg: StudyMsg) fails { Error } {
+    if msg is .Open(tool) { d.open_study(tool)?; return }
+    if !(d.panel is .Study(_)) || d.running != 0 { return }
+    let .Study(f) = std.mem.replace(mut d.panel,.None) else { return }
+    errdefer d.panel = .Study(move f)
+    if f.origin is .Some(origin) && d.grid_origin()? != origin { fail .Conflict("The grid changed. Reopen the tool.") }
+    let tab = d.tabs[d.active]
+    if msg is .Restore(i) && f.page is .Timeline { d.restore_run(i)?; return }
+    if msg is .Page(next) {
+        if next && f.offset+STUDY_PAGE < f.count(tab) { f.offset += STUDY_PAGE }
+        if !next { f.offset = std.u64.saturating_sub(f.offset,STUDY_PAGE) }
+    } else if f.origin.is_some() {
+        let sh = tab.results[tab.index]
+        if msg is .Choose(field) && (field is .Column && f.page is .Profile(_) || !(field is .Column) && f.page is .Plot(_)) {
+            f.choosing = .Some(field)
+            f.offset = 0
+        } else if msg is .Cancel {
+            f.choosing = .None
+            f.offset = 0
+        } else if msg is .Field(choice) && f.choosing is .Some(field) {
+            if choice is .Some(c) && !sh.columns.contains(c) { fail .Conflict("Choose a visible column") }
+            if field is .Column && choice is .Some(c) { f.page = .Profile(sh.profile_column(c)) }
+            else if f.page is .Plot(plot) {
+                let spec = plot.spec
+                if field is .X { spec.x = choice }
+                else if choice is .Some(c) { spec.y = c }
+                f.page = .Plot(sh.plot(spec))
+            }
+            f.choosing = .None
+            f.offset = 0
+        } else if msg is .Kind(kind) && f.page is .Plot(plot) && f.choosing.is_none() {
+            let spec = plot.spec
+            spec.change(kind)
+            f.page = .Plot(sh.plot(spec))
+            f.offset = 0
+        }
+    }
+    d.open_tool(.Study(move f))
+}
+
+fn study_axis(mut v: ui.View<Msg>,key: str,label: str,sh: Sheet,c: Option<u64>,field: StudyField,p: Palette,width: f32) {
+    let name = if c is .Some(j) { "${j+1} · ${sh.source.columns[j].name}" } else { "Row number" }
+    let style = v.style(ui.Style { bg: .Some(rgb(p.field)),hover_bg: .Some(rgb(p.hover)),border: .Some(rgb(p.line)),radius: 6.0,border_w: 1.0 })
+    v.row(key,ui.Box { w: .Fixed(width),h: .Fixed(34.0),style,align: .Center,pad: ui.Insets.xy(10.0,0.0),gap: 9.0 }) { mut v =>
+        v.on_click(.Study(.Choose(field)))
+        v.describe(ui.EXPANDABLE,"Choose $label · $name")
+        p.label(mut v,"axis",label,p.muted,12.0,ui.FACE_SEMIBOLD)
+        v.decorative()
+        p.single(mut v,"value",name,p.text,.Fill,13.0,ui.FACE_MEDIUM)
+        v.decorative()
+        icon(mut v,.Down,p.muted)
+    }
+}
+
+fn study_fields(mut v: ui.View<Msg>,sh: Sheet,field: StudyField,p: Palette,width: f32,offset: u64) {
+    let title = match field { .Column => "Choose column",.X => "Choose X axis",.Y => "Choose Y axis" }
+    p.label(mut v,"choose",title,p.text,14.0,ui.FACE_SEMIBOLD)
+    v.scroll("choices$offset",ui.Box { h: .Fill,gap: 6.0 }) { mut v =>
+        if field is .X { chip(mut v,"rows","Row number",.Study(.Field(.None)),p) }
+        for k in offset..std.num.min(offset+STUDY_PAGE,sh.columns.len()) {
+            let c = sh.columns[k]
+            let col = sh.source.columns[c]
+            let label = pin_column(col,c,positive((width-62.0)/p.base_size))
+            chip(mut v,"field$c",label,.Study(.Field(.Some(c))),p)
+            v.describe(0,"${c+1} · ${col.name} · ${col.data_type}")
+        }
+    }
+}
+
+fn StudyPanel.caption(f: StudyPanel,tab: Tab) -> (str,str) {
+    if f.page is .Timeline { return ("Query timeline","${tab.title}   ·   In memory   ·   Restoring opens a new SQL tab") }
+    if f.page is .Plans(_) {
+        let source = if tab.baseline is .Some(base) && base.kept { "Kept baseline" } else { "Previous plan" }
+        return ("Compare plans","$source   ·   ${tab.title}   ·   Matched by tree position")
+    }
+    let sh = tab.results[tab.index]
+    let (title,n) = match f.page {
+        .Plot(plot) => ("Quick charts",plot.scanned)
+        .Profile(profile) => ("Column profile",profile.scanned)
+        _ => return ("","")
+    }
+    let coverage = if n < sh.visible.len() { "First $n of ${sh.visible.len()} visible rows" } else { "$n visible rows" }
+    if tab.table.is_some() { coverage.push("   ·   Loaded page") }
+    else if sh.source.truncated || !sh.source.complete { coverage.push("   ·   Partial result") }
+    if !sh.assigned.is_empty() { coverage.push("   ·   Before staged edits") }
+    (title,coverage)
+}
+
+fn study_panel(mut v: ui.View<Msg>,d: Desk,f: StudyPanel,p: Palette,frame: DialogFrame) {
+    let tab = d.tabs[d.active]
+    let (title,subtitle) = f.caption(tab)
+    let width = frame.content.w-40.0
+    panel(mut v,frame,title,subtitle,p,panel_problem(d)) { mut v,footer =>
+        if footer {
+            if f.choosing.is_some() { chip(mut v,"close","Back",.Study(.Cancel),p) }
+            else { chip(mut v,"close","Close",.Dismiss,p) }
+            v.space()
+            let count = f.count(tab)
+            if count > STUDY_PAGE {
+                if f.offset > 0 { chip(mut v,"prev","Previous",.Study(.Page(false)),p) }
+                let end = std.num.min(count,f.offset+STUDY_PAGE)
+                p.label(mut v,"page","${f.offset+1}–$end of $count",p.muted,12.0)
+                if end < count { chip(mut v,"next","Next",.Study(.Page(true)),p) }
+            }
+        } else if f.choosing is .Some(field) { study_fields(mut v,tab.results[tab.index],field,p,width,f.offset) }
+        else {
+            match f.page {
+                .Timeline => timeline_view(mut v,tab,p,width,d.staged.is_some())
+                .Plans(diff) => if tab.baseline is .Some(base) { plan_diff_view(mut v,base,diff,p,width,f.offset) }
+                .Plot(plot) => plot_view(mut v,tab.results[tab.index],plot,p,width,frame.content.h,f.offset)
+                .Profile(profile) => profile_view(mut v,tab.results[tab.index],profile,p,width,f.offset)
+            }
+        }
+    }
+}

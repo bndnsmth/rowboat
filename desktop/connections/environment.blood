@@ -1,0 +1,13 @@
+namespace rowboat
+
+fn environment_label(e: Environment) -> str {
+    match e { .Unset => "",.Development => "Development",.Test => "Test",.Staging => "Staging",.Production => "Production" }
+}
+
+fn environment_badge(e: Environment) -> str {
+    match e { .Unset => "",.Development => "DEV",.Test => "TEST",.Staging => "STG",.Production => "PROD" }
+}
+
+fn environment_color(e: Environment,p: Palette) -> u32 {
+    match e { .Production => p.error,.Staging => p.amber,.Test => p.purple,.Development => p.green,.Unset => p.accent }
+}

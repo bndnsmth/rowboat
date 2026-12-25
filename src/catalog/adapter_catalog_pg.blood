@@ -44,6 +44,7 @@ layer PgCatalog: Catalog needs { Database } {
     }
     fn constraints(t: Table) -> Vec<Grid> fails { Error } { pg_constraints(t)? }
     fn relationships(t: Table) -> Vec<Relationship> fails { Error } { pg_relationships(t)? }
+    fn parents(t: Table) -> Vec<Relationship> fails { Error } { pg_relationships(t,false)? }
     fn outgoing(t: Table) -> Vec<str> fails { Error } {
         metadata(sql"""
             SELECT DISTINCT a.attname

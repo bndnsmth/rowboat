@@ -1,0 +1,55 @@
+namespace rowboat
+
+test "timeline restores the submitted revision and span without expanded parameters, replay or binding changes" {
+    provide { std.sys.Host } {
+        let d = Desk.new(1,Profile.offline("Demo"),Explorer {},true)
+        let state = State {}
+        let sql = "SELECT :value;"
+        let text = "SELECT 1;\n$sql"
+        d.tabs[0].editor = Editor.new(text,d.engine)
+        let span = Span { start: 10,end: text.len() }
+        let source = d.capture_run(Intent { scope: .Selection },span,"SELECT 'private-value';",MIB)
+        d.tabs[0].start_stream()
+        d.tabs[0].source = .Some(move source)
+        d.tabs[0].progress.pending_template = sql.clone()
+        d.tabs[0].editor.select(0,text.len())
+        d.tabs[0].editor.replace("SELECT 2;",d.engine)
+        assert d.finish_query(0,Report { error: .Some(.Query("private-value")) },.None,43,mut state)
+        assert d.tabs[0].timeline.len() == 1 && d.tabs[0].timeline[0].ms == 43
+        assert !d.tabs[0].timeline[0].problem.contains("private-value") && state.history[0].sql == sql
+        d.study(.Open(.Timeline))?
+        d.study(.Restore(0))?
+        assert d.tabs[0].editor.text == "SELECT 2;" && d.tabs[1].editor.text == text
+        assert d.tabs[1].editor.span() == span && d.tabs[1].editor.selected_text() == sql
+        assert d.tabs[1].parameters == "{}" && d.tabs[1].timeline.is_empty() && d.running == 0
+        assert d.tabs[1].binding.is_none() && state.history.len() == 1
+        d.tabs[0].clear_session_results()
+        assert d.tabs[0].timeline.is_empty()
+    }
+}
+
+test "timeline bounds entries and text, omits rejected submissions and never restores prefixes" {
+    provide { std.sys.Host } {
+        let d = Desk.new(1,Profile.offline("Demo"),Explorer {},true)
+        let state = State {}
+        let src = d.capture_run(Intent { scope: .All },Span {},"",0)
+        d.tabs[0].start_stream()
+        d.tabs[0].source = .Some(src.clone())
+        let timing = QueryTiming { started: std.sys.Clock.now(),submission: .ProofRejected }
+        assert !d.finish_query(0,Report { error: .Some(.Input("No proof")) },.Some(timing),1,mut state)
+        assert d.tabs[0].timeline.is_empty()
+        for i in 0..45 {
+            d.tabs[0].record_run(TimelineRun { started: "",scope: .All,ms: i },.None,0)
+        }
+        assert d.tabs[0].timeline.len() == 40 && d.tabs[0].timeline[0].ms == 5
+        let body = "x"
+        for _ in 0..20 { body = "$body$body" }
+        for i in 0..3 {
+            let revision = d.tabs[0].timeline_source(src,body,i)
+            assert revision.template_only && revision.text.len() == MIB
+            d.tabs[0].record_run(move revision,.None,0)
+        }
+        assert d.tabs[0].timeline.len() == 2 && d.tabs[0].timeline[0].ms == 1
+        assert d.tabs[0].timeline_source(src,"$body!",0).text.is_empty()
+    }
+}

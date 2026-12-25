@@ -168,6 +168,7 @@ fn JobKind.outcome(kind: JobKind,done: Finished) -> JobOutcome {
 
 fn Desk.begin_job(mut d: Desk,serial: u64,kind: JobKind,label: str,queued: u64 = 0) needs { std.sys.Clock } {
     d.suggest_at = 0
+    d.invalidate_insights()
     if !(kind is .CompareLive || kind is .ApplyLive) { d.activity = serial }
     d.running = serial
     d.started = if queued == 0 { std.sys.Clock.now() } else { queued }

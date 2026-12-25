@@ -274,10 +274,11 @@ fn Sheet.confirm(mut sh: Sheet,move g: Grid,room: u64,success: bool) -> u64 fail
         fail .Conflict("Result metadata changed in transit")
     }
     let before = sh.retained
-    let extra = origin_cost(g.origins)
+    let extra = origin_cost(g.origins)+g.forms.len()
     if extra > room { fail .Limit(SHARED_LIMIT.clone()) }
     sh.retained += extra
     sh.source.origins = move g.origins
+    if g.forms.len() == g.emitted*g.columns.len() { sh.source.forms = move g.forms }
     sh.source.edit_reason = move g.edit_reason
     if !g.rows.is_empty() { sh.receive(move g.rows,room-extra)? }
     if success && sh.source.emitted != g.emitted { fail .Conflict("Incomplete result delivery") }
@@ -362,6 +363,7 @@ fn Desk.finish_query(mut d: Desk,i: u64,move report: Report,move timing: Option<
     let expanded = source.rewritten
     let sql = std.mem.take(mut d.tabs[i].progress.pending_template)
     let submitted = !(timing is .Some(t) && !(t.submission is .Submitted))
+    let run: Option<TimelineRun> = if submitted { .Some(d.tabs[i].timeline_source(source,sql,ms)) } else { .None }
     d.tabs[i].progress.timing = move timing
     // While streaming, both grids must fit. A successful capture replaces
     // its predecessor atomically; a failed one throws the new grid away.
@@ -382,6 +384,7 @@ fn Desk.finish_query(mut d: Desk,i: u64,move report: Report,move timing: Option<
     let error: Option<str> = if report.error is .Some(e) {
         .Some(if expanded { "Parameterized query failed · details omitted" } else { e.message() })
     } else { .None }
+    if move run is .Some(entry) { d.tabs[i].record_run(move entry,error,count) }
     let id = fresh_id() ?? return false
     // History counts only successful runs. The grid still owns the completed
     // prefix and any received rows from an interrupted statement.

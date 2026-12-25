@@ -1,0 +1,157 @@
+namespace rowboat
+
+/// Accumulate decimal places independently so a large key, a price or a
+/// cancellation never loses digits to binary floating point. The extra
+/// leading places allow carrying across all retained rows and columns.
+const SUM_POINT: u64 = 400
+struct DecimalTotal {
+    places: Vec<i64> = []
+    count: u64 = 0
+    overflow: bool = false
+}
+
+priv fn carry_digits(mut digits: Vec<i64>) {
+    let i = digits.len()-1
+    while i > 0 {
+        let carry = if digits[i] < 0 { -((-digits[i]+9)/10) } else { digits[i]/10 }
+        digits[i-1] += carry
+        digits[i] -= carry*10
+        i -= 1
+    }
+}
+
+/// Divide the normalized decimal once. Preserve the input precision and
+/// give repeating averages six additional places, marked as approximate.
+fn DecimalTotal.render(t: DecimalTotal,divisor: u64) -> (str,bool) {
+    if t.places.is_empty() || divisor == 0 || t.overflow { return ("",false) }
+    let digits = t.places.clone()
+    carry_digits(mut digits)
+    let negative = digits[0] < 0
+    if negative {
+        for digit in mut digits { digit = -digit }
+        carry_digits(mut digits)
+    }
+    let end = digits.len()
+    while end > SUM_POINT && digits[end-1] == 0 { end -= 1 }
+    end += 6
+    let rem = 0u64
+    for i in 0..end {
+        let value = rem*10+digits[i].to_u64()
+        digits[i] = (value/divisor).to_i64()
+        rem = value%divisor
+    }
+    if rem*2 >= divisor { digits[end-1] += 1; carry_digits(mut digits) }
+    while end > SUM_POINT && digits[end-1] == 0 { end -= 1 }
+    let start = 0u64
+    while start+1 < SUM_POINT && digits[start] == 0 { start += 1 }
+    let text = if negative && !(start+1 == end && digits[start] == 0) { "-" } else { "" }
+    for i in start..end {
+        if i == SUM_POINT { text.push(".") }
+        text.push_char(std.text.Char(48+digits[i].to_u32()))
+    }
+    (text,rem != 0)
+}
+
+struct SelectionStats {
+    origin: GridOrigin
+    serial: u64
+    range: Region
+    size: u64
+    scanned: u64 = 0
+    nulls: u64 = 0
+    numeric: Vec<bool> = []
+    total: DecimalTotal = DecimalTotal {}
+    values: Vec<(str,str)> = []
+}
+
+fn SelectionStats.visit(mut stats: SelectionStats,cell: Cell,numeric: bool) {
+    if cell is .Null { stats.nulls += 1 }
+    else if numeric && cell is .Text(text) { stats.total.add_number(text) }
+}
+
+fn SelectionStats.advance(mut stats: SelectionStats,sh: Sheet) {
+    let width = stats.range.last.col-stats.range.first.col+1
+    if stats.numeric.is_empty() {
+        for k in stats.range.first.col..stats.range.last.col+1 {
+            let kind = sh.source.columns[sh.columns[k]].data_type
+            stats.numeric.push(numeric_type(kind))
+        }
+    }
+    let end = std.num.min(stats.size,stats.scanned+8192)
+    for n in stats.scanned..end {
+        let r = sh.visible.at(stats.range.first.row+n/width)
+        let c = sh.columns[stats.range.first.col+n%width]
+        if sh.assigned.get_view(sh.cell_index(r,c)) is .Some(cell) { stats.visit(cell,stats.numeric[n%width]) }
+        else {
+            let form = sh.source.cell_form(r,c)
+            stats.visit(sh.source.rows[r][c],if form == FORM_DECLARED { stats.numeric[n%width] } else { form == FORM_INTEGER || form == FORM_REAL })
+        }
+    }
+    stats.scanned = end
+    if end != stats.size { return }
+    stats.values.push(("Selected","${stats.size}"))
+    if stats.total.count > 0 && !stats.total.overflow {
+        let (sum,_) = stats.total.render(1)
+        let (average,rounded) = stats.total.render(stats.total.count)
+        stats.values.push(("Sum",move sum))
+        stats.values.push((if rounded { "Avg ≈" } else { "Avg" },move average))
+    }
+    stats.values.push(("NULL","${stats.nulls}"))
+}
+
+fn Desk.counting(d: Desk) -> bool { d.stats is .Some(s) && s.scanned < s.size }
+
+fn Desk.update_stats(mut d: Desk) -> bool {
+    let origin = d.grid_origin() ?? { d.stats = .None; return false }
+    let range = origin.selection() ?? { d.stats = .None; return false }
+    if range.first == range.last { d.stats = .None; return false }
+    if !(d.stats is .Some(s) && s.origin == origin) {
+        d.stats_serial += 1
+        let size = (range.last.row-range.first.row+1)*(range.last.col-range.first.col+1)
+        d.stats = .Some(SelectionStats { origin,serial: d.stats_serial,range,size })
+    }
+    if !d.counting() { return false }
+    let .Some(s) = std.mem.replace(mut d.stats,.None) else { return false }
+    let tab = d.tabs[d.active]
+    s.advance(tab.results[tab.index])
+    d.stats = .Some(move s)
+    true
+}
+
+fn Desk.copy_statistic(mut d: Desk,serial: u64,index: u64,host: u64) needs { ui.WindowHost } fails { Error } {
+    let .Some(stats) = d.stats else { return }
+    if stats.serial != serial || index >= stats.values.len() || stats.origin != d.grid_origin()? { return }
+    let (name,text) = stats.values[index]
+    clip_write(host,text)?
+    d.notice("Copied $name")
+}
+
+/// Keep the session controls reachable. When long numbers cannot share the
+/// status line, give the selection its own line directly above those controls.
+fn SelectionStats.needs_line(stats: SelectionStats,mut v: ui.View<Msg>,p: Palette,tx: bool,wide: bool) -> bool {
+    let font = p.font(12.0)
+    let width = 0.0f32
+    if stats.scanned < stats.size { width = v.measure_text("${stats.size} selected…",font) }
+    for (key,value) in stats.values { width += 10.0+v.measure_text("$key ${short_text(value,24)}",font) }
+    if stats.total.overflow { width += v.measure_text("Sum out of range",font) }
+    // The wide bar also carries the schema and the full transaction label.
+    let reserve = if wide { if tx { 47.0f32 } else { 36.0 } } else if tx { 33.0 } else { 27.0 }
+    width+p.base_size*reserve > v.width()
+}
+
+fn selection_stats(mut v: ui.View<Msg>,stats: SelectionStats,p: Palette) {
+    if stats.scanned < stats.size { p.label(mut v,"counting","${stats.size} selected…",p.muted,12.0); return }
+    v.row("statistics",ui.Box { w: .Hug,align: .Center,gap: 2.0 }) { mut v =>
+        for i in 0..stats.values.len() {
+            let (key,text) = stats.values[i]
+            let style = tool_style(mut v,p)
+            v.row("stat$i",ui.Box { w: .Hug,h: .Fixed(24.0),style,align: .Center,pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
+                v.on_click(.Desk(.Statistic(stats.serial,i)))
+                v.describe(0,"Copy $key · $text")
+                p.single(mut v,"statValue","$key ${short_text(text,24)}",if i == 0 { p.muted } else { p.body },.Hug,12.0)
+                v.decorative()
+            }
+        }
+        if stats.total.overflow { p.label(mut v,"limit","Sum out of range",p.amber,12.0) }
+    }
+}

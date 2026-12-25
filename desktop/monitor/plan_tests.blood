@@ -1,5 +1,32 @@
 namespace rowboat
 
+test "plan comparison tracks exact metrics, tree paths and predicate changes across failed estimates" {
+    let d = Desk.new(1,Profile.offline("Demo"),Explorer { database: "test" },true)
+    let source = d.plan_capture("SELECT :value","SELECT 23")
+    d.tabs[0].plan_source = .Some(source.clone())
+    let old = "[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Plan Rows\":9007199254740993,\"Filter\":\"a=1\"},{\"Node Type\":\"Result\"}]}}]"
+    let new = "[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Plan Rows\":9007199254740993,\"Filter\":\"a=2\"}]},\"Execution Time\":0.011}]"
+    d.tabs[0].show_plan(pg_plan(old)?,1)
+    d.tabs[0].remember_plan(source)
+    d.tabs[0].clear_plan()
+    d.tabs[0].remember_plan(source)
+    d.tabs[0].plan_source = .Some(source.clone())
+    d.tabs[0].show_plan(pg_plan(new,.Analyze)?,3)
+    assert d.tabs[0].can_compare_plans()
+    d.study(.Open(.Plans))?
+    let .Study(f) = d.panel else { fail Error.Input("No panel") }
+    let .Plans(diff) = f.page else { fail Error.Input("No comparison") }
+    assert diff.current.timing.contains("0.011 ms") && diff.current.steps[1].path == "1.1"
+    assert diff.current.steps[1].estimates.contains("9007199254740993")
+    assert diff.changed == 1 && diff.removed == 1 && diff.added == 0 && diff.same == 1
+    assert d.running == 0 && d.tabs[0].plan_source is .Some(s) && s.execution == "SELECT 23"
+    d.panel = .None
+    let other = source.clone()
+    other.target.database = "another"
+    d.tabs[0].remember_plan(other)
+    assert d.tabs[0].baseline.is_none() && !d.tabs[0].can_compare_plans()
+}
+
 test "plan outline folds descendants, keeps stable node IDs and retains exact native metrics" {
     let raw = "[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plans\":[{\"Node Type\":\"Sort\",\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"logs\",\"Filter\":\"id > 42\",\"Plan Rows\":9007199254740993,\"Actual Total Time\":0.0123456}]},{\"Node Type\":\"Result\"}]},\"Execution Time\":0.03}]"
     let tab = Tab { id: 7,title: "report" }

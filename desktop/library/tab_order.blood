@@ -1,0 +1,91 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum TabChange { Pin(bool), Step(bool) }
+
+@derive(Copy)
+struct TabBox { index: u64,id: u64,rect: ui.Rect }
+struct TabDrag { target: TabTarget,from: u64,count: u64,to: u64,travelled: bool = false }
+
+fn Desk.pinned_count(d: Desk) -> u64 {
+    for i in 0..d.tabs.len() { if !d.tabs[i].pinned { return i } }
+    d.tabs.len()
+}
+
+/// Moving a document must never select it, refresh a parked table or change
+/// the owner of a pending edit. Split partners and workers already use ids.
+fn Desk.move_document(mut d: Desk,from: u64,to: u64) {
+    if from == to || from >= d.tabs.len() || to >= d.tabs.len() { return }
+    let pos = from
+    while pos != to {
+        let next = if pos < to { pos+1 } else { pos-1 }
+        d.tabs.swap(pos,next)
+        if d.active == pos { d.active = next }
+        else if d.active == next { d.active = pos }
+        pos = next
+    }
+    d.strip = StripPosition {}
+}
+
+fn Desk.drop_index(d: Desk,from: u64,to: u64) -> u64 {
+    let pins = d.pinned_count()
+    if from < pins { std.num.min(pins-1,to) } else { std.num.clamp(to,pins,d.tabs.len()-1) }
+}
+
+fn Desk.arrange_tab(mut d: Desk,target: TabTarget,change: TabChange) {
+    if !d.can_navigate() { return }
+    let i = d.tab_for(target.tab) ?? return
+    if d.tabs[i].table != target.table { return }
+    d.tab_drag = .None
+    match change {
+        .Pin(on) => {
+            if d.tabs[i].pinned == on { return }
+            let end = d.pinned_count()
+            if d.preview_tab == .Some(target.tab) { d.preview_tab = .None }
+            d.tabs[i].pinned = on
+            d.move_document(i,if on { end } else { end-1 })
+        }
+        .Step(right) => d.move_document(i,d.drop_index(i,if right { i+1 } else { std.u64.saturating_sub(i,1) }))
+    }
+}
+
+fn Desk.measure_tabs(mut d: Desk,scene: ui.Scene<WindowMessage>) {
+    d.tab_boxes.clear()
+    let strip = desk_root().child("top").child("documents").index(d.id)
+    if scene.rect_of(strip).is_none() { d.tab_drag = .None; return }
+    for i in 0..d.tabs.len() {
+        let id = d.tabs[i].id
+        if scene.rect_of(strip.child("doc$id")) is .Some(rect) {
+            d.tab_boxes.push(TabBox { index: i,id,rect })
+        }
+    }
+}
+
+/// A short release is a click. During a drag the strip stays put until
+/// release, so the drop target always comes from the displayed geometry.
+fn Desk.drag_tab(mut d: Desk,target: TabTarget,e: ui.DragEvent) -> bool {
+    let old = std.mem.replace(mut d.tab_drag,.None)
+    if !d.can_navigate() || e.kind is .Cancel { return false }
+    let i = d.tab_for(target.tab) ?? return false
+    if d.tabs[i].table != target.table { return false }
+    if e.kind is .Start {
+        d.tab_drag = .Some(TabDrag { target: target.clone(),from: i,to: i,count: d.tabs.len() })
+        return false
+    }
+    let drag = move old ?? return false
+    if drag.target != target || drag.from != i || drag.count != d.tabs.len() { return false }
+    if e.dx > 5.0 || e.dx < -5.0 { drag.travelled = true }
+    if !drag.travelled && e.kind is .End {
+        return e.x >= e.rect.x && e.x < e.rect.x+e.rect.w && e.y >= e.rect.y && e.y < e.rect.y+e.rect.h
+    }
+    drag.to = i
+    if drag.travelled && e.y >= e.rect.y-12.0 && e.y <= e.rect.y+e.rect.h+12.0 {
+        for b in d.tab_boxes {
+            if b.index >= d.tabs.len() || d.tabs[b.index].id != b.id { return false }
+            if e.x >= b.rect.x-1.5 && e.x < b.rect.x+b.rect.w+1.5 { drag.to = d.drop_index(i,b.index); break }
+        }
+    }
+    if e.kind is .End { d.move_document(i,drag.to) }
+    else { d.tab_drag = .Some(move drag) }
+    false
+}

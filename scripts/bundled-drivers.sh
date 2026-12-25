@@ -74,6 +74,9 @@ fi
   ./configure --quiet --disable-rpath --without-icu --without-readline --without-zlib \
     --with-ssl=openssl --with-includes="$work/$tls/include" --with-libraries="$work/$tls"
   "$make" -s -j "$jobs" -C src/backend generated-headers
+  # libpq and libpgport can both generate this header line by line. Finish
+  # it before either parallel submake can read a partially written file.
+  "$make" -s -C src/port pg_config_paths.h
   "$make" -s -j "$jobs" -C src/interfaces/libpq all-static-lib
   install -m644 src/interfaces/libpq/libpq-fe.h src/include/postgres_ext.h "$out/include/"
 )

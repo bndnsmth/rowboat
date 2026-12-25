@@ -123,6 +123,9 @@ fn Desk.tool_input(d: Desk,action: Msg) -> bool {
         }
         .Jobs => action is .Transfer(.Diagnostics)
         .Execution => action is .Desk(.CopyDetails)
+        .Layouts(_) => action is .Layout(a) && !(a is .Open)
+        .Study(_) => action is .Study(a) && !(a is .Open(_))
+        .ConfirmWrite(f) => action is .Write(serial,_) && serial == f.serial
         .Definition(f) => action is .Desk(.DefinitionSearch(_)) || d.running == 0 && f.session == d.session_owner() &&
             (action is .Desk(.DefinitionSource(t)) && f.offers(t) ||
             action is .Desk(.CopyDefinition) && f.info is .Some(info) && !info.definition.is_empty())

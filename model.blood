@@ -77,6 +77,16 @@ struct Tunnel {
     identity_file: Option<str> = .None
 }
 
+@derive(std.Json,Copy,Eq,Show)
+enum Environment { Unset, Development, Test, Staging, Production }
+
+@derive(std.Json,Copy,Eq)
+@std.Json(deny_unknown_fields: true)
+struct WorkspaceSafety {
+    environment: Environment
+    confirm_writes: bool
+}
+
 /// Only these fields cross the saved-profile boundary. Passwords and ephemeral
 /// transport state live in the connection request, never in this record. All
 /// non-optional fields must be present on disk, including read-only policy.
@@ -99,6 +109,16 @@ struct Profile {
     ssh: Option<Tunnel> = .None
     @std.Json(omit_empty: true)
     file: Option<FileOptions> = .None
+    @std.Json(omit_empty: true)
+    safety: Option<WorkspaceSafety> = .None
+}
+
+fn Profile.environment(p: Profile) -> Environment {
+    if p.safety is .Some(s) { s.environment } else { .Unset }
+}
+
+fn Profile.confirm_writes(p: Profile) -> bool {
+    !p.read_only && p.safety is .Some(s) && s.confirm_writes
 }
 
 /// UI defaults are explicit at construction and never used by the state reader.
@@ -165,12 +185,25 @@ struct Origin { schema: str = "", table: str = "", column: str = "", oid: u32 = 
 @derive(Copy, Eq, Show, std.Json)
 enum StorageClass { Null, Integer(i64), Real(u64), Text, Blob }
 
+/// Display text alone cannot distinguish SELECT 42 from SELECT '42' in a
+/// dynamically typed result. One byte per cell, without retaining edit proof.
+const FORM_DECLARED: u8 = 0
+const FORM_OTHER: u8 = 1
+const FORM_INTEGER: u8 = 2
+const FORM_REAL: u8 = 3
+const FORM_TEXT: u8 = 4
+
+fn StorageClass.form(kind: StorageClass) -> u8 {
+    match kind { .Integer(_) => FORM_INTEGER,.Real(_) => FORM_REAL,.Text => FORM_TEXT,_ => FORM_OTHER }
+}
+
 struct Grid {
     columns: Vec<Column> = []
     references: Vec<bool> = []
     origins: Vec<Origin> = []
     rows: Vec<Vec<Cell>> = []
     storage: Vec<Vec<StorageClass>> = []
+    forms: Vec<u8> = []
     edits: Option<EditCapture> = .None
     edit_reason: str = ""
     seen: u64 = 0
@@ -181,10 +214,16 @@ struct Grid {
     complete: bool = false
 }
 
+fn Grid.cell_form(g: Grid,r: u64,c: u64) -> u8 {
+    let n = r*g.columns.len()+c
+    if n < g.forms.len() { g.forms[n] } else { FORM_DECLARED }
+}
+
 struct Report {
     // A page read before this batch may no longer belong to the current
     // transaction, even when the final session status is still Active.
     invalidate_page: bool = false
+    transaction_ended: bool = false
     results: Vec<Grid> = []
     elapsed_ms: u64 = 0
     first_row_ms: Option<u64> = .None

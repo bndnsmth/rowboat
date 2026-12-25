@@ -419,7 +419,8 @@ test "frozen prefix, scroll tracks, drag selection, fit and resizing use the sam
     let _ = sh.handle(input_at(up,214.0,85.0))
     assert sh.region()?.width() == 2 && sh.region()?.height() == 2
     assert sh.project(.Selection)?.rows[1] == [Cell.Text("1"),Cell.Text("long value 1")]
-    assert sh.handle(input_at(down,60.0,21.0)) == .Some(1)
+    assert sh.handle(input_at(down,60.0,21.0)).is_none()
+    assert sh.handle(input_at(up,60.0,21.0)) == .Some(1)
 }
 
 test "Review fits only the automatic last column and saves the uncompressed layout across sessions" {

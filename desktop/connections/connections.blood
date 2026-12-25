@@ -54,6 +54,7 @@ fn Workbench.manager_view(s: Workbench,workspace: u64) -> Option<ManagerView> {
 
 enum ManagerJob {
     None
+    CreateSample
     File(Entry)
     Preview(str)
     Export
@@ -72,6 +73,8 @@ struct ProfileDefinitions {
     filters: Vec<str> = []
     dashboards: Vec<str> = []
     metrics: Vec<str> = []
+    layouts: Vec<str> = []
+    favorites: Vec<str> = []
 }
 
 fn ProfileDefinitions.for_owner(state: State,id: str) -> ProfileDefinitions {
@@ -85,11 +88,17 @@ fn ProfileDefinitions.for_owner(state: State,id: str) -> ProfileDefinitions {
     for m in state.custom_metrics {
         if m.connection_id == id { result.metrics.push(digest_text(std.json.encode(m))) }
     }
+    for layout in state.layouts {
+        if layout.key.owner == id { result.layouts.push(digest_text(std.json.encode(layout))) }
+    }
+    for favorite in state.favorites {
+        if favorite.owner == id { result.favorites.push(digest_text(std.json.encode(favorite))) }
+    }
     result
 }
 
 fn ProfileDefinitions.any(d: ProfileDefinitions) -> bool {
-    !d.filters.is_empty() || !d.dashboards.is_empty() || !d.metrics.is_empty()
+    !d.filters.is_empty() || !d.dashboards.is_empty() || !d.metrics.is_empty() || !d.layouts.is_empty() || !d.favorites.is_empty()
 }
 
 struct Manager {
@@ -113,7 +122,7 @@ struct Manager {
 }
 
 fn Manager.writing(m: Manager) -> bool {
-    m.task is .Export || m.task is .Save(_,_) || m.task is .ClearPrevious(_,_,_) || m.task is .Remove(_)
+    m.task is .CreateSample || m.task is .Export || m.task is .Save(_,_) || m.task is .ClearPrevious(_,_,_) || m.task is .Remove(_)
 }
 fn Manager.compact_session(m: Manager) -> bool { m.session_only && !m.session_fields }
 fn Manager.browsing(m: Manager) -> bool { m.page is .List || m.page is .Details }
@@ -137,6 +146,7 @@ fn Workbench.profile_reason(s: Workbench,export: bool = false) -> str {
 
 enum ManageMsg {
     Back
+    TryRowboat
     Recover
     Search(str)
     Browse(u64,ProfileMove)
@@ -163,6 +173,8 @@ enum ManageMsg {
     Remember
     Acknowledge(ReplacementReview)
     ReadOnly
+    Environment(Environment)
+    ConfirmWrites
     Create
     Test
     Save(bool)
@@ -198,7 +210,7 @@ fn Manager.accepts(m: Manager,d: EngineDescriptor,saved: bool,action: ManageMsg)
         .Remember => full && credentials
         .Forget => saved && credentials && (full || m.page is .Remove)
         .Create => full && Entry.Path.enabled(d)
-        .ReadOnly => full
+        .ReadOnly | .Environment(_) | .ConfirmWrites => full
         .EditSession => m.page is .Edit && m.compact_session()
         .Save(connect) => m.page is .Edit && (connect || !m.session_only)
         .Test => m.page is .Edit
@@ -209,9 +221,50 @@ fn Manager.accepts(m: Manager,d: EngineDescriptor,saved: bool,action: ManageMsg)
 fn Workbench.accepts_connection(s: Workbench,action: ManageMsg) -> bool {
     if !s.manager.accepts(s.draft.engine.descriptor(),s.draft.original.is_some(),action) { return false }
     match action {
+        .TryRowboat => s.offer_sample() && !s.headless && s.manager.job == 0 && s.pending == 0
         .Type(e,_) | .Choice(e) => !(e.section() is .Ssh) || s.draft.net.ssh
         _ => true
     }
+}
+
+/// Filtering the rail down to zero matches never makes this a first run.
+fn Workbench.offer_sample(s: Workbench) -> bool {
+    s.browser && s.options.is_none() && s.manager.page is .List && s.state.connections.is_empty() &&
+        s.writable && !s.has_storage_error() && s.assign.is_none() && s.reconnect.is_none()
+}
+
+fn Workbench.open_sample(mut s: Workbench,move shop: SampleShop,pool: Workers,store: Store)
+    needs { StatePublication,std.sys.Fs } fails { Error } {
+    let examples = shop.examples()
+    {
+        // A failed durable save can have published the new state. Only
+        // unlink an unpublished file when the on-disk state confirms it.
+        errdefer {
+            if (try store.load()) is .Ok(saved) && saved.connections.is_empty() {
+                remove_sample(shop.profile,shop.file)
+            }
+        }
+        if !s.accepts_connection(.TryRowboat) || s.owner(shop.profile.id).is_some() {
+            fail .Conflict("Connections changed during sample setup.")
+        }
+        let next = s.state.clone()
+        next.merge([shop.profile.clone()])?
+        for q in examples { next.save_query(q,.None)? }
+        s.publish(store,move next)?
+    }
+    let i = s.new_space(shop.profile)
+    let start = s.spaces[i].sample_tabs(examples,move shop.target)
+    s.connect(pool,Request { profile: move shop.profile })?
+    s.autorun = .Some(move start)
+}
+
+fn Desk.sample_tabs(mut d: Desk,examples: Vec<LibraryCopy>,move target: str) -> StartupRun {
+    d.tabs[0].editor = Editor.new(examples[0].snippet.sql,d.engine)
+    d.tabs[0].bind(.Saved { baseline: examples[0].clone() })
+    for n in 1..examples.len() { d.open_copy(examples[n].clone()) }
+    d.focus_sql(0)
+    StartupRun { workspace: d.id,tab: d.tabs[0].id,text: d.tabs[0].editor.text.clone(),
+        revision: d.tabs[0].editor.document.rev(),target: .Some(move target) }
 }
 
 fn matching_profiles(s: State, query: str) -> Vec<u64> {
@@ -351,6 +404,8 @@ fn Workbench.remove_profile(mut s: Workbench, p: Profile, store: Store) needs { 
     }
     if next.last_connection_id == .Some(p.id.clone()) { next.last_connection_id = .None }
     next.saved_filters.retain { f => f.connection_id != p.id }
+    next.layouts.retain { layout => layout.key.owner != p.id }
+    next.favorites.retain { item => item.owner != p.id }
     next.dashboards.retain { b => b.connection_id != p.id }
     next.custom_metrics.retain { m => m.connection_id != p.id }
     next.preferences.ai.investigation_connections.remove(p.id)
@@ -376,6 +431,16 @@ fn Workbench.save_profile(mut s: Workbench, p: Profile, store: Store) needs { St
         }
     } else { next.merge([p.clone()])? }
     s.publish(store,move next)?
+    // Session-only destinations keep their own policy until reconnected.
+    if changed && s.owner(p.id) is .Some(i) {
+        let live = s.spaces[i].profile
+        if live.same_login(p) || live.engine == p.engine && live.file is .Some(a) && p.file is .Some(b) && a.path == b.path {
+            if s.draft.original is .Some(old) && old.safety != p.safety {
+                s.spaces[i].profile.safety = p.safety
+                s.spaces[i].tool_serial += 1
+            }
+        }
+    }
     if changed && s.owner(p.id) is .Some(i) && s.spaces[i].assistant.open {
         s.spaces[i].assistant.surface += 1
         if s.spaces[i].assistant.confirm {
@@ -497,6 +562,11 @@ fn Workbench.finish_manager(mut s: Workbench, move done: Finished, pool: Workers
     s.notice("")
     match move task {
         .None => ()
+        .CreateSample => match move done.answer {
+            .Failed(e) => fail e
+            .SampleCreated(shop) => s.open_sample(move shop,pool,store)?
+            _ => fail .Conflict("Missing sample database.")
+        }
         .File(e) => {
             if !s.accepts_connection(.Choice(e)) { return }
             if done.answer is .Failed(err) { fail err.clone() }
@@ -628,6 +698,7 @@ fn Workbench.manage(mut s: Workbench, move action: ManageMsg, pool: Workers, hos
     if !(action is .Acknowledge(_) || action is .Save(_) || action is .Test) { s.draft.expire_replacement() }
     match move action {
         .Section(_) | .Search(_) | .Browse(_,_) | .Select(_,_) | .Recover | .CopyUrl | .PreviewPage(_) => ()
+        .TryRowboat => s.manage_job(pool,.CreateSample,.CreateSample(store.path.clone()),"Creating sample shop…")?
         .Back => {
             if s.manager.page is .List && s.active < s.spaces.len() && !s.spaces[s.active].separate { s.browser = false; s.assign = .None }
             s.reset_form(pool)
@@ -738,6 +809,11 @@ fn Workbench.manage(mut s: Workbench, move action: ManageMsg, pool: Workers, hos
             s.draft.read_only = !s.draft.read_only
             if s.draft.engine.supports(.DatabaseFile) { s.draft.create = false }
         }
+        .Environment(env) => {
+            s.draft.environment = env
+            if env is .Production { s.draft.confirm_writes = true }
+        }
+        .ConfirmWrites => s.draft.confirm_writes = !s.draft.confirm_writes
         .Create => {
             s.draft.create = !s.draft.create
             s.draft.read_only = false

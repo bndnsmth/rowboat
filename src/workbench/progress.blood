@@ -82,7 +82,7 @@ fn origin_cost(origins: Vec<Origin>) -> u64 {
     bytes
 }
 fn Grid.retained(g: Grid) -> u64 {
-    let bytes = schema_cost(g.columns)+origin_cost(g.origins)+g.references.len()
+    let bytes = schema_cost(g.columns)+origin_cost(g.origins)+g.references.len()+g.forms.len()
     for row in g.rows { bytes += row_cost(row) }
     for types in g.storage { bytes += 48+32*types.len() }
     if g.edits is .Some(capture) { bytes += capture.retained }

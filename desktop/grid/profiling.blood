@@ -1,0 +1,171 @@
+namespace rowboat
+
+/// Shared by profiles and charts. A numeric-looking string remains a label.
+/// In SQLite the storage class takes precedence over the declared affinity.
+fn numeric_cell(g: Grid,r: u64,c: u64,declared: bool) -> bool {
+    let form = g.cell_form(r,c)
+    form == FORM_INTEGER || form == FORM_REAL || form == FORM_DECLARED && declared
+}
+
+fn chart_number(g: Grid,r: u64,c: u64,declared: bool) -> Option<f64> {
+    if !numeric_cell(g,r,c,declared) { return .None }
+    let .Text(text) = g.rows[r][c] else { return .None }
+    if text.len() > 1024 || !finite_decimal(text) { return .None }
+    let n = std.num.parse_f64(text) ?? return .None
+    if !std.f64.is_finite(n) || n == 0.0 && !(number_order(text,"0") is .Equal) { return .None }
+    .Some(n)
+}
+
+/// Subtracting opposite signed finite extremes can itself overflow.
+fn plot_ratio(value: f64,lo: f64,hi: f64) -> f32 {
+    if hi <= lo { return 0.5 }
+    let span = hi-lo
+    let ratio = if std.f64.is_finite(span) { (value-lo)/span }
+        else { (value/2.0-lo/2.0)/(hi/2.0-lo/2.0) }
+    clamp(ratio.to_f32(),0.0,1.0)
+}
+
+@derive(Copy)
+struct Frequency { row: u64,count: u64 }
+
+struct ColumnProfile {
+    column: u64
+    scanned: u64 = 0
+    nulls: u64 = 0
+    distinct: u64 = 0
+    numeric: u64 = 0
+    minimum: str = ""
+    maximum: str = ""
+    common: Vec<Frequency> = []
+    histogram: Vec<u64> = []
+}
+
+fn Sheet.profile_column(sh: Sheet,c: u64) -> ColumnProfile {
+    let g = sh.source
+    let declared = numeric_type(g.columns[c].data_type)
+    let result = ColumnProfile { column: c }
+    let order = Vec.new<u64>()
+    let numbers = Vec.new<f64>()
+    let bytes = 0u64
+    let first = 0u64
+    let last = 0u64
+    for i in 0..std.num.min(20000u64,sh.visible.len()) {
+        let r = sh.visible.at(i)
+        let value = g.rows[r][c]
+        bytes += value.bytes()
+        if bytes > 8*MIB { break }
+        result.scanned += 1
+        if value is .Null { result.nulls += 1; continue }
+        order.push(r)
+        if numeric_cell(g,r,c,declared) && value is .Text(text) && finite_decimal(text) {
+            if result.numeric == 0 || cell_order(value,g.rows[first][c],true) is .Less { first = r }
+            if result.numeric == 0 || cell_order(value,g.rows[last][c],true) is .Greater { last = r }
+            result.numeric += 1
+            if chart_number(g,r,c,declared) is .Some(n) { numbers.push(n) }
+        }
+    }
+    if order.is_empty() { return result }
+    order.sort_by(|a: u64,b: u64| -> std.Ordering {
+        let forms = g.cell_form(a,c).cmp(g.cell_form(b,c))
+        if forms is .Equal { exact_order(g.rows[a][c],g.rows[b][c]) } else { forms }
+    })
+    if result.numeric == 0 { first = order[0]; last = order[order.len()-1] }
+    result.minimum = diff_label(g,first,c,100)
+    result.maximum = diff_label(g,last,c,100)
+    let i = 0u64
+    while i < order.len() {
+        let row = order[i]
+        let start = i
+        i += 1
+        while i < order.len() && g.cell_form(row,c) == g.cell_form(order[i],c) && g.rows[row][c] == g.rows[order[i]][c] { i += 1 }
+        result.common.push(Frequency { row,count: i-start })
+    }
+    result.distinct = result.common.len()
+    result.common.sort_by(|a: Frequency,b: Frequency| -> std.Ordering {
+        if a.count == b.count { a.row.cmp(b.row) } else { b.count.cmp(a.count) }
+    })
+    if !numbers.is_empty() && numbers.len() == result.numeric {
+        let lo = numbers[0]
+        let hi = lo
+        for n in numbers { lo = std.num.min(lo,n); hi = std.num.max(hi,n) }
+        if hi > lo {
+            result.histogram = [0u64 for _ in 0..8]
+            for n in numbers {
+                let bucket = std.num.min(7u64,positive(8.0*plot_ratio(n,lo,hi)))
+                result.histogram[bucket] += 1
+            }
+        }
+    }
+    result
+}
+
+fn fraction_label(count: u64,n: u64) -> str {
+    if n == 0 { return "—" }
+    let tenths = (count*1000+n/2)/n
+    if count > 0 && tenths == 0 { return "<0.1%" }
+    if count < n && tenths == 1000 { return ">99.9%" }
+    if tenths%10 == 0 { "${tenths/10}%" } else { "${tenths/10}.${tenths%10}%" }
+}
+
+fn profile_stat(mut v: ui.View<Msg>,key: str,name: str,value: str,p: Palette) {
+    let style = box_style(mut v,p.panel,p.line,8.0)
+    v.col(key,ui.Box { w: .Fill,pad: ui.Insets.all(12.0),gap: 6.0,style }) { mut v =>
+        p.single(mut v,"name",name,p.muted,.Fill,12.0,ui.FACE_MEDIUM)
+        p.single(mut v,"value",value,p.text,.Fill,16.0,ui.FACE_SEMIBOLD)
+        v.describe(0,"$name · $value")
+    }
+}
+
+fn profile_view(mut v: ui.View<Msg>,sh: Sheet,f: ColumnProfile,p: Palette,width: f32,offset: u64) {
+    let col = sh.source.columns[f.column]
+    v.row("column",ui.Box.row(8.0)) { mut v =>
+        study_axis(mut v,"choose","Column",sh,.Some(f.column),.Column,p,width*0.56)
+        p.single(mut v,"type",col.data_type,p.muted,.Fill,13.0,ui.FACE_MONO)
+    }
+    v.scroll("frequency${f.column}-$offset",ui.Box { h: .Fill,gap: 12.0 }) { mut v =>
+        v.row("stats",ui.Box.row(9.0)) { mut v =>
+            profile_stat(mut v,"total","Rows","${f.scanned}",p)
+            profile_stat(mut v,"unique","Distinct non-NULL","${f.distinct}",p)
+            profile_stat(mut v,"missing","SQL NULL","${f.nulls} · ${fraction_label(f.nulls,f.scanned)}",p)
+        }
+        if f.distinct > 0 {
+            let prefix = if f.numeric > 0 { "Numeric " } else { "" }
+            v.row("limits",ui.Box.row(9.0)) { mut v =>
+                profile_stat(mut v,"min","${prefix}Min",f.minimum,p)
+                profile_stat(mut v,"max","${prefix}Max",f.maximum,p)
+            }
+        }
+        if !f.histogram.is_empty() {
+            p.label(mut v,"distribution","Distribution   ·   ${f.numeric} numeric   ·   8 equal intervals",p.body,13.0,ui.FACE_MEDIUM)
+            let peak = 1u64
+            for count in f.histogram { peak = std.num.max(peak,count) }
+            v.row("histogram",ui.Box { h: .Fixed(94.0),align: .End,gap: 6.0 }) { mut v =>
+                for i in 0..f.histogram.len() {
+                    let count = f.histogram[i]
+                    let ink = fill(mut v,blend(p.panel,p.accent,52+i.to_u32()*6))
+                    v.col("bucket$i",ui.Box { w: .Fill,align: .Center,gap: 4.0 }) { mut v =>
+                        p.label(mut v,"n","$count",p.body,12.0)
+                        v.describe(0,"Interval ${i+1} of 8 · $count")
+                        v.rect("bar",ui.Box { w: .Fill,h: .Fixed(1.0+68.0*count.to_f32()/peak.to_f32()),style: ink })
+                    }
+                }
+            }
+        }
+        if !f.common.is_empty() {
+            p.label(mut v,"title","Most frequent values",p.body,13.0,ui.FACE_SEMIBOLD)
+            for j in offset..std.num.min(f.common.len(),offset+STUDY_PAGE) {
+                let item = f.common[j]
+                let value = diff_label(sh.source,item.row,f.column,100)
+                let share = fraction_label(item.count,f.scanned)
+                v.row("value$j",ui.Box.row(10.0)) { mut v =>
+                    p.single(mut v,"name",value,p.text,.Fixed(width*0.36),13.0,ui.FACE_MONO)
+                    v.describe(0,"$value · ${item.count} · $share")
+                    let ink = fill(mut v,p.accent)
+                    v.rect("fill",ui.Box { w: .Fixed((width*0.35)*item.count.to_f32()/f.common[0].count.to_f32()),h: .Fixed(9.0),style: ink })
+                    v.space()
+                    p.label(mut v,"count","${item.count}   ·   $share",p.body,13.0)
+                }
+            }
+        }
+    }
+}

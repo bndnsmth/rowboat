@@ -107,7 +107,7 @@ fn pg_details(t: Table,move columns: Vec<Column>) -> TableDetails needs { Databa
     details
 }
 
-fn pg_relationships(t: Table) -> Vec<Relationship> needs { Database } fails { Error } {
+fn pg_relationships(t: Table,incoming: bool = true) -> Vec<Relationship> needs { Database } fails { Error } {
     let rows = metadata(sql"""
         SELECT con.conname,n.nspname,c.relname,rn.nspname,rc.relname,a.attname,ra.attname,NOT a.attnotnull,
                con.confupdtype, con.confdeltype
@@ -117,7 +117,7 @@ fn pg_relationships(t: Table) -> Vec<Relationship> needs { Database } fails { Er
         JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num
         JOIN pg_catalog.pg_attribute ra ON ra.attrelid=rc.oid AND ra.attnum=con.confkey[k.ord::int]
         WHERE con.contype='f' AND ((n.nspname=${t.schema} AND c.relname=${t.name})
-            OR (rn.nspname=${t.schema} AND rc.relname=${t.name}))
+            OR ($incoming::boolean AND rn.nspname=${t.schema} AND rc.relname=${t.name}))
         ORDER BY n.nspname,c.relname,con.conname,k.ord
     """)?
     let out: Vec<Relationship> = []

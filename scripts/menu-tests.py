@@ -65,7 +65,8 @@ class Driver(access["Driver"]):
         self.key("Escape")
         self.key("F6")
         self.key("Home", "ctrl")
-        self.open_menu("Clipboard actions", "TSV")
+        # AT-SPI can return "TSV with headers" before the plain TSV action.
+        self.open_menu("Clipboard actions", "TSV · Ctrl Shift C")
         self.snap("clipboard")
         self.key("Down")
         self.key("Return")

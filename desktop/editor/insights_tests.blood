@@ -1,0 +1,209 @@
+namespace rowboat
+
+test "live SQL hints show actual SQLite types, resolve aliases and CTEs and never execute draft statements" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-insights")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        provide { Connected(db,ticket) } {
+            let _ = select_sql("CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'private')")?
+            let _ = select_sql("INSERT INTO customers VALUES(1,'red')")?
+            let cache = CompletionCache {}
+            let sql = "SELECT c.name, c.typo, 'c.missing' FROM main.customers AS c /* c.bad */; DELETE FROM customers"
+            let notes = cache.inspect_sql(sql,"main")?
+            assert notes.issues.len() == 1 && notes.issues[0].title.contains("c.typo")
+            assert notes.issues[0].span.start == sql.find("typo")?
+            let found = false
+            for n in notes.hints {
+                if n.span.start == sql.find("name")? {
+                    assert n.title.contains("TEXT") && n.title.contains("NOT NULL") && n.detail.contains("customers")
+                    found = true
+                }
+                assert !n.title.contains("private") && !n.detail.contains("private")
+            }
+            assert found && cache.index.len() == 1 && cache.index[0].details.len() == 1
+            assert scalar("SELECT name FROM customers WHERE id=1")? == "red"
+            let nested = "SELECT * FROM customers c WHERE EXISTS (SELECT 1 WHERE c.na)"
+            let offer = cache.suggest(nested,nested.find("na)")?+2,"main",false)?
+            assert offer.items.len() == 1 && offer.items[0].label == "name" && offer.items[0].detail.contains("TEXT")
+            let cte = "WITH q AS (SELECT name AS label FROM customers) SELECT q.label, q.nope FROM q"
+            let annotated = cache.inspect_sql(cte,"main")?
+            assert annotated.issues.len() == 1 && annotated.issues[0].title.contains("q.nope")
+            let unknown = cache.inspect_sql("SELECT x.id FROM nowhere x","main")?
+            assert unknown.issues.len() == 1 && unknown.issues[0].title.contains("Relation")
+            let fields = cache.inspect_sql("SELECT rowid, nam, name AS display FROM customers WHERE id IS NOT DISTINCT FROM id ORDER BY display","main")?
+            assert fields.issues.len() == 1 && fields.issues[0].title == "Unknown column · nam"
+            let _ = select_sql("ALTER TABLE customers ADD COLUMN nam TEXT")?
+            let _ = cache.suggest("SELECT na FROM customers",9,"main",true)?
+            assert cache.inspect_sql("SELECT nam FROM customers","main")?.issues.is_empty()
+            let _ = select_sql("BEGIN")?
+            let passive = CompletionCache {}
+            let local = passive.inspect_sql("SELECT c.typo FROM customers c","main")?
+            assert local.hints.is_empty() && local.issues.is_empty() && passive.index.is_empty()
+            let _ = select_sql("ROLLBACK")?
+        }
+    }
+}
+
+test "draft inspection bounds relation reads and annotations without losing warm columns" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-insight-budget")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("test")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        provide { Connected(db,ticket) } {
+            let cache = CompletionCache {}
+            for i in 0..33 { let _ = select_sql("CREATE TABLE t$i (id INTEGER)")? }
+            let _ = cache.inspect_sql("SELECT * FROM t0,t1,t2,t3,t4,t5,t6,t7,t8","main")?
+            assert cache.index.len() == 1 && cache.index[0].details.is_empty()
+            for i in 0..33 { let _ = cache.inspect_sql("SELECT id FROM t$i","main")? }
+            assert cache.index[0].details.len() == 32 && cache.index[0].loaded.len() == 32
+            let warm = cache.inspect_sql("SELECT x.id FROM t0 x","main")?
+            assert warm.hints[1].title.contains("INTEGER")
+            let repeated = "x.missing, x.id, ".repeat(500)
+            let notes = cache.inspect_sql("SELECT ${repeated}x.id FROM t0 x","main")?
+            assert notes.hints.len() == 512 && notes.issues.len() == 32
+            let padding = " ".repeat(262144)
+            let large = cache.inspect_sql("SELECT * FROM t0$padding","main")?
+            assert large.hints.is_empty() && large.issues.is_empty()
+        }
+    }
+}
+
+test "correlated aliases follow the nearest scope and do not leak across a FROM subquery or UNION" {
+    provide { LocalColumns } {
+        for e in [Engine.PostgreSQL,.SQLite] {
+            let index = NameIndex { engine: e,path: ["main"] }
+            index.add(Table { schema: "main",name: "customers" })?
+            index.add(Table { schema: "main",name: "orders" })?
+            index.remember(0,["customer_id"])?
+            index.remember(1,["order_id"])?
+            for i in 0..4 {
+                let sql = match i {
+                    0 => "SELECT * FROM customers c WHERE EXISTS (SELECT c. FROM orders o)"
+                    1 => "SELECT * FROM customers c WHERE EXISTS (SELECT c. FROM orders c)"
+                    2 => "SELECT * FROM customers c JOIN (SELECT c. FROM orders o) x ON TRUE"
+                    _ => "SELECT * FROM customers c UNION SELECT c. FROM orders o"
+                }
+                let offered = complete_at(sql,sql.find("c.")?+2,20,mut index)?
+                if i < 2 {
+                    assert offered.items.len() == 1 && offered.items[0].label == (if i == 0 { "customer_id" } else { "order_id" })
+                } else { assert offered.items.is_empty() }
+            }
+        }
+    }
+}
+
+test "live draft diagnostics use UTF-8 byte ranges and follow pane scrolling" {
+    let sql = "SELECT '雪', FROM things WHERE"
+    let ed = Editor.new(sql,.SQLite)
+    ed.insights = local_insights(sql,.SQLite)?
+    assert ed.insights.issues.len() == 2 && ed.insights.issues[0].span.start == sql.find(",")?
+    let r = ui.Rect.new(35.0,80.0,460.0,185.0)
+    ed.left.scroll_x = 18.0
+    let x = r.x+58.0+ed.column(sql.find(",")?).to_f32()*ed.left.advance-18.0
+    assert ed.note_at(ed.left,r,x+2.0,r.y+16.0) is .Some((n,rect)) && n == 0 && rect.x == x
+    assert ed.note_at(ed.left,r,r.x+55.0,r.y+67.0).is_none()
+    let invalid = Editor.new("SELECT ('雪'",.PostgreSQL)
+    assert invalid.insights.issues.len() == 1 && invalid.insights.issues[0].title.contains("Unclosed")
+    let ok = local_insights("SELECT 'WHERE' /* SELECT FROM */ FROM things -- WHERE",.SQLite)?
+    assert ok.issues.is_empty()
+}
+
+test "idle draft checks debounce, stay local while offline and drop stale worker results" {
+    provide { std.sys.Host } {
+        let pool = Workers.new()
+        defer pool.close()
+        let state = State {}
+        for i in 0..5 {
+            let d = Desk.new(1,Profile.offline(),Explorer {},i != 0)
+            d.tabs[0].editor = Editor.new("SELECT 1 WHERE",.SQLite)
+            d.inspect_draft(pool,100,true)
+            d.inspect_draft(pool,200,true)
+            assert pool.inputs[1].try_recv().is_err() && d.inspect_at > 200
+            d.inspect_draft(pool,500000000,true)
+            let job = pool.inputs[1].try_recv()?
+            assert job.work is .Complete { mode: .Inspect,local,.. } && local.is_some() == (i == 0)
+            let notes = local_insights(d.tabs[0].editor.text,.SQLite)?
+            match i {
+                1 => d.tabs[0].editor = Editor.new("SELECT 2",.SQLite)
+                2 => d.explorer.selected = "other"
+                3 => d.generation += 1
+                4 => d.new_tab("SELECT 3")
+                _ => ()
+            }
+            let _ = d.finish(Finished { key: job.key,answer: .Insights(move notes) },mut state)
+            assert d.inspecting == 0 && d.running == 0 && d.tabs[d.active].editor.insights.issues.is_empty() == (i != 0)
+            retire(job.key.serial,pool.gate)
+        }
+    }
+}
+
+test "smart SQL proposes only unambiguous projections, spelling and complete declared join keys" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-smart-sql")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        provide { Connected(db,ticket) } {
+            let _ = select_sql("CREATE TABLE parent(id INTEGER, region TEXT, name TEXT, game TEXT, \"say\"\"hi\" TEXT, PRIMARY KEY(id,region))")?
+            let _ = select_sql("CREATE TABLE child(id INTEGER, zone TEXT, FOREIGN KEY(id,zone) REFERENCES parent(id,region))")?
+            let cache = CompletionCache {}
+            let sql = "SELECT '雪', p.* FROM parent p JOIN child c ON /* add here */ WHERE 1=1;"
+            let edits = cache.inspect_sql(sql,"main")?.fixes
+            assert edits.len() == 2 && edits[0].span.start == sql.find("*")? && edits[0].span.end == edits[0].span.start+1
+            assert edits[0].text == "\"id\", \"p\".\"region\", \"p\".\"name\", \"p\".\"game\", \"p\".\"say\"\"hi\""
+            assert edits[1].text == " \"c\".\"id\" = \"p\".\"id\" AND \"c\".\"zone\" = \"p\".\"region\""
+            assert edits[1].span.start == sql.find(" /*")? && edits[1].span.start == edits[1].span.end
+            let corrected = cache.inspect_sql("SELECT nmae FROM parent","main")?
+            assert corrected.fixes.len() == 1 && corrected.fixes[0].text == "\"name\""
+            for draft in ["SELECT fame FROM parent","SELECT COUNT(*), id * id FROM parent",
+                          "SELECT * FROM child JOIN parent USING (id)","SELECT * FROM child NATURAL JOIN parent",
+                          "SELECT p.id FROM child c JOIN parent p ON c.id=p.id","SELECT 1 FROM child CROSS JOIN parent",
+                          "SELECT * FROM absent","SELECT 'p.*' FROM parent p /* JOIN child c */"] {
+                assert cache.inspect_sql(draft,"main")?.fixes.is_empty()
+            }
+            let _ = select_sql("BEGIN")?
+            assert cache.inspect_sql(sql,"main")?.fixes.is_empty()
+            let _ = select_sql("ROLLBACK")?
+        }
+    }
+}
+
+test "smart actions are undoable and a ticket cannot edit a different revision, schema or physical session" {
+    let d = Desk.new(1,Profile.offline(),Explorer {},true)
+    let t = Table { schema: "main",name: "two\" words" }
+    d.explorer.tables.push(Relation { table: t.clone(),kind: "table" })
+    d.generate_select(t,Preferences { page_size: 50 })?
+    let sql = "SELECT *\nFROM \"main\".\"two\"\" words\"\nLIMIT 50;"
+    assert d.tabs.len() == 2 && d.tabs[1].editor.text == sql && d.running == 0
+    for i in 0..4 {
+        d.tabs[1].editor = Editor.new(sql,.SQLite)
+        let serial = 7+i
+        d.tabs[1].editor.inspection = .Some(DraftInspection { revision: d.tabs[1].editor.document.rev(),session: d.session_owner(),
+            activity: d.activity,schema: d.explorer.selected.clone(),local: false,serial })
+        d.tabs[1].editor.insights.fixes.push(SqlFix { title: "Expand",span: Span { start: 7,end: 8 },text: "\"id\"" })
+        assert d.smart_serial() == serial
+        match i {
+            0 => d.generation += 1
+            1 => d.explorer.selected = "new schema"
+            2 => d.tabs[1].editor.replace(" ",.SQLite)
+            _ => ()
+        }
+        if i < 3 { assert (try d.apply_sql_fix(serial,0)).is_err(); continue }
+        d.apply_sql_fix(serial,0)?
+        assert d.running == 0 && d.tabs[1].editor.text.starts_with("SELECT \"id\"\nFROM") && d.smart_serial() == 0
+        d.tabs[1].editor.splice(.Undo,.SQLite)
+        assert d.tabs[1].editor.text == sql && (try d.apply_sql_fix(serial,0)).is_err()
+    }
+}

@@ -12,8 +12,8 @@ fn Workbench.work_wait_ms(s: Workbench,now: u64) -> Option<u64> {
         wait = .Some(std.u64.saturating_sub(RECOVERY_DELAY_MS,age))
     }
     for d in s.spaces {
-        if d.running != 0 || d.assistant.pending != 0 || d.suggesting != 0 ||
-            d.indexing != 0 || d.discovery is .Reading(_) || d.scrolling() { return .Some(16) }
+        if d.running != 0 || d.assistant.pending != 0 || d.suggesting != 0 || d.inspecting != 0 || d.peeking != 0 ||
+            d.indexing != 0 || d.discovery is .Reading(_) || d.scrolling() || d.counting() { return .Some(16) }
         if d.suggest_at != 0 {
             // A restore or comparison may temporarily block a due offer.
             let ms = if d.suggest_at <= now { 16u64 } else { 1+(d.suggest_at-now-1)/1000000 }
@@ -32,9 +32,13 @@ fn Workbench.idle_wait_ms(s: Workbench,now: u64) -> u64 {
     let wait = s.work_wait_ms(now) ?? 1000
     for i in 0..s.spaces.len() {
         let d = s.spaces[i]
-        if d.hint_due == 0 || !d.separate && (s.browser || i != s.active) { continue }
-        let ms = if d.hint_due <= now { 1u64 } else { 1+(d.hint_due-now-1)/1000000 }
-        wait = std.num.min(wait,ms)
+        if !d.separate && (s.browser || i != s.active) { continue }
+        let peek_due = if d.peek is .Some(f) { f.due } else { 0u64 }
+        for due in [d.hint_due,d.inspect_at,peek_due] {
+            if due == 0 { continue }
+            let ms = if due <= now { 1u64 } else { 1+(due-now-1)/1000000 }
+            wait = std.num.min(wait,ms)
+        }
     }
     wait
 }
@@ -219,6 +223,7 @@ fn Workbench.turn(mut s: Workbench, pool: Workers, store: Store, writer: Archive
             }
             continue
         }
+        let transient = done.answer is .Insights(_) || done.answer is .Peek(_)
         try {
             if done.key.serial == s.manager.job {
                 provide { OrderedState(writer.states) } { s.finish_manager(move done,pool,store,writer)? }
@@ -226,7 +231,7 @@ fn Workbench.turn(mut s: Workbench, pool: Workers, store: Store, writer: Archive
             else { s.finish(move done,pool)? }
         } catch { e => s.error(e) }
         changed = true
-        recover = true
+        if !transient { recover = true }
     }
     s.raise_window(runner,0)
     let now = std.sys.Clock.now()
@@ -234,6 +239,7 @@ fn Workbench.turn(mut s: Workbench, pool: Workers, store: Store, writer: Archive
     let progress = false
     if s.poll_dashboard(pool,now) { progress = true }
     for i in 0..s.spaces.len() {
+        if s.spaces[i].tick_transaction(now) { progress = true }
         if s.spaces[i].job_progress(pool.gate,now) { progress = true }
         if s.closing.is_none() && s.restoring.is_none() && s.syncing.is_none() && s.pending == 0 &&
             s.spaces[i].discover(pool) { progress = true }
@@ -242,6 +248,8 @@ fn Workbench.turn(mut s: Workbench, pool: Workers, store: Store, writer: Archive
         if (interactive || changed) && s.spaces[i].tick_grid(now,if !interactive { .Covered } else if changed { .Presented } else { .Timer }) {
             progress = true
         }
+        if !interactive || s.spaces[i].running != 0 { s.spaces[i].stats = .None }
+        else if s.spaces[i].update_stats() { progress = true }
         if changed {
             let editing = visible && s.closing.is_none() && s.spaces[i].panel is .None && s.spaces[i].tab_close.is_none() &&
                 s.spaces[i].actions.is_none() && s.spaces[i].approval.is_none()
@@ -250,6 +258,8 @@ fn Workbench.turn(mut s: Workbench, pool: Workers, store: Store, writer: Archive
             }
         }
         let connecting = s.pending != 0 && s.target == s.spaces[i].id
+        s.spaces[i].read_peek(pool,now,interactive && !connecting && !s.headless)
+        s.spaces[i].inspect_draft(pool,now,interactive && !connecting && !s.headless)
         if !s.spaces[i].check_suggestions(pool,visible && s.closing.is_none() && !connecting) { continue }
         if s.restoring.is_none() && s.spaces[i].suggest_at != 0 && now >= s.spaces[i].suggest_at && s.spaces[i].suggesting == 0 {
             if (try s.spaces[i].completions(pool,.Automatic)).is_err() {

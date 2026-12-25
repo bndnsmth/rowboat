@@ -248,6 +248,44 @@ priv fn reveal_hint(mut app: Workbench,mut scene: ui.Scene<WindowMessage>,mut sh
     let _ = scene.step_with(app,mut shell,text,feedback_draw)
 }
 
+test "selection totals leave room for transaction actions and expose a hover label in compact windows" {
+    let d = Desk.new(7,Profile.offline("Workshop"),Explorer {},true)
+    d.transaction = .Active
+    let g = Grid { complete: true,seen: 2,columns: [Column { name: "id",data_type: "INT8" }],
+        rows: [[.Text("9007199254740993")],[.Text("2")]] }
+    d.tabs[0].store(Report { results: [move g] })
+    d.tabs[0].results[0].select(Point {},false)
+    d.tabs[0].results[0].select(Point { row: 1 },true)
+    assert d.update_stats()
+    let app = Workbench { browser: false,palette: Palette { base_size: 16.0 },spaces: [move d] }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let foot = desk_root().child("status")
+    for width in [640.0f32,760.0,985.0,1500.0] {
+        let scene = ui.Scene.open<WindowMessage>(512,width,600.0)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        let line = if width < 1500.0 { desk_root().child("selection") } else { foot }
+        let stats = line.child("statistics")
+        let last = 0.0f32
+        for i in 0..4 {
+            let r = scene.rect_of(stats.child("stat$i")) ?? fail Error.Input("Missing statistic")
+            assert r.x >= last && r.w >= 24.0 && r.h >= 24.0 && r.x+r.w <= width
+            last = r.x+r.w
+        }
+        let age = scene.rect_of(foot.child("age")) ?? fail Error.Input("Missing timer")
+        let commit = scene.rect_of(foot.child("commit")) ?? fail Error.Input("Missing Commit")
+        let rollback = scene.rect_of(foot.child("rollback")) ?? fail Error.Input("Missing Rollback")
+        assert age.x+age.w <= commit.x && commit.x+commit.w <= rollback.x && rollback.x+rollback.w <= width
+        let avg = scene.rect_of(stats.child("stat2")) ?? fail Error.Input("Missing average")
+        assert avg.y+avg.h <= age.y || last <= age.x
+        scene.input_with(mut app,.Move { x: avg.x+10.0,y: avg.y+12.0 },feedback_draw,feedback_update)
+        let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        reveal_hint(mut app,mut scene,mut shell,text)
+        assert scene.rect_of(desk_layers().child("toolHint").child("bubble")).is_some()
+    }
+}
+
 test "native hover waits for Run and timing without shifting the editor or covering its owner" {
     let app = Workbench { browser: false }
     let d = Desk.new(7,Profile.offline("Local"),Explorer {},true)
@@ -704,6 +742,7 @@ test "streamed SQLite proof binds exact rows, storage classes and origins; rejec
         let .Some(proof) = report.results[0].edits else { fail Error.Input("No editing proof") }
         assert proof.storage.len() == 2 && proof.storage[0] == [.Integer(1),.Real(1.25f64.to_bits()),.Blob]
         assert proof.storage[1] == [.Integer(2),.Text,.Null] && proof.rows == d.tabs[0].results[0].source.rows
+        assert report.results[0].forms == [FORM_INTEGER,FORM_REAL,FORM_OTHER,FORM_INTEGER,FORM_TEXT,FORM_OTHER]
         assert proof.spec.target.session == 8 && proof.spec.origins == report.results[0].origins
         for n in 0..5 {
             let copy = d.tabs[0].results[0].clone()
@@ -714,9 +753,10 @@ test "streamed SQLite proof binds exact rows, storage classes and origins; rejec
             let room = if n == 3 { origin_cost(wrong.origins)-1 } else { MIB }
             if n < 4 { assert (try copy.confirm(move wrong,room,true)).is_err() }
             else {
-                let available = origin_cost(wrong.origins)+proof.retained-1
+                let available = origin_cost(wrong.origins)+wrong.forms.len()+proof.retained-1
                 let added = copy.confirm(move wrong,available,true)?
-                assert added == origin_cost(copy.source.origins) && copy.source.edit_reason == PROOF_LIMIT
+                assert added == origin_cost(copy.source.origins)+6 && copy.source.edit_reason == PROOF_LIMIT
+                assert copy.source.cell_form(0,1) == FORM_REAL && copy.source.cell_form(1,1) == FORM_TEXT
                 assert copy.source.rows == proof.rows && copy.retained == copy.source.retained()
             }
             assert copy.source.edits.is_none()

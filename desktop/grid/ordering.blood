@@ -84,6 +84,25 @@ priv fn magnitude(s: str) -> Magnitude {
     Magnitude { rank: if minus { .Negative } else { .Positive },power,start: first,stop }
 }
 
+fn DecimalTotal.add_number(mut t: DecimalTotal,text: str) {
+    if t.overflow { return }
+    if text.len() > 1024 { t.overflow = true; return }
+    if !finite_decimal(text) { return }
+    let m = magnitude(text)
+    if t.places.is_empty() { t.places = [0i64 for _ in 0..800] }
+    t.count += 1
+    if m.rank is .Zero { return }
+    let pos = SUM_POINT.to_i64()-m.power
+    for k in m.start..m.stop {
+        let b = text.byte(k)
+        if !digit(b) { continue }
+        if pos < 16 || pos >= 790 { t.overflow = true; return }
+        let value = b.to_i64()-48
+        t.places[pos.to_u64()] += if m.rank is .Negative { -value } else { value }
+        pos += 1
+    }
+}
+
 priv fn compare_abs(a: str,x: Magnitude,b: str,y: Magnitude) -> std.Ordering {
     if x.power != y.power { return x.power.cmp(y.power) }
     let i = x.start

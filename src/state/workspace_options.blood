@@ -1,0 +1,55 @@
+namespace rowboat
+
+/// Visual settings only. Layouts never store a predicate, a query or a cell.
+@derive(std.Json,Eq)
+struct LayoutKey { owner: str, target: str, table: Option<Table>, shape: str }
+
+@derive(std.Json,Eq)
+struct SavedLayout {
+    key: LayoutKey
+    name: str
+    widths: Vec<u16>
+    hidden: Vec<u64>
+    column_order: Vec<u64>
+    frozen: Vec<u64>
+    freeze: bool
+    auto_last: bool
+}
+
+@derive(std.Json,Eq)
+struct Favorite { owner: str, target: str, table: Table }
+
+fn validate_columns(count: u64,widths: Vec<u16>,hidden: Vec<u64>,order: Vec<u64>,frozen: Vec<u64>) fails { Error } {
+    if !order.is_empty() && order.len() != count { fail .Storage("Incomplete column order") }
+    for w in widths { if w < 64 || w > 800 { fail .Storage("Invalid recovered column width") } }
+    validate_positions(count,order)?
+    validate_positions(count,hidden)?
+    validate_positions(count,frozen)?
+}
+
+priv fn validate_positions(count: u64,positions: Vec<u64>) fails { Error } {
+    let seen = Set.new<u64>()
+    for c in positions {
+        if c >= count || !seen.insert(c) { fail .Storage("Invalid column position") }
+    }
+}
+
+fn State.validate_workspace_options(s: State,owners: Map<str,ProfileEngine>) fails { Error } {
+    if s.layouts.len() > 512 || s.favorites.len() > 2048 { fail .Limit("Too many layouts or favorites") }
+    let names = Set.new<str>()
+    for layout in s.layouts {
+        let key = layout.key
+        check_text(layout.name,"Grid layout name")?
+        if key.owner.is_empty() || !owners.contains(key.owner) || !is_digest(key.target) || !is_digest(key.shape) ||
+            layout.name.trim().is_empty() || layout.name.len() > 128 || layout.widths.len() <= layout.hidden.len() ||
+            !names.insert("${std.json.encode(key)}:${layout.name}") { fail .Storage("Invalid or duplicate grid layout") }
+        if key.table is .Some(t) { t.check()? }
+        validate_columns(layout.widths.len(),layout.widths,layout.hidden,layout.column_order,layout.frozen)?
+    }
+    for fav in s.favorites {
+        fav.table.check()?
+        if fav.owner.is_empty() || !owners.contains(fav.owner) || !is_digest(fav.target) || !names.insert(std.json.encode(fav)) {
+            fail .Storage("Invalid or duplicate favorite")
+        }
+    }
+}

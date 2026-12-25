@@ -235,8 +235,10 @@ still reports its transaction state.
 The live SQLite profile records the observed main database separately
 from the configured path. A table layout digest includes device and inode.
 Existing symlinks are followed when checking the configured name, and a
-separate VFS check detects a moved file. Edit bindings depend on the
-exact JSON field order after the three cosmetic fields are removed.
+separate VFS check detects a moved file. `target_digest` and `edit_binding`
+omit the optional desktop `safety` settings. The latter omits them before
+serialization because edit bindings depend on the exact JSON field order
+after the three cosmetic fields are removed.
 Removing a field moves the last entry into its slot. These
 checks cannot distinguish a replacement PostgreSQL server that presents
 the same observable identity and data.
@@ -279,8 +281,19 @@ execution authority stay in memory.
 local document IDs. Unassigned drafts and profile IDs missing from the
 workspace list follow the explicit entries in stable
 order. `Archived.append` remaps active tabs, split partners, cursors and
-bindings together on publication. An explicit startup file has its own
+bindings together on publication. `WorkspaceView.table_slots` contains
+the increasing positions of table documents among the SQL buffers. Older
+archives with no slots put tables after SQL. `pinned` counts the leading
+pinned documents. Dragging a tab changes its position while preserving
+the IDs used by split panes, workers and outstanding edits.
+An explicit startup file has its own
 `StartupRun` bound to its workspace, document, SQL text and edit revision.
+**Try Rowboat** checks the full saved connection list before dispatch and
+again before publication. A worker reserves a new private SQLite file,
+verifies its identity and loads the sample shop in a transaction. The
+profile and three saved queries share one state publication. The first
+query uses `StartupRun` with an additional destination check against the
+file created by that job. Recovery carries no permission to rerun it.
 
 Saved table recovery has two worker steps. `ResumeTable.check` verifies
 the actual database, catalog entry and ordered column signature. The UI
@@ -402,11 +415,31 @@ the wider catalog are independently bounded. PostgreSQL applies `USAGE`
 and `SELECT` before limiting the wider catalog. The merge keeps current
 scope order, compares qualified identifiers and disambiguates components
 that contain dots or quotes. The picker ranks names locally. `PickRank`
-compares match tier, then gaps between matching Unicode scalars. The
-catalog order breaks ties.
-Completion distinguishes automatic, manual and forced refresh reads.
+compares match tier, then gaps between matching Unicode scalars. Favorites
+precede recent and remaining relations on a tie. A favorite records the
+profile ID, verified target digest and qualified name. Explorer builds
+its Favorites group from the visible catalog, so a bookmark cannot
+restore a missing relation or bypass a schema filter.
+
+Completion and draft inspection share a worker and `CompletionCache`.
 `SuggestionReads` withdraws pending work cooperatively so a foreground
 query can proceed on the same session after the active read drains.
+After 320 ms without a change, `DraftInspection` queues at most 256 KiB
+of SQL. The worker checks the tokens locally and may read catalog metadata
+on a verified idle session. It never submits the draft to a driver.
+Inspection allows 1.5 seconds for database work, up to eight relations
+per draft and 32 cached column lists. It drops column defaults and returns
+up to 512 hover hints and 32 issues with UTF-8 byte ranges. The editor
+checks the worker serial, document revision, session, activity and scope
+before displaying them. Explicit refresh invalidates the annotations.
+
+`SqlFix` describes a replacement in the inspected UTF-8 text. A pass
+offers at most 24 edits and 64 KiB of titles and replacement text. Wildcard
+expansion uses local sources in projection order. JOIN suggestions use
+outgoing foreign keys and preserve the pair order of composite keys.
+The editor rechecks the inspection ticket and applies a single undoable
+splice. Explorer generates a separate SELECT draft. Neither path submits
+a job to run the draft.
 
 `definition_references` reuses the scope analysis without a `Database`
 effect. An editor lookup selects the direct source under the caret. Each
@@ -421,6 +454,13 @@ returned name, explicit schema and current session before enabling Copy.
 clipboard, inspector and value operations attached to the displayed result
 or pin. `desktop/grid/sheet.blood` maps visible columns and rows back to
 source ordinals. `RowProjection.Identity` stores only the row count.
+`Sheet.column_order` is a permutation of physical ordinals, including
+hidden columns. `arrange` projects visible frozen columns first and
+leaves database sorting in `TableView.order`. Header drags change the
+permutation on release. A click returns the physical column for sorting.
+Named layouts store column settings under the profile ID, verified target,
+optional table name and ordered column digest. Applying a layout checks
+the displayed grid and preserves filters and row order.
 Find and sorting use `Indexed`, reusing the ordinal vector on rebuild;
 source order breaks ties. Loaded exports use the same projection type.
 Editing retains the source evidence separately from the overlay,
@@ -433,6 +473,60 @@ nodes stay with the individual sheet. Table and pin layouts stay independent.
 During delivery a value inspector can follow an unchanged physical cell
 through sorted insertions. Range actions and writes still require the
 current projection and an idle operation.
+
+`SelectionStats` visits at most 8,192 cells per turn, using the same source
+ordinals and staged overrides as clipboard projection. A changed `GridOrigin`
+discards the accumulator and invalidates copy actions. `DecimalTotal` adds
+signed digits by place, normalizes carries and divides once for the average.
+The accumulator supports 384 integer and 390 fractional places. A rounded
+average is marked in the UI. SQLite provides a storage tag per retained
+cell so dynamic numeric expressions and numeric-looking strings can be
+distinguished without retaining a second set of rows. The terminal stream
+report accounts for these tags in the result budget. SQL copy uses the
+engine's identifier and literal adapters and validates the output size
+before changing the clipboard.
+
+`StudyPanel` binds charts and column profiles to the grid origin and uses
+the visible row projection with physical column ordinals. It holds plot
+coordinates or row indices and counts. Only graphics use floating-point
+coordinates. Frequency groups compare storage tags and bytes; decimal
+extrema use the grid’s numeric ordering. `SelectionTarget` projects the
+whole primary key or a declared relationship into the SQL literal writer.
+Arbitrary query results use a `VALUES` CTE without replaying source SQL.
+
+`TimelineRun` captures the original editor revision and span before the
+terminal receipt can restore a previous grid. Only submitted runs enter
+the timeline. It shares History’s parameter error redaction. `PlanSnapshot`
+retains bounded summaries by tree position for successive plans in one
+session, tab, database and schema. Predicate changes are reported without
+printing predicate contents. Neither structure enters session recovery.
+
+`ForeignPeek` binds the hovered glyph to the physical row, column, grid
+revision and session. After 320 ms the worker verifies the destination,
+resolves one outgoing key and reads a bound parent filter in a temporary
+snapshot. The lookup has a 1.5-second deadline, a 64 KiB key limit and
+a 256 KiB response allowance. Moving away withdraws outstanding reads.
+Click-through revalidates the ticket and uses the ordinary navigation trail.
+Both paths bind the source cell's storage class. On SQLite an equality
+filter can retain an integer, real or non-UTF-8 text value. Saved filters
+keep this optional tag; decoding validates the cell representation and
+the query builder binds the value through the driver.
+
+Run & Compare passes through the usual parameter and write review. It
+reserves the previous snapshot's cost before dispatch, publishes that pin
+only after successful queueing, then pairs it with a complete result from
+the same job, document and session. Both drivers enforce the single
+statement limit. The comparison worker and mapping editor are shared with
+manual snapshots. When both inputs have SQLite storage tags, key matching
+and cell comparison use them to distinguish integer, real and text values.
+A failed rerun leaves the baseline available. Partial coverage is preserved
+for both paths.
+
+`TransactionTimer` follows the physical session generation and a monotonic
+clock, including in background workspaces. A completed transaction boundary
+can reset its age even if the batch ends in another open transaction.
+Rolling back to a savepoint invalidates cached pages but preserves the age.
+Only warning thresholds persist.
 
 A sheet's input ID includes the projection revision. Changing the displayed
 order retires pointer capture. Scrolling and resizing keep the same ID
@@ -476,6 +570,16 @@ an enabled definition and an explicit action. Each sample, its errors and
 the previous values for deltas belong to the current in-memory session.
 
 ## Reviewed operations and protocols
+
+For a writable profile with confirmation enabled, the desktop checks the
+expanded SQL batch before queuing Run. Unrecognized statements and apparent
+function calls require review. Apply and Commit have separate prompts.
+`WriteReview` captures the session, target, transaction, activity, result
+and proposed operation. Confirmation consumes the review and requires a
+match with the live workspace. Run expands its parameters again and checks
+the exact SQL. Apply still checkpoints `ApplyStarted` before dispatch.
+Neither the confirmation nor its expanded preview enters recovery.
+The check is advisory and does not change driver permissions or CLI policy.
 
 `QueryGuard` applies different admission rules to a plan, an MCP tool
 and a view definition. `PlanIntent.Estimate` and `PlanIntent.Analyze`

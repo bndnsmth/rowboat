@@ -332,6 +332,24 @@ fn Desk.prepare_batch(mut d: Desk) fails { Error } {
 /// queue. A queue or storage failure restores the original staged intent.
 fn Workbench.submit_rows(mut s: Workbench,pool: Workers,store: Store,w: ArchiveWriter)
     needs { std.sys.Clock,std.sys.Fs } fails { Error } {
+    let i = s.active
+    let d = s.spaces[i]
+    if d.profile.confirm_writes() {
+        let review = d.review_return() ?? fail .Conflict("Review this batch first")
+        let .Some(st) = d.staged else { fail .Conflict("No staged edits") }
+        let blocked = d.apply_blocked()
+        if !blocked.is_empty() { fail .Conflict(move blocked) }
+        let title = "${apply_label(st.batch.rows.len())} · ${st.marker.table.quoted()}"
+        let preview = st.preview.clone()
+        let marker = st.marker.clone()
+        s.spaces[i].confirm_write(.Rows(move review,move marker),move title,move preview)
+        return
+    }
+    s.send_rows(pool,store,w)?
+}
+
+fn Workbench.send_rows(mut s: Workbench,pool: Workers,store: Store,w: ArchiveWriter)
+    needs { std.sys.Clock,std.sys.Fs } fails { Error } {
     if s.headless || !s.writable { fail .Storage("No edits submitted · Apply requires private, writable recovery storage") }
     let i = s.active
     s.spaces[i].prepare_batch()?

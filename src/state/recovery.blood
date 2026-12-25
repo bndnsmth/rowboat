@@ -37,6 +37,10 @@ struct WorkspaceView {
     query_inspector: Option<InspectorLayout> = .None
     @std.Json(omit_empty: true)
     mirrored: Vec<u64> = []
+    // Ordinals in the combined strip, independent of session-local SQL ids.
+    @std.Json(omit_empty: true)
+    table_slots: Vec<u64> = []
+    pinned: u64 = 0
 }
 
 /// Older sessions omit the entire view. Inside an existing view, a missing
@@ -69,6 +73,10 @@ struct TableView {
     auto_last: bool
     hidden: Vec<u64>
     freeze: bool
+    @std.Json(omit_empty: true)
+    column_order: Vec<u64> = []
+    @std.Json(omit_empty: true)
+    frozen: Vec<u64> = []
     order: Vec<Ordering>
     filter: FilterRef
     inspector: Option<InspectorLayout> = .None
@@ -118,6 +126,7 @@ fn target_digest(profile: Profile, file: Option<std.sys.Stat>) -> str fails { Er
     p.name = ""
     p.color = ""
     p.group = ""
+    p.safety = .None
     let identity = "null"
     if p.file is .Some(options) {
         let .Some(stat) = file else { fail .Storage("Missing SQLite file identity") }
@@ -156,8 +165,7 @@ fn TableView.validate(view: TableView) fails { Error } {
     if !is_digest(view.target) || !is_digest(view.shape) || !view.widths.is_empty() && view.widths.len() != view.column_count {
         fail .Storage("Invalid recovered table layout")
     }
-    for w in view.widths { if w < 64 || w > 800 { fail .Storage("Invalid recovered column width") } }
-    for col in view.hidden { if col >= view.column_count { fail .Storage("Invalid hidden column") } }
+    validate_columns(view.column_count,view.widths,view.hidden,view.column_order,view.frozen)?
 }
 
 /// Catalog verification and the first row read are separate requests. The
@@ -243,6 +251,8 @@ fn TableView.resume_plan(v: TableView,check: CheckedTable,state: State,owner: st
         if changed {
             view.widths.clear()
             view.hidden.clear()
+            view.column_order.clear()
+            view.frozen.clear()
             view.freeze = false
             view.auto_last = false
             view.order.clear()
@@ -277,10 +287,14 @@ fn SessionArchive.validate(archive: SessionArchive) fails { Error } {
     let owners = Set.new<str>()
     let batches = Set.new<str>()
     let ids = Map.new<str,str>()
+    let counts = Map.new<str,u64>()
     for tab in archive.tabs {
         let key = "${tab.id}"
         if ids.contains(key) { fail .Storage("Duplicate recovery tab ID") }
-        let _ = ids.put(key,std.json.encode(tab.connection_id))
+        let owner = std.json.encode(tab.connection_id)
+        let count = counts.lookup(owner) ?? 0
+        let _ = counts.put(owner.clone(),count+1)
+        let _ = ids.put(key,move owner)
     }
     if !ids.is_empty() && !ids.contains("${archive.active_tab}") { fail .Storage("Missing active tab") }
     for layout in archive.workspaces {
@@ -294,6 +308,15 @@ fn SessionArchive.validate(archive: SessionArchive) fails { Error } {
         if layout.split_tab is .Some(split) && ids.lookup("$split") != expected { fail .Storage("Split tab belongs to a different workspace") }
         let view = layout.view
         let n = view.tables.len()
+        let total = n+(counts.lookup(std.json.encode(layout.connection_id)) ?? 0)
+        if view.pinned > total || !view.table_slots.is_empty() && view.table_slots.len() != n {
+            fail .Storage("Invalid document strip")
+        }
+        for i in 0..view.table_slots.len() {
+            if view.table_slots[i] >= total || i > 0 && view.table_slots[i-1] >= view.table_slots[i] {
+                fail .Storage("Invalid table position")
+            }
+        }
         if n > 24 || view.selected >= std.num.max(1u64,n) || view.on_table && n == 0 ||
             n != 0 && layout.connection_id.is_none() || (view.preview is .Some(i) && i >= n) {
             fail .Storage("Invalid recovered table strip")

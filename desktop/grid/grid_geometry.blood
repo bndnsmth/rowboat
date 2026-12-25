@@ -5,6 +5,7 @@ enum GridDrag {
     None
     Select(SelectionDrag)
     Resize { column: u64, start: f32, width: f32 }
+    Header { from: u64, start: f32, moved: bool, to: u64 }
     Scroll { horizontal: bool, start: f32, offset: f32, ratio: f32 }
 }
 
@@ -182,7 +183,7 @@ fn Sheet.key_column(sh: Sheet,c: u64) -> bool {
 }
 
 /// Paint, selection, wheel input and both drag axes use the same layout.
-/// If the key prefix would hide the remaining cells it scrolls with them.
+/// If frozen columns would hide the remaining cells they scroll with them.
 fn Sheet.area(sh: Sheet) -> GridArea {
     let total = sh.content_width()
     let height = sh.visible.len().to_f32()*sh.row_h
@@ -203,9 +204,9 @@ fn Sheet.area(sh: Sheet) -> GridArea {
     }
     let left = sh.gutter
     let frozen = 0u64
-    if sh.freeze {
+    if sh.freeze || !sh.frozen.is_empty() {
         for c in sh.columns {
-            if !sh.key_column(c) { break }
+            if !sh.fixed_column(c) { break }
             left += if c+1 == sh.widths.len() { last_width ?? sh.widths[c] } else { sh.widths[c] }
             frozen += 1
         }
@@ -330,7 +331,9 @@ fn Workbench.surface_sizes(mut s: Workbench,mut runner: ui.app.Runner<u64,Window
 
 priv fn Workbench.measure_workspace(mut s: Workbench,i: u64,mut window: ui.app.WindowSlot<u64,WindowMessage>,now: u64) -> bool needs { ui.WindowHost } {
     s.spaces[i].viewport_width = window.session.scene.vp().w
+    s.spaces[i].measure_tabs(window.session.scene)
     let resized = s.spaces[i].track_hint(window.session.scene,now)
+    if s.spaces[i].track_peek(window.session.scene,now) { resized = true }
     let d = s.spaces[i]
     let pinned = d.panel is .Snapshots && d.pins.page is .Grid && d.pins.running == 0
     let differences = d.panel is .Snapshots && d.pins.page is .Differences && d.pins.running == 0
@@ -493,6 +496,13 @@ fn Sheet.drag_grid(mut sh: Sheet,x: f32,y: f32) {
             return
         }
         .Resize { column,start,width } => if column < sh.widths.len() { sh.set_width(column,width+x-start) }
+        .Header { from,start,moved,.. } => {
+            let a = sh.area()
+            let to = if x >= sh.gutter && x < a.right && y >= 0.0 && y < sh.header_h {
+                std.num.min(sh.column_at(x,a),std.u64.saturating_sub(sh.columns.len(),1))
+            } else { from }
+            sh.drag = .Header { from,start,to,moved: moved || x > start+5.0 || x < start-5.0 }
+        }
         .Scroll { horizontal,start,offset,ratio } => {
             if horizontal { sh.scroll_x = offset+(x-start)*ratio }
             else { sh.scroll_y = offset+(y-start)*ratio }

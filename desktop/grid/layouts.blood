@@ -1,0 +1,186 @@
+namespace rowboat
+
+fn Sheet.fixed_column(sh: Sheet,c: u64) -> bool {
+    sh.frozen.contains(c) || sh.freeze && sh.key_column(c)
+}
+
+fn Sheet.toggle_frozen(mut sh: Sheet,c: u64) {
+    if c >= sh.source.columns.len() { return }
+    // Switching one member of a composite key to scrolling keeps its peers.
+    if sh.freeze && sh.key_column(c) {
+        for k in 0..sh.source.columns.len() { if sh.key_column(k) { let _ = sh.frozen.insert(k) } }
+        sh.freeze = false
+    }
+    if sh.frozen.contains(c) { let _ = sh.frozen.remove(c) }
+    else { let _ = sh.frozen.insert(c) }
+    sh.scroll_x = 0.0
+    sh.arrange()
+}
+
+/// A header gesture uses projected positions. Move physical ordinals in the
+/// full permutation so hidden columns survive and cells keep their evidence.
+fn Sheet.move_column(mut sh: Sheet,from: u64,to: u64) {
+    if from == to || from >= sh.columns.len() || to >= sh.columns.len() { return }
+    let source = sh.columns[from]
+    let target = sh.columns[to]
+    if sh.fixed_column(source) != sh.fixed_column(target) { return }
+    if sh.column_order.is_empty() { sh.column_order = [i for i in 0..sh.source.columns.len()] }
+    let a = 0u64
+    let b = 0u64
+    for i in 0..sh.column_order.len() {
+        if sh.column_order[i] == source { a = i }
+        if sh.column_order[i] == target { b = i }
+    }
+    while a != b {
+        let next = if a < b { a+1 } else { a-1 }
+        sh.column_order.swap(a,next)
+        a = next
+    }
+    sh.arrange()
+    sh.reveal_column(to)
+}
+
+@derive(Eq)
+enum LayoutMsg { Open, Name(str), Save, Apply(str), Delete(str), Reset }
+
+@derive(Eq)
+struct LayoutForm {
+    key: LayoutKey
+    origin: GridOrigin
+    name: str = ""
+    deleting: str = ""
+}
+
+fn Desk.layout_key(d: Desk) -> LayoutKey fails { Error } {
+    let reason = CommandAction.Layouts.reason(d)
+    if !reason.is_empty() { fail .Conflict(move reason) }
+    let tab = d.tabs[d.active]
+    LayoutKey { owner: d.profile.id.clone(),target: d.explorer.target.clone(),table: tab.table.clone(),
+        shape: column_digest(tab.results[tab.index].source.columns) }
+}
+
+fn Sheet.saved_layout(sh: Sheet,key: LayoutKey,move name: str) -> SavedLayout {
+    let view = TableView.new(key.target,key.table.clone() ?? Table { schema: "",name: "" },sh.widths.len(),key.shape)
+    sh.remember(mut view)
+    SavedLayout { key: key.clone(),name,widths: move view.widths,hidden: move view.hidden,column_order: move view.column_order,
+        frozen: move view.frozen,freeze: view.freeze,auto_last: view.auto_last }
+}
+
+fn Sheet.apply_layout(mut sh: Sheet,item: SavedLayout) fails { Error } {
+    let key = item.key
+    if item.widths.len() != sh.widths.len() || key.shape != column_digest(sh.source.columns) {
+        fail .Conflict("These columns have changed")
+    }
+    validate_columns(sh.widths.len(),item.widths,item.hidden,item.column_order,item.frozen)?
+    let view = TableView.new(key.target,key.table.clone() ?? Table { schema: "",name: "" },sh.widths.len(),key.shape)
+    view.hidden = item.hidden.clone()
+    view.column_order = item.column_order.clone()
+    view.frozen = item.frozen.clone()
+    view.widths = item.widths.clone()
+    view.freeze = item.freeze
+    view.auto_last = item.auto_last
+    view.inspector = sh.inspector_layout()
+    sh.scroll_x = 0.0
+    sh.restore_layout(view)
+}
+
+fn Sheet.reset_layout(mut sh: Sheet) {
+    sh.default_widths()
+    sh.freeze = false
+    sh.frozen.clear()
+    sh.hidden.clear()
+    sh.column_order.clear()
+    sh.scroll_x = 0.0
+    sh.arrange()
+}
+
+fn Workbench.layout_action(mut s: Workbench,move msg: LayoutMsg,store: Store) needs { StatePublication } fails { Error } {
+    let i = s.active
+    let d = s.spaces[i]
+    if msg is .Open {
+        if !(d.panel is .None) { return }
+        let f = LayoutForm { key: d.layout_key()?,origin: d.grid_origin()? }
+        s.spaces[i].open_tool(.Layouts(move f))
+        return
+    }
+    let .Layouts(form) = d.panel else { return }
+    if form.key != d.layout_key()? || form.origin != d.grid_origin()? { fail .Conflict("Reopen layouts for the current grid") }
+    let f = form.clone()
+    let t = d.active
+    let j = d.tabs[t].index
+    let note = ""
+    let typing = msg is .Name(_)
+    match move msg {
+        .Open => return
+        .Name(text) => { f.name = move text; f.deleting = "" }
+        .Save => {
+            let name = trim_space(f.name)
+            if name.is_empty() || name.len() > 128 { fail .Input("Enter a layout name of 1–128 bytes") }
+            for item in s.state.layouts {
+                if item.key == f.key && item.name == name { fail .Conflict("That layout already exists. Use another name.") }
+            }
+            let next = s.state.clone()
+            next.layouts.push(d.tabs[t].results[j].saved_layout(f.key,name.clone()))
+            s.publish(store,move next)?
+            note = "Saved layout · $name"
+        }
+        .Apply(name) => {
+            let item = for layout in s.state.layouts {
+                if layout.name == name && layout.key == f.key { break layout.clone() }
+            } else { fail .Conflict("Layout no longer available") }
+            s.spaces[i].tabs[t].results[j].apply_layout(item)?
+            note = "Applied layout · $name"
+        }
+        .Delete(name) => {
+            if f.deleting == name && !name.is_empty() {
+                let next = s.state.clone()
+                next.layouts.retain { item => item.key != f.key || item.name != name }
+                s.publish(store,move next)?
+                f.deleting = ""
+            } else { f.deleting = name.clone() }
+        }
+        .Reset => {
+            s.spaces[i].tabs[t].results[j].reset_layout()
+            note = "Restored default columns"
+        }
+    }
+    if !typing { s.spaces[i].tool_serial += 1 }
+    if note.is_empty() { s.spaces[i].panel = .Layouts(move f) }
+    else { s.spaces[i].panel = .None; s.spaces[i].request_grid_focus() }
+    s.spaces[i].notice(move note)
+}
+
+fn layouts_panel(mut v: ui.View<Msg>,d: Desk,f: LayoutForm,state: State,p: Palette,frame: DialogFrame) {
+    let label = if f.key.table is .Some(t) { t.quoted() } else { "Matching query columns" }
+    let subtitle = "${d.profile.name}  ·  $label"
+    let problem = panel_problem(d)
+    panel(mut v,frame,"Grid layouts",subtitle,p,problem) { mut v,footer =>
+        if footer {
+            chip(mut v,"close","Close",.Dismiss,p)
+            v.space()
+            chip(mut v,"reset","Reset columns",.Layout(.Reset),p)
+        } else { layout_list(mut v,f,state,p,frame.content.w) }
+    }
+}
+
+fn layout_list(mut v: ui.View<Msg>,f: LayoutForm,state: State,p: Palette,width: f32) {
+        p.label(mut v,"hint","Save widths, order, hidden and frozen columns.",p.muted)
+        light_field(mut v,"name","Layout name",f.name,p,.Fill) { move text => .Layout(.Name(move text)) }
+        action(mut v,"save","Save current layout",.Layout(.Save),p,true)
+        rule(mut v,"line",p)
+        v.scroll("saved",ui.Box { h: .Fill,gap: 8.0 }) { mut v =>
+            let found = false
+            for i in 0..state.layouts.len() {
+                let item = state.layouts[i]
+                if item.key != f.key { continue }
+                found = true
+                v.row("item$i",ui.Box.row(6.0)) { mut v =>
+                    p.label(mut v,"title",short_text(item.name,positive((width-210.0)/8.0)),p.text)
+                    v.space()
+                    chip(mut v,"delete",if f.deleting == item.name { "Confirm delete" } else { "Delete…" },.Layout(.Delete(item.name.clone())),p)
+                    chip(mut v,"apply","Apply",.Layout(.Apply(item.name.clone())),p,true)
+                }
+            }
+            if !found { p.label(mut v,"empty","No layouts saved for these columns.",p.muted) }
+        }
+}

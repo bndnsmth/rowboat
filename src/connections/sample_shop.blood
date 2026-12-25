@@ -1,0 +1,151 @@
+namespace rowboat
+
+/// This job has no caller-supplied SQL, credentials or database selection.
+/// Only a file reserved for this invocation may receive the sample data.
+struct SampleShop { profile: Profile, target: str, file: std.sys.Stat }
+
+fn SampleShop.create(directory: str,t: Ticket) -> SampleShop
+    needs { Drivers,std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Error } {
+    let name = "sample-shop-${fresh_id()?}.sqlite"
+    let p = file_profile(std.path.join(directory,name),.Existing)?
+    p.name = "Sample shop"
+    p.validate()?
+    let .Some(f) = p.file else { fail .Storage("Missing sample database path.") }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(f.path),.CreateNew,384)
+        ?? fail .Storage("Cannot create a private sample database in the Rowboat data directory.")
+    defer std.sys.close_quiet(move fd)
+    let reserved = std.sys.Fs.stat_fd(fd) ?? fail .Storage("Cannot verify the sample database file.")
+    errdefer remove_sample(p,reserved)
+    let db = Session.open(p,"",t)?
+    defer db.close()
+    let info = provide { Buffered,Connected(db,t) } {
+        let info = verify_target(p)?
+        if !(info.file is .Some(file) && file.file_id() == reserved.file_id() && file.len == 0) {
+            fail .Conflict("The new sample database changed before setup.")
+        }
+        Database.begin(.Write)?
+        errdefer { let _ = try Database.finish(false) }
+        let result = execute(SAMPLE_SHOP_SQL)
+        if result.error is .Some(e) { fail e.clone() }
+        Database.finish(true)?
+        info
+    }
+    SampleShop { profile: move p,target: move info.target,file: reserved }
+}
+
+fn remove_sample(p: Profile,reserved: std.sys.Stat) needs { std.sys.Fs } {
+    let .Some(f) = p.file else { return }
+    let current = std.sys.Fs.stat(f.path) ?? return
+    if current.file_id() == reserved.file_id() { std.sys.Fs.remove(f.path) ?? return }
+}
+
+/// Keep the shop and its examples available in a standalone executable.
+/// Line items determine every order total, including the pending orders.
+const SAMPLE_SHOP_SQL: str = """
+    CREATE TABLE customers (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        region TEXT NOT NULL,
+        city TEXT NOT NULL
+    );
+    CREATE TABLE products (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        sku TEXT NOT NULL UNIQUE,
+        price_cents INTEGER NOT NULL CHECK (price_cents >= 0)
+    );
+    CREATE TABLE orders (
+        id INTEGER PRIMARY KEY,
+        customer_id INTEGER NOT NULL REFERENCES customers(id),
+        placed TEXT NOT NULL,
+        status TEXT NOT NULL,
+        shipped TEXT,
+        total_cents INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE order_items (
+        order_id INTEGER NOT NULL REFERENCES orders(id),
+        product_id INTEGER NOT NULL REFERENCES products(id),
+        quantity INTEGER NOT NULL CHECK (quantity > 0),
+        PRIMARY KEY (order_id, product_id)
+    );
+    CREATE INDEX orders_customer ON orders(customer_id);
+    CREATE INDEX items_product ON order_items(product_id);
+    CREATE VIEW open_orders AS
+        SELECT * FROM orders WHERE shipped IS NULL;
+
+    INSERT INTO customers VALUES
+        (1, 'Cedar & Pine', 'West', 'Portland'),
+        (2, 'Blue Harbor', 'East', 'Boston'),
+        (3, 'Juniper House', 'South', 'Austin'),
+        (4, 'Saffron Press', 'Midwest', 'Chicago'),
+        (5, 'Field Supply', 'West', 'Seattle'),
+        (6, 'Mill Street', 'South', 'Raleigh'),
+        (7, 'Cobalt Studio', 'East', 'Brooklyn'),
+        (8, 'Paper Kite', 'Midwest', 'Madison'),
+        (9, 'Paloma Goods', 'West', 'Santa Fe'),
+        (10, 'O''Brien Books', 'East', 'Providence'),
+        (11, 'Lake & Oak', 'Midwest', 'Duluth'),
+        (12, 'Marigold', 'South', 'Savannah');
+    INSERT INTO products VALUES
+        (1, 'Field notebook', 'NB-01', 1250),
+        (2, 'Canvas tote', 'BG-07', 2400),
+        (3, 'Brass bookmark', 'BM-02', 950),
+        (4, 'Pocket sketchbook', 'NB-04', 1800),
+        (5, 'Ink refill', 'PN-09', 475),
+        (6, 'Weekly planner', 'PL-03', 2850),
+        (7, 'Maple pencil set', 'PN-05', 1500),
+        (8, 'Linen pen case', 'BG-08', 2150);
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 80)
+    INSERT INTO orders (id, customer_id, placed, status, shipped)
+    SELECT 4018 + n, (n * 7 + n / 16 + 8) % 12 + 1,
+           date('2026-12-22', '-' || n || ' days'),
+           CASE WHEN n <= 2 THEN 'open' WHEN n <= 6 THEN 'paid'
+                WHEN n <= 12 THEN 'processing' ELSE 'shipped' END,
+           CASE WHEN n > 12 THEN date('2026-12-22', '-' || (n - 1 - n % 3) || ' days') END
+    FROM seq;
+    INSERT INTO order_items
+    SELECT id, id % 8 + 1, id % 5 + 1 FROM orders
+    UNION ALL
+    SELECT id, (id + 3) % 8 + 1, (id / 3) % 4 + 1 FROM orders;
+    UPDATE orders SET total_cents = (
+        SELECT SUM(i.quantity * p.price_cents)
+        FROM order_items AS i JOIN products AS p ON p.id = i.product_id
+        WHERE i.order_id = orders.id
+    );
+    """
+
+fn SampleShop.examples(shop: SampleShop) -> Vec<LibraryCopy> {
+    let id = shop.profile.id
+    let queries: Vec<LibraryCopy> = []
+    for (name,text) in [
+        ("Recent orders","""
+            SELECT o.id, c.name AS customer, c.region, o.placed, o.status,
+                   o.total_cents / 100.0 AS amount
+            FROM orders AS o
+            JOIN customers AS c ON c.id = o.customer_id
+            ORDER BY o.placed DESC, o.id
+            LIMIT 30;
+            """),
+        ("Best sellers","""
+            SELECT p.name, SUM(i.quantity) AS units,
+                   SUM(i.quantity * p.price_cents) / 100.0 AS sales
+            FROM products AS p
+            JOIN order_items AS i ON i.product_id = p.id
+            GROUP BY p.id, p.name
+            ORDER BY units DESC, p.name;
+            """),
+        ("Sales by region","""
+            SELECT c.region, COUNT(*) AS orders,
+                   SUM(o.total_cents) / 100.0 AS sales
+            FROM customers AS c
+            JOIN orders AS o ON o.customer_id = c.id
+            WHERE o.status = 'shipped'
+            GROUP BY c.region
+            ORDER BY sales DESC;
+            """)
+    ] {
+        let q = SavedQuery { id: "$id-${queries.len()}",name: name.clone(),sql: text.trim() }
+        queries.push(LibraryCopy { snippet: move q,metadata: QueryMetadata { folder: shop.profile.name.clone(),connection_id: .Some(id.clone()) } })
+    }
+    queries
+}

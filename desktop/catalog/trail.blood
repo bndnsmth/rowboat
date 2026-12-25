@@ -42,7 +42,7 @@ struct Links {
 }
 
 @derive(Copy)
-enum LinkMsg { Show, Step(MenuKey), Page(bool), Accept(u64,Direction), Follow(u64,Direction), History(bool) }
+enum LinkMsg { Show, Step(MenuKey), Page(bool), Accept(u64,Direction), Follow(u64,Direction), Query(u64,Direction), History(bool) }
 
 fn filter_memory(condition: Predicate) -> u64 {
     let size = 112u64
@@ -184,13 +184,25 @@ fn Desk.link_action(mut d: Desk,msg: LinkMsg,pool: Workers,state: State) needs {
     }
     let .Links(f) = d.panel else { return }
     let (k,direction) = match msg {
-        .Follow(n,dir) | .Accept(n,dir) => (n,dir)
+        .Follow(n,dir) | .Accept(n,dir) | .Query(n,dir) => (n,dir)
         _ => return
     }
     if !f.current(d) || !f.loaded || k >= f.edges.len() { fail .Conflict("The selection or connection changed. Select the row again.") }
     let i = d.active
-    let cols = d.tabs[i].results[f.origin.result.index].source.columns
-    let (next,filter) = f.edges[k].destination(f.table,direction,cols,f.row)?
+    let grid = d.tabs[i].results[f.origin.result.index].source
+    if msg is .Query(_,_) {
+        let target = relationship_target(f.edges[k],f.table,direction,grid)?
+        d.selection_draft(.Some(move target))?
+        return
+    }
+    let point = f.origin.physical ?? fail .Conflict("Select a table row")
+    let (next,filter) = f.edges[k].destination(f.table,direction,grid,point.row)?
+    d.follow_parent(pool,state,move next,move filter)?
+}
+
+fn Desk.follow_parent(mut d: Desk,pool: Workers,state: State,move next: Table,move filter: Predicate)
+    needs { std.sys.Clock } fails { Error } {
+    let i = d.active
     let page = Page { limit: page_limit(state.preferences.page_size),filter: .Some(move filter) }
     let pending = Trip { here: d.location(state)?,next: next.clone(),direction: .Follow,execution: d.tabs[i].execution }
     d.queue(pool,.Browse { table: move next,page: move page },"Loading related rows")?
@@ -288,6 +300,7 @@ fn Desk.arrive(mut d: Desk,i: u64,move trip: Trip,move answer: Answer,state: Sta
         }
     } else { next.results[0].select(Point {},false) }
     if d.preview_tab == .Some(next.id) { d.preview_tab = .None }
+    next.pinned = d.tabs[i].pinned
     d.tabs[i] = move next
     d.size_rows(state.preferences)
     if i == d.active {

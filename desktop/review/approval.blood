@@ -187,7 +187,7 @@ fn Desk.approval_action(mut d: Desk,move msg: Msg,pool: Workers,state: State,hos
             next.schema == d.explorer.selected && d.base_table(next) {
             if f.renamed && d.tabs[d.active].id == f.target.document && d.tabs[d.active].table.is_some() {
                 // Filters, ordering, trails and edit witnesses refer to the old name.
-                d.tabs[d.active] = Tab { id: f.target.document,title: next.name.clone(),table: .Some(next.clone()),
+                d.tabs[d.active] = Tab { id: f.target.document,pinned: d.tabs[d.active].pinned,title: next.name.clone(),table: .Some(next.clone()),
                     mode: .Structure,page: Page { limit: page_limit(state.preferences.page_size) } }
             }
             d.open_table(pool,next,true,state)?

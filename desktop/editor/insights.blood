@@ -1,0 +1,169 @@
+namespace rowboat
+
+/// The stamp lives in the editor itself. Replacing a document with a new
+/// revision zero, even in the same tab, drops the old worker ticket.
+struct DraftInspection {
+    revision: u64
+    session: SessionOwner
+    activity: u64
+    schema: str
+    local: bool
+    serial: u64 = 0
+}
+
+fn DraftInspection.current(mark: DraftInspection,d: Desk) -> bool {
+    mark.session == d.session_owner() && mark.activity == d.activity && mark.schema == d.explorer.selected &&
+        mark.revision == d.tabs[d.active].editor.document.rev() && mark.local == (!d.can_browse_session() || !(d.transaction is .Idle))
+}
+
+fn Editor.reset_insights(mut ed: Editor) {
+    ed.inspection = .None
+    ed.insights = SqlInsights {}
+    if ed.statements is .Err(issue) && ed.text.len() <= 262144 && !ed.text.is_empty() {
+        let at = ui.doc.boundary(ed.text,std.num.min(issue.offset,ed.text.len()-1),.Before)
+        let end = std.text.cluster_bounded(ed.text,at,ed.text.len()).end
+        ed.insights.issues.push(SqlNote { span: Span { start: at,end },title: issue.cause.message() })
+    }
+}
+
+fn Desk.invalidate_insights(mut d: Desk) {
+    d.inspect_at = 0
+    for tab in mut d.tabs {
+        if tab.editor.inspection.is_some() { tab.editor.reset_insights() }
+    }
+}
+
+/// Wait for a quiet draft, independently of the caret and the completion
+/// menu. An explicit request, navigation or a foreground job has priority.
+fn Desk.inspect_draft(mut d: Desk,pool: Workers,now: u64,visible: bool) {
+    let i = d.active
+    let ed = d.tabs[i].editor
+    let eligible = visible && d.tabs[i].mode is .SQL && d.running == 0 && d.can_navigate() &&
+        d.staged.is_none() && !ed.composing() && !ed.blank && ed.text.len() <= 262144 && ed.statements.is_ok()
+    let current = ed.inspection is .Some(mark) && mark.current(d)
+    if d.inspecting != 0 {
+        if !eligible || !current || !(ed.inspection is .Some(m) && m.serial == d.inspecting) { pool.withdraw_suggestions(d.inspecting) }
+        return
+    }
+    if !eligible { d.inspect_at = 0; return }
+    if !current || d.inspect_at == 0 && ed.inspection is .Some(m) && m.serial == 0 {
+        let stamp = DraftInspection { revision: ed.document.rev(),session: d.session_owner(),activity: d.activity,
+            schema: d.explorer.selected.clone(),local: !d.can_browse_session() || !(d.transaction is .Idle) }
+        d.tabs[i].editor.reset_insights()
+        d.tabs[i].editor.inspection = .Some(move stamp)
+        d.inspect_at = now+320000000
+        return
+    }
+    if d.inspect_at == 0 || now < d.inspect_at { return }
+    if d.suggesting != 0 || d.suggest_at != 0 { d.inspect_at = now+100000000; return }
+    let .Some(mark) = std.mem.replace(mut d.tabs[i].editor.inspection,.None) else { return }
+    let local: Option<Engine> = if mark.local { .Some(d.engine) } else { .None }
+    let work = Work.Complete { mode: .Inspect,local,text: d.tabs[i].editor.text.clone(),caret: 0,schema: mark.schema.clone() }
+    d.inspect_at = 0
+    mark.serial = pool.queue(d.id,d.tabs[i].id,move work) ?? return
+    d.inspecting = mark.serial
+    d.tabs[i].editor.inspection = .Some(move mark)
+}
+
+fn Desk.finish_inspection(mut d: Desk,move done: Finished) {
+    d.inspecting = 0
+    let i = d.active
+    let n = d.tab_for(done.key.document) ?? return
+    let .Some(mark) = d.tabs[n].editor.inspection else { return }
+    if mark.serial != done.key.serial { return }
+    if i != n || d.running != 0 || !mark.current(d) || done.answer is .Failed(.Cancelled(_)) {
+        d.tabs[n].editor.reset_insights()
+        return
+    }
+    if move done.answer is .Insights(notes) { d.tabs[n].editor.insights = move notes }
+}
+
+fn Desk.smart_serial(d: Desk) -> u64 {
+    let tab = d.tabs[d.active]
+    if !(tab.mode is .SQL) || d.running != 0 || d.staged.is_some() || tab.editor.composing() ||
+        tab.editor.insights.fixes.is_empty() { return 0 }
+    let .Some(stamp) = tab.editor.inspection else { return 0 }
+    if !stamp.local && stamp.current(d) { stamp.serial } else { 0 }
+}
+
+fn Desk.apply_sql_fix(mut d: Desk,serial: u64,k: u64) fails { Error } {
+    let i = d.active
+    if !d.can_navigate() || serial == 0 || serial != d.smart_serial() || k >= d.tabs[i].editor.insights.fixes.len() {
+        fail .Conflict("The SQL draft changed. Reopen Smart SQL actions.")
+    }
+    let fix = d.tabs[i].editor.insights.fixes[k]
+    let selection = ui.doc.Selection { anchor: fix.span.start,caret: fix.span.end }
+    let text = fix.text.clone()
+    d.dismiss_suggestions()
+    d.tabs[i].editor.splice(.Replace { selection,text: move text },d.engine)
+    d.focus_sql(i)
+    d.focus_request += 1
+    d.notice("Updated SQL draft · Undo to restore")
+}
+
+fn Desk.generate_select(mut d: Desk,t: Table,prefs: Preferences) fails { Error } {
+    if !d.can_navigate() || !d.can_browse_session() || d.running != 0 || d.staged.is_some() { return }
+    let listed = for r in d.explorer.tables { if r.table == t { break true } } else { false }
+    if !listed && !(d.tabs[d.active].table is .Some(table) && table == t) { fail .Conflict("Refresh Explorer first") }
+    t.check_for(d.engine)?
+    let text = "SELECT *\nFROM ${t.sql_name(d.engine)}\nLIMIT ${page_limit(prefs.page_size)};"
+    d.new_tab(text)
+    d.focus_request += 1
+    d.notice("Generated SELECT · review before running")
+}
+
+fn Editor.note_at(ed: Editor,pane: Pane,r: ui.Rect,x: f32,y: f32) -> Option<(u64,ui.Rect)> {
+    if !r.contains(x,y) || pane.dragging || ed.composing() { return .None }
+    let dy = y-r.y+pane.session.scroll_y-12.0
+    if dy < 0.0 { return .None }
+    let row = positive(dy/pane.line_h)
+    if row >= ed.lines.len() { return .None }
+    let base = r.x+58.0-pane.scroll_x
+    let notes = ed.insights
+    let count = notes.issues.len()
+    for k in 0..count+notes.hints.len() {
+        let span = if k < count { notes.issues[k].span } else { notes.hints[k-count].span }
+        if span.start < ed.lines[row] || span.start > ed.line_end(row) { continue }
+        let left = base+ed.column(span.start).to_f32()*pane.advance
+        let end = base+ed.column(std.num.min(span.end,ed.line_end(row))).to_f32()*pane.advance
+        let x0 = std.num.max(r.x+48.0,left)
+        let x1 = std.num.min(r.x+r.w,std.num.max(left+pane.advance,end))
+        let top = r.y+12.0+row.to_f32()*pane.line_h-pane.session.scroll_y
+        if k < count && x >= r.x+35.0 && x < r.x+47.0 { return .Some((k,ui.Rect.new(r.x+38.0,top,8.0,pane.line_h))) }
+        if x >= x0 && x < x1 { return .Some((k,ui.Rect.new(x0,top,x1-x0,pane.line_h))) }
+    }
+    .None
+}
+
+fn Desk.sql_hint_target(d: Desk,scene: ui.Scene<WindowMessage>,x: f32,y: f32) -> Option<(ui.Id,ui.Rect)> {
+    let t = d.tabs[d.active]
+    let ed = t.editor
+    if !(t.mode is .SQL) || ed.completion.is_some() || ed.insights.hints.is_empty() && ed.insights.issues.is_empty() { return .None }
+    for second in [false,true] {
+        if second && !ed.split { break }
+        let id = d.editor_id(t,second)
+        let rect = scene.rect_of(id) ?? continue
+        let pane = if second { ed.right } else { ed.left }
+        if ed.note_at(pane,rect,x,y) is .Some((k,r)) { return .Some((id.child("insight").index(k),r)) }
+    }
+    .None
+}
+
+fn Desk.sql_hint(d: Desk,mut v: ui.View<Msg>,id: ui.Id,r: ui.Rect,p: Palette) -> bool {
+    let t = d.tabs[d.active]
+    let notes = t.editor.insights
+    let count = notes.issues.len()
+    for second in [false,true] {
+        if second && !t.editor.split { break }
+        let base = d.editor_id(t,second).child("insight")
+        for k in 0..count+notes.hints.len() {
+            if base.index(k) != id { continue }
+            let n = if k < count { notes.issues[k] } else { notes.hints[k-count] }
+            let lines: Vec<str> = [short_text(n.title,160)]
+            if !n.detail.is_empty() { lines.push(short_text(n.detail,220)) }
+            hint_bubble(mut v,p,r,"queryHint","insight",lines)
+            return true
+        }
+    }
+    false
+}

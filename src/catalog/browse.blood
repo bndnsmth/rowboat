@@ -3,8 +3,26 @@ namespace rowboat
 @derive(Copy, Eq, Show, std.Json)
 enum FilterOp { Eq, NotEq, Less, Greater, LessEq, GreaterEq, Contains, StartsWith, IsNull, IsNotNull }
 
+/// Bind a value copied from a dynamically typed cell as the database
+/// returned it. Hand-entered filters retain ordinary text/blob binding.
+@derive(Copy,Eq,Show,std.Json)
+enum FilterStorage { Integer, Real, TextBytes }
+
 @derive(std.Json, Eq, Show)
-struct Condition { column: str, op: FilterOp, value: Cell }
+struct Condition {
+    column: str
+    op: FilterOp
+    value: Cell
+    @std.Json(omit_empty: true) value_storage: Option<FilterStorage> = .None
+}
+
+fn Condition.from_cell(move column: str,op: FilterOp,value: Cell,form: u8) -> Condition {
+    let value_storage: Option<FilterStorage> = if form == FORM_INTEGER { .Some(.Integer) }
+        else if form == FORM_REAL { .Some(.Real) }
+        else if form == FORM_TEXT && value is .Binary(_) { .Some(.TextBytes) }
+        else { .None }
+    Condition { column,op,value: value.clone(),value_storage }
+}
 
 @derive(Eq, Show)
 enum Predicate {
@@ -66,7 +84,11 @@ priv fn parse_predicate(v: std.json.Value, depth: u64, mut budget: FilterBudget)
     let expr: Predicate = match op {
         "Leaf" => {
             filter_fields(arg, ["column","op","value"])?
-            .Leaf(Condition { column, op: decode_value<FilterOp>(item(arg,"op"))?, value: tagged_cell(item(arg,"value"))? })
+            let value_storage: Option<FilterStorage> = if (try arg.get("value_storage")) is .Ok(kind) {
+                filter_fields(arg,["value_storage"])?
+                .Some(decode_value<FilterStorage>(kind)?)
+            } else { .None }
+            .Leaf(Condition { column, op: decode_value<FilterOp>(item(arg,"op"))?, value: tagged_cell(item(arg,"value"))?,value_storage })
         }
         "In" => {
             filter_fields(arg, ["column","values","negated"])?
@@ -121,7 +143,14 @@ priv fn FilterBudget.charge(mut budget: FilterBudget, cell: Cell) fails { Error 
 /// programmatically composed predicates, including the bytes in identifiers.
 priv fn FilterBudget.term(mut budget: FilterBudget, expr: Predicate) fails { Error } {
     let name = match expr {
-        .Leaf(f) => { budget.charge(f.value)?; f.column.clone() }
+        .Leaf(f) => {
+            budget.charge(f.value)?
+            if f.value_storage is .Some(kind) {
+                if !(f.op is .Eq || f.op is .NotEq) { fail .Input("A stored cell requires an equality filter") }
+                let _ = kind.resolve(f.value)?
+            }
+            f.column.clone()
+        }
         .In { column,values,.. } => {
             if values.len() > 256 { fail .Limit("IN exceeds 256 values") }
             for value in values { budget.charge(value)? }
@@ -173,7 +202,7 @@ priv fn leaf_sql(mut b: sql.QueryBuilder, name: str, f: Condition, binding: Valu
         .Less => " < ", .LessEq => " <= ", .Greater => " > ", .GreaterEq => " >= ",
         .Eq => " = ", .NotEq => " <> ", _ => fail .Input("Invalid filter operator")
     })
-    binding.push(mut b,f.value)
+    binding.push_filter(mut b,f.value,f.value_storage)?
 }
 
 priv fn predicate_sql(mut b: sql.QueryBuilder, engine: Engine, columns: Vec<Column>, expr: Predicate,
@@ -308,7 +337,7 @@ fn browse(t: Table, page: Page) -> Grid needs { Database } fails { Error } {
     let scope: CatalogScope = if Database.transaction() is .Idle { catalog.policy().browse } else { .Direct }
     with_catalog_scope(scope) {
         let (target,cols) = browse_source(t)?
-        let g = select_query(page_sql(engine,target,cols,page)?,page_limit(page.limit))?
+        let g = select_query(page_sql(engine,target,cols,page)?,page_limit(page.limit),true)?
         if g.columns.len() != cols.len() { fail Error.Conflict("Table definition changed during browse") }
         g.columns = move cols
         g

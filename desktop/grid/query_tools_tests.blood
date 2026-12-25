@@ -1,0 +1,106 @@
+namespace rowboat
+
+test "selection totals keep decimal places, signed cancellation, scale and rounded averages" {
+    let t = DecimalTotal {}
+    for value in ["9007199254740993.000001","-9007199254740993","-.001","1e-3","NaN","-Inf","2a"] {
+        t.add_number(value)
+    }
+    assert t.count == 4 && t.render(1) == ("0.000001",false)
+    assert t.render(t.count) == ("0.00000025",false)
+    t.add_number("-1.000001")
+    assert t.render(1) == ("-1",false) && t.render(3) == ("-0.333333",true)
+    t.add_number("3")
+    assert t.render(3) == ("0.666667",true)
+    t.add_number("-2")
+    assert t.render(t.count) == ("0",false)
+    t.add_number("1e999")
+    assert t.overflow && t.render(1) == ("",false)
+}
+
+test "selection statistics and SQL follow visible physical ordinals, staging and native numeric storage" {
+    let d = snapshot_fixture()
+    d.tabs[1].store(Report { results: [Grid { columns: [
+        Column { name: "i",data_type: "integer" },Column { name: "hide" },Column { name: "price",data_type: "DYNAMIC" }],
+        rows: [[.Text("1"),.Null,.Text("0004")],[.Text("2"),.Null,.Text("2.5")],[.Text("3"),.Null,.Null]],
+        forms: [FORM_INTEGER,FORM_OTHER,FORM_TEXT,FORM_INTEGER,FORM_OTHER,FORM_REAL,FORM_INTEGER,FORM_OTHER,FORM_OTHER] }] })
+    let sh = d.tabs[1].results[0].clone()
+    sh.columns = [2,0]
+    sh.order(0,false)
+    sh.order(0,false)
+    sh.select(Point {},false)
+    sh.select(Point { row: 2,col: 1 },true)
+    let _ = sh.assigned.put(sh.cell_index(0,0),.Text("10"))
+    let g = sh.project(.Selection,true)?
+    assert sql_clipboard(g,.Values,.SQLite,.None)? == "VALUES (NULL, 3),\n(2.5, 2),\n('0004', 10)"
+    d.tabs[1].results[0] = move sh
+    assert d.update_stats() && !d.counting() && !d.update_stats()
+    let .Some(before) = d.stats else { fail Error.Input("No selection statistics") }
+    assert before.values == [("Selected","6"),("Sum","17.5"),("Avg","4.375"),("NULL","1")]
+    let origin = before.origin.clone()
+    d.tabs[1].results[0].clear_drafts()
+    assert origin != d.grid_origin()? && d.update_stats()
+    assert d.stats is .Some(s) && s.values[1] == ("Sum","8.5")
+    d.tabs[1].results[0].select(Point {},false)
+    assert !d.update_stats() && d.stats.is_none()
+}
+
+test "a new selection replaces an in-flight aggregation before the next slice" {
+    let d = snapshot_fixture()
+    d.tabs[1].store(Report { results: [Grid { columns: [Column { name: "n",data_type: "INT8" }],
+        rows: [[Cell.Text("1")] for _ in 0..8193] }] })
+    d.tabs[1].results[0].select(Point {},false)
+    d.tabs[1].results[0].select(Point { row: 8192 },true)
+    assert d.update_stats() && d.counting() && d.stats is .Some(s) && s.scanned == 8192 && s.values.is_empty()
+    let serial = d.stats_serial
+    d.tabs[1].results[0].select(Point { row: 1 },true)
+    assert d.update_stats() && !d.counting() && d.stats_serial != serial
+    assert d.stats is .Some(s) && s.values == [("Selected","2"),("Sum","2"),("Avg","1"),("NULL","0")]
+}
+
+test "Copy as SQL preserves SQL NULL, quoted names, binary values and hostile numeric text" {
+    let g = Grid { columns: [Column { name: "order",data_type: "INT8" },Column { name: "a\"b",data_type: "TEXT" },
+        Column { name: "bytes" },Column { name: "active",data_type: "BOOL" }],
+        rows: [[.Text("9007199254740993"),.Text("O'Brien\\x"),.Binary([0,255]),.Text("t")],
+               [.Text("1); DROP TABLE t;--"),.Text("04"),.Null,.Text("false")]] }
+    let target = Table { schema: "public",name: "order\"data" }
+    let insert = sql_clipboard(g,.Insert,.PostgreSQL,.Some(target))?
+    assert insert.starts_with("INSERT INTO \"public\".\"order\"\"data\" (\"order\", \"a\"\"b\", \"bytes\", \"active\") VALUES\n")
+    assert insert.contains("(9007199254740993, E'O''Brien\\\\x', decode('00ff', 'hex'), TRUE)")
+    assert insert.ends_with("(E'1); DROP TABLE t;--', E'04', NULL, FALSE);")
+    assert sql_clipboard(g,.Insert,.SQLite,.None)?.starts_with("INSERT INTO \"target_table\"")
+    let where = sql_clipboard(g,.Where,.SQLite,.None)?
+    assert where.contains("\"bytes\" = X'00ff'") && where.contains("\"bytes\" IS NULL") && where.contains("\n    OR ")
+    assert (try sql_clipboard(g,.List,.SQLite,.None)).is_err()
+    g.columns[1].name = "ORDER"
+    assert (try sql_clipboard(g,.Where,.SQLite,.None)).is_err()
+    g.rows[0][1] = .Text("a\0b")
+    assert sql_clipboard(g,.Values,.SQLite,.None)?.contains("CAST(X'610062' AS TEXT)")
+    assert (try sql_clipboard(g,.Values,.PostgreSQL,.None)).is_err()
+}
+
+test "SQLite clipboard values round trip dynamically typed expression results" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-value-forms")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("shop")?,.CreateIfMissing)?
+        let t = Ticket.new(5000)?
+        defer t.close()
+        let db = Session.open(p,"",t)?
+        defer db.close()
+        provide { Connected(db,t) } {
+            let o = Options { cell_forms: true,limit: 1 }
+            let g = Report.single(Database.execute("SELECT 42, '42', 42.0, X'00', NULL UNION ALL SELECT 2,3,4,5,6",[],o))?
+            assert g.truncated && g.forms == [FORM_INTEGER,FORM_TEXT,FORM_REAL,FORM_OTHER,FORM_OTHER]
+            let text = sql_clipboard(g,.Values,.SQLite,.None)?
+            let again = Report.single(Database.execute(text,[],o))?
+            assert again.forms == g.forms && again.rows == g.rows
+            let special = Report.single(Database.execute("SELECT 9e999,-9e999,'inf',CAST(X'ff' AS TEXT),X'ff'",[],o))?
+            let values = sql_clipboard(special,.Values,.SQLite,.None)?
+            assert values == "VALUES (9e999, -9e999, 'inf', CAST(X'ff' AS TEXT), X'ff')"
+            let restored = Report.single(Database.execute(values,[],o))?
+            assert restored.forms == special.forms && restored.rows == special.rows
+            assert diff_label(restored,0,0,16) == "inf" && diff_label(restored,0,2,16) == "\"inf\""
+            assert diff_label(restored,0,3,32) != diff_label(restored,0,4,32)
+        }
+    }
+}

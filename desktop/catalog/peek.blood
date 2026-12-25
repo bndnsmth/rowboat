@@ -1,0 +1,127 @@
+namespace rowboat
+
+struct ForeignPeek {
+    session: SessionOwner
+    origin: GridOrigin
+    cell: Point
+    physical: Point
+    anchor: ui.Rect
+    due: u64
+    serial: u64 = 0
+    record: Option<ParentRecord> = .None
+}
+
+fn Desk.peek_allowed(d: Desk) -> bool {
+    let t = d.tabs[d.active]
+    t.mode is .Data && t.fresh && t.has_grid() && d.can_navigate() && d.transaction is .Idle &&
+        d.navigation_reason().is_empty() && t.results[t.index].drag is .None
+}
+
+fn ForeignPeek.current(f: ForeignPeek,d: Desk) -> bool {
+    if !d.peek_allowed() || d.session_owner() != f.session || (d.grid_origin() ?? return false) != f.origin { return false }
+    let sh = d.tabs[d.active].results[f.origin.result.index]
+    f.cell.row < sh.visible.len() && f.cell.col < sh.columns.len() &&
+        sh.visible.at(f.cell.row) == f.physical.row && sh.columns[f.cell.col] == f.physical.col && sh.foreign(f.physical.col)
+}
+
+fn Desk.track_peek(mut d: Desk,scene: ui.Scene<WindowMessage>,now: u64) -> bool {
+    let x = scene.eph.pointer_x
+    let y = scene.eph.pointer_y
+    let old = d.peek is .Some(f) && f.record.is_some()
+    let current = d.peek is .Some(f) && f.current(d)
+    if current && old && scene.rect_of(desk_layers().child("peek").child("card")) is .Some(box) &&
+        box.contains(x,y) { return false }
+    let next = d.peek_target(scene,x,y,now)
+    if current && d.peek is .Some(a) && next is .Some(b) {
+        if a.cell == b.cell && a.anchor == b.anchor { return false }
+    }
+    d.peek = move next
+    old
+}
+
+priv fn Desk.peek_target(d: Desk,scene: ui.Scene<WindowMessage>,x: f32,y: f32,now: u64) -> Option<ForeignPeek> {
+    if !d.peek_allowed() { return .None }
+    let box = scene.rect_of(d.grid_id()) ?? return .None
+    if !box.contains(x,y) { return .None }
+    let origin = d.grid_origin() ?? return .None
+    let sh = d.tabs[d.active].results[origin.result.index]
+    let cell = sh.link_at(x-box.x,y-box.y) ?? return .None
+    let physical = Point { row: sh.visible.at(cell.row),col: sh.columns[cell.col] }
+    let value = sh.source.rows[physical.row][physical.col]
+    if value is .Null || value.bytes() > 65536 { return .None }
+    let anchor = ui.Rect.new(box.x+sh.column_x(cell.col,sh.area()),box.y+sh.header_h+cell.row.to_f32()*sh.row_h-sh.scroll_y,
+        LINK_WIDTH,sh.row_h)
+    .Some(ForeignPeek { session: d.session_owner(),origin,cell,physical,anchor,due: now+HINT_NS })
+}
+
+fn Desk.read_peek(mut d: Desk,pool: Workers,now: u64,visible: bool) {
+    if !visible || !(d.peek is .Some(f) && f.current(d)) { d.peek = .None }
+    if d.peeking != 0 {
+        if !(d.peek is .Some(f) && f.serial == d.peeking) { pool.withdraw_suggestions(d.peeking) }
+        return
+    }
+    let .Some(f) = std.mem.replace(mut d.peek,.None) else { return }
+    defer d.peek = .Some(move f)
+    if f.due == 0 || now < f.due { return }
+    f.due = 0
+    let tab = d.tabs[d.active]
+    let g = tab.results[tab.index].source
+    let req = PeekRequest { table: tab.table.clone() ?? return,column: g.columns[f.physical.col].name.clone(),
+        value: g.rows[f.physical.row][f.physical.col].clone(),form: g.cell_form(f.physical.row,f.physical.col) }
+    f.serial = pool.queue(d.id,tab.id,.Peek(move req)) ?? return
+    d.peeking = f.serial
+}
+
+fn Desk.finish_peek(mut d: Desk,move done: Finished) {
+    d.peeking = 0
+    let .Some(f) = std.mem.replace(mut d.peek,.None) else { return }
+    if f.serial != done.key.serial { d.peek = .Some(move f); return }
+    if done.key.document != f.origin.result.tab || !f.current(d) { return }
+    if move done.answer is .Peek(row) { f.record = .Some(move row) }
+    d.peek = .Some(move f)
+}
+
+fn Desk.follow_peek(mut d: Desk,serial: u64,pool: Workers,state: State) needs { std.sys.Clock } fails { Error } {
+    let .Some(f) = d.peek else { return }
+    if f.serial != serial || !f.current(d) { return }
+    let .Some(record) = f.record else { return }
+    let i = d.active
+    let t = d.tabs[i]
+    let .Some(table) = t.table else { return }
+    let g = t.results[t.index].source
+    if record.edge.columns.len() != 1 || record.edge.columns[0].source != g.columns[f.physical.col].name { return }
+    let (next,filter) = record.edge.destination(table,.Parent,g,f.physical.row)?
+    d.tabs[i].results[f.origin.result.index].select(f.cell,false)
+    d.peek = .None
+    d.follow_parent(pool,state,move next,move filter)?
+}
+
+fn peek_card(mut v: ui.View<Msg>,f: ForeignPeek,p: Palette) {
+    let .Some(record) = f.record else { return }
+    let count = std.num.min(6u64,record.columns.len())
+    let r = f.anchor
+    let right = v.width()-r.x-r.w-8.0
+    let w = std.num.min(338.0,std.num.max(right,r.x-8.0))
+    let h = 74.0+(p.base_size+10.0)*count.to_f32()
+    let left = if right >= w { r.x+r.w } else { r.x-w }
+    let top = clamp(r.y-12.0,8.0,v.height()-h-8.0)
+    let layer = v.style(ui.Style { overlay: true,blocks_input: false })
+    let style = v.style(ui.Style { overlay: true,bg: .Some(rgb(p.panel)),border: .Some(rgb(p.line)),
+        border_w: 1.0,radius: 9.0,shadow_blur: 14.0,shadow_alpha: 0.25,shadow_dy: 4.0 })
+    let target = record.edge.referenced.quoted()
+    v.col("peek",ui.Box { h: .Fill,style: layer,pad: ui.Insets { left,top,right: 0.0,bottom: 0.0 } }) { mut v =>
+        v.col("card",ui.Box { w: .Fixed(w),h: .Fixed(h),style,pad: ui.Insets.xy(15.0,10.0),gap: 4.0 }) { mut v =>
+            v.on_click(.Desk(.OpenPeek(f.serial)))
+            v.describe(0,"Open referenced row · $target")
+            p.single(mut v,"table",target,p.text,.Fill,14.0,ui.FACE_SEMIBOLD)
+            for i in 0..count {
+                v.row("field$i",ui.Box.row(8.0)) { mut v =>
+                    p.single(mut v,"name",record.columns[i].name,p.muted,.Fixed(110.0))
+                    p.single(mut v,"value",grid_preview(record.row[i],48),p.body,.Fill,12.0,ui.FACE_MONO)
+                }
+            }
+            let more = if count < record.columns.len() { " · ${record.columns.len()-count} more fields" } else { "" }
+            p.single(mut v,"open","Open referenced row ↗$more",p.accent,.Fill,12.0,ui.FACE_MEDIUM)
+        }
+    }
+}

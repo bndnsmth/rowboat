@@ -82,6 +82,10 @@ enum Msg {
     Rows(RowMsg)
     Range(RangeMsg)
     Filter(FilterMsg)
+    Layout(LayoutMsg)
+    Study(StudyMsg)
+    Favorite(Favorite,bool)
+    Write(u64,WriteMsg)
     Record(RecordMsg)
     Pins(PinMsg)
     Links(LinkMsg)
@@ -255,10 +259,18 @@ fn Workbench.dispatch(mut s: Workbench, move msg: Msg, pool: Workers, host: u64,
         .CheckAgent(expected) => s.check_settings(expected,pool)?
         .Transfer(action) => if s.active < s.spaces.len() && !s.browser { s.transfer_action(move action,pool,host)? }
         .Filter(action) => if s.active < s.spaces.len() { s.filter_action(move action,pool,store)? }
+        .Layout(action) => if s.active < s.spaces.len() && !s.browser { s.layout_action(move action,store)? }
+        .Study(action) => if s.active < s.spaces.len() && !s.browser { s.spaces[s.active].study(action)? }
+        .Favorite(item,on) => if s.active < s.spaces.len() && !s.browser { s.favorite_action(item,on,store)? }
+        .Write(serial,a) => if s.active < s.spaces.len() && !s.browser { s.write_action(serial,move a,pool,host,store,writer)? }
         .Library(action) => if s.active < s.spaces.len() && !s.browser { s.library(move action,store,host,pool)? }
         .Settings(action) => s.settings(move action,store)?
         .Dismiss => if s.browser { s.options = .None } else if s.active < s.spaces.len() {
             let i = s.active
+            if s.spaces[i].panel is .ConfirmWrite(f) {
+                s.write_action(f.serial,.Cancel,pool,host,store,writer)?
+                return
+            }
             if s.spaces[i].panel is .Value(view) && view.target.origin is .Pinned { .. } &&
                 (try s.spaces[i].pin_origin()) is .Ok(current) && current == view.target.origin {
                 s.spaces[i].panel = .Snapshots

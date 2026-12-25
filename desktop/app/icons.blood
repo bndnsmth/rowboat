@@ -321,7 +321,9 @@ fn Desk.hint_target(d: Desk,scene: ui.Scene<WindowMessage>) -> Option<(ui.Id,ui.
     } else {
         let id = scene.hovered()
         let body = workspace_id(d.id)
+        if d.sql_hint_target(scene,x,y) is .Some(anchor) { return .Some(anchor) }
         if !id.is_none() && (scene.rect_of(id.child("toolIcon")).is_some() || scene.rect_of(id.child("identityIcon")).is_some() ||
+            scene.rect_of(id.child("statValue")).is_some() ||
             id == desk_root().child("top").child("home") || id == body.child("sqlbar").child("execute").child("run") ||
             id == body.child("resultbar").child("summary").child("time") || id == body.child("summary").child("time")) &&
             scene.rect_of(id) is .Some(r) && r.contains(x,y) { return .Some((id,r)) }

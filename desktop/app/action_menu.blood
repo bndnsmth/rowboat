@@ -3,7 +3,7 @@ namespace rowboat
 /// Keep the typed target behind a row. A different workspace may close while
 /// the menu is visible, and a command's availability can change on a reply.
 @derive(Copy,Eq)
-enum ActionGroup { Workspaces, Run, Query, Table, Clipboard }
+enum ActionGroup { Workspaces, Run, Query, Table, Clipboard, Smart }
 
 @derive(Copy,Eq)
 enum MenuTarget {
@@ -75,15 +75,16 @@ fn Desk.attention(d: Desk) -> bool {
 
 fn Desk.workspace_status(d: Desk) -> str {
     let parts: Vec<str> = []
+    // Keep the clock visible even with a long connection and several badges.
+    if d.transaction is .Active { parts.push("TX open ${d.timer.time()}") }
+    if d.transaction is .Failed { parts.push("TX failed ${d.timer.time()}") }
+    if !(d.profile.environment() is .Unset) { parts.push(environment_label(d.profile.environment())) }
+    if d.profile.confirm_writes() { parts.push("Confirm writes") }
     if d.separate { parts.push("Separate window") }
     if d.running != 0 { parts.push("Running") }
     if !d.online { parts.push("Offline") }
-    match d.transaction {
-        .Idle => if !d.unverified.is_empty() { parts.push("Unverified") }
-        .Active => parts.push("TX open")
-        .Failed => parts.push("TX failed")
-        .Unknown => parts.push("TX unknown")
-    }
+    if d.transaction is .Idle && !d.unverified.is_empty() { parts.push("Unverified") }
+    if d.transaction is .Unknown { parts.push("TX unknown") }
     if d.staged is .Some(st) {
         let n = st.batch.rows.len()
         parts.push(if n == 1 { "1 edit" } else { "$n edits" })
@@ -101,6 +102,11 @@ fn Workbench.workspace_hint(s: Workbench,owner: u64) -> str {
     let count = s.spaces.len()
     let text = if count == 1 { "1 open workspace · Workspaces and windows" }
         else { "$count open workspaces · Switch or manage windows" }
+    if s.background_timer(owner) is .Some(i) {
+        let other = s.spaces[i]
+        let state = if other.transaction is .Failed { "Failed transaction" } else { "Open transaction" }
+        return "$text · $state in ${other.caption()} · ${other.timer.time()}"
+    }
     if s.other_activity(owner) { "$text · Check activity in another workspace" } else { text }
 }
 
@@ -142,6 +148,7 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
         .Workspaces => top.child("menu")
         .Run => body.child("sqlbar").child("execute").child("options")
         .Query => body.child("sqlbar").child("more")
+        .Smart => body.child("sqlbar").child("smart")
         .Table => body.child(if tab.mode is .Structure { "tablebar" } else { "resultbar" }).child("options")
         .Clipboard => body.child("resultbar").child("copy")
     }
@@ -162,7 +169,8 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             f.command(d,.Reconnect,if d.online { "Reconnect…" } else { "Connect workspace" })
             if d.online { f.command(d,.Disconnect,"Disconnect") }
             if !d.profile.id.is_empty() { f.item(.Command(.ConnectionSettings),"Connection settings…",s.command_reason(d,.ConnectionSettings)) }
-            f.section("Recovery")
+            f.section("Documents")
+            f.command(d,.ArrangeTab(.Pin(!tab.pinned)),if tab.pinned { "Unpin tab" } else { "Pin tab" })
             f.command(d,.Key(.Reopen),"Reopen closed tab")
             f.command(d,.RecoverRows,"Recover staged edits…")
         }
@@ -173,6 +181,7 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             f.command(d,.RunCurrent,"Run current statement")
             f.command(d,.RunSelection,"Run selection")
             f.command(d,.RunAll,"Run all")
+            if tab.has_grid() { f.command(d,.RunCompare,"Run & Compare") }
             if !d.profile.read_only {
                 f.command(d,.RunForEditing,"Run for editing")
                 if tab.source.is_some() { f.command(d,.RerunForEditing,"Rerun this SELECT for editing") }
@@ -180,6 +189,17 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             f.command(d,.Parameters,"Parameters…")
             f.command(d,.Explain,"Explain")
             f.command(d,.Analyze,"Explain Analyze…")
+        }
+        .Smart => {
+            let serial = d.smart_serial()
+            if serial == 0 { fail .Conflict("No SQL actions for this draft") }
+            f.input = .Some(d.sql_inputs())
+            f.section("Smart SQL · edit draft")
+            for k in 0..tab.editor.insights.fixes.len() {
+                let edit = tab.editor.insights.fixes[k]
+                let line = tab.editor.line(edit.span.start)+1
+                f.command(d,.Smart(serial,k),"${short_text(edit.title,90)} · L$line")
+            }
         }
         .Query => {
             if !(tab.mode is .SQL) { fail .Conflict("Open a SQL tab first.") }
@@ -192,11 +212,20 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             f.command(d,.Key(.Reopen),"Reopen closed tab")
             f.command(d,.Parameters,"Parameters…")
             f.command(d,.SelectStatement,"Select statement")
+            f.command(d,.ArrangeTab(.Pin(!tab.pinned)),if tab.pinned { "Unpin tab" } else { "Pin tab" })
             if !(tab.progress.phase is .Empty) {
                 f.section("Results")
                 if tab.results.len() > 1 { f.command(d,.Pick(.Results),"Switch result…") }
                 f.command(d,.QueryDetails,"Query details…")
                 if tab.error_position(d.generation).is_some() { f.command(d,.GoError,"Go to error") }
+            }
+            if !tab.timeline.is_empty() { f.command(d,.Study(.Timeline),"Query timeline…") }
+            if tab.display_plan { f.command(d,.Study(.Plans),"Compare plans…") }
+            if tab.has_grid() {
+                f.grid = .Some(d.grid_origin()?)
+                f.command(d,.Study(.Chart),"Quick charts…")
+                f.command(d,.Study(.Profile(.None)),"Profile column…")
+                f.command(d,.Study(.Selection),"Query this selection")
             }
             f.section("Editor")
             f.command(d,.Key(.Comment),"Toggle comment")
@@ -210,8 +239,11 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
         .Table => {
             if tab.table.is_none() || tab.restore.is_some() { fail .Conflict("Open a table first.") }
             f.table = .Some((d.result_target(),tab.mode,d.activity))
+            f.command(d,.ArrangeTab(.Pin(!tab.pinned)),if tab.pinned { "Unpin tab" } else { "Pin tab" })
+            if tab.table is .Some(t) { f.command(d,.Favorite,if d.favorite(t) { "Remove from Favorites" } else { "Add to Favorites" }) }
             if tab.has_grid() { f.grid = .Some(d.grid_origin()?) }
             f.section("Table")
+            f.command(d,.GenerateSelect,"Generate SELECT")
             if d.preview_tab == .Some(tab.id) { f.item(.Keep,"Keep preview") }
             if tab.mode is .Structure {
                 f.command(d,.RefreshPage,"Refresh structure")
@@ -233,6 +265,10 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             f.section("Grid")
             f.command(d,.Find,"Find in loaded rows")
             f.command(d,.Pick(.Columns),"Columns…")
+            f.command(d,.Layouts,"Grid layouts…")
+            f.command(d,.Study(.Chart),"Quick charts…")
+            f.command(d,.Study(.Profile(.None)),"Profile column…")
+            f.command(d,.Study(.Selection),"Query this selection")
             f.command(d,.Inspect,"Inspect record")
             f.command(d,.Pin,"Pin result")
             if !d.pins.items.is_empty() { f.command(d,.Pins,"Pinned snapshots…") }
@@ -255,6 +291,8 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             f.command(d,.Copy(.Markdown),"Markdown")
             f.command(d,.CopyRow,"Copy row")
             f.command(d,.SelectRow,"Select whole row")
+            f.section("Copy as SQL")
+            for kind in [SqlClip.List,.Where,.Insert,.Values] { f.command(d,.CopySql(kind),kind.title()) }
             f.section("Spreadsheet")
             f.command(d,.Lossless,"Lossless TSV escapes")
             if d.row_reason(.Update).is_empty() {
@@ -301,7 +339,7 @@ fn Workbench.menu_input(mut s: Workbench,i: u64,msg: ActionMsg) -> Option<Msg> f
     let desk = s.spaces[i]
     let tab = desk.tabs[desk.active]
     if desk.generation != f.session || tab.id != f.tab ||
-        (f.group is .Query || f.group is .Run) && !(f.input is .Some(input) && input.unchanged(desk)) ||
+        (f.group is .Query || f.group is .Run || f.group is .Smart) && !(f.input is .Some(input) && input.unchanged(desk)) ||
         f.table is .Some(owner) && owner != (desk.result_target(),tab.mode,desk.activity) ||
         f.grid is .Some(origin) && desk.grid_origin()? != origin {
         fail .Conflict("The workspace changed. Reopen the menu.")

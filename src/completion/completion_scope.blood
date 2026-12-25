@@ -16,6 +16,7 @@ struct ScopeName {
     cols: ColumnSet = ColumnSet {}
     relation: Option<Table> = .None
     mention: Span = Span {}
+    declaration: Span = Span {}
 }
 
 struct Scope {
@@ -24,6 +25,8 @@ struct Scope {
     output: ColumnSet = ColumnSet {}
     partial: bool = false
     relation: bool = false
+    begin: u64 = 0
+    end: u64 = 0
 }
 
 fn ScopeName.matches(s: ScopeName,path: Vec<str>,engine: Engine) -> bool {
@@ -240,8 +243,8 @@ priv fn relation_context(tokens: Vec<Token>,start: u64,end: u64,depth: u64) -> b
 }
 
 /// Only a query containing the caret may select a later set-operation branch.
-/// Derived output uses the first branch. Nested queries inherit visible CTEs
-/// but never outer relation aliases.
+/// Derived output uses the first branch. A scalar or EXISTS subquery can
+/// correlate against the parent; a FROM subquery has its own namespace.
 fn ScopeAnalysis.query(mut a: ScopeAnalysis,sql: str,tokens: Vec<Token>,start: u64,end: u64,
     cursor: Option<u64>,inherited: Vec<ScopeName>,index: NameIndex) -> Scope fails { Error } {
     a.work += std.u64.saturating_sub(end,start)
@@ -257,6 +260,8 @@ fn ScopeAnalysis.query(mut a: ScopeAnalysis,sql: str,tokens: Vec<Token>,start: u
         body = next
     }
     let (begin,stop) = branch_limits(tokens,body,end,cursor,depth)
+    scope.begin = begin
+    scope.end = stop
     if begin != body { scope.partial = true }
     if cursor is .Some(k) { scope.relation = relation_context(tokens,begin,std.num.min(stop,k),depth) }
     let i = begin
@@ -267,6 +272,8 @@ fn ScopeAnalysis.query(mut a: ScopeAnalysis,sql: str,tokens: Vec<Token>,start: u
         if t.depth != depth { continue }
         if t.word("WHERE") || t.word("GROUP") || t.word("ORDER") || t.word("HAVING") || t.word("LIMIT") ||
             t.word("RETURNING") || t.word("WINDOW") || t.word("SET") { in_from = false }
+        if t.word("FROM") && i >= begin+3 && tokens[i-2].word("DISTINCT") &&
+            (tokens[i-3].word("IS") || i >= begin+4 && tokens[i-3].word("NOT") && tokens[i-4].word("IS")) { continue }
         if !(relation_prefix(t) || in_from && t.sym(",")) { continue }
         in_from = true
         if i < stop && (tokens[i].word("LATERAL") || tokens[i].word("ONLY")) { scope.partial = true; i += 1 }
@@ -302,6 +309,7 @@ fn ScopeAnalysis.query(mut a: ScopeAnalysis,sql: str,tokens: Vec<Token>,start: u
         if i < stop && tokens[i].word("AS") { i += 1 }
         if i < stop && tokens[i].identifier() && !reserved(tokens[i]) {
             source.alias = tokens[i].identifier_name(sql,rules)
+            source.declaration = Span { start: tokens[i].start,end: tokens[i].stop }
             source.schema = ""
             i += 1
         }
@@ -319,7 +327,17 @@ fn ScopeAnalysis.query(mut a: ScopeAnalysis,sql: str,tokens: Vec<Token>,start: u
         for j in begin..std.num.min(stop,k) {
             if tokens[j].sym("(") && j+1 < stop && (tokens[j+1].word("SELECT") || tokens[j+1].word("WITH")) {
                 let close = closing(tokens,j,stop)
-                if k <= close { return a.query(sql,tokens,j+1,close,cursor,scope.ctes,index)? }
+                if k <= close {
+                    let inner = a.query(sql,tokens,j+1,close,cursor,scope.ctes,index)?
+                    let local = Set.new<str>()
+                    for s in inner.sources { let _ = local.insert(rules.catalog_key(s.alias)) }
+                    for s in scope.sources {
+                        if local.contains(rules.catalog_key(s.alias)) { continue }
+                        if inner.sources.len() >= 128 { fail .Limit("SQL completion scope exceeds 128 relations") }
+                        inner.sources.push(s.clone())
+                    }
+                    return inner
+                }
             }
         }
     }

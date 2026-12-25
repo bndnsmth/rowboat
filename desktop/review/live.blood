@@ -205,7 +205,7 @@ fn Workbench.live_binding(s: Workbench,destination: u64,f: LiveForm) -> LiveBind
         let label = if i == src { "Source" } else { "Destination" }
         let reason = d.database_reason(.Compare)
         if !reason.is_empty() { fail .Conflict("$label: $reason") }
-        if d.suggesting != 0 || d.indexing != 0 || d.approval.is_some() || d.popup.is_some() ||
+        if d.suggesting != 0 || d.inspecting != 0 || d.indexing != 0 || d.approval.is_some() || d.popup.is_some() ||
             d.tab_close.is_some() || i == src && !(d.panel is .None) {
             fail .Conflict("$label: finish any open tools, drafts or catalog operations first")
         }

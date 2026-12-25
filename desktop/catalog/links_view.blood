@@ -105,10 +105,18 @@ fn link_item(mut v: ui.View<Msg>,f: Links,i: u64,p: Palette,width: f32) {
             if edge.source == f.table {
                 let label = "Open parent  ·  ${short_text(edge.referenced.quoted(),n/3)}  →"
                 chip(mut v,"parent",label,.Links(.Follow(i,.Parent)),p,true)
+                if edge.referenced != f.table { chip(mut v,"queryParent","Query parents",.Links(.Query(i,.Parent)),p) }
             }
             if edge.referenced == f.table {
                 let label = "Open children  ·  ${short_text(edge.source.quoted(),n/3)}  →"
                 chip(mut v,"children",label,.Links(.Follow(i,.Children)),p,true)
+                if edge.source != f.table { chip(mut v,"queryChildren","Query children",.Links(.Query(i,.Children)),p) }
+            }
+        }
+        if edge.source == f.table && edge.referenced == f.table {
+            v.row("self",ui.Box.row(6.0)) { mut v =>
+                chip(mut v,"queryParent","Query parents",.Links(.Query(i,.Parent)),p)
+                chip(mut v,"queryChildren","Query children",.Links(.Query(i,.Children)),p)
             }
         }
     }

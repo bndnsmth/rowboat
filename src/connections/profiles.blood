@@ -270,6 +270,7 @@ priv fn encoded_url(value: str) -> str {
 priv fn postgres_url(p: Profile,d: EngineDescriptor,scheme: str) -> str fails { Error } {
     if p.ssh.is_some() { fail .Input("A connection URL cannot preserve SSH settings; export connections as JSON instead") }
     if p.read_only { fail .Input("A connection URL cannot preserve read-only policy; export connections as JSON instead") }
+    if p.safety.is_some() { fail .Input("A connection URL cannot preserve desktop safeguards; export connections as JSON instead") }
     let host = canonical_host(p.host)?
     if host.contains(":") { host = "[$host]" }
     let url = "$scheme://${encoded_url(p.username)}@$host:${p.port}/${encoded_url(p.database)}"

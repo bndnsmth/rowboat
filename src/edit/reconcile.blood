@@ -237,6 +237,7 @@ fn validate_edits(c: Checkpoint,profile: Profile,target: str) -> ValidatedEdits 
             if result.storage.len() != 1 || result.storage[0] != plan.storage {
                 fail .Conflict("Original storage changed. The batch remains detached.")
             }
+            for kind in result.storage[0] { grid.forms.push(kind.form()) }
             grid.storage.push(plan.storage.clone())
         }
     }

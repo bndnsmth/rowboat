@@ -120,6 +120,14 @@ fn draw_plan(mut v: ui.View<Msg>,d: Desk,tab: Tab,plan: Plan,p: Palette) {
     let hint = wrap_source(note,positive((w-44.0)/7.3),3)
     v.scroll("tree$serial-${out.offset}",ui.Box { h: .Fill,pad: ui.Insets.xy(13.0,10.0),gap: 8.0 }) { mut v =>
         for i in 0..hint.len() { p.label(mut v,"hint$i",hint[i],p.muted,12.0) }
+        if d.running == 0 {
+            let kept = tab.baseline is .Some(base) && base.kept
+            v.row("comparison",ui.Box.row(8.0)) { mut v =>
+                chip(mut v,"keep",if kept { "Release baseline" } else { "Keep baseline" },.Explain(serial,.Baseline),p,kept)
+                if tab.can_compare_plans() { chip(mut v,"compare","Compare plans…",.Study(.Open(.Plans)),p,true) }
+                else if w > 540.0 { p.label(mut v,"hint","Explain again in this tab to compare.",p.muted,12.0) }
+            }
+        }
         if !plan.timing.is_empty() { plan_numbers(mut v,"timing","Timing",plan_metrics(plan.timing,true),p,p.accent,w-27.0) }
         for i in 0..std.num.min(plan.warnings.len(),8u64) { p.label(mut v,"w$i",short_text(plan.warnings[i],78),p.amber,12.0) }
         if count == 0 { p.label(mut v,"empty","No recognized plan operations. Inspect the native report.",p.body) }

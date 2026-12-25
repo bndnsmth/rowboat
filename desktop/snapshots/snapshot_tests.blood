@@ -11,6 +11,84 @@ fn snapshot_fixture() -> Desk {
     d
 }
 
+test "Run and Compare preserves the baseline on failure and only starts a mapped comparison for compatible results" {
+    provide { std.sys.Host,Native } {
+        let pool = Workers.new()
+        defer pool.close()
+        let prefs = Preferences {}
+        for i in 0..5 {
+            let d = Desk.new(1,Profile.offline("Demo"),Explorer { database: "demo" },true)
+            let sql = "SELECT 1 AS id, 'before' AS label"
+            d.tabs[0].editor = Editor.new(sql,.SQLite)
+            d.tabs[0].source = .Some(d.capture_run(Intent { scope: .All },Span { end: sql.len() },sql,MIB))
+            let cols: Vec<Column> = [Column { name: "id" },Column { name: "label" }]
+            d.tabs[0].store(Report { results: [Grid { columns: cols.clone(),complete: true,elapsed_ms: 43,
+                rows: [[.Text("1"),.Text("before")]],truncated: i == 2 }] })
+            let intent = Intent { scope: .All,compare: true }
+            assert d.compare_reason().is_empty()
+            d.tabs[0].editor = Editor.new("SELECT 1; SELECT 2",.SQLite)
+            assert (try d.run(pool,prefs,intent)).is_err() && d.pins.items.is_empty()
+            if i == 4 {
+                d.profile.read_only = false
+                d.profile.safety = .Some(WorkspaceSafety { environment: .Production,confirm_writes: true })
+                d.tabs[0].editor = Editor.new("UPDATE t SET n=2 RETURNING id",.SQLite)
+                d.run(pool,prefs,intent)?
+                assert d.panel is .ConfirmWrite(_) && d.pins.items.is_empty() && pool.inputs[1].try_recv().is_err()
+                continue
+            }
+            d.tabs[0].editor = Editor.new("SELECT 1 AS id, 'after' AS label",.SQLite)
+            d.run(pool,prefs,intent)?
+            let job = pool.inputs[1].try_recv()?
+            assert job.work is .Run { options,.. } && options.single && d.pins.items.len() == 1 && d.pins.items[0].source == sql
+            retire(job.key.serial,pool.gate)
+            let report = Report {}
+            if i == 0 { report.error = .Some(.Query("test failure")) }
+            else {
+                if i == 1 { cols[0].name = "new key" }
+                d.frame(job.key,.Schema(0,cols.clone()),1,prefs,pool)
+                d.frame(job.key,.Rows(0,[[.Text("1"),.Text("after")]]),2,prefs,pool)
+                d.frame(job.key,.End(0,1,0,false,17),17,prefs,pool)
+                report.results.push(Grid { columns: cols,complete: true,emitted: 1,seen: 1,elapsed_ms: 17 })
+            }
+            let s = Workbench { browser: false,spaces: [move d] }
+            s.finish(Finished { key: job.key,answer: .Executed(move report) },pool)?
+            assert s.spaces[0].pins.rerun.is_none()
+            if i == 0 {
+                assert s.spaces[0].pins.items.len() == 1 && s.spaces[0].panel is .None
+                assert s.spaces[0].pins.index(s.spaces[0].pins.active) == .Some(0) && s.spaces[0].pins.page is .Grid
+                assert s.spaces[0].pins.items[0].sheet.source.value(0,1) == "before" && s.spaces[0].problem
+            } else if i == 1 {
+                assert s.spaces[0].pins.items.len() == 2 && s.spaces[0].panel is .Snapshots
+                assert s.spaces[0].pins.page is .Mapping && s.spaces[0].running == 0
+            } else {
+                let compare = pool.inputs[1].try_recv()?
+                let .Compare(request) = move compare.work else { fail Error.Input("Expected an automatic comparison") }
+                assert request.before.elapsed_ms == 43 && request.after.elapsed_ms == 17 && request.partial == (i == 2)
+                s.finish(compare_job(compare.key,move request,pool.gate),pool)?
+                assert s.spaces[0].pins.page is .Differences
+                assert s.spaces[0].pins.compared is .Some(diff) && diff.changed == 1 && diff.partial == (i == 2)
+                assert s.spaces[0].pins.exact(false,1)? == "before" && s.spaces[0].pins.exact(true,1)? == "after"
+            }
+            assert pool.inputs[1].try_recv().is_err()
+        }
+    }
+}
+
+test "pinned SQLite comparisons show type differences without changing the value on copy" {
+    provide { std.sys.Host } {
+        let d = snapshot_fixture()
+        d.tabs[1].results[0].source.rows[0][1] = .Text("42")
+        d.tabs[1].results[0].source.forms = [FORM_INTEGER,FORM_TEXT,FORM_INTEGER,FORM_TEXT]
+        d.pin(Preferences {})?
+        let sheet = d.pins.items[0].sheet
+        assert diff_label(sheet.source,0,0,16) == "1" && diff_label(sheet.source,0,1,16) == "\"42\""
+        d.pins.items[0].sheet.select(Point { col: 1 },false)
+        assert d.pins.items[0].sheet.pin_text(.TSV,true)? == "42"
+        d.tabs[1].results[0].source.forms[1] = FORM_REAL
+        assert diff_label(d.tabs[1].results[0].source,0,1,16) == "42.0"
+    }
+}
+
 test "a pinned cell copies its exact original; rectangles retain TSV framing and stale pointer targets expire" {
     provide { std.sys.Host,Native,ui.WindowHost } {
         let pool = Workers.new()

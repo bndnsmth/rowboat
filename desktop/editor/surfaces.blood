@@ -205,6 +205,15 @@ fn code_lines(mut v: ui.View<Msg>, ed: Editor, source: Pane, p: Palette, pt: f32
             let x = 58.0+advance*ed.column(span.start).to_f32()-pane.scroll_x
             paint_sql(mut v,ed.text,ed.tokens,span,p,font,x,y,advance,line_h)
         }
+        for issue in ed.insights.issues {
+            if issue.span.start < a || issue.span.start > b { continue }
+            let x = 58.0+ed.column(issue.span.start).to_f32()*advance-pane.scroll_x
+            let right = 58.0+ed.column(std.num.min(b,issue.span.end)).to_f32()*advance-pane.scroll_x
+            let x0 = std.num.max(48.0,x)
+            let x1 = std.num.min(w,std.num.max(x+advance,right))
+            ink(mut v,40.0,y+line_h/2.0-2.0,4.0,4.0,p.amber,2.0)
+            if x1 > x0 { ink(mut v,x0,y+line_h-2.0,x1-x0,1.5,p.amber) }
+        }
         if i == active && pane.focused && cursor.x >= 48.0 { ink(mut v,cursor.x,cursor.y,cursor.w,cursor.h,p.accent) }
     }
     ink(mut v,46.0,0.0,1.0,h,p.line)
@@ -397,6 +406,10 @@ fn sheet_surface(mut v: ui.View<Msg>, sh: Sheet, tab: Tab, p: Palette, pt: f32,o
             let inset = if link { LINK_WIDTH } else { 0.0 }
             let cap = positive((w-21.0-inset)/advance)
             if end > edge_x+8.0 {
+                if sh.fixed_column(c) { ink(mut v,edge_x,0.0,end-edge_x,2.0,p.accent) }
+                if sh.drag is .Header { from,to,moved: true,.. } && to == k && from != k && sh.fixed_column(c) == sh.fixed_column(sh.columns[from]) {
+                    ink(mut v,if from < to { end-3.0 } else { edge_x },0.0,3.0,h,p.accent)
+                }
                 if focused && sh.selected && k == sh.focus.col {
                     ink(mut v,edge_x,0.0,std.num.min(width,x+w)-edge_x,sh.header_h,blend(p.panel,accent,12))
                     ink(mut v,edge_x,sh.header_h-3.0,std.num.min(width,x+w)-edge_x,2.0,accent)

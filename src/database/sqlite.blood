@@ -188,11 +188,14 @@ priv fn run_sqlite(s: Session, t: Ticket, text: str, params: [sql.Val], mut c: C
                 !c.report.results[index].truncated && c.report.results[index].edit_reason.is_empty() &&
                 c.report.results[index].emitted < c.options.limit
             let storage = Vec.with_capacity<StorageClass>(if capture { width } else { 0 })
+            let forms = c.options.cell_forms && !c.report.results[index].truncated && c.report.results[index].emitted < c.options.limit
+            let start = c.report.results[index].forms.len()
             let size: u64 = 0
             for j in 0..width {
                 let i = j.to_i32()
                 let kind = sqlite_storage(st,i)
                 if capture { storage.push(kind) }
+                if forms { c.report.results[index].forms.push(kind.form()) }
                 let cell = sqlite_cell(st,i,kind,c.options.max_cell)?
                 size += cell.bytes() + 32
                 if size > c.options.max_batch { fail .Query("SQLite row exceeds the batch limit") }
@@ -200,6 +203,11 @@ priv fn run_sqlite(s: Session, t: Ticket, text: str, params: [sql.Val], mut c: C
             }
             let previous = c.report.results[index].emitted
             c.row(move row)?
+            if forms && previous == c.report.results[index].emitted { c.report.results[index].forms.truncate(start) }
+            else if forms && c.options.delivery is .Buffered {
+                c.storage += width
+                if c.storage > c.options.collector { fail .Limit("SQLite value types exceed the response budget") }
+            }
             if capture && c.report.results[index].emitted > previous && c.report.results[index].edit_reason.is_empty() {
                 if c.options.delivery is .Buffered {
                     c.storage += 24+16*width
@@ -212,6 +220,7 @@ priv fn run_sqlite(s: Session, t: Ticket, text: str, params: [sql.Val], mut c: C
         // savepoint ends the transaction; ROLLBACK TO leaves it open.
         if active && (Native.autocommit(raw) != 0 || rollback_to != 0 && Native.explain(st) == 0) {
             c.report.invalidate_page = true
+            if Native.autocommit(raw) != 0 { c.report.transaction_ended = true }
         }
         let affected = if width > 0 {
             c.report.results[index].seen

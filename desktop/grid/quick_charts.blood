@@ -1,0 +1,221 @@
+namespace rowboat
+
+@derive(Copy,Eq,Show)
+enum PlotKind { Bar,Line,Scatter }
+
+@derive(Copy)
+struct PlotSpec {
+    kind: PlotKind = .Bar
+    x: Option<u64> = .None
+    other_x: Option<u64> = .None
+    y: u64
+}
+
+/// Preserve the label axis when switching to a numeric scatter plot and
+/// remember the user's independent choices when they switch back.
+fn PlotSpec.change(mut spec: PlotSpec,kind: PlotKind) {
+    if (kind is .Scatter) != (spec.kind is .Scatter) {
+        let previous = spec.x
+        spec.x = spec.other_x
+        spec.other_x = previous
+    }
+    spec.kind = kind
+}
+
+@derive(Copy)
+struct PlotPoint { index: u64,x: f64,y: f64 }
+struct Plot {
+    spec: PlotSpec
+    scanned: u64
+    points: Vec<PlotPoint> = []
+    left: f64 = 0.0
+    right: f64 = 0.0
+    low: f64 = 0.0
+    high: f64 = 0.0
+}
+
+/// Prefer a measure over a numeric identifier, and a readable category or
+/// date over a row number. A bounded probe keeps wide grids responsive.
+fn Sheet.suggest_plot(sh: Sheet) -> PlotSpec {
+    let g = sh.source
+    let spec = PlotSpec { y: sh.columns[0] }
+    let best = 0u64
+    let second = 0u64
+    let label = 0u64
+    let time = false
+    for i in 0..std.num.min(128u64,sh.columns.len()) {
+        let c = sh.columns[i]
+        let col = g.columns[c]
+        let name = lower(short_text(col.name,100))
+        let declared = numeric_type(col.data_type)
+        let numeric = false
+        let text = false
+        for k in 0..std.num.min(128u64,sh.visible.len()) {
+            let r = sh.visible.at(k)
+            if chart_number(g,r,c,declared).is_some() { numeric = true; break }
+            if g.rows[r][c] is .Text(_) { text = true }
+        }
+        if numeric {
+            let score = if sh.key_column(c) || name == "id" || name.ends_with("_id") { 1u64 }
+                else if name.contains("total") || name.contains("sales") || name.contains("amount") || name.contains("revenue") { 4 }
+                else { 3 }
+            if score > best {
+                if best > 0 { spec.other_x = .Some(spec.y); second = best }
+                spec.y = c
+                best = score
+            } else if score > second { spec.other_x = .Some(c); second = score }
+        } else if text {
+            let date = name.contains("date") || name == "day" || name == "month" || lower(col.data_type).starts_with("timestamp")
+            let score = if date { 3u64 } else if name.contains("name") || name == "customer" { 2 } else { 1 }
+            if score > label { label = score; spec.x = .Some(c); time = date }
+        }
+    }
+    if spec.x.is_none() { spec.x = spec.other_x }
+    if time || spec.x.is_none() { spec.kind = .Line }
+    spec
+}
+
+fn Sheet.plot(sh: Sheet,spec: PlotSpec) -> Plot {
+    let g = sh.source
+    let plot = Plot { spec,scanned: std.num.min(sh.visible.len(),500u64) }
+    let y_type = numeric_type(g.columns[spec.y].data_type)
+    let x_type = spec.x is .Some(c) && numeric_type(g.columns[c].data_type)
+    for i in 0..plot.scanned {
+        let r = sh.visible.at(i)
+        let y = chart_number(g,r,spec.y,y_type) ?? continue
+        let x = if spec.kind is .Scatter && spec.x is .Some(c) { chart_number(g,r,c,x_type) ?? continue } else { (i+1).to_f64() }
+        if plot.points.is_empty() { plot.left = x; plot.right = x; plot.low = y; plot.high = y }
+        plot.left = std.num.min(plot.left,x)
+        plot.right = std.num.max(plot.right,x)
+        plot.low = std.num.min(plot.low,y)
+        plot.high = std.num.max(plot.high,y)
+        plot.points.push(PlotPoint { index: i,x,y })
+    }
+    if spec.kind is .Bar { plot.low = std.num.min(0.0,plot.low); plot.high = std.num.max(0.0,plot.high) }
+    plot
+}
+
+fn Plot.x_label(plot: Plot,sh: Sheet,pt: PlotPoint) -> str {
+    if plot.spec.x is .Some(c) { diff_label(sh.source,sh.visible.at(pt.index),c,80) } else { "${pt.index+1}" }
+}
+
+fn Plot.y_label(plot: Plot,sh: Sheet,pt: PlotPoint) -> str {
+    diff_label(sh.source,sh.visible.at(pt.index),plot.spec.y,80)
+}
+
+fn plot_bar(mut v: ui.View<Msg>,plot: Plot,pt: PlotPoint,p: Palette,w: f32) {
+    v.canvas_static("bar",ui.Size { w,h: 22.0 }) { mut c =>
+        let start = 2.0+(w-4.0)*plot_ratio(0.0,plot.low,plot.high)
+        let stop = 2.0+(w-4.0)*plot_ratio(pt.y,plot.low,plot.high)
+        let color = if pt.y < 0.0 { p.amber } else { p.accent }
+        let style = ui.canvas.StrokeStyle { ink: rgb(color),width: 13.0 }
+        if start != stop { c.line(ui.canvas.Pt.new(start,11.0),ui.canvas.Pt.new(stop,11.0),style) }
+        c.line(ui.canvas.Pt.new(start,0.0),ui.canvas.Pt.new(start,22.0),ui.canvas.StrokeStyle.plain(rgb(p.muted)))
+    }
+}
+
+/// Preserve the exponent on crowded axes. The rows below the chart carry
+/// original values; only plot geometry and its tick labels are approximate.
+fn plot_tick(n: f64) -> str {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text,n)
+    if text.len() <= 12 { return text }
+    let exp = text.find("e") ?? text.find("E") ?? text.len()
+    let suffix = text[exp..text.len()]
+    "${short_text(text[0..exp],12-suffix.len())}$suffix"
+}
+
+fn plot_graph(mut v: ui.View<Msg>,plot: Plot,sh: Sheet,p: Palette,w: f32,h: f32) {
+    let scatter = plot.spec.kind is .Scatter
+    let first = plot.points[0]
+    let last = plot.points[plot.points.len()-1]
+    let left = if scatter { plot_tick(plot.left) } else { plot.x_label(sh,first) }
+    let right = if scatter { plot_tick(plot.right) } else { plot.x_label(sh,last) }
+    v.row("plot",ui.Box.row(8.0)) { mut v =>
+        v.col("scale",ui.Box { w: .Fixed(98.0),h: .Fixed(h) }) { mut v =>
+            if plot.high == plot.low {
+                v.space()
+                p.single(mut v,"value",plot_tick(plot.high),p.muted,.Fill,12.0)
+                v.space()
+            } else {
+                for i in 0..5 {
+                    let t = i.to_f64()/4.0
+                    let value = plot.high*(1.0-t)+plot.low*t
+                    if i != 0 { v.space() }
+                    p.single(mut v,"tick$i",plot_tick(value),p.muted,.Fill,12.0)
+                }
+            }
+        }
+        let width = w-116.0
+        v.canvas_static("graph",ui.Size { w: width,h }) { mut c =>
+            let hair = ui.canvas.StrokeStyle.plain(rgb(p.line))
+            for i in 0..5 {
+                let y = 9.0+i.to_f32()*(h-18.0)/4.0
+                c.line(ui.canvas.Pt.new(0.0,y),ui.canvas.Pt.new(width,y),hair)
+            }
+            let stroke = ui.canvas.StrokeStyle { ink: rgb(p.accent),width: 2.3 }
+            let previous = ui.canvas.Pt.new(0.0,0.0)
+            let prior = 0u64
+            for i in 0..plot.points.len() {
+                let pt = plot.points[i]
+                let x = 5.0+(width-10.0)*plot_ratio(pt.x,plot.left,plot.right)
+                let y = h-9.0-(h-18.0)*plot_ratio(pt.y,plot.low,plot.high)
+                let next = ui.canvas.Pt.new(x,y)
+                let connected = !scatter && i > 0 && pt.index == prior+1
+                if connected { c.line(previous,next,stroke) }
+                if scatter || !connected || plot.points.len() < 80 {
+                    c.ring(next,if scatter { 2.8 } else { 1.8 },0.0,6.2831853,1.0,stroke)
+                }
+                previous = next
+                prior = pt.index
+            }
+        }
+    }
+    v.row("x",ui.Box.row(8.0)) { mut v =>
+        p.single(mut v,"axis",if scatter { "X" } else { "Grid order" },p.muted,.Fixed(98.0),12.0)
+        if plot.left == plot.right { v.space() }
+        p.label(mut v,"first",short_text(left,22),p.body,12.0)
+        v.space()
+        if plot.left != plot.right { p.label(mut v,"last",short_text(right,22),p.body,12.0) }
+    }
+}
+
+fn plot_view(mut v: ui.View<Msg>,sh: Sheet,plot: Plot,p: Palette,width: f32,height: f32,offset: u64) {
+    let spec = plot.spec
+    let bar = spec.kind is .Bar
+    v.row("kinds",ui.Box.row(6.0)) { mut v =>
+        chip(mut v,"bars","Bar",.Study(.Kind(.Bar)),p,bar)
+        chip(mut v,"line","Line",.Study(.Kind(.Line)),p,spec.kind is .Line)
+        chip(mut v,"dots","Scatter",.Study(.Kind(.Scatter)),p,spec.kind is .Scatter)
+        v.space()
+        let n = plot.points.len()
+        p.label(mut v,"points","$n plotted   ·   ${plot.scanned-n} skipped",p.muted,12.0)
+    }
+    v.row("axes",ui.Box.row(8.0)) { mut v =>
+        study_axis(mut v,"x","X",sh,spec.x,.X,p,width*0.48)
+        study_axis(mut v,"y","Y",sh,.Some(spec.y),.Y,p,width*0.48)
+    }
+    if plot.points.is_empty() {
+        let note = if spec.kind is .Scatter { "Choose two numeric axes or use row number for X." }
+            else { "Choose a numeric Y column. NULL and text values are skipped." }
+        p.single(mut v,"empty",note,p.body,.Fill,14.0)
+        return
+    }
+    v.scroll("plot${spec.kind}-$offset",ui.Box { h: .Fill,gap: 9.0 }) { mut v =>
+        if !bar {
+            plot_graph(mut v,plot,sh,p,width,clamp(height-375.0,140.0,360.0))
+            rule(mut v,"separator",p)
+        }
+        for i in offset..std.num.min(offset+STUDY_PAGE,plot.points.len()) {
+            let pt = plot.points[i]
+            let x = plot.x_label(sh,pt)
+            let y = plot.y_label(sh,pt)
+            v.row("point$i",ui.Box.row(10.0)) { mut v =>
+                p.single(mut v,"label",x,p.body,.Fixed(width*if bar { 0.29 } else { 0.55 }),13.0)
+                v.describe(0,"Row ${pt.index+1} · $x · $y")
+                if bar { plot_bar(mut v,plot,pt,p,width*0.45) }
+                p.single(mut v,"value",y,p.text,.Fill,13.0,ui.FACE_MONO)
+            }
+        }
+    }
+}

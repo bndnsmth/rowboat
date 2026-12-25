@@ -3,7 +3,7 @@ namespace rowboat
 @derive(Copy,Eq,ui.Choice)
 enum SettingsPage { Appearance, Results, Shortcuts, Assistant }
 @derive(Copy,Eq,ui.Choice)
-enum SizeKey { Interface, Editor, Grid, Height, Page, Rows, Budget, Timeout }
+enum SizeKey { Interface, Editor, Grid, Height, Page, Rows, Budget, Timeout, TxWarn, TxAlert }
 @derive(Copy,Eq)
 enum SettingsList { None, Themes, Sans, Mono }
 @derive(Copy,Eq)
@@ -59,7 +59,8 @@ struct Settings {
 fn Settings.new(p: Preferences,page: SettingsPage) -> Settings {
     Settings { page,draft: p.clone(),original: std.json.encode(p),
         numbers: ["${p.interface_font_size}","${p.editor_font_size}","${p.grid_font_size}","${p.grid_row_height}",
-            "${p.page_size}","${p.query_row_limit}","${p.query_result_limit_mib}","${p.ai.timeout_secs}"] }
+            "${p.page_size}","${p.query_row_limit}","${p.query_result_limit_mib}","${p.ai.timeout_secs}",
+            "${p.transaction_warn_minutes}","${p.transaction_alert_minutes}"] }
 }
 
 fn Workbench.new_settings(mut s: Workbench,page: SettingsPage) -> Settings {
@@ -91,6 +92,8 @@ fn Settings.value(f: Settings) -> Preferences fails { Error } {
     p.page_size = std.num.parse_u64(f.parsed(.Page)) ?? fail .Input("Enter a valid page size")
     p.query_row_limit = std.num.parse_u64(f.parsed(.Rows)) ?? fail .Input("Enter a valid row limit")
     p.query_result_limit_mib = std.num.parse_u64(f.parsed(.Budget)) ?? fail .Input("Enter a valid memory budget")
+    p.transaction_warn_minutes = std.num.parse_u64(f.parsed(.TxWarn)) ?? fail .Input("Enter warning minutes")
+    p.transaction_alert_minutes = std.num.parse_u64(f.parsed(.TxAlert)) ?? fail .Input("Enter alert minutes")
     p.ai = f.agent_preferences()?
     p.shortcuts.clear()
     for b in bindings() {
@@ -116,7 +119,7 @@ fn Settings.accepts(f: Settings,msg: SettingsMsg) -> bool {
         .ResetFonts | .Theme(_) => f.page is .Appearance
         .Number(k,_) => match k {
             .Interface | .Editor | .Grid | .Height => f.page is .Appearance
-            .Rows | .Page | .Budget => f.page is .Results
+            .Rows | .Page | .Budget | .TxWarn | .TxAlert => f.page is .Results
             .Timeout => f.page is .Assistant
         }
         .Enable | .Program(_) | .Model(_) | .Provider(_) | .Metrics | .Schema | .Access(_,_) => f.page is .Assistant
