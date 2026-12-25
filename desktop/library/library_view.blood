@@ -6,10 +6,10 @@ fn library_panel(mut v: ui.View<Msg>, f: Library, s: Workbench, d: Desk,frame: D
         return
     }
     let (title,hint) = match f.page {
-        .Queries => ("Saved queries","Open SQL in this workspace for review. The current connection stays the same.")
+        .Queries => ("Saved queries","Open in the current workspace without running SQL.")
         .History => if f.review.is_some() {
             ("Review deletion","Changing a filter cancels this review. Open drafts stay open.")
-        } else { ("Query history","Newest first  ·  Open returns to the original workspace without running SQL.") }
+        } else { ("Query history","Open in the original workspace without running SQL.") }
         .Templates => ("Snippet templates",if editor_default(s.keys,.Space) {
             host_hint("Ctrl Shift Space expands an exact trigger. Use Tab and Shift Tab to step through placeholders.")
         } else { "Choose Expand snippet trigger in the Command Palette. Tab and Shift Tab step through placeholders." })
@@ -244,9 +244,14 @@ fn library_list(mut v: ui.View<Msg>, f: Library, state: State, d: Desk, p: Palet
                 let i = rows.items[k]
                 let row = ui.engine.points(list.rows.height(k))
                 v.col("row$i",ui.Box { h: .Fixed(row) }) { mut v =>
-                    let style = box_style(mut v,p.panel,p.line)
-                    v.col("card",ui.Box { h: .Fixed(row-11.0),style,pad: ui.Insets.all(12.0),gap: 9.0 }) { mut v =>
-                        library_entry(mut v,state,i,f.page,d.engine,p,width)
+                    let compact = history || queries
+                    let reveal = rows.hovered == .Some(i) || rows.focused == .Some(i)
+                    let style = if compact { v.style(ui.Style { bg: if reveal { .Some(rgb(p.panel)) } else { .None },radius: 7.0 }) }
+                        else { box_style(mut v,p.panel,p.line) }
+                    let card = if compact { ui.Box { h: .Fixed(row-6.0),style,pad: ui.Insets.xy(8.0,6.0),gap: 4.0 } }
+                        else { ui.Box { h: .Fixed(row-11.0),style,pad: ui.Insets.all(12.0),gap: 9.0 } }
+                    v.col("card",card) { mut v =>
+                        library_entry(mut v,state,i,f.page,d.engine,p,width,reveal)
                     }
                 }
             }
@@ -254,53 +259,44 @@ fn library_list(mut v: ui.View<Msg>, f: Library, state: State, d: Desk, p: Palet
     }
 }
 
-fn library_entry(mut v: ui.View<Msg>, state: State, i: u64, page: LibraryPage, engine: Engine, p: Palette,width: f32) {
-    let header = ui.Box { h: .Fixed(32.0),align: .Center,gap: 10.0 }
+fn library_entry(mut v: ui.View<Msg>, state: State, i: u64, page: LibraryPage, engine: Engine, p: Palette,width: f32,reveal: bool) {
+    let header = ui.Box { h: .Fixed(if page is .Templates { 32.0 } else { 29.0 }),align: .Center,gap: 8.0 }
     let cols = positive((width-26.0)/(v.measure_text("0000000000",p.font(12.5,ui.FACE_MONO))/10.0))
     if page is .History {
         let h = state.history[i]
         let date = history_label(h.executed_at)
         let profile = library_caption(state,h.connection_id)
         v.row("header",header) { mut v =>
-            p.single(mut v,"name",profile,p.text,.Fill,14.0,ui.FACE_SEMIBOLD)
+            icon(mut v,.History,p.muted)
+            p.label(mut v,"at",date,p.body,12.0)
+            p.single(mut v,"name",profile,p.muted,.Fill,12.5,ui.FACE_MEDIUM)
+            v.describe(0,profile)
             if h.error.is_some() { p.label(mut v,"failure","Failed",p.error,12.0) }
             else { p.label(mut v,"rows",row_label(h.row_count),p.green,12.0) }
             p.label(mut v,"ms","${h.elapsed_ms} ms",p.muted,12.0)
-            action(mut v,"open","Open",.Library(.Open(h.id.clone())),p)
-            v.describe(0,"Open history query · $profile · $date · ${h.executed_at}")
-        }
-        v.row("time",ui.Box { h: .Fixed(21.0),align: .Center,gap: 12.0 }) { mut v =>
-            p.label(mut v,"at",date,p.muted,12.0,ui.FACE_MONO)
-            if date != h.executed_at {
-                p.label(mut v,"original",h.executed_at,p.body,12.0,ui.FACE_MONO)
-                v.describe(ui.READ_ONLY,"Original timestamp · ${h.executed_at}")
-            }
+            chip(mut v,"open","Open",.Library(.Open(h.id.clone())),p)
+            v.describe(0,"Open history query · $profile · $date · Original timestamp · ${h.executed_at}")
         }
         excerpt(mut v,"snippet",h.sql,engine,p,cols)
         if h.error is .Some(problem) {
-            p.label(mut v,"error",diagnostic_line(problem,positive(width/(p.base_size*0.6))),p.error,12.0)
+            p.single(mut v,"error",diagnostic_line(problem,positive(width/(p.base_size*0.6))),p.error,.Fill,12.0)
             v.describe(0,problem)
         }
     } else if page is .Queries {
         let q = state.snippets[i]
         let meta = state.query_metadata.lookup(q.id) ?? QueryMetadata {}
-        v.row("header",header) { mut v =>
-            p.label(mut v,"name",short_text(q.name,positive((width-280.0)/(p.base_size*0.8))),p.text,14.0,ui.FACE_SEMIBOLD)
-            v.space()
-            chip(mut v,"edit","Rename",.Library(.Edit(q.id.clone())),p)
-            v.describe(0,"Rename or organize · ${q.name}")
-            chip(mut v,"delete","Delete",.Library(.Delete(q.id.clone())),p)
-            v.describe(0,"Delete saved query · ${q.name}")
-            action(mut v,"open","Open",.Library(.Open(q.id.clone())),p)
-            v.describe(0,"Open saved query · ${q.name}")
-        }
         let folder = if meta.folder.is_empty() { "Unfiled" } else { meta.folder.clone() }
         let owner = if meta.connection_id is .Some(id) { library_caption(state,id) } else { "No connection association" }
-        v.row("meta",ui.Box { h: .Fixed(21.0),align: .Center,gap: 9.0 }) { mut v =>
-            let limit = positive((width-40.0)/(p.base_size*1.4))
-            p.label(mut v,"folder",short_text(folder,limit),p.muted,12.0)
-            p.label(mut v,"owner","·   ${short_text(owner,limit)}",p.accent,12.0)
+        v.row("header",header) { mut v =>
+            icon(mut v,.Bookmark,p.accent)
+            let name = fitted_label(mut v,q.name,(width-175.0)*0.53,p.font(14.0,ui.FACE_SEMIBOLD))
+            p.label(mut v,"name",name,p.text,14.0,ui.FACE_SEMIBOLD)
+            p.single(mut v,"meta","$folder  ·  $owner",p.muted,.Fill)
             v.describe(0,"$folder · $owner")
+            icon_button(mut v,"edit",.Pencil,"Rename or organize · ${q.name}",.Library(.Edit(q.id.clone())),p,false,0,"",28.0,reveal)
+            icon_button(mut v,"delete",.Trash,"Delete saved query · ${q.name}",.Library(.Delete(q.id.clone())),p,false,0,"",28.0,reveal)
+            chip(mut v,"open","Open",.Library(.Open(q.id.clone())),p)
+            v.describe(0,"Open saved query · ${q.name}")
         }
         excerpt(mut v,"snippet",q.sql,engine,p,cols)
     } else {

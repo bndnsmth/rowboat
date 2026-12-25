@@ -133,7 +133,7 @@ fn tab_caption(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette,limit: f32) -> (s
     let preview = d.preview_tab == .Some(tab.id)
     let staged = d.staged is .Some(st) && st.target.tab == tab.id
     let dirty = tab.dirty()
-    let suffix = if staged || dirty { "  •" } else if preview { "  ◇" } else { "" }
+    let suffix = if preview && !staged { "  ◇" } else { "" }
     let label = if tab.table is .Some(t) { t.quoted() } else { tab.title.clone() }
     let title = tab.title.clone()
     if tab.table is .Some(t) {
@@ -148,7 +148,7 @@ fn tab_caption(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette,limit: f32) -> (s
     let cap = 22u64
     let text = "${short_text(title,cap)}$suffix"
     let font = p.font(13.0,ui.FACE_MEDIUM)
-    while cap > 2 && v.measure_text(text,font) > limit-20.0 {
+    while cap > 2 && v.measure_text(text,font) > limit {
         cap -= 1
         text = "${short_text(title,cap)}$suffix"
     }

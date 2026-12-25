@@ -5,6 +5,10 @@ fn workspace_trigger(mut v: ui.View<Msg>,s: Workbench,d: Desk) {
     let count = s.spaces.len()
     let alert = s.other_activity(d.id)
     let open = d.menu_open(.Workspaces)
+    if count == 1 {
+        icon_button(mut v,"menu",.More,s.workspace_hint(d.id),.Actions(.Show(.Workspaces)),p,open,if open { ui.EXPANDED } else { ui.EXPANDABLE })
+        return
+    }
     let style = v.style(ui.Style { bg: .Some(if open { rgb(p.active) } else { ui.Color.clear() }),
         hover_bg: .Some(rgb(p.hover)),radius: 5.0,pad: ui.Insets.xy(10.0,3.0),font: p.font(13.0,ui.FACE_SEMIBOLD),
         text_align: .Some(.Center),color: .Some(rgb(if alert { p.amber } else if open { p.accent } else { p.body })) })
@@ -16,6 +20,7 @@ fn workspace_trigger(mut v: ui.View<Msg>,s: Workbench,d: Desk) {
 fn ActionGroup.label(group: ActionGroup) -> str {
     match group {
         .Workspaces => "Workspaces and windows"
+        .Run => "Run options"
         .Query => "Query actions"
         .Table => "Table actions"
         .Clipboard => "Clipboard actions"
@@ -42,10 +47,24 @@ fn action_menu_view(mut v: ui.View<Msg>,s: Workbench,d: Desk,f: ActionMenu) {
     let w = std.num.min(v.width()-24.0,(if wide { 464.0 } else { 344.0 })*std.num.max(1.0,p.base_size/13.0))
     let h: f32 = 12.0
     for entry in f.entries { h += if entry is .SectionHeader { .. } { row-2.0 } else { row } }
-    let top = if wide { 46.0 } else if f.group is .Query { 122.0 } else { std.num.max(52.0,(v.height()-h)/2.0) }
-    h = std.num.min(h,v.height()-top-12.0)
     let side = if wide { 0.0 } else { d.assistant.panel_width(v.width())+d.review_width(v.width()) }
-    let x = std.num.max(12.0,v.width()-w-side-12.0)
+    let x = v.width()-w-side-12.0
+    let top = if wide { 46.0 } else { 52.0 }
+    if f.anchor is .Some(r) {
+        let below = v.height()-r.y-r.h-18.0
+        let above = r.y-18.0
+        if h <= below || below >= above { top = r.y+r.h+6.0 }
+        else {
+            h = std.num.min(h,above)
+            top = r.y-6.0-h
+        }
+        x = if f.group is .Run && f.trigger == workspace_id(d.id).child("sqlbar").child("execute").child("options") {
+            d.explorer_width(v.width())+14.0
+        } else if r.x < v.width()/2.0 { r.x } else { r.x+r.w-w }
+    }
+    x = clamp(x,12.0,v.width()-w-12.0)
+    top = clamp(top,12.0,v.height()-72.0)
+    h = std.num.min(h,v.height()-top-12.0)
     let overlay = v.style(ui.Style { overlay: true,blocks_input: true })
     let card = v.style(ui.Style { overlay: true,blocks_input: true,bg: .Some(rgb(p.panel)),border: .Some(rgb(p.line)),
         border_w: 1.0,radius: 9.0,shadow_blur: 18.0,shadow_dy: 6.0,shadow_alpha: 0.32 })
@@ -73,6 +92,57 @@ fn action_menu_view(mut v: ui.View<Msg>,s: Workbench,d: Desk,f: ActionMenu) {
     }
 }
 
+fn CommandAction.menu_shortcut(a: CommandAction,keys: Vec<Chord>,d: Desk) -> str {
+    match a {
+        .Key(k) => shortcut_label(keys,k)
+        .RunCurrent | .RunSelection => if (a is .RunSelection) == (d.tabs[d.active].editor.scope() is .Selection) {
+            shortcut_label(keys,.Run)
+        } else { "" }
+        .RunAll => if editor_default(keys,.Enter) { host_hint("Ctrl Shift Enter") } else { "" }
+        .OpenFile => host_hint("Ctrl O")
+        .SaveAs => host_hint("Ctrl Shift S")
+        .Find => host_hint("Ctrl F")
+        .Travel(forward) => host_hint(if forward { "Alt Right" } else { "Alt Left" })
+        .SelectRow => "Shift Space"
+        .Copy(.TSV) => host_hint("Ctrl C")
+        .Paste => host_hint("Ctrl V")
+        _ => ""
+    }
+}
+
+fn menu_option(mut v: ui.View<Msg>,p: Palette,id: str,title: str,description: str,key: str,h: f32,fg: u32,
+    selected: bool,disabled: bool,checked: Option<bool>,serial: u64,i: u64) {
+    let appearance = ui.Style { bg: .Some(if selected { rgb(p.active) } else { ui.Color.clear() }),
+        hover_bg: if disabled { .None } else { .Some(rgb(p.hover)) },radius: 5.0,
+        border: if selected { .Some(rgb(p.accent)) } else { .None },border_w: if selected { 1.0 } else { 0.0 } }
+    let flags = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+    // Only a native Button can publish both on and off states to AT-SPI.
+    if !disabled && checked is .Some(value) {
+        appearance.color = .Some(rgb(fg))
+        appearance.font = p.font(13.0)
+        appearance.pad = ui.Insets.xy(11.0,0.0)
+        let style = v.style(appearance)
+        v.button_box(id,title,.Fill,.Fixed(h),style,.Actions(.Choose(serial,.Some(i))))
+        v.describe_switch(value)
+        v.describe(flags,description)
+        return
+    }
+    let style = v.style(appearance)
+    v.row(id,ui.Box { h: .Fixed(h),style,align: .Center,pad: ui.Insets.xy(11.0,0.0),gap: 8.0 }) { mut v =>
+        if disabled { v.describe(ui.DISABLED,description) }
+        else {
+            v.on_click(.Actions(.Choose(serial,.Some(i))))
+            v.describe(flags,if key.is_empty() { description.clone() } else { "$description · $key" })
+        }
+        p.single(mut v,"label",title,fg,.Fill,13.0)
+        v.decorative()
+        if !key.is_empty() {
+            p.label(mut v,"shortcut",key,if selected { p.body } else { p.muted },12.0)
+            v.decorative()
+        }
+    }
+}
+
 fn action_row(mut v: ui.View<Msg>,s: Workbench,d: Desk,f: ActionMenu,i: u64,w: f32,h: f32) {
     let .Action { id,label,disabled,destructive,shortcut } = f.entries[i] else { return }
     let target = f.targets[i]
@@ -95,17 +165,7 @@ fn action_row(mut v: ui.View<Msg>,s: Workbench,d: Desk,f: ActionMenu,i: u64,w: f
     }
     let fg = if disabled { p.muted } else if destructive { p.error } else if attention { p.amber }
         else if selected || checked == .Some(true) { p.accent } else { p.text }
-    let style = v.style(ui.Style { bg: .Some(if selected { rgb(p.active) } else { ui.Color.clear() }),
-        hover_bg: if disabled { .None } else { .Some(rgb(p.hover)) },font: p.font(13.0),radius: 5.0,
-        border: if selected { .Some(rgb(p.accent)) } else { .None },border_w: 1.0,
-        pad: ui.Insets.xy(11.0,5.0),text_align: .Some(.Left),color: .Some(rgb(fg)) })
-    if disabled {
-        v.text_box(id,title,.Fill,.Fixed(h),style)
-        v.describe(ui.DISABLED,"$label · $detail")
-        return
-    }
-    v.button_box(id,"$prefix$title",.Fill,.Fixed(h),style,.Actions(.Choose(f.serial,.Some(i))))
-    if checked is .Some(value) { v.describe_switch(value) }
-    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },
-        if detail.is_empty() { label.clone() } else { "$label · $detail" })
+    let keys = if target is .Command(a) { a.menu_shortcut(s.keys,d) } else { "" }
+    let description = if detail.is_empty() { label.clone() } else { "$label · $detail" }
+    menu_option(mut v,p,id,"$prefix$title",description,keys,h,fg,selected,disabled,checked,f.serial,i)
 }

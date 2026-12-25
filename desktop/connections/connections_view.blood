@@ -33,6 +33,9 @@ fn draw_manager(s: Workbench, mut v: ui.View<Msg>) {
     let bg = fill(mut v,p.bg)
     let rail = if v.width() >= 920.0 { 274.0 } else { 218.0 }
     let editing = s.manager.page is .Edit
+    let list = s.manager.page is .List
+    let back = s.active < s.spaces.len() && !s.spaces[s.active].separate
+    let storage = !s.writable || s.has_storage_error()
     let h = if editing && s.draft.engine.supports(.NetworkAddress) && !s.manager.compact_session() { 700.0 }
         else if editing && s.manager.session_fields { 570.0 }
         else if editing && s.manager.session_only && s.replacement() is .Some(r) && r.rows != 0 { 535.0 }
@@ -40,8 +43,8 @@ fn draw_manager(s: Workbench, mut v: ui.View<Msg>) {
         else if s.manager.page is .Import { 619.0 }
         else if s.manager.page is .Remove && s.manager.definitions.any() { 525.0 }
         else if editing && !s.manager.session_only { 533.0 }
-        else if s.manager.page is .List { 436.0 } else { 410.0 }
-    let vp = ui.Size { w: v.width()-rail-1.0,h: v.height()-40.0 }
+        else if list { 366.0 } else { 410.0 }
+    let vp = ui.Size { w: v.width()-rail-1.0,h: v.height()-if back || storage { 40.0 } else { 0.0 } }
     let frame = s.dialogs.frame(0,.Connections,vp,.Some(ui.Size { w: std.num.min(652.0,vp.w-45.0),h: std.num.min(h,vp.h-40.0) }))
     // The same resize preference follows the user from a short profile to
     // Import. Leave room for the path, paging and a complete reviewed row.
@@ -68,25 +71,24 @@ fn draw_manager(s: Workbench, mut v: ui.View<Msg>) {
                         v.scroll("body",body) { mut v => manager_body(mut v,s,p,w-44.0) }
                     }
                     if !s.status.is_empty() { manager_notice(mut v,s,p,w) }
-                    rule(mut v,"below",p)
-                    v.stack("foot",ui.Box { h: .Fixed(65.0) }) { mut v =>
-                        manager_actions(mut v,s,p,w)
+                    let actions = !list || s.pending != 0 || s.manager.writing()
+                    if actions { rule(mut v,"below",p) }
+                    v.stack("foot",ui.Box { h: .Fixed(if actions { 65.0 } else { 17.0 }) }) { mut v =>
+                        if actions { manager_actions(mut v,s,p,w) }
                         dialog_grip(mut v,frame,p)
                     }
                 }
             }
         }
-        rule(mut v,"line",p)
-        let bottom = bar(mut v,p.panel,39.0,8.0)
-        v.row("footer",bottom) { mut v =>
-            chip(mut v,"preferences","Preferences",.Settings(.Open(.Appearance)),p)
-            if !s.writable || s.has_storage_error() { storage_warning(mut v,s,p) }
-            v.space()
-            if s.active < s.spaces.len() && !s.spaces[s.active].separate {
-                chip(mut v,"back","Return to ${short_text(s.spaces[s.active].profile.name,28)}",.Activate(s.spaces[s.active].id),p,false,.Hug,29.0,s.browser_reason())
-            } else {
-                p.label(mut v,"action","New SQL tab",p.muted,12.0)
-                p.label(mut v,"shortcut",shortcut_label(s.keys,.New),p.body,12.0,ui.FACE_MONO)
+        if back || storage {
+            rule(mut v,"line",p)
+            let bottom = bar(mut v,p.side,39.0,8.0)
+            v.row("footer",bottom) { mut v =>
+                if storage { storage_warning(mut v,s,p) }
+                v.space()
+                if back {
+                    chip(mut v,"back","Return to ${short_text(s.spaces[s.active].profile.name,28)}",.Activate(s.spaces[s.active].id),p,false,.Hug,29.0,s.browser_reason())
+                }
             }
         }
     }
@@ -106,15 +108,14 @@ fn connection_rail(mut v: ui.View<Msg>,s: Workbench,p: Palette,width: f32) {
     let blocked = s.browser_reason()
     let saving = if blocked.is_empty() { s.profile_reason() } else { blocked.clone() }
     let export = if saving.is_empty() { s.profile_reason(true) } else { saving.clone() }
-    let pad = ui.Insets.xy(15.0,18.0)
-    pad.top += titlebar_clearance(std.os.macos()).h
-    v.col("rail",ui.Box { w: .Fixed(width),h: .Fill,style: bg,gap: 14.0,pad }) { mut v =>
+    let short = v.height() < 620.0
+    let h = if short { 28.0 } else { 34.0 }
+    let pad = ui.Insets.xy(12.0,18.0)
+    v.col("rail",ui.Box { w: .Fixed(width),h: .Fill,style: bg,gap: if short { 7.0 } else { 12.0 },pad }) { mut v =>
         v.row("title",ui.Box.row(11.0)) { mut v =>
             mark(mut v,31.0)
             p.label(mut v,"name","Rowboat",p.text,19.0,ui.FACE_SEMIBOLD)
         }
-        rule(mut v,"line",p)
-        action(mut v,"new","+   New connection",.New,p,false,.Fill,36.0,saving)
         light_field(mut v,"search","Find a connection…",s.manager.search,p,.Fill) { move text => .Manage(.Search(move text)) }
         v.field_name("Find a connection")
         if blocked.is_empty() && s.profiles is .Some(f) {
@@ -127,24 +128,26 @@ fn connection_rail(mut v: ui.View<Msg>,s: Workbench,p: Palette,width: f32) {
             v.on_key(.Enter,ui.Mods {},.Manage(.Select(f.serial,.None)))
         }
         v.row("count",ui.Box.row(5.0)) { mut v =>
-            p.label(mut v,"title","CONNECTIONS",p.muted,11.0,ui.FACE_SEMIBOLD)
+            p.label(mut v,"title","Saved connections",p.text,14.0,ui.FACE_SEMIBOLD)
             v.space()
             p.label(mut v,"count","$count",p.muted,12.0)
         }
         if s.profiles is .Some(f) { connection_list(mut v,s,f,p,width) } else { v.space() }
-        rule(mut v,"bottom",p)
-        v.row("files",ui.Box.row(6.0)) { mut v =>
-            chip(mut v,"import","Import…",.Manage(.Import),p,false,.Fill,29.0,saving)
-            chip(mut v,"export","Export…",.Manage(.Export(false)),p,false,.Fill,29.0,export)
+        nav_item(mut v,"scratch",.Code,"Write SQL offline",.Offline,p,false,h,0,blocked)
+        v.col("files",ui.Box { gap: 2.0 }) { mut v =>
+            nav_item(mut v,"import",.Import,"Import…",.Manage(.Import),p,false,h,0,saving)
+            nav_item(mut v,"export",.Export,"Export…",.Manage(.Export(false)),p,false,h,0,export)
         }
-        action(mut v,"scratch","Write SQL offline",.Offline,p,false,.Fill,35.0,blocked)
+        rule(mut v,"bottom",p)
+        nav_item(mut v,"preferences",.Settings,"Preferences",.Settings(.Open(.Appearance)),p,false,h)
     }
 }
 
 fn manager_heading(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32,frame: DialogFrame) {
     let (title,hint) = match s.manager.page {
         .List => if s.assign.is_some() { ("Connect this draft","Select a saved connection or create one below.") }
-            else { ("Connections","Choose a saved connection or start a new workspace.") }
+            else if !s.writable { ("Connections","Open a saved connection or write SQL offline.") }
+            else { ("Connections","Choose a saved connection or add a new one below.") }
         .Details => {
             let location = ConnectionEditor.for_adapter(s.draft.engine.descriptor()).location()
             (s.draft.name.clone(),"${s.draft.engine.label()}  ·  $location database")
@@ -172,7 +175,7 @@ fn manager_heading(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32,frame: Dia
             }
         }
         dialog_zoom(mut v,frame,p)
-        if !(s.manager.page is .List) { chip(mut v,"close","×",.Manage(.Back),p,false,.Fixed(29.0)) }
+        if !(s.manager.page is .List) { icon_button(mut v,"close",.Close,"Close connection details",.Manage(.Back),p) }
     }
 }
 
@@ -237,20 +240,23 @@ fn manager_body(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
         .List => {
             if !s.writable {
                 p.label(mut v,"restricted","Profile storage is read-only or unavailable.",p.amber,14.0,ui.FACE_MEDIUM)
-                p.label(mut v,"available","Open a saved connection or write SQL offline.",p.body)
                 return
             }
             for choice in connection_choices() {
-                let style = v.style(ui.Style { bg: .Some(rgb(p.panel)),hover_bg: .Some(rgb(p.hover)),
-                    border: .Some(rgb(p.line)),border_w: 1.0,radius: 8.0 })
-                v.row(choice.key,ui.Box { h: .Fixed(71.0),style,pad: ui.Insets.xy(16.0,8.0),align: .Center,gap: 10.0 }) { mut v =>
+                let style = tool_style(mut v,p)
+                v.row(choice.key,ui.Box { h: .Fixed(64.0),style,pad: ui.Insets.xy(10.0,8.0),align: .Center,gap: 13.0 }) { mut v =>
                     v.on_click(.Manage(choice.action()))
                     v.describe(0,"${choice.title} · ${choice.description}")
-                    v.col("option",ui.Box { gap: 5.0 }) { mut v =>
-                        p.label(mut v,"title",choice.title,p.text,14.0,ui.FACE_MEDIUM)
-                        p.label(mut v,"desc",choice.description,p.muted,12.0)
+                    let symbol: Icon = if choice.section is .Url { .Link } else if choice.engine.supports(.DatabaseFile) { .File } else { .Database }
+                    let inset = v.style(ui.Style { bg: .Some(rgb(p.active)),radius: 8.0 })
+                    v.col("badge",ui.Box { w: .Fixed(36.0),h: .Fixed(36.0),style: inset,align: .Center,justify: .Center }) { mut v =>
+                        icon(mut v,symbol,p.accent)
                     }
-                    p.label(mut v,"open","›",p.accent,20.0)
+                    v.col("option",ui.Box { gap: 5.0 }) { mut v =>
+                        p.single(mut v,"title",choice.title,p.text,.Fill,14.0,ui.FACE_SEMIBOLD)
+                        p.single(mut v,"desc",choice.description,p.muted,.Fill,12.0)
+                    }
+                    icon(mut v,.Right,p.muted,"open")
                 }
             }
         }
@@ -473,11 +479,7 @@ fn manager_actions(mut v: ui.View<Msg>,s: Workbench,p: Palette,w: f32) {
         if s.manager.task is .Export { p.label(mut v,"busy","Waiting for the file to be saved…",p.muted); return }
         if s.manager.writing() { p.label(mut v,"busy","Updating keyring…",p.muted); return }
         match s.manager.page {
-            .List => {
-                p.label(mut v,"sql","No database needed",p.muted,12.5)
-                v.space()
-                action(mut v,"offline","SQL draft workspace",.Offline,p,true)
-            }
+            .List => ()
             .Details => {
                 let existing = s.draft.original is .Some(item) && s.owner(item.id).is_some()
                 let restricted = s.profile_reason()

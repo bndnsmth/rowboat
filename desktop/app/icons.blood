@@ -1,0 +1,405 @@
+namespace rowboat
+
+/// Logical points, drawn by both native renderers. Keep the symbol independent
+/// of the user's text face, and the hit area independent of the symbol.
+@derive(Copy,Eq)
+enum Icon {
+    Search, Commands, Sparkles, More, Refresh, Plus, Close, Down, Left, Right,
+    Bookmark, History, Tools, Settings, Code, Table, Database, Run, Split, Save,
+    Pin, Inspect, Sidebar, Columns, Copy, Export, Filter, Lock, Palette, Keyboard, Screen,
+    Sun, Moon, Expand, Restore, Pencil, Trash, Import, File, Link
+}
+
+priv fn line(mut c: ui.canvas.Ctx,st: ui.canvas.StrokeStyle,x: f32,y: f32,x2: f32,y2: f32) {
+    c.line(ui.canvas.Pt.new(x,y),ui.canvas.Pt.new(x2,y2),st)
+}
+
+priv fn curve(mut c: ui.canvas.Ctx,st: ui.canvas.StrokeStyle,x: f32,y: f32,cx: f32,cy: f32,x2: f32,y2: f32) {
+    c.quad_bezier(ui.canvas.Pt.new(x,y),ui.canvas.Pt.new(cx,cy),ui.canvas.Pt.new(x2,y2),st)
+}
+
+priv fn outline(mut c: ui.canvas.Ctx,st: ui.canvas.StrokeStyle,x: f32,y: f32,r: f32,b: f32) {
+    line(mut c,st,x+1.5,y,r-1.5,y)
+    curve(mut c,st,r-1.5,y,r,y,r,y+1.5)
+    line(mut c,st,r,y+1.5,r,b-1.5)
+    curve(mut c,st,r,b-1.5,r,b,r-1.5,b)
+    line(mut c,st,r-1.5,b,x+1.5,b)
+    curve(mut c,st,x+1.5,b,x,b,x,b-1.5)
+    line(mut c,st,x,b-1.5,x,y+1.5)
+    curve(mut c,st,x,y+1.5,x,y,x+1.5,y)
+}
+
+priv fn draw_icon(mut c: ui.canvas.Ctx,i: Icon,color: u32) {
+    let st = ui.canvas.StrokeStyle { ink: rgb(color),width: 1.45,caps: ui.CAP_ROUND }
+    let center = ui.canvas.Pt.new(9.0,9.0)
+    match i {
+        .Search => {
+            c.arc(ui.canvas.Pt.new(7.8,7.8),5.8,0.0,ui.motion.TAU,st)
+            line(mut c,st,12.0,12.0,16.0,16.0)
+        }
+        .Commands => {
+            line(mut c,st,2.5,4.5,7.0,9.0)
+            line(mut c,st,7.0,9.0,2.5,13.5)
+            line(mut c,st,9.0,13.5,15.5,13.5)
+        }
+        .Sparkles => {
+            curve(mut c,st,7.5,3.0,8.0,9.0,14.0,9.5)
+            curve(mut c,st,14.0,9.5,8.0,10.0,7.5,16.0)
+            curve(mut c,st,7.5,16.0,7.0,10.0,1.0,9.5)
+            curve(mut c,st,1.0,9.5,7.0,9.0,7.5,3.0)
+            line(mut c,st,14.0,1.5,14.0,5.5)
+            line(mut c,st,12.0,3.5,16.0,3.5)
+        }
+        .More => {
+            st.width = 2.7
+            for x in [3.5f32,9.0,14.5] { line(mut c,st,x,9.0,x+0.1,9.0) }
+        }
+        .Refresh => {
+            c.arc(center,6.4,3.42,5.96,st)
+            c.arc(center,6.4,0.28,2.82,st)
+            line(mut c,st,15.4,3.0,15.4,7.0)
+            line(mut c,st,15.4,7.0,11.4,7.0)
+            line(mut c,st,2.6,15.0,2.6,11.0)
+            line(mut c,st,2.6,11.0,6.6,11.0)
+        }
+        .Plus => {
+            line(mut c,st,3.0,9.0,15.0,9.0)
+            line(mut c,st,9.0,3.0,9.0,15.0)
+        }
+        .Close => {
+            line(mut c,st,4.5,4.5,13.5,13.5)
+            line(mut c,st,4.5,13.5,13.5,4.5)
+        }
+        .Down => {
+            line(mut c,st,5.0,7.0,9.0,11.0)
+            line(mut c,st,9.0,11.0,13.0,7.0)
+        }
+        .Left | .Right | .Code => {
+            if !(i is .Right) {
+                let x = if i is .Code { 1.6 } else { 6.5 }
+                line(mut c,st,x+4.5,4.5,x,9.0)
+                line(mut c,st,x,9.0,x+4.5,13.5)
+            }
+            if !(i is .Left) {
+                let x = if i is .Code { 16.4 } else { 11.5 }
+                line(mut c,st,x-4.5,4.5,x,9.0)
+                line(mut c,st,x,9.0,x-4.5,13.5)
+            }
+        }
+        .Bookmark => {
+            line(mut c,st,4.0,16.0,4.0,3.5)
+            curve(mut c,st,4.0,3.5,4.0,2.0,5.5,2.0)
+            line(mut c,st,5.5,2.0,12.5,2.0)
+            curve(mut c,st,12.5,2.0,14.0,2.0,14.0,3.5)
+            line(mut c,st,14.0,3.5,14.0,16.0)
+            line(mut c,st,14.0,16.0,9.0,12.5)
+            line(mut c,st,9.0,12.5,4.0,16.0)
+        }
+        .History => {
+            c.arc(center,7.0,0.0,ui.motion.TAU,st)
+            line(mut c,st,9.0,4.8,9.0,9.0)
+            line(mut c,st,9.0,9.0,12.2,10.8)
+        }
+        .Tools => {
+            c.arc(ui.canvas.Pt.new(11.6,6.4),4.4,2.87,4.94,st)
+            c.arc(ui.canvas.Pt.new(11.6,6.4),4.4,-0.23,1.84,st)
+            line(mut c,st,12.6,2.1,9.6,5.1)
+            line(mut c,st,9.6,5.1,12.9,8.4)
+            line(mut c,st,12.9,8.4,15.9,5.4)
+            line(mut c,st,7.4,7.6,2.5,12.5)
+            curve(mut c,st,2.5,12.5,0.5,17.5,5.5,15.5)
+            line(mut c,st,5.5,15.5,10.4,10.6)
+        }
+        .Settings => for y in [4.0f32,9.0,14.0] {
+            let x = if y == 9.0 { 6.0 } else { 12.0 }
+            line(mut c,st,2.0,y,x-1.8,y)
+            line(mut c,st,x+1.8,y,16.0,y)
+            c.arc(ui.canvas.Pt.new(x,y),1.8,0.0,ui.motion.TAU,st)
+        }
+        .Table | .Split | .Inspect | .Sidebar | .Columns => {
+            outline(mut c,st,2.0,2.5,16.0,15.5)
+            if i is .Table {
+                line(mut c,st,2.0,7.0,16.0,7.0)
+                line(mut c,st,2.0,11.0,16.0,11.0)
+            }
+            if i is .Columns || i is .Table || i is .Sidebar { line(mut c,st,6.5,2.5,6.5,15.5) }
+            if !(i is .Table || i is .Sidebar) {
+                let x = if i is .Split { 9.0 } else { 11.5 }
+                line(mut c,st,x,2.5,x,15.5)
+            }
+        }
+        .Database => {
+            curve(mut c,st,3.0,4.2,9.0,-0.3,15.0,4.2)
+            for y in [4.2f32,8.8,13.5] { curve(mut c,st,3.0,y,9.0,y+4.5,15.0,y) }
+            for x in [3.0f32,15.0] { line(mut c,st,x,4.2,x,13.5) }
+        }
+        .Run => c.tri_solid(ui.canvas.Pt.new(4.5,2.5),ui.canvas.Pt.new(15.0,9.0),ui.canvas.Pt.new(4.5,15.5),rgb(color),0)
+        .Save => {
+            line(mut c,st,2.5,2.5,12.0,2.5)
+            line(mut c,st,12.0,2.5,15.5,6.0)
+            line(mut c,st,15.5,6.0,15.5,15.5)
+            line(mut c,st,15.5,15.5,2.5,15.5)
+            line(mut c,st,2.5,15.5,2.5,2.5)
+            line(mut c,st,6.0,2.5,6.0,6.0)
+            line(mut c,st,6.0,6.0,11.0,6.0)
+            line(mut c,st,11.0,6.0,11.0,2.5)
+            outline(mut c,st,5.5,9.5,12.5,15.5)
+        }
+        .Pin => {
+            line(mut c,st,5.0,2.0,13.0,2.0)
+            for x in [6.0f32,12.0] {
+                line(mut c,st,x,2.0,x,7.0)
+                curve(mut c,st,x,7.0,x,8.0,if x < 9.0 { 3.5 } else { 14.5 },11.0)
+            }
+            line(mut c,st,3.5,11.0,14.5,11.0)
+            line(mut c,st,9.0,11.0,9.0,16.0)
+        }
+        .Copy => {
+            outline(mut c,st,6.0,6.0,16.0,16.0)
+            line(mut c,st,2.0,11.5,2.0,2.0)
+            line(mut c,st,2.0,2.0,11.5,2.0)
+            line(mut c,st,11.5,2.0,11.5,3.5)
+            line(mut c,st,2.0,11.5,3.5,11.5)
+        }
+        .Pencil => {
+            line(mut c,st,2.5,15.5,3.5,11.5)
+            line(mut c,st,3.5,11.5,12.8,2.2)
+            line(mut c,st,12.8,2.2,15.8,5.2)
+            line(mut c,st,15.8,5.2,6.5,14.5)
+            line(mut c,st,6.5,14.5,2.5,15.5)
+            line(mut c,st,10.5,4.5,13.5,7.5)
+        }
+        .Trash => {
+            line(mut c,st,2.2,4.5,15.8,4.5)
+            line(mut c,st,6.8,2.0,11.2,2.0)
+            line(mut c,st,4.0,5.0,4.8,15.5)
+            line(mut c,st,4.8,15.5,13.2,15.5)
+            line(mut c,st,13.2,15.5,14.0,5.0)
+            for x in [7.4f32,10.6] { line(mut c,st,x,7.6,x,12.4) }
+        }
+        .File => {
+            line(mut c,st,3.5,2.0,10.5,2.0)
+            line(mut c,st,10.5,2.0,14.5,6.0)
+            line(mut c,st,14.5,6.0,14.5,16.0)
+            line(mut c,st,14.5,16.0,3.5,16.0)
+            line(mut c,st,3.5,16.0,3.5,2.0)
+            line(mut c,st,10.5,2.0,10.5,6.0)
+            line(mut c,st,10.5,6.0,14.5,6.0)
+            for y in [9.5f32,12.5] { line(mut c,st,6.5,y,11.5,y) }
+        }
+        .Link => {
+            for flip in [false,true] {
+                let s = if flip { -1.0 } else { 1.0 }
+                line(mut c,st,9.0+s*0.8,9.0+s*5.5,9.0+s*4.5,9.0+s*5.5)
+                curve(mut c,st,9.0+s*4.5,9.0+s*5.5,9.0+s*7.0,9.0+s*5.5,9.0+s*7.0,9.0+s*3.0)
+                curve(mut c,st,9.0+s*7.0,9.0+s*3.0,9.0+s*7.0,9.0+s*0.5,9.0+s*4.5,9.0+s*0.5)
+                line(mut c,st,9.0+s*4.5,9.0+s*0.5,9.0+s*3.3,9.0+s*0.5)
+            }
+            line(mut c,st,6.0,6.0,12.0,12.0)
+        }
+        .Export | .Import => {
+            let tip = if i is .Import { 11.5 } else { 1.7 }
+            let wing = if i is .Import { 7.5 } else { 5.7 }
+            line(mut c,st,9.0,1.7,9.0,11.5)
+            line(mut c,st,5.0,wing,9.0,tip)
+            line(mut c,st,9.0,tip,13.0,wing)
+            line(mut c,st,2.5,11.5,2.5,15.5)
+            line(mut c,st,2.5,15.5,15.5,15.5)
+            line(mut c,st,15.5,15.5,15.5,11.5)
+        }
+        .Filter => {
+            line(mut c,st,2.0,4.5,16.0,4.5)
+            line(mut c,st,4.5,9.0,13.5,9.0)
+            line(mut c,st,7.0,13.5,11.0,13.5)
+        }
+        .Lock => {
+            outline(mut c,st,3.5,8.0,14.5,15.5)
+            c.arc(ui.canvas.Pt.new(9.0,5.5),3.4,3.14,ui.motion.TAU,st)
+            for x in [5.6f32,12.4] { line(mut c,st,x,5.5,x,8.0) }
+        }
+        .Palette => {
+            c.arc(center,7.0,1.55,ui.motion.TAU,st)
+            curve(mut c,st,16.0,9.0,16.0,11.2,12.3,10.8)
+            curve(mut c,st,12.3,10.8,9.0,10.4,10.3,13.5)
+            curve(mut c,st,10.3,13.5,11.4,16.0,9.1,16.0)
+            st.width = 2.1
+            for (x,y) in [(5.5f32,9.0f32),(7.0,6.0),(10.3,5.5),(12.8,7.6)] { line(mut c,st,x,y,x+0.1,y) }
+        }
+        .Keyboard => {
+            outline(mut c,st,1.5,3.5,16.5,14.5)
+            for y in [6.5f32,9.0] {
+                for x in [4.5f32,7.5,10.5,13.5] { line(mut c,st,x,y,x+0.1,y) }
+            }
+            line(mut c,st,6.0,11.8,12.0,11.8)
+        }
+        .Screen => {
+            outline(mut c,st,1.5,2.5,16.5,12.0)
+            line(mut c,st,9.0,12.0,9.0,15.5)
+            line(mut c,st,5.5,15.5,12.5,15.5)
+        }
+        .Sun => {
+            c.arc(center,3.6,0.0,ui.motion.TAU,st)
+            for n in 0..8 {
+                let angle = n.to_f32()*ui.motion.TAU/8.0
+                c.line(ui.canvas.Pt.new(9.0,3.0).rotate(center,angle),ui.canvas.Pt.new(9.0,1.6).rotate(center,angle),st)
+            }
+        }
+        .Moon => {
+            c.arc(center,6.8,0.22,4.49,st)
+            curve(mut c,st,7.5,2.4,5.5,12.5,15.6,10.5)
+        }
+        .Expand | .Restore => {
+            for flip in [false,true] {
+                let s = if flip { -1.0 } else { 1.0 }
+                let a = if i is .Expand { 9.0+s*6.0 } else { 9.0+s*1.5 }
+                let b = if i is .Expand { 9.0+s*1.5 } else { 9.0+s*6.0 }
+                line(mut c,st,a,18.0-a,b,18.0-b)
+                line(mut c,st,a,18.0-a,b,18.0-a)
+                line(mut c,st,a,18.0-a,a,18.0-b)
+            }
+        }
+    }
+}
+
+fn icon(mut v: ui.View<Msg>,i: Icon,color: u32,key: str = "icon") {
+    v.canvas_static(key,ui.Size { w: 18.0,h: 18.0 }) { mut c => draw_icon(mut c,i,color) }
+    v.decorative()
+}
+
+fn tool_style(mut v: ui.View<Msg>,p: Palette,chosen: bool = false) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(if chosen { rgb(p.active) } else { ui.Color.clear() }),
+        hover_bg: .Some(rgb(p.hover)),pressed_bg: .Some(rgb(p.active)),radius: 6.0 })
+}
+
+fn icon_button(mut v: ui.View<Msg>,key: str,i: Icon,title: str,move msg: Msg,p: Palette,
+    chosen: bool = false,flags: u8 = 0,disabled: str = "",width: f32 = 30.0,visible: bool = true) {
+    let enabled = disabled.is_empty()
+    let style = if enabled { tool_style(mut v,p,chosen) } else { ui.StyleId.none() }
+    v.row(key,ui.Box { w: .Fixed(width),h: .Fixed(29.0),style,align: .Center,justify: .Center }) { mut v =>
+        if enabled { v.on_click(move msg); v.describe(flags,title) }
+        else { v.describe(ui.DISABLED,"$title · $disabled") }
+        let hot = v.is_hovered(v.scope_id())
+        if !visible && !hot { return }
+        let color = if !enabled { blend(p.side,p.muted,60) } else if chosen { p.accent }
+            else if hot && i is .Trash { p.error } else if hot { p.text } else { p.body }
+        icon(mut v,i,color,"toolIcon")
+    }
+}
+
+fn command_icon(mut v: ui.View<Msg>,key: str,i: Icon,title: str,a: CommandAction,d: Desk,p: Palette) {
+    icon_button(mut v,key,i,title,a.action(d),p,false,0,a.reason(d))
+}
+
+fn nav_item(mut v: ui.View<Msg>,key: str,i: Icon,title: str,move msg: Msg,p: Palette,selected: bool = false,
+    height: f32 = 33.0,flags: u8 = 0,disabled: str = "") {
+    let enabled = disabled.is_empty()
+    let style = if enabled { tool_style(mut v,p,selected) } else { ui.StyleId.none() }
+    v.row(key,ui.Box { style,h: .Fixed(height),pad: ui.Insets.xy(8.0,0.0),gap: 10.0,align: .Center }) { mut v =>
+        if enabled { v.on_click(move msg); v.describe(flags,title) }
+        else { v.describe(ui.DISABLED,"$title · $disabled") }
+        let muted = if enabled { p.muted } else { blend(p.side,p.muted,60) }
+        icon(mut v,i,if selected { p.text } else { muted })
+        p.single(mut v,"title",title,if !enabled { muted } else if selected { p.text } else { p.body },.Fill,13.0,if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        v.decorative()
+    }
+}
+
+const HINT_NS: u64 = 320000000
+
+/// Disabled actions have no hit target. Read their presented bounds instead
+/// of creating clickable controls, and respect the open menu's scroll clip.
+fn Desk.hint_target(d: Desk,scene: ui.Scene<WindowMessage>) -> Option<(ui.Id,ui.Rect)> {
+    if !(d.panel is .None) || d.approval.is_some() || d.tab_close.is_some() { return .None }
+    let x = scene.eph.pointer_x
+    let y = scene.eph.pointer_y
+    if x < 0.0 || y < 0.0 { return .None }
+    let menu = d.actions.is_some() || d.popup.is_some()
+    let list = if d.popup.is_some() { grid_scroll() } else { action_scroll() }
+    if menu {
+        let clip = scene.rect_of(list) ?? return .None
+        if !clip.contains(x,y) { return .None }
+    } else {
+        let id = scene.hovered()
+        let body = workspace_id(d.id)
+        if !id.is_none() && (scene.rect_of(id.child("toolIcon")).is_some() || scene.rect_of(id.child("identityIcon")).is_some() ||
+            id == desk_root().child("top").child("home") || id == body.child("sqlbar").child("execute").child("run") ||
+            id == body.child("resultbar").child("summary").child("time") || id == body.child("summary").child("time")) &&
+            scene.rect_of(id) is .Some(r) && r.contains(x,y) { return .Some((id,r)) }
+        if !id.is_none() { return .None }
+    }
+    let decl = scene.slab.v.decl
+    for m in decl.marks {
+        if m.flags & ui.DISABLED == 0 || m.value_len == 0 { continue }
+        let n = m.node.to_u64()
+        if menu && decl.id[decl.parent[n].to_u64()] != list { continue }
+        let id = decl.id[n]
+        if scene.rect_of(id) is .Some(r) && r.contains(x,y) { return .Some((id,r)) }
+    }
+    .None
+}
+
+fn Desk.track_hint(mut d: Desk,scene: ui.Scene<WindowMessage>,now: u64) -> bool {
+    let target = d.hint_target(scene)
+    if d.tool_anchor != target {
+        let clear = d.tool_anchor.is_some() && d.hint_due == 0
+        d.tool_anchor = target
+        d.hint_due = if target.is_some() { now+HINT_NS } else { 0 }
+        return clear
+    }
+    if d.hint_due == 0 || now < d.hint_due { return false }
+    d.hint_due = 0
+    true
+}
+
+fn hint_bubble(mut v: ui.View<Msg>,p: Palette,r: ui.Rect,layer: str,key: str,lines: Vec<str>,beside: bool = false) {
+    let w = 0.0f32
+    let font = p.font(12.0)
+    // Long connection identities should keep the database and session
+    // visible. Use the larger free side of a menu before covering a row.
+    let limit = std.num.min(460.0,v.width()-42.0)
+    if beside {
+        let side = std.num.max(r.x,v.width()-r.x-r.w)-48.0
+        if side >= 152.0 { limit = std.num.min(limit,side) }
+    }
+    let labels: Vec<str> = []
+    for line in lines {
+        if v.measure_text(line,font) <= limit { labels.push(line.clone()) }
+        else {
+            for part in move label_lines(mut v,line,limit,font,4) { labels.push(fitted_label(mut v,part,limit,font)) }
+        }
+    }
+    for text in labels { w = std.num.max(w,v.measure_text(text,font)) }
+    w = std.num.min(w+26.0,v.width()-16.0)
+    let h = 12.0+labels.len().to_f32()*std.num.max(19.0,p.base_size+5.0)
+    let left = clamp(r.x+(r.w-w)/2.0,8.0,v.width()-w-8.0)
+    let top = if r.y+r.h+h+10.0 <= v.height() { r.y+r.h+5.0 } else { std.num.max(5.0,r.y-h-5.0) }
+    if beside && (r.x+r.w+w+22.0 <= v.width() || r.x >= w+22.0) {
+        left = if r.x+r.w+w+22.0 <= v.width() { r.x+r.w+14.0 } else { r.x-w-14.0 }
+        top = clamp(r.y+(r.h-h)/2.0,5.0,v.height()-h-5.0)
+    }
+    let clear = v.style(ui.Style { overlay: true,blocks_input: false })
+    let bubble = v.style(ui.Style { overlay: true,blocks_input: false,bg: .Some(rgb(p.panel)),border: .Some(rgb(p.line)),
+        border_w: 1.0,radius: 6.0,shadow_blur: 9.0,shadow_alpha: 0.23,shadow_dy: 3.0 })
+    v.col(layer,ui.Box { h: .Fill,style: clear,pad: ui.Insets { left,top,right: 0.0,bottom: 0.0 } }) { mut v =>
+        v.col(key,ui.Box { w: .Fixed(w),h: .Fixed(h),style: bubble,pad: ui.Insets.xy(12.0,0.0),gap: 3.0,justify: .Center }) { mut v =>
+            for i in 0..labels.len() {
+                p.label(mut v,"line$i",labels[i],if i == 0 { p.text } else { p.body },12.0)
+            }
+        }
+    }
+}
+
+/// Reuse the control's accessible label, including the disabled reason.
+fn tool_hint(mut v: ui.View<Msg>,d: Desk,p: Palette) {
+    if d.hint_due != 0 { return }
+    let .Some((id,r)) = d.tool_anchor else { return }
+    let node = v.decl.find(id) ?? return
+    for mark in v.decl.marks {
+        if mark.node != node || mark.value_len == 0 { continue }
+        if mark.flags & ui.DISABLED == 0 && !v.is_hovered(id) { return }
+        let start = mark.value_at.to_u64()
+        let label = std.text.from_utf8(v.decl.bytes[start..start+mark.value_len.to_u64()].to_vec()) ?? return
+        hint_bubble(mut v,p,r,"toolHint","bubble",[label],d.actions.is_some() || d.popup.is_some())
+        return
+    }
+}

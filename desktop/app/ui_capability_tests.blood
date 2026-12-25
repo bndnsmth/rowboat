@@ -59,7 +59,7 @@ test "engine-specific menu and palette rows exclude unsupported commands even wh
             let d = designer_desk(engine)
             d.new_tab("SELECT 1")
             let s = Workbench { browser: false,spaces: [move d],recent: commands.clone() }
-            let query = s.action_list(s.spaces[0],.Query)?
+            let query = s.action_list(s.spaces[0],.Run)?
             let spaces = s.action_list(s.spaces[0],.Workspaces)?
             assert query.targets.contains(.Command(.Analyze)) == engine.supports(.Analyze)
             assert spaces.targets.contains(.Command(.CompareLive)) == engine.supports(.Compare)

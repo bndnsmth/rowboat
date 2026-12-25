@@ -3,7 +3,7 @@ namespace rowboat
 /// Keep the typed target behind a row. A different workspace may close while
 /// the menu is visible, and a command's availability can change on a reply.
 @derive(Copy,Eq)
-enum ActionGroup { Workspaces, Query, Table, Clipboard }
+enum ActionGroup { Workspaces, Run, Query, Table, Clipboard }
 
 @derive(Copy,Eq)
 enum MenuTarget {
@@ -23,6 +23,7 @@ enum MenuKey { First, Last, Next, Previous }
 @derive(Copy)
 enum ActionMsg {
     Show(ActionGroup)
+    ShowAt(ActionGroup,ui.Id)
     Step(u64,MenuKey)
     Choose(u64,Option<u64>)
     Dismiss(u64)
@@ -30,7 +31,7 @@ enum ActionMsg {
 
 fn ActionMsg.owner(msg: ActionMsg) -> u64 {
     match msg {
-        .Show(_) => 0
+        .Show(_) | .ShowAt(_,_) => 0
         .Step(n,_) | .Choose(n,_) | .Dismiss(n) => n
     }
 }
@@ -40,6 +41,8 @@ struct ActionMenu {
     serial: u64
     tab: u64
     session: u64
+    trigger: ui.Id = ui.Id.none()
+    anchor: Option<ui.Rect> = .None
     input: Option<SqlInputs> = .None
     grid: Option<GridOrigin> = .None
     table: Option<(ResultTarget,DocumentMode,u64)> = .None
@@ -53,9 +56,14 @@ fn Desk.show_group(d: Desk) -> bool {
     !d.profile.group.is_empty() && (d.online || !d.profile.id.is_empty() && !d.missing_owner())
 }
 
+fn Desk.profile_title(d: Desk) -> str {
+    let p = d.profile
+    if d.show_group() && p.group != "Imported" { "${p.group} · ${p.name}" } else { p.name.clone() }
+}
+
 fn Desk.caption(d: Desk) -> str {
     let p = d.profile
-    let name = if d.show_group() && p.group != "Imported" { "${p.group} · ${p.name}" } else { p.name.clone() }
+    let name = d.profile_title()
     let target = if p.file is .Some(f) { std.path.file_name(f.path) ?? "" }
         else if !d.explorer.database.is_empty() { d.explorer.database.clone() } else { p.database.clone() }
     if target.is_empty() { name } else { "$name  /  $target" }
@@ -128,6 +136,15 @@ fn ActionMenu.step(mut f: ActionMenu,key: MenuKey) {
 fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu fails { Error } {
     let tab = d.tabs[d.active]
     let f = ActionMenu { group,serial: d.focus_request+1,tab: tab.id,session: d.generation }
+    let body = workspace_id(d.id)
+    let top = desk_root().child("top")
+    f.trigger = match group {
+        .Workspaces => top.child("menu")
+        .Run => body.child("sqlbar").child("execute").child("options")
+        .Query => body.child("sqlbar").child("more")
+        .Table => body.child(if tab.mode is .Structure { "tablebar" } else { "resultbar" }).child("options")
+        .Clipboard => body.child("resultbar").child("copy")
+    }
     match group {
         .Workspaces => {
             f.section("Workspaces and windows")
@@ -149,6 +166,21 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             f.command(d,.Key(.Reopen),"Reopen closed tab")
             f.command(d,.RecoverRows,"Recover staged edits…")
         }
+        .Run => {
+            if !(tab.mode is .SQL) || !d.online { fail .Conflict("Connect a SQL tab first.") }
+            f.input = .Some(d.sql_inputs())
+            f.section("Run")
+            f.command(d,.RunCurrent,"Run current statement")
+            f.command(d,.RunSelection,"Run selection")
+            f.command(d,.RunAll,"Run all")
+            if !d.profile.read_only {
+                f.command(d,.RunForEditing,"Run for editing")
+                if tab.source.is_some() { f.command(d,.RerunForEditing,"Rerun this SELECT for editing") }
+            }
+            f.command(d,.Parameters,"Parameters…")
+            f.command(d,.Explain,"Explain")
+            f.command(d,.Analyze,"Explain Analyze…")
+        }
         .Query => {
             if !(tab.mode is .SQL) { fail .Conflict("Open a SQL tab first.") }
             f.input = .Some(d.sql_inputs())
@@ -158,20 +190,8 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             f.command(d,.SaveAs,"Save query as…")
             f.command(d,.Templates,"Snippet templates…")
             f.command(d,.Key(.Reopen),"Reopen closed tab")
-            f.section("Run")
             f.command(d,.Parameters,"Parameters…")
             f.command(d,.SelectStatement,"Select statement")
-            if d.online {
-                f.command(d,.RunCurrent,"Run current statement")
-                f.command(d,.RunSelection,"Run selection")
-                f.command(d,.RunAll,"Run all")
-                if !d.profile.read_only {
-                    f.command(d,.RunForEditing,"Run for editing")
-                    if tab.source.is_some() { f.command(d,.RerunForEditing,"Rerun this SELECT for editing") }
-                }
-                f.command(d,.Explain,"Explain")
-                f.command(d,.Analyze,"Explain Analyze…")
-            }
             if !(tab.progress.phase is .Empty) {
                 f.section("Results")
                 if tab.results.len() > 1 { f.command(d,.Pick(.Results),"Switch result…") }
@@ -234,7 +254,7 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             f.command(d,.Copy(.JSON),"JSON")
             f.command(d,.Copy(.Markdown),"Markdown")
             f.command(d,.CopyRow,"Copy row")
-            f.command(d,.SelectRow,"Select whole row  ·  Shift Space")
+            f.command(d,.SelectRow,"Select whole row")
             f.section("Spreadsheet")
             f.command(d,.Lossless,"Lossless TSV escapes")
             if d.row_reason(.Update).is_empty() {
@@ -255,9 +275,12 @@ fn Desk.menu_open(d: Desk,group: ActionGroup) -> bool {
 fn Workbench.menu_input(mut s: Workbench,i: u64,msg: ActionMsg) -> Option<Msg> fails { Error } {
     let d = s.spaces[i]
     if d.tab_close.is_some() || d.file.is_some() || !(d.panel is .None) || d.approval.is_some() || d.popup.is_some() { return .None }
-    if msg is .Show(group) {
+    if msg is .Show(_) || msg is .ShowAt(_,_) {
         if d.actions.is_some() { return .None }
+        let group = match msg { .Show(g) | .ShowAt(g,_) => g, _ => return .None }
         let f = s.action_list(d,group)?
+        if msg is .ShowAt(_,id) { f.trigger = id }
+        if d.tool_anchor is .Some((id,rect)) && id == f.trigger { f.anchor = .Some(rect) }
         s.spaces[i].dismiss_suggestions()
         s.spaces[i].focus_request = f.serial
         s.spaces[i].actions = .Some(move f)
@@ -278,7 +301,7 @@ fn Workbench.menu_input(mut s: Workbench,i: u64,msg: ActionMsg) -> Option<Msg> f
     let desk = s.spaces[i]
     let tab = desk.tabs[desk.active]
     if desk.generation != f.session || tab.id != f.tab ||
-        f.group is .Query && !(f.input is .Some(input) && input.unchanged(desk)) ||
+        (f.group is .Query || f.group is .Run) && !(f.input is .Some(input) && input.unchanged(desk)) ||
         f.table is .Some(owner) && owner != (desk.result_target(),tab.mode,desk.activity) ||
         f.grid is .Some(origin) && desk.grid_origin()? != origin {
         fail .Conflict("The workspace changed. Reopen the menu.")

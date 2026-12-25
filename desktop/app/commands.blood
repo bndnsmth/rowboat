@@ -153,6 +153,7 @@ fn shortcut_action(key: Shortcut) -> Msg {
         .Close => .Desk(.Close)
         .Reopen => .Desk(.Reopen)
         .Settings => .Settings(.Open(.Appearance))
+        .ToggleExplorer => .Desk(.ToggleExplorer)
     }
 }
 
@@ -316,11 +317,13 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
             .Close => "close active tab|close tab"
             .Reopen => "undo close|restore tab|reopen last closed tab"
             .Settings => "settings|prefs|options|shortcuts|keybindings|fonts|typography|open preferences"
+            .ToggleExplorer => "toggle sidebar|collapse explorer|expand explorer|hide sidebar|show sidebar"
             _ => ""
         }
         let title = match b.action {
             .Run => if selection { "Run selection" } else { "Run current statement" }
             .Format => if selection { "Format selection" } else { "Format SQL" }
+            .ToggleExplorer => if d.explorer_hidden { "Show Explorer" } else { "Hide Explorer" }
             _ => b.label.clone()
         }
         let detail = if b.action is .Definition { "Structure at cursor" } else { "" }

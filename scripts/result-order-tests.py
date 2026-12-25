@@ -123,9 +123,11 @@ class Interrupted(Driver):
         self.find(f"{count+1} of")
         result = "1 row affected" if affected == 1 else f"{affected} rows affected"
         self.find(result)
-        self.find("Result complete · query " + outcome)
+        self.find("Statement complete")
+        self.find("Query " + outcome)
         self.find("Query timing", button).press()
         details = self.details(f"statement-{outcome}-{count}")
+        assert "Result complete · query " + outcome in details, details
         line, = [line for line in details.splitlines() if line.startswith("Result ") and " of " in line]
         assert result in line and " ms SQL / fetch" in line and "commit" not in line, details
         assert " ms transaction check" in details and " ms namespace verification" in details, details
@@ -174,7 +176,7 @@ class InterruptedPostgres(Interrupted):
             entry = self.run_all("BEGIN; INSERT INTO effects VALUES(2); SELECT * FROM missing_result", 3)
             assert "missing_result" in entry["error"] and self.count() == "0"
             self.statement(1, "failed")
-            self.find("Transaction failed · Roll back before continuing")
+            self.find("Failed transaction · Roll back before continuing")
             self.find("Rollback", button).press()
             self.find("Begin", button)
             # Send enough bytes for PostgreSQL to flush the earlier command

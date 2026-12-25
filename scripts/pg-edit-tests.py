@@ -161,7 +161,7 @@ class Safety(Driver):
         self.start("--connection", "Workshop")
         assert self.rows() == initial
         self.snap("reopen")
-        self.click(720, 513)  # Open without filter, after the schema change
+        self.click(720, 495)  # Open without filter, after the schema change
         wait(lambda: self.layout()["column_count"] == 6, "The changed table was not reverified")
         self.key("Home", "ctrl")
         assert self.copy() == "1"

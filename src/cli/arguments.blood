@@ -333,7 +333,7 @@ enum Command {
 
 @derive(cli.Command)
 @cli.Command(name: "rowboatctl", about: "Rowboat PostgreSQL and SQLite command-line workbench",
-    version: "0.6.0", after_help: "Agent guide (offline): rowboatctl skills get core --full")
+    version: "0.6.1", after_help: "Agent guide (offline): rowboatctl skills get core --full")
 struct CommandLine {
     target: Target
     command: Command

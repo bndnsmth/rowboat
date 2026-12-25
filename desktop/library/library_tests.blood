@@ -449,7 +449,7 @@ test "a stale Save As form or Open worker cannot replace a new SQL snapshot or d
     }
 }
 
-test "History review shows filters, count, original timestamp and UTC at minimum width" {
+test "History review shows filters, count and a single UTC timestamp at minimum width" {
     let s = Workbench {}
     let i = s.space(Profile.offline("Workshop","fixture"))
     s.palette.base_size = 16.0
@@ -471,11 +471,12 @@ test "History review shows filters, count, original timestamp and UTC at minimum
     let warning = scene.rect_of(foot.child("warning")) ?? fail Error.Input("Missing deletion warning")
     let confirm = scene.rect_of(foot.child("delete")) ?? fail Error.Input("Missing confirmation")
     assert warning.x+warning.w <= confirm.x && confirm.x+confirm.w <= 676.0
-    let at = scene.rect_of(card.child("time").child("at")) ?? fail Error.Input("Missing UTC time")
-    let raw = scene.rect_of(card.child("time").child("original")) ?? fail Error.Input("Missing original time")
+    let at = scene.rect_of(card.child("header").child("at")) ?? fail Error.Input("Missing UTC time")
+    let open = scene.rect_of(card.child("header").child("open")) ?? fail Error.Input("Missing history action")
     let bounds = scene.rect_of(card) ?? fail Error.Input("Missing History card")
     let excerpt = scene.rect_of(card.child("snippet")) ?? fail Error.Input("Missing preview")
-    assert at.x+at.w <= raw.x && raw.x+raw.w <= bounds.x+bounds.w && raw.y+raw.h <= excerpt.y
+    assert at.x+at.w <= open.x && open.x+open.w <= bounds.x+bounds.w && at.y+at.h <= excerpt.y
+    assert scene.rect_of(card.child("time")).is_none()
 }
 
 test "450 library entries retain intrinsic multiline previews, scroll extent and end actions without declaring the entire list" {

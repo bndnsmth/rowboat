@@ -2,8 +2,9 @@
 
 ## Connections and recovery
 
-Start from Connections to open a file, paste a PostgreSQL URL, fill in server
-settings, or write SQL offline. Search by name, group, engine or destination.
+In Connections, choose **Open SQLite file…**, **PostgreSQL…** or
+**Connection URL…** in the center. **Write SQL offline**, Import, Export
+and Preferences are in the sidebar. Search by name, group, engine or destination.
 Use the arrow keys or Page Up/Down, then Enter to review the profile. Browsing
 doesn't connect. Each saved profile has at most one open workspace. **Switch
 to workspace** brings that workspace and its window forward, including an
@@ -106,8 +107,9 @@ confirm which namespaces remain. A successful retry keeps your SQL results.
 When a catalog read times out on an idle connection, Rowboat gives the
 database identity check five more seconds. It never reruns your SQL.
 An open transaction stays open during these checks. A failed PostgreSQL
-transaction requires **Rollback**. For **Session lost**, verify any writes
-from another connection before deciding whether to retry.
+transaction requires **Rollback**. In a SQL tab the recovery action takes
+the place of Run. For an unknown outcome, verify any writes from another
+connection before deciding whether to reconnect or retry.
 
 **Saved tables.** On explicit connection or first visit, Rowboat checks the
 database identity, qualified relation and ordered columns. Structure reads
@@ -180,10 +182,21 @@ Unstaged form input and parameter values cannot be recovered.
 
 ## Daily work
 
+The blue Rowboat button opens Connections. Click the current workspace name
+or press F10 to manage workspaces and windows. Hover over a workspace to
+check its connection, or over a table tab to see its qualified name.
+The **+** beside the tabs opens a SQL draft. A dot marks unsaved SQL or
+staged row edits. Hover over a tab to reveal its close button, or middle-click
+the tab. Closing a clean background tab leaves your current document in view.
+When a draft needs review, Rowboat brings it forward first. On macOS the
+window buttons sit in the native title bar above these controls.
+
 | Action | Default Linux shortcut |
 | --- | --- |
 | Quick Open / Command Palette | Ctrl+P / Ctrl+Shift+P |
 | New connection / SQL tab | Ctrl+N / Ctrl+T |
+| Show or hide Explorer | Ctrl+B |
+| Find in loaded rows | Ctrl+F |
 | Run selection or current statement | Ctrl+Enter |
 | Run all in the focused SQL document | Ctrl+Shift+Enter |
 | Format / toggle line comments | Ctrl+Shift+F / Ctrl+/ |
@@ -202,6 +215,11 @@ Command and Option for Ctrl and Alt. Shortcut settings remain portable.
 If you assign Ctrl+Shift+Enter or Ctrl+Shift+Space to another action,
 your assignment takes precedence. Run all and Expand snippet trigger
 remain available in the Command Palette.
+
+The sidebar button beside the workspace name toggles Explorer. It remembers
+your filter and width while hidden. **Search explorer** in the Command
+Palette reopens the sidebar and focuses its filter. Saved queries, History,
+Tools and Preferences are at the bottom of Explorer.
 
 **Quick Open.** Search SQL tabs, table and view names, saved SQL, snippets
 and connections. Type `>` to switch to commands. Search shows up to 80
@@ -254,11 +272,25 @@ releases its table rows, even if the same batch starts another transaction.
 Rolling back to a savepoint also releases the rows and leaves the transaction
 open. Returning to the table reads the page again.
 
-**Query.** Run uses your selection or the current statement in the focused
-pane. Check the gutter or hover Run to see the range. At a semicolon the
+**Query.** The Run button below the editor uses your selection or the
+current statement in the focused pane. Its arrow opens **Run options**,
+including **Run all**, **Run for editing** and **Parameters**. Check the
+gutter or hover Run to see the range. At a semicolon the
 statement ends just after the `;`. From there, Current chooses the next
-statement, or the last one if no more follow. **Query → Select statement**
-lets you inspect the exact text before running it.
+statement, or the last one if no more follow. Open **Query actions** (…)
+and choose **Select statement** to inspect the exact text before running it.
+
+To select back to the start of a draft, hold Shift and press ↑ until you
+reach the first line, then press ↑ once more with Shift held. Shift+↓ on
+the last line extends the selection to the end. Both work in either pane.
+
+The Run bar shows progress, Stop and session verification. In the results
+bar, hover over the elapsed time for total time, execution and time to the
+first row when available. Click the time or row count for **Query details**,
+including the full diagnostic and timing breakdown. Menus show keyboard
+shortcuts. Hover over a disabled action to see what it needs.
+**SQL changed**, **Parameters changed** and **Earlier session** refer to
+the last run. Editing a draft leaves the displayed rows in place.
 
 Current checks the whole document locally, up to 1 MiB. It keeps SQLite
 triggers, PostgreSQL dollar-quoted bodies and continued escape strings
@@ -318,7 +350,8 @@ and keys, then press Escape to return to the editor or plan.
 
 **Saved SQL.** Save a named query with an optional folder and association,
 or use the separate SQL file actions. Saved queries and History show
-syntax-colored excerpts. History starts on the current connection.
+syntax-colored excerpts. Hover over a saved query or Tab through its
+controls to reveal Rename and Delete. History starts on the current connection.
 Date filters include both endpoints and use UTC calendar dates. Opening
 an entry creates an unexecuted draft in its original workspace. Search
 also covers offline and removed owners. Closing a bound
@@ -329,7 +362,14 @@ session. This undo list keeps up to 24 tabs and 8 MiB in memory.
 
 ![Query History with connection, status and inclusive UTC date filters](captures/history.png)
 
-**Browse.** Right-click a cell and choose **Filter by this value**. Table
+**Browse.** With the grid focused, the row number and column header mark
+the current cell. On wider windows, look for **Editable cell** or
+**Read-only cell** in the status bar. A writable connection can still have
+read-only results or generated columns.
+
+Click the magnifying glass above the grid or press Ctrl+F to
+search loaded rows. Escape in the search field clears Find and returns
+focus to the grid. Right-click a cell and choose **Filter by this value**. Table
 filters and sorts run on the database. Click a heading to sort, Shift-click
 to add a term, Ctrl-click to clear. Table order includes missing primary
 key columns as tie-breakers. SQL results sort the loaded rows locally,

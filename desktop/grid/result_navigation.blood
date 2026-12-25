@@ -104,37 +104,68 @@ fn result_page_key(key: ui.KeyIn,mods: ui.Mods) -> bool {
 fn result_search(mut v: ui.View<Msg>,d: Desk,sh: Sheet,p: Palette,active_width: f32 = 135.0) {
     let target = d.result_target()
     let active = d.show_find || !sh.find.is_empty()
-    if !active && d.work_width(v.width()) <= 900.0 {
-        chip(mut v,"find","Find",.Desk(.OpenFind),p)
+    if !active {
+        icon_button(mut v,"find",.Search,"Find in loaded rows",.Desk(.OpenFind),p)
         return
     }
     let field = target.field()
-    let hint = if active && active_width < 130.0 { "Find…" } else { "Find in results…" }
-    light_field(mut v,field,hint,sh.find,p,.Fixed(if active { active_width } else { 167.0 })) { move text =>
+    let hint = if active_width < 80.0 { "Find" } else if active_width < 130.0 { "Find…" } else { "Find in results…" }
+    light_field(mut v,field,hint,sh.find,p,.Fixed(active_width)) { move text =>
         .Desk(.Result(target,.Find(move text)))
     }
     v.field_name("Find in loaded rows")
     v.on_key(.Escape,ui.Mods {},.Desk(.Result(target,.CloseFind)))
     v.on_key(.Enter,ui.Mods { cmd: true },.Handled)
-    if active {
-        chip(mut v,"closeFind","×",.Desk(.Result(target,.CloseFind)),p,false,.Fixed(27.0))
-        v.describe(0,"Clear Find and show all loaded rows")
+    icon_button(mut v,"closeFind",.Close,"Clear Find and show all loaded rows",.Desk(.Result(target,.CloseFind)),p,false,0,"",27.0)
+}
+
+@derive(Copy)
+struct GridActions {
+    find: f32 = 96.0
+    pin: bool = false
+    inspect: bool = false
+    columns: bool = false
+    copy: bool = false
+    export: bool = false
+}
+
+@derive(Copy,Eq)
+enum SourceNotice { Current, Earlier, Unlinked, Edited, Parameters }
+
+fn Desk.source_notice(d: Desk,t: Tab) -> SourceNotice {
+    let .Some(src) = t.source else { return .Current }
+    if src.session != d.generation { return .Earlier }
+    let .Linked(link) = src.capture else { return .Unlinked }
+    if !src.matches_editor(t) { return .Edited }
+    if link.parameters != t.parameters { return .Parameters }
+    .Current
+}
+
+fn SourceNotice.label(n: SourceNotice,short: bool = false) -> str {
+    match n {
+        .Current => ""
+        .Earlier => "Earlier session"
+        .Unlinked => "No editor link"
+        .Edited => "SQL changed"
+        .Parameters => if short { "Params changed" } else { "Parameters changed" }
     }
 }
 
-/// Reserve the cells, Find and clipboard controls first. An optional action
-/// can use only room left after measuring the selected font and result count.
-/// A long count can ellipsize independently of the clickable labels.
+/// Reserve the result identity, source notice, Find and clipboard controls
+/// before adding optional actions. Use the same measurements when drawing.
 @derive(Copy)
 struct ResultBar {
     gap: f32 = 5.0
-    find: f32 = 135.0
+    count: f32 = 54.0
+    notice: SourceNotice = .Current
+    notice_width: f32 = 0.0
+    short_notice: bool = false
+    actions: GridActions = GridActions { inspect: true,copy: true }
     arrows: bool = true
     edit: bool = false
-    pin: bool = false
     pins: bool = false
-    columns: bool = false
-    export: bool = false
+    timing: bool = false
+    access: bool = false
 }
 
 fn reserve_chip(mut v: ui.View<Msg>,mut room: f32,font: ui.Font,label: str,gap: f32) -> bool {
@@ -144,37 +175,80 @@ fn reserve_chip(mut v: ui.View<Msg>,mut room: f32,font: ui.Font,label: str,gap: 
     true
 }
 
-fn result_bar(mut v: ui.View<Msg>,d: Desk,t: Tab,p: Palette,title: str,copy: str) -> ResultBar {
+fn reserve_icon(mut room: f32,gap: f32) -> bool {
+    if room < 30.0+gap { return false }
+    room -= 30.0+gap
+    true
+}
+
+fn result_bar(mut v: ui.View<Msg>,d: Desk,t: Tab,p: Palette,title: str) -> ResultBar {
     let b = ResultBar {}
-    if !t.has_grid() { return b }
+    if t.index >= t.results.len() { return b }
     let sh = t.results[t.index]
     let font = p.font(13.0,ui.FACE_MEDIUM)
     let width = d.work_width(v.width())
+    let count = v.measure_text(sh.count_label(t.progress.phase),p.font(12.0))+4.0
+    if !t.has_grid() { b.count = clamp(count,54.0,240.0); return b }
+    b.count = std.num.min(count,b.count)
     if width < 660.0 { b.gap = 3.0 }
     let gap = b.gap
     // Padding, divider, the result selector and a flexible count.
-    let room = width-26.0-v.measure_text(title,font)-20.0-gap-54.0
+    let room = width-26.0-v.measure_text(title,font)-20.0-gap*3.0-b.count
     if t.plan.is_some() { room -= v.measure_text("Plan",font)+20.0+gap }
-    room -= v.measure_text("Inspect",font)+v.measure_text(copy,font)+40.0+gap*2.0
+    room -= 60.0+gap*2.0
     let active = d.show_find || !sh.find.is_empty()
     if active { room -= 96.0+27.0+gap*2.0 }
-    else { room -= if width > 900.0 { 167.0+gap } else { v.measure_text("Find",font)+20.0+gap } }
+    else { room -= 30.0+gap }
+    if !(t.progress.phase is .Empty) {
+        b.notice = d.source_notice(t)
+        if !(b.notice is .Current) {
+            b.notice_width = v.measure_text(b.notice.label(),p.font(12.0))+4.0
+            if b.notice is .Parameters && room < b.notice_width+4.0 {
+                b.short_notice = true
+                b.notice_width = v.measure_text(b.notice.label(true),p.font(12.0))+4.0
+            } else if b.notice is .Earlier && width > 800.0 {
+                b.notice_width = std.num.max(b.notice_width,std.num.min(280.0,room-220.0))
+            }
+            room -= b.notice_width+4.0
+        }
+    }
     if t.results.len() > 1 && d.staged.is_none() {
         b.arrows = room >= 54.0+gap*2.0
         if b.arrows { room -= 54.0+gap*2.0 }
     }
     // A longer count can use spare space after navigation has been placed.
-    room -= clamp(v.measure_text(sh.count_label(t.progress.phase),p.font(12.0))+2.0,54.0,105.0)-54.0
+    let extra = clamp(count-b.count,0.0,std.num.max(0.0,std.num.min(room,if width > 800.0 { 186.0 } else { 51.0 })))
+    b.count += extra
+    room -= extra
     if sh.source.edits.is_some() && sh.selected && d.row_reason(.Update).is_empty() {
         b.edit = reserve_chip(mut v,mut room,font,"Edit row",gap)
     }
-    if active {
-        b.find = clamp(96.0+room,96.0,135.0)
-        room -= b.find-96.0
+    if room >= 80.0 && !(t.progress.phase is .Empty) && !t.streaming() {
+        b.timing = true
+        room -= 80.0
     }
-    b.pin = width > 820.0 && reserve_chip(mut v,mut room,font,"Pin",gap)
-    b.pins = b.pin && !d.pins.items.is_empty() && reserve_chip(mut v,mut room,font,"Pins ${d.pins.items.len()}",gap)
-    b.columns = width > 870.0 && reserve_chip(mut v,mut room,font,"Columns",gap)
-    b.export = width > 945.0 && reserve_chip(mut v,mut room,font,"Export…",gap)
+    if d.current_edit_source() && d.transaction is .Idle && d.unverified.is_empty() {
+        b.access = reserve_chip(mut v,mut room,p.font(12.0),"Editable snapshot",gap)
+    } else { b.access = reserve_icon(mut room,gap) }
+    if active {
+        b.actions.find = clamp(96.0+room,66.0,185.0)
+        room -= b.actions.find-96.0
+    }
+    b.actions.pin = reserve_icon(mut room,gap)
+    b.pins = b.actions.pin && !d.pins.items.is_empty() && reserve_chip(mut v,mut room,font,"Pins ${d.pins.items.len()}",gap)
+    b.actions.export = reserve_icon(mut room,gap)
+    b.actions.columns = reserve_icon(mut room,gap)
     b
+}
+
+fn grid_actions(mut v: ui.View<Msg>,d: Desk,sh: Sheet,p: Palette,a: GridActions) {
+    result_search(mut v,d,sh,p,a.find)
+    if a.pin { command_icon(mut v,"pin",.Pin,"Pin result",.Pin,d,p) }
+    if a.inspect { icon_button(mut v,"inspect",.Inspect,"Inspect record",.Desk(.Inspect),p,sh.inspect) }
+    if a.columns { command_icon(mut v,"columns",.Columns,"Columns",.Pick(.Columns),d,p) }
+    if a.copy {
+        let open = d.menu_open(.Clipboard)
+        icon_button(mut v,"copy",.Copy,"Clipboard actions",.Actions(.Show(.Clipboard)),p,open,if open { ui.EXPANDED } else { ui.EXPANDABLE })
+    }
+    if a.export { command_icon(mut v,"export",.Export,"Export…",.Transfer(.Loaded),d,p) }
 }

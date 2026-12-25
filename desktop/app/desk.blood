@@ -54,6 +54,7 @@ struct Desk {
     relations: Vec<Relation> = []
     recent_tables: Vec<Table> = []
     explorer_focus: bool = false
+    explorer_hidden: bool = false
     sidebar: Sidebar = Sidebar {}
     tabs: Vec<Tab> = []
     closed: Vec<ClosedTab> = []
@@ -83,7 +84,11 @@ struct Desk {
     suggesting: u64 = 0
     suggest_at: u64 = 0
     editor_rect: ui.Rect = ui.Rect.zero()
+    tool_anchor: Option<(ui.Id,ui.Rect)> = .None
+    hint_due: u64 = 0
+    viewport_width: f32 = 0.0
     grid_rect: ui.Rect = ui.Rect.zero()
+    grid_focused: bool = false
     suggestion_note: str = ""
     operation: str = ""
     jobs: ActivityLog = ActivityLog {}
@@ -124,6 +129,7 @@ enum DeskMsg {
     Tab(TabTarget)
     ScrollTabs(StripPosition)
     Close
+    CloseTab(TabTarget)
     Reopen
     Resume(Option<u64>)
     Answer(u64,bool)
@@ -167,6 +173,7 @@ enum DeskMsg {
     ToggleFocus
     FocusGrid
     FocusExplorer
+    ToggleExplorer
     Definition
     DefinitionSearch(str)
     DefinitionSource(Table)
@@ -459,13 +466,14 @@ fn Desk.run(mut d: Desk, pool: Workers, prefs: Preferences, intent: Intent)
     d.tabs[i].problem = ""
 }
 
-fn Desk.close_tab(mut d: Desk, state: State) {
+fn Desk.close_tab(mut d: Desk, state: State,slot: Option<u64> = .None) {
     if d.file.is_some() { return }
-    let tab = d.tabs.remove(d.active) ?? return
+    let index = slot ?? d.active
+    let tab = d.tabs.remove(index) ?? return
     d.strip = StripPosition {}
     if d.preview_tab == .Some(tab.id) { d.preview_tab = .None }
     if d.other_sql == .Some(tab.id) { d.other_sql = .None; d.right_pane = false }
-    let undo = ClosedTab { owner: d.owner(),title: tab.title.clone(),index: d.active }
+    let undo = ClosedTab { owner: d.owner(),title: tab.title.clone(),index }
     if tab.table.is_some() {
         undo.view = tab.table_view(d.explorer,d.profile.id,state)
         undo.bytes = std.json.encode(undo.view).len()
@@ -486,7 +494,22 @@ fn Desk.close_tab(mut d: Desk, state: State) {
         }
         d.closed.drop_front(drop)
     }
-    d.after_tab_close(tab.table.is_some())
+    if index == d.active { d.after_tab_close(tab.table.is_some()); return }
+    // Closing a background tab must not load a parked table, change the
+    // visible result, or take the surviving editor out of its split.
+    if index < d.active { d.active -= 1 }
+    if d.table_id == tab.id { d.table_id = 0 }
+    if tab.id == d.sql_id {
+        let next = for other in d.tabs { if other.mode is .SQL { break other.id } } else { 0u64 }
+        if next == 0 {
+            d.last += 1
+            d.tabs.push(Tab { id: d.last,title: "Query ${d.last}",editor: Editor.new("",d.engine) })
+            next = d.last
+        }
+        d.sql_id = next
+        if d.other_sql == .Some(next) { d.other_sql = .None; d.right_pane = false }
+    }
+    d.focus_request += 1
 }
 
 fn Desk.reopen_reason(d: Desk) -> str {
@@ -639,6 +662,7 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
     match move action {
         .New => if d.can_navigate() { d.new_tab("") }
         .Close => d.close_document(pool,state)?
+        .CloseTab(target) => d.close_target(target,pool,state)?
         .Answer(serial,yes) => d.answer_document(serial,yes,pool,state)?
         .Reopen => d.reopen(pool,state)?
         .Resume(reset) => if d.can_navigate() { d.resume(pool,state,reset)? }
@@ -646,13 +670,26 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
         .ScrollTabs(position) => if d.can_navigate() && position.owner == d.tabs[i].id && position.count == d.tabs.len() {
             d.strip = position
         }
-        .Search(text) => if d.can_browse_session() { d.filter_explorer(move text) }
-        .Group(group,refresh) => if d.can_browse_session() { d.toggle_group(group,refresh,pool)? }
-        .TreeMove(key) => if d.can_browse_session() { d.tree_move(key) }
-        .TreeOpen(preview) => if d.can_browse_session() { d.tree_open(pool,state,preview)? }
-        .FocusExplorer => if d.can_navigate() && d.can_browse_session() {
+        .Search(text) => if !d.explorer_hidden && d.can_browse_session() { d.filter_explorer(move text) }
+        .Group(group,refresh) => if !d.explorer_hidden && d.can_browse_session() { d.toggle_group(group,refresh,pool)? }
+        .TreeMove(key) => if !d.explorer_hidden && d.can_browse_session() { d.tree_move(key) }
+        .TreeOpen(preview) => if !d.explorer_hidden && d.can_browse_session() { d.tree_open(pool,state,preview)? }
+        .FocusExplorer => if d.can_navigate() && d.can_browse_session() && !d.assistant.confirm {
+            if d.assistant.open && d.explorer_space(d.viewport_width) == 0.0 {
+                // Make room without cancelling a pending request or clearing the thread.
+                d.assistant.open = false
+                d.assistant.surface += 1
+            }
+            d.sidebar.reveal = true
+            d.explorer_hidden = false
             d.assistant.focus = false
             d.explorer_focus = true; d.show_find = false; d.grid_focus = false; d.focus_request += 1
+        }
+        .ToggleExplorer => {
+            d.explorer_hidden = !d.explorer_hidden
+            if d.explorer_hidden { d.explorer_focus = false }
+            else { d.sidebar.reveal = true }
+            d.focus_request += 1
         }
         .FocusGrid => if has_grid {
             d.request_grid_focus()
@@ -837,7 +874,7 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
                 else { d.tabs[i].results[j].order(col,e.mods.shift) }
             } else if d.tabs[i].results[j].activated(e) {
                 d.tabs[i].results[j].drag = .None
-                if d.running == 0 && d.row_reason(.Update).is_empty() { d.fill_form()? }
+                if d.editable_cell(d.tabs[i].results[j]) { d.fill_form()? }
                 else { d.record_input(.Inspect,host)? }
             }
             if d.running != 0 && d.tabs[i].results[j].drag is .Select(_) { d.tabs[i].results[j].drag = .None }
@@ -873,7 +910,7 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
             if divider is .Explorer(_) { d.sidebar_w = clamp(d.drag+e.dx,182.0,560.0) }
             else { d.panes.editor = .Some(positive(clamp(d.drag+e.dy,80.0,1800.0)).to_u16()) }
         }
-        .ExplorerPage(next) => if d.can_browse_session() {
+        .ExplorerPage(next) => if !d.explorer_hidden && d.can_browse_session() {
             if next && d.tree(d.page).total <= (d.page+1)*EXPLORER_PAGE { return }
             d.page = if next { d.page+1 } else { std.u64.saturating_sub(d.page,1) }
             d.sidebar.cursor = d.page*EXPLORER_PAGE

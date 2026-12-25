@@ -8,6 +8,8 @@ import time
 
 agents = runpy.run_path(str(Path(__file__).with_name("assistant-tests.py")))
 grid, desktop, wait = agents["grid"], agents["desktop"], agents["wait"]
+access = agents["access"]
+role = access["Atspi"].Role
 
 
 class Driver(agents["Driver"]):
@@ -32,7 +34,19 @@ class Driver(agents["Driver"]):
         return self.run("wl-paste", "-n")
 
     def exercise(self):
-        self.setup_agent(*self.endpoint, enabled=True)
+        with access["accessibility"](self.root, self.env) as registry:
+            self.setup_agent(*self.endpoint, enabled=True)
+            self.observe(*registry)
+            self.plan()
+
+    def hit(self, name):
+        # Match the root node for repeated per-operation actions. The
+        # accessibility cache makes no ordering guarantee.
+        buttons = [n.bounds() for n in self.tree() if n.role == role.PUSH_BUTTON and name in n.name]
+        x, y, w, h = min(buttons, key=lambda rect: rect[1])
+        self.click(x + w // 2, y + h // 2)
+
+    def plan(self):
         self.click(1250, 75)
         original = ("SELECT region, count(*) AS customers\n"
                     "FROM customers WHERE active AND region <> :excluded\n"
@@ -46,35 +60,36 @@ class Driver(agents["Driver"]):
         self.snap("estimate")
         assert len(self.data("state")["history"]) == 1
         self.replace("SELECT 'later editor text';")
-        self.click(818 if self.pg else 963, 443)
+        self.hit("Captured SQL")
         self.snap("statement")
         sql = self.read_editor()
         assert "private-marker" in sql and "later editor" not in sql, sql
         self.confirm_modal(sql)
-        self.click(1035 if self.pg else 1199, 443)
+        self.hit("Copy raw plan")
         report = self.from_clipboard()
         native = json.loads(report)
-        self.click(927 if self.pg else 1073, 443)
+        self.hit("Native report")
         self.snap("raw")
         self.confirm_modal(report)
-        self.click(1202, 533)
+        self.hit("Copy JSON")
         node = self.from_clipboard()
         assert json.loads(node) == (native[0]["Plan"] if self.pg else native[0])
-        self.click(1124, 533)
+        self.hit("Details")
         self.snap("node")
         self.confirm_modal(node)
-        self.structure(415, 399, "structure")
+        self.structure("Structure…", "structure")
         if self.pg:
-            self.structure(1062, 671, "node-structure")
+            self.structure("Structure", "node-structure")
             self.postgres_plan(sql, native, original)
         self.performance()
         self.quit()
         self.private("private-marker", "First plan follow-up", "To see how customers")
         print(f"{'PostgreSQL' if self.pg else 'SQLite'}: captured plan, native evidence, structure and plan advice passed")
 
-    def structure(self, x, y, name):
+    def structure(self, title, name):
         self.run("wl-copy", "no definition copied yet")
-        self.click(x, y)
+        button = next(n for n in self.tree() if n.name == title and n.role == role.PUSH_BUTTON)
+        button.press()
         time.sleep(.35)
         self.snap(name)
         self.click(949, 734)
@@ -84,29 +99,31 @@ class Driver(agents["Driver"]):
 
     def postgres_plan(self, sql, native, original):
         assert "Actual Rows" not in native[0]["Plan"] and native[0]["Plan"]["Plans"]
-        self.click(321, 533)
+        self.click(321, 480)
         self.snap("folded")
-        self.click(321, 533)
-        self.click(1198, 443)
+        self.click(321, 480)
+        self.hit("Execute ANALYZE")
         self.snap("confirm")
         self.confirm_modal(sql)
-        self.click(1198, 443)
+        self.hit("Execute ANALYZE")
         self.click(1095, 735)
         time.sleep(.45)
         self.snap("observed")
-        self.click(1035, 443)
+        self.hit("Copy raw plan")
         observed = json.loads(self.from_clipboard())[0]
         assert observed["Plan"]["Actual Rows"] == 3 and "Execution Time" in observed
         assert observed["Plan"]["Actual Loops"] == 1 and "private-marker" in json.dumps(observed)
         assert len(self.data("state")["history"]) == 1
         self.replace(original)
-        self.drag(704, 382, 704, 268)
+        _, y, _, h = self.find("SQL editor", role.ENTRY).bounds()
+        grip = y + h + 45
+        self.drag(704, grip, 704, grip - 114)
         self.snap("analyze")
-        self.drag(704, 268, 704, 382)
+        self.drag(704, grip - 114, 704, grip)
         self.replace("SELECT 'later editor text';")
 
     def performance(self):
-        self.click(579, 399)
+        self.hit("AI review")
         self.snap("performance")
         evidence = self.read_editor()
         assert ":excluded" in evidence and "later editor text" not in evidence
@@ -130,7 +147,7 @@ class Driver(agents["Driver"]):
         time.sleep(.3)
         self.snap("follow-up")
         self.click(1250, 75)
-        self.click(508, 399)
+        self.hit("Ask AI")
         self.snap("ask")
         self.key("Return", "ctrl")
         context = self.read_editor()

@@ -34,7 +34,8 @@ class Storage(close["Driver"]):
                 assert not target.has(Atspi.StateType.ENABLED), target
                 assert not target.has(Atspi.StateType.FOCUSABLE), target
         self.find("Profile storage is read-only or unavailable.")
-        disabled("New connection", "Import…", "Export…")
+        disabled("Import…", "Export…")
+        self.without("New connection", "Open SQLite file", "PostgreSQL…", "Connection URL…")
         self.key("n", "ctrl")
         self.find("Connections", dialog)
         self.find("Find a connection", field, close["focused"])

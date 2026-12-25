@@ -586,7 +586,7 @@ test "palette file and connection destinations keep their meaning and cannot fal
     }
 }
 
-test "query menu, commands and quick picker reject replaced SQL, changed parameters and later executions" {
+test "Run menu, commands and quick picker reject replaced SQL, changed parameters and later executions" {
     for i in 0..5 {
         let s = menu_fixture()
         s.active = 1
@@ -595,7 +595,7 @@ test "query menu, commands and quick picker reject replaced SQL, changed paramet
         let rev = s.spaces[1].tabs[0].editor.document.rev()
         let commands = Picker.new(s.spaces[1],.Commands)
         let quick = Picker.new(s.spaces[1],.Quick)
-        let _ = s.menu_input(1,.Show(.Query))?
+        let _ = s.menu_input(1,.Show(.Run))?
         let .Some(f) = s.spaces[1].actions else { fail Error.Input("Missing query menu") }
         let slot = f.position(.Command(.RunAll))
         assert slot < f.targets.len() && f.entries[slot].is_selectable()

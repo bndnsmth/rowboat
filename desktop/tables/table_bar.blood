@@ -40,17 +40,11 @@ struct TableBar {
     next: bool = false
     count: f32 = 60.0
     text: str = ""
-    find: f32 = 96.0
-    inspect: bool = false
-    copy: str = ""
+    actions: GridActions = GridActions {}
     filter: bool = false
     keep: bool = false
     insert: bool = false
-    pin: bool = false
-    columns: bool = false
-    export: bool = false
     diagram: bool = false
-    related: bool = false
     constraints: bool = false
     schema: bool = false
     name: bool = false
@@ -77,7 +71,7 @@ priv fn table_bar(mut v: ui.View<Msg>,d: Desk,t: Tab,p: Palette) -> TableBar {
     let gap: f32 = if width < 660.0 { 3.0 } else { 4.0 }
     let b = TableBar { gap }
     let font = p.font(13.0,ui.FACE_MEDIUM)
-    let room = width-30.0-v.measure_text("Data",font)-v.measure_text("•••",font)-40.0-gap*2.0
+    let room = width-30.0-v.measure_text("Data",font)-50.0-gap*2.0
     let preview = d.preview_tab == .Some(t.id)
     let staged = d.staged.is_some()
     b.stop = d.stop_reason().is_empty()
@@ -90,26 +84,25 @@ priv fn table_bar(mut v: ui.View<Msg>,d: Desk,t: Tab,p: Palette) -> TableBar {
         if b.previous { room -= 26.0+gap }
         if b.next { room -= 26.0+gap }
         let active = d.show_find || !sh.find.is_empty()
-        if active { room -= b.find+27.0+gap*2.0 }
-        else { room -= if width > 900.0 { 167.0+gap } else { v.measure_text("Find",font)+20.0+gap } }
+        if active { room -= b.actions.find+27.0+gap*2.0 }
+        else { room -= 30.0+gap }
         let count = v.measure_text(b.text,p.font(12.0))+3.0
         b.count = std.num.min(67.0,count)
         room -= b.count+gap
         b.structure = (!staged || t.structure.is_some()) && reserve_chip(mut v,mut room,font,"Structure",gap)
-        b.refresh = !staged && !b.stop && reserve_chip(mut v,mut room,font,"↻",gap)
-        b.inspect = reserve_chip(mut v,mut room,font,"Inspect",gap)
-        let copy = if width < 660.0 { "Copy" } else { "Copy …" }
-        if reserve_chip(mut v,mut room,font,copy,gap) { b.copy = move copy }
+        b.refresh = !staged && !b.stop && reserve_icon(mut room,gap)
+        b.actions.inspect = reserve_icon(mut room,gap)
+        b.actions.copy = reserve_icon(mut room,gap)
         let extra = clamp(count-b.count,0.0,std.num.max(0.0,std.num.min(95.0,room)))
         b.count += extra
         room -= extra
         if active {
-            b.find = clamp(96.0+room,96.0,135.0)
-            room -= b.find-96.0
+            b.actions.find = clamp(96.0+room,96.0,185.0)
+            room -= b.actions.find-96.0
         }
     } else {
         room -= v.measure_text("Structure",font)+20.0+gap
-        b.refresh = !b.stop && reserve_chip(mut v,mut room,font,"↻",gap)
+        b.refresh = !b.stop && reserve_icon(mut room,gap)
     }
     b.back = !staged && !t.trail.back.is_empty() && reserve_chip(mut v,mut room,font,"←",gap)
     b.forward = !staged && !t.trail.forward.is_empty() && reserve_chip(mut v,mut room,font,"→",gap)
@@ -120,13 +113,11 @@ priv fn table_bar(mut v: ui.View<Msg>,d: Desk,t: Tab,p: Palette) -> TableBar {
         b.schema = !d.profile.read_only && d.engine.supports(.SchemaReview) && reserve_chip(mut v,mut room,font,"Schema tools",gap)
         b.name = room > 85.0
     } else if t.has_grid() {
-        b.filter = !staged && t.page.filter.is_none() && reserve_chip(mut v,mut room,font,"Filter…",gap)
+        b.filter = !staged && t.page.filter.is_none() && reserve_icon(mut room,gap)
         b.insert = !preview && d.row_reason(.Insert).is_empty() && reserve_chip(mut v,mut room,font,"+ Row",gap)
-        b.pin = !preview && reserve_chip(mut v,mut room,font,"Pin",gap)
-        b.columns = reserve_chip(mut v,mut room,font,"Columns",gap)
-        b.export = reserve_chip(mut v,mut room,font,"Export…",gap)
-        b.diagram = !staged && !preview && reserve_chip(mut v,mut room,font,"Diagram",gap)
-        b.related = !staged && reserve_chip(mut v,mut room,font,"Related rows…",gap)
+        b.actions.pin = !preview && reserve_icon(mut room,gap)
+        b.actions.columns = reserve_icon(mut room,gap)
+        b.actions.export = reserve_icon(mut room,gap)
     }
     b
 }
@@ -136,15 +127,13 @@ priv fn table_page(mut v: ui.View<Msg>,d: Desk,t: Tab,sh: Sheet,p: Palette,b: Ta
     let target = d.result_target()
     let why = d.navigation_reason()
     if b.previous {
-        chip(mut v,"prev","‹",.Desk(.Page(target,.Previous)),p,false,.Fixed(26.0),29.0,why)
-        if why.is_empty() { v.describe(0,"Previous table page") }
+        icon_button(mut v,"prev",.Left,"Previous table page",.Desk(.Page(target,.Previous)),p,false,0,why,26.0)
     }
     p.single(mut v,"count",b.text,if !t.fresh || g.truncated && !b.next { p.amber } else { p.muted },.Fixed(b.count))
     v.describe(0,if sh.checked_only { "${b.text} · Recovery rows only · Refresh to load the table page" }
         else { "${b.text} · Page ${t.page.offset/page_limit(t.page.limit)+1} · ${g.rows.len()} loaded" })
     if b.next {
-        chip(mut v,"next","›",.Desk(.Page(target,.Next)),p,false,.Fixed(26.0),29.0,why)
-        if why.is_empty() { v.describe(0,"Next table page") }
+        icon_button(mut v,"next",.Right,"Next table page",.Desk(.Page(target,.Next)),p,false,0,why,26.0)
     }
 }
 
@@ -165,13 +154,11 @@ fn table_controls(mut v: ui.View<Msg>,d: Desk,t: Tab,p: Palette) {
         chip(mut v,"data","Data",.Desk(.Data),p,!describe,.Hug,29.0,d.view_reason(false))
         if b.structure { chip(mut v,"structure","Structure",.Desk(.Structure),p,describe,.Hug,29.0,d.view_reason(true)) }
         if b.refresh {
-            command_chip(mut v,"refresh","↻",.RefreshPage,d,p)
-            if why.is_empty() { v.describe(0,if describe { "Refresh structure" } else { "Refresh table" }) }
+            command_icon(mut v,"refresh",.Refresh,if describe { "Refresh structure" } else { "Refresh table" },.RefreshPage,d,p)
         }
         if b.stop { chip(mut v,"stop","Stop",.Desk(.Stop),p,true) }
-        if b.filter { command_chip(mut v,"filter","Filter…",.Filters,d,p) }
+        if b.filter { command_icon(mut v,"filter",.Filter,"Filter…",.Filters,d,p) }
         if b.diagram { command_chip(mut v,"diagram","Diagram",.Diagram,d,p) }
-        if b.related { command_chip(mut v,"related","Related rows…",.Related,d,p) }
         if b.constraints { command_chip(mut v,"constraints","Constraints",.Constraints,d,p) }
         if b.schema { command_chip(mut v,"edit","Schema tools",.Schema(.Menu),d,p) }
         if b.keep { chip(mut v,"keep","Keep preview",.Desk(.KeepPreview),p,true) }
@@ -186,19 +173,9 @@ fn table_controls(mut v: ui.View<Msg>,d: Desk,t: Tab,p: Palette) {
         if t.has_grid() {
             let sh = t.results[t.index]
             table_page(mut v,d,t,sh,p,b)
-            if b.pin { command_chip(mut v,"pin","Pin",.Pin,d,p) }
-            result_search(mut v,d,sh,p,b.find)
-            if b.inspect { chip(mut v,"inspect","Inspect",.Desk(.Inspect),p,sh.inspect) }
-            if b.columns { command_chip(mut v,"columns","Columns",.Pick(.Columns),d,p) }
-            if !b.copy.is_empty() {
-                let open = d.menu_open(.Clipboard)
-                chip(mut v,"copy",b.copy,.Actions(.Show(.Clipboard)),p,open)
-                v.describe(if open { ui.EXPANDED } else { ui.EXPANDABLE },"Clipboard actions")
-            }
-            if b.export { command_chip(mut v,"export","Export…",.Transfer(.Loaded),d,p) }
+            grid_actions(mut v,d,sh,p,b.actions)
         }
         let open = d.menu_open(.Table)
-        chip(mut v,"options","•••",.Actions(.Show(.Table)),p,open)
-        v.describe(if open { ui.EXPANDED } else { ui.EXPANDABLE },"Table actions")
+        icon_button(mut v,"options",.More,"Table actions",.Actions(.Show(.Table)),p,open,if open { ui.EXPANDED } else { ui.EXPANDABLE })
     }
 }

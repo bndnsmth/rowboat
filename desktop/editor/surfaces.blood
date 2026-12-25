@@ -338,7 +338,8 @@ fn Sheet.spoken_selection(sh: Sheet) -> str {
     " · Row ${point.row+1}, column ${point.col+1} · $name: $value$selection"
 }
 
-fn sheet_surface(mut v: ui.View<Msg>, sh: Sheet, tab: Tab, p: Palette, pt: f32,owner: SheetOwner) {
+fn sheet_surface(mut v: ui.View<Msg>, sh: Sheet, tab: Tab, p: Palette, pt: f32,owner: SheetOwner,
+    focused: bool = true,editable: bool = false) {
     let style = v.style(ui.Style { bg: .Some(rgb(p.bg)),clip_children: true })
     let area = sh.area()
     let h = area.bottom
@@ -350,6 +351,8 @@ fn sheet_surface(mut v: ui.View<Msg>, sh: Sheet, tab: Tab, p: Palette, pt: f32,o
     let last = std.num.min(sh.visible.len(),first+positive(h/sh.row_h)+2)
     let start = if tab.mode is .Data { tab.page.offset } else { 0u64 }
     let bounds = sh.region() ?? Region { first: Point {},last: Point {} }
+    let accent = if editable { p.green } else { p.accent }
+    let tint = blend(p.bg,p.accent,if focused { 17 } else { 10 })
     // Only row, column and stack can own custom paint in Blood 0.0.19.
     // The single overlaid grid owns the matching bounds, semantics and input.
     // Input hit-tests the last frame but invokes handlers on the live draft.
@@ -366,8 +369,13 @@ fn sheet_surface(mut v: ui.View<Msg>, sh: Sheet, tab: Tab, p: Palette, pt: f32,o
             if y+sh.row_h*0.5 > h { break }
             if i%2 == 1 { ink(mut v,0.0,y,width,sh.row_h,p.field) }
             if sh.shows_row(y,h) {
+                let current = focused && sh.selected && i == sh.focus.row
+                if current {
+                    ink(mut v,0.0,y,sh.gutter-1.0,sh.row_h,blend(p.panel,accent,15))
+                    ink(mut v,0.0,y,3.0,sh.row_h,accent)
+                }
                 let number = "${start+sh.visible.at(i)+1}"
-                print_at(mut v,number,sh.gutter-10.0-6.7*number.len().to_f32(),y,sh.gutter-6.0,sh.row_h,p.muted,p.font(11.0,ui.FACE_MONO))
+                print_at(mut v,number,sh.gutter-10.0-6.7*number.len().to_f32(),y,sh.gutter-6.0,sh.row_h,if current { p.text } else { p.muted },p.font(11.0,ui.FACE_MONO))
             }
             ink(mut v,0.0,y+sh.row_h-1.0,width,1.0,p.panel)
         }
@@ -389,6 +397,10 @@ fn sheet_surface(mut v: ui.View<Msg>, sh: Sheet, tab: Tab, p: Palette, pt: f32,o
             let inset = if link { LINK_WIDTH } else { 0.0 }
             let cap = positive((w-21.0-inset)/advance)
             if end > edge_x+8.0 {
+                if focused && sh.selected && k == sh.focus.col {
+                    ink(mut v,edge_x,0.0,std.num.min(width,x+w)-edge_x,sh.header_h,blend(p.panel,accent,12))
+                    ink(mut v,edge_x,sh.header_h-3.0,std.num.min(width,x+w)-edge_x,2.0,accent)
+                }
                 let room = std.u64.saturating_sub(positive((w-20.0)/7.3),indicator.str_width())
                 let middle = sh.header_h/2.0
                 grid_text(mut v,"${short_text(col.name,room)}$indicator",x+11.0,middle-20.0,end,21.0,left,
@@ -396,15 +408,17 @@ fn sheet_surface(mut v: ui.View<Msg>, sh: Sheet, tab: Tab, p: Palette, pt: f32,o
                 let datatype = if col.data_type.is_empty() { "expression" } else { col.data_type.clone() }
                 let suffix = if sh.key_column(c) { "  ·  PK" } else { "" }
                 let len = std.u64.saturating_sub(positive((w-21.0)/6.0),suffix.len())
-                grid_text(mut v,"${short_text(datatype,len)}$suffix",x+11.0,middle-1.0,end,18.0,left,if sh.key_column(c) { p.amber } else { p.muted },small,6.0)
+                grid_text(mut v,"${short_text(datatype,len)}$suffix",x+11.0,middle-1.0,end,18.0,left,if sh.key_column(c) { p.accent } else { p.muted },small,6.0)
             }
             for i in first..last {
                 let y = sh.header_h+i.to_f32()*sh.row_h-sh.scroll_y
                 if !sh.shows_row(y,h) { continue }
                 if sh.selected && i >= bounds.first.row && i <= bounds.last.row && k >= bounds.first.col && k <= bounds.last.col {
-                    let edge = if sh.focus.row == i && sh.focus.col == k { 1.5 } else { 0.0 }
+                    let current = sh.focus.row == i && sh.focus.col == k
+                    let edge = if !current { 0.0 } else if focused { 2.0 } else { 1.0 }
+                    let color = if current && focused { blend(p.bg,accent,8) } else { tint }
                     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(edge_x,y,std.num.min(width,x+w)-edge_x,sh.row_h),
-                        fill: rgb(p.active),border_color: rgb(p.accent),border_w: edge })
+                        fill: rgb(color),border_color: rgb(if focused { accent } else { p.muted }),border_w: edge })
                 }
                 if end > edge_x+8.0 {
                     let r = sh.visible.at(i)
@@ -435,6 +449,7 @@ fn sheet_surface(mut v: ui.View<Msg>, sh: Sheet, tab: Tab, p: Palette, pt: f32,o
         v.grid("grid",ui.Box.fill(),[ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
             v.input_layout(sh.press_layout(area))
             let suffix = if empty.is_empty() { sh.spoken_selection() } else { " · $empty" }
+            if sh.selected { suffix.push(if editable { " · Editable cell" } else { " · Read-only cell" }) }
             v.describe(ui.SELECTABLE,"${grid_size(sh.visible.len(),sh.columns.len(),", ")}$suffix")
         }
         v.on_input { move e => if owner is .Document { target,.. } { sheet_reply(move e,target) } else { readonly_reply(move e,owner) } }

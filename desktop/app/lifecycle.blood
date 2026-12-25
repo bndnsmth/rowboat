@@ -35,7 +35,7 @@ fn Msg.targets_grid(action: Msg) -> bool {
         .Desk(.Copy(_)) | .Desk(.CopyRow) | .Desk(.SelectRow) | .Desk(.Inspect) | .Record(.Inspect) |
         .Desk(.ToggleFocus) | .Desk(.FocusGrid) | .Desk(.OpenFind) | .Rows(_) | .Range(_) | .Filter(_) |
         .Desk(.Resume(_)) | .Desk(.Data) | .Desk(.Structure) | .Desk(.RefreshPage) | .Desk(.Page(_,_)) | .Desk(.KeepPreview) |
-        .Actions(.Show(.Table)) | .Actions(.Show(.Clipboard)) |
+        .Actions(.Show(.Table)) | .Actions(.Show(.Clipboard)) | .Actions(.ShowAt(.Run,_)) |
         .Transfer(.Show(_)) | .Transfer(.Preset(_,_)) | .Transfer(.Start) | .Transfer(.Apply) => true
         _ => false
     }
@@ -133,7 +133,7 @@ fn Workbench.current_message(s: Workbench,m: WindowMessage) -> bool {
     }
     if (m.action is .Library(_) || m.action is .Picker(_) || m.action is .Login(_) || m.action is .Links(_) || m.action is .Diagram(_) ||
         m.action is .Desk(.Close) || m.action is .Desk(.Reopen) || m.action is .Record(_) || m.action.targets_grid() || m.action.targets_execution() ||
-        m.action is .Desk(.Tab(_)) || m.action is .Desk(.ScrollTabs(_)) ||
+        m.action is .Desk(.Tab(_)) || m.action is .Desk(.CloseTab(_)) || m.action is .Desk(.ScrollTabs(_)) ||
         m.action is .Pins(_) || m.action is .Assistant(_) || m.action is .Explain(_,_) || m.action is .Desk(.Answer(_,_)) ||
         m.action is .Settings(_) || m.action is .CheckAgent(_) || m.action.targets_tool() ||
         m.action is .Dismiss && (!(d.document_panel() is .None) || m.source is .Document(view) && !(view.panel is .None))) &&

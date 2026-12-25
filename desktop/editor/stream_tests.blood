@@ -137,14 +137,16 @@ test "long targets and diagnostics stay on a single line beside the transaction 
         let scene = ui.Scene.open<WindowMessage>(256,width,540.0)
         scene.prefer(.Instant)
         let _ = scene.step_with(app,mut shell,text,feedback_draw)
-        for id in [top.child("target"),issue.child("title"),issue.child("message"),foot.child("job")] {
+        for id in [top.child("workspace7").child("target"),issue.child("title"),issue.child("message"),foot.child("job")] {
             let label = scene.rect_of(id) ?? fail Error.Input("No status text")
             assert label.h <= 24.0 && label.w > 20.0 && label.y >= 0.0 && label.y+label.h <= 540.0
         }
         let text_row = scene.rect_of(issue.child("message")) ?? fail Error.Input("No diagnostic line")
         let bounds = scene.rect_of(body.child("error")) ?? fail Error.Input("No diagnostic")
         assert text_row.y >= bounds.y && text_row.y+text_row.h <= bounds.y+bounds.h
-        for id in [top.child("connect"),top.child("menu"),foot.child("tools"),foot.child("rollback"),
+        let tools = desk_root().child("work").child("explorer").child("library").child("tools")
+        assert scene.rect_of(foot.child("rollback")).is_none()
+        for id in [top.child("home"),top.child("menu"),tools,body.child("sqlbar").child("rollback"),
             body.child("sqlbar").child("more"),body.child("error").child("details")] {
             let button = scene.rect_of(id) ?? fail Error.Input("Missing workspace action")
             assert button.x >= 0.0 && button.x+button.w <= width && button.w >= 24.0 && button.h >= 24.0
@@ -188,8 +190,7 @@ test "Find, Inspect and Copy share a narrow result bar with large counts, an exi
                     continue
                 }
                 assert r.x >= previous && r.x+r.w <= bounds.x+bounds.w && r.w >= 22.0
-                if name == "inspect" { assert r.w >= 68.0 }
-                if name == "copy" { assert r.w >= 48.0 }
+                if name == "inspect" || name == "copy" { assert r.w >= 30.0 && r.h >= 29.0 }
                 if name.starts_with("find") { assert r.w >= 96.0 }
                 previous = r.x+r.w
                 checked += 1
@@ -199,7 +200,55 @@ test "Find, Inspect and Copy share a narrow result bar with large counts, an exi
     assert checked >= 75
 }
 
-test "native hover follows Run and timing without shifting the editor or covering its owner" {
+test "source warnings fit between the result count and Find with a plan and large text" {
+    let d = Desk.new(7,Profile.offline("Workshop"),Explorer { database: "shop",schema: "main" },true)
+    let sql = "SELECT id FROM warehouse"
+    d.tabs[0].editor.replace(sql,.SQLite)
+    let source = d.capture_run(Intent { scope: .All },Span { start: 0,end: sql.len() },sql,MIB)
+    d.tabs[0].progress.phase = .Finished(.Complete)
+    d.tabs[0].plan = .Some(Plan { engine: "Sqlite",raw_report: "SCAN warehouse" })
+    for _ in 0..255 { d.tabs[0].results.push(Sheet.new(Grid {})) }
+    d.tabs[0].results.push(Sheet.new(Grid { columns: [Column { name: "id" }],rows: [[.Text("21")]],complete: true }))
+    d.tabs[0].index = 255
+    d.show_find = true
+    let app = Workbench { browser: false,palette: Palette { base_size: 16.0 },spaces: [move d] }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let bar = workspace_id(7).child("resultbar")
+    for notice in [SourceNotice.Parameters,.Edited,.Earlier,.Unlinked] {
+        app.spaces[0].tabs[0].parameters = "new value"
+        if notice is .Edited { app.spaces[0].tabs[0].editor.replace("SELECT 1",.SQLite) }
+        let capture = source.clone()
+        if notice is .Earlier { capture.session += 1 }
+        if notice is .Unlinked { capture.capture = .Omitted(.Allowance) }
+        app.spaces[0].tabs[0].source = .Some(move capture)
+        assert app.spaces[0].source_notice(app.spaces[0].tabs[0]) == notice
+        for width in [760.0f32,960.0,1280.0] {
+            let scene = ui.Scene.open<WindowMessage>(512,width,540.0)
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app,mut shell,text,feedback_draw)
+            let stats = scene.rect_of(bar.child("stats")) ?? fail Error.Input("Missing result count")
+            let hint = scene.rect_of(bar.child("summary").child("source")) ?? fail Error.Input("Missing source warning")
+            let search = scene.rect_of(bar.child(app.spaces[0].result_target().field())) ?? fail Error.Input("Missing Find")
+            let copy = scene.rect_of(bar.child("copy")) ?? fail Error.Input("Missing copy menu")
+            assert stats.x+stats.w <= hint.x && hint.w >= 60.0 && hint.x+hint.w <= search.x
+            assert copy.x+copy.w <= width && copy.w >= 29.0
+        }
+    }
+}
+
+priv fn reveal_hint(mut app: Workbench,mut scene: ui.Scene<WindowMessage>,mut shell: ui.FakeShell,text: ui.OutlineText) {
+    let now = 1000000000u64
+    let _ = app.spaces[0].track_hint(scene,now)
+    assert app.spaces[0].hint_due == now+HINT_NS && app.idle_wait_ms(now) == 320
+    assert !app.spaces[0].track_hint(scene,now+HINT_NS-1) && app.idle_wait_ms(now+HINT_NS-1) == 1
+    assert app.spaces[0].track_hint(scene,now+HINT_NS)
+    assert app.spaces[0].hint_due == 0 && !app.spaces[0].track_hint(scene,now+HINT_NS+1)
+    scene.invalidate()
+    let _ = scene.step_with(app,mut shell,text,feedback_draw)
+}
+
+test "native hover waits for Run and timing without shifting the editor or covering its owner" {
     let app = Workbench { browser: false }
     let d = Desk.new(7,Profile.offline("Local"),Explorer {},true)
     d.tabs[0].editor.replace("SELECT 1",.SQLite)
@@ -216,11 +265,15 @@ test "native hover follows Run and timing without shifting the editor or coverin
     assert original.is_some()
     let tip = desk_layers().child("queryHint")
     assert scene.rect_of(tip).is_none()
-    for button in [body.child("sqlbar").child("run"),body.child("sqlbar").child("all"),body.child("summary").child("time")] {
+    let execute = body.child("sqlbar").child("execute")
+    assert scene.rect_of(execute.child("options")).is_some()
+    for button in [execute.child("run"),body.child("summary").child("time")] {
         let .Some(r) = scene.rect_of(button) else { assert false; return }
         scene.input_with(mut app,.Move { x: r.x+r.w/2.0,y: r.y+r.h/2.0 },feedback_draw,feedback_update)
         let _ = scene.step_with(app,mut shell,text,feedback_draw)
         assert scene.hovered() == button
+        assert scene.rect_of(tip).is_none()
+        reveal_hint(mut app,mut scene,mut shell,text)
         assert scene.rect_of(editor) == original
         assert scene.rect_of(tip).is_some()
         let name = if button == body.child("summary").child("time") { "timing" } else { "scope" }
@@ -230,6 +283,8 @@ test "native hover follows Run and timing without shifting the editor or coverin
     }
     scene.input_with(mut app,.Move { x: -1.0,y: -1.0 },feedback_draw,feedback_update)
     let _ = scene.step_with(app,mut shell,text,feedback_draw)
+    assert app.spaces[0].track_hint(scene,2000000000)
+    assert app.spaces[0].tool_anchor.is_none() && app.spaces[0].hint_due == 0
     assert scene.rect_of(tip).is_none()
 }
 
@@ -265,11 +320,12 @@ test "the automatic split fits four lines and a wide result, and resizing never 
         let sh = app.spaces[0].tabs[0].results[0]
         assert sh.area().x.maximum > 0.0
         assert positive((sh.area().bottom-sh.header_h)/sh.row_h) >= records
-        let time = body.child("documents").child("summary").child("time")
+        let time = body.child("resultbar").child("summary").child("time")
         let .Some(r) = scene.rect_of(time) else { assert false; return }
         assert r.w > 10.0 && r.x+r.w < width
         scene.input_with(mut app,.Move { x: r.x+r.w/2.0,y: r.y+r.h/2.0 },feedback_draw,feedback_update)
         let _ = scene.step_with(app,mut shell,text,feedback_draw)
+        reveal_hint(mut app,mut scene,mut shell,text)
         let .Some(hint) = scene.rect_of(desk_layers().child("queryHint").child("timing")) else { assert false; return }
         assert hint.y > r.y+r.h && hint.y+hint.h < height
     }
@@ -331,11 +387,22 @@ test "a completed statement keeps its own count and time across later failure, t
     t.progress.unverified = true
     t.progress.phase = .Finished(.Failed)
     t.index = 0
-    assert d.result_note(t) == "Transaction failed · Roll back before continuing  ·  Result complete · query failed"
+    assert d.result_note(t) == "Result complete · query failed"
     t.index = 1
     assert d.result_note(t).contains("Incomplete · query failed")
     d.transaction = .Unknown
-    assert d.result_note(t).starts_with("Session check failed")
+    assert d.result_note(t) == "Incomplete · query failed"
+    assert t.execution_details().contains("The session check failed after this run.")
+    t.problem = "A later statement failed"
+    assert d.result_note(t).is_empty() && t.results[1].count_label(t.progress.phase).starts_with("Incomplete")
+    t.results[1].find = "value"
+    assert d.result_note(t) == "Selected result incomplete"
+    t.index = 0
+    assert d.result_note(t) == "Selected result complete"
+    t.results[1].source.complete = true
+    assert d.result_note(t).is_empty() && t.result_notice() == "Result complete · query failed"
+    t.results[0].source.truncated = true
+    assert d.result_note(t).starts_with("Partial display")
 }
 
 test "duplicate headings sort by ordinal, and an editing rerun clears local ordering before the first frame" {

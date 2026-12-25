@@ -9,7 +9,8 @@ import subprocess as sp
 import tempfile
 import time
 
-grid = runpy.run_path(str(Path(__file__).with_name("grid-tests.py")))
+access = runpy.run_path(str(Path(__file__).with_name("accessibility-tests.py")))
+grid = access["grid"]
 dialog = runpy.run_path(str(Path(__file__).with_name("dialog-tests.py")))
 desktop = grid["desktop"]
 wait, stop = grid["wait"], grid["stop"]
@@ -43,7 +44,7 @@ event("item.completed",item={"type":"agent_message","text":"To see how customers
 '''
 
 
-class Driver(grid["GridDriver"]):
+class Driver(access["Driver"]):
     def snap(self, name):
         return desktop["Driver"].snap(self, "assistant-" + name)
 
@@ -184,7 +185,7 @@ class Driver(grid["GridDriver"]):
         self.setup_agent(enabled=True)
         self.click(1113, 75)
         self.snap("settings")
-        self.click(273, 464)
+        self.click(475, 401)  # Check agent
         time.sleep(.3)
         self.snap("check")
         assert (self.root / "checked").exists() and not self.requests()
@@ -215,7 +216,7 @@ class Driver(grid["GridDriver"]):
         stall.touch()
         req = self.submit(1, "Hold this request.", stall=True)
         self.snap("waiting")
-        self.click(311, 109)
+        self.click(293, 223)  # Run the SQL while the assistant is pending
         self.history(2)
         assert Path(req["dir"]).exists(), "Database work cancelled the agent"
         self.click(1020, 731)
@@ -295,8 +296,8 @@ class Driver(grid["GridDriver"]):
         dialog["observed"](self, dialog["portal"](self))
         wait(lambda: signal() != static, "Activity did not resume after changing system preferences")
         self.key("comma", "ctrl")
-        self.click(959, 146)
-        self.click(389, 420)
+        self.click(304, 253)  # AI assistant
+        self.click(545, 354)  # Model ID
         self.key("a", "ctrl")
         self.paste("other-agent")
         assert Path(req["dir"]).exists(), "Unconfirmed preferences stopped an active request"

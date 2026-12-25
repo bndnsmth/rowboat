@@ -11,7 +11,8 @@ grid = stream["grid"]
 class Driver(stream["Driver"]):
     def search(self, text, *, pointer=False):
         if pointer:
-            x, y, w, h = self.find("Find in loaded rows", Atspi.Role.ENTRY).bounds()
+            assert not any(n.role == Atspi.Role.ENTRY and n.name == "Find in loaded rows" for n in self.tree())
+            x, y, w, h = self.find("Find in loaded rows", Atspi.Role.PUSH_BUTTON).bounds()
             self.click(x + w // 2, y + h // 2)
         else:
             self.key("f", "ctrl")

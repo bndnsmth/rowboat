@@ -1,0 +1,33 @@
+--- a/mac/shell_mac.m
++++ b/mac/shell_mac.m
+@@ -2410,11 +2410,13 @@
+             NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+-                                     NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
+-                                     NSWindowStyleMaskFullSizeContentView;
++                                     NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
++            // Only an explicit unified toolbar draws underneath the traffic lights.
++            // Standard windows use AppKit's own title, drag region and content rect.
++            if (unified_toolbar) mask |= NSWindowStyleMaskFullSizeContentView;
+             win = [[NSWindow alloc] initWithContentRect:rect styleMask:mask backing:NSBackingStoreBuffered defer:NO];
+             win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+-            win.titlebarAppearsTransparent = YES;
+-            win.titleVisibility = NSWindowTitleHidden;
+             if (unified_toolbar) {
++                win.titlebarAppearsTransparent = YES;
++                win.titleVisibility = NSWindowTitleHidden;
+                 NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"blood.unified"];
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@@ -4247,6 +4249,12 @@
+         CGFloat phys_h = round((CGFloat)s->h_pt * (CGFloat)ui_sc);
+         if (phys_w < 16.0) phys_w = 16.0;
+         if (phys_h < 16.0) phys_h = 16.0;
++        // Logical sizes describe the Metal content, not the decorated frame.
++        if (!s->is_panel && !(s->window.styleMask & NSWindowStyleMaskFullSizeContentView)) {
++            NSRect frame = [s->window frameRectForContentRect:NSMakeRect(0, 0, phys_w, phys_h)];
++            phys_w = frame.size.width;
++            phys_h = frame.size.height;
++        }
+         if (fabs(old_f.size.width - phys_w) < 0.5 && fabs(old_f.size.height - phys_h) < 0.5) {
+             return;
+         }

@@ -117,18 +117,18 @@ class Driver(desktop["Driver"]):
 
     def exercise(self, endpoint, password):
         self.start()
-        self.click(690, 463)
+        self.click(690, 489)
         url = f"postgresql://postgres:{quote(password, safe='')}@{endpoint}/workbench?sslmode=disable"
         self.paste(url)
         self.snap("url")
         self.key("Return")
         self.snap("url-parsed")
-        self.click(828, 506)
-        self.click(540, 695)
+        self.click(828, 529)
+        self.click(540, 717)
         time.sleep(.6)
         self.snap("tested")
         assert not self.data("state").get("connections"), "Test saved a profile"
-        self.click(1029, 696)
+        self.click(1029, 717)
         wait(lambda: self.data("state").get("last_connection_id"), "Save & Connect failed")
         profile, = self.data("state")["connections"]
         assert profile["database"] == "workbench" and profile["host"] == "127.0.0.1"
@@ -169,7 +169,7 @@ class Driver(desktop["Driver"]):
         time.sleep(.6)
         self.snap("streaming")
         assert len(self.data("state")["history"]) == 4, "Slow query unexpectedly finished"
-        self.click(277, 109)
+        self.click(282, 223)  # Stop below the editor
         self.history(5)
         entry = self.data("state")["history"][-1]
         assert "cancel" in entry.get("error", "").lower() and entry["row_count"] == 0, entry
@@ -195,11 +195,12 @@ class Driver(desktop["Driver"]):
         self.data_path = self.state / "session.json"
         self.data_path.rename(self.state / "closed-backup.json")
         self.start()
-        self.click(95, 249)
+        self.key("Down")
+        self.key("Return")
         self.snap("connection-detail")
-        self.click(577, 552)
+        self.click(577, 572)
         self.snap("remove")
-        self.click(994, 552)
+        self.click(994, 572)
         wait(lambda: self.data("state")["connections"] == [], "Profile removal failed")
         assert sp.run(credential, env=self.env, capture_output=True).returncode == 1
         assert len(self.data("state")["history"]) == 6

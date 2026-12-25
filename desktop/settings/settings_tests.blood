@@ -231,7 +231,8 @@ test "follow mode tracks updates and unknown theme IDs stay portable" {
 
 test "configurable shortcuts validate effective conflicts, preserve old overrides and reset hidden drafts" {
     let defaults = shortcuts(Preferences {})?
-    assert defaults.len() == 13
+    assert defaults.len() == bindings().len()
+    assert shortcut_label(defaults,.ToggleExplorer) == host_hint("Ctrl B")
     assert shortcut_label(defaults,.Run) == if std.os.macos() { "Cmd Enter" } else { "Ctrl Enter" }
     assert key_hint("Ctrl Alt Shift P",true) == "Cmd Option Shift P"
     assert key_hint("Ctrl+Enter",false) == "Ctrl+Enter"
@@ -243,6 +244,8 @@ test "configurable shortcuts validate effective conflicts, preserve old override
     let f = Settings.new(Preferences {},.Shortcuts)
     f.change(.Shortcut(.Run,"ctrl-t"))
     assert (try f.value()).is_err()
+    f.change(.Shortcut(.Run,"ctrl-b"))
+    assert shortcut_label(shortcuts(f.value()?)?,.ToggleExplorer).is_empty()
     f.change(.Shortcut(.Run,"ctrl-shift-t"))
     f.change(.Search("comment"))
     f.change(.Shortcut(.Comment,"Alt-C"))
@@ -319,7 +322,7 @@ test "Results budget explanation wraps inside the scrollable form at maximum int
         let shell = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = scene.step_with(s,mut shell,text,feedback_draw)
-        let body = field_target("settings").child("preferences")
+        let body = settings_root().child("preferences")
         let viewport = scene.rect_of(body) ?? fail Error.Input("Missing preferences viewport")
         let hint = body.child("hint")
         let bottom = 0.0
@@ -361,7 +364,7 @@ test "settings search and navigation keep a short native list even with thousand
         let shell = ui.FakeShell {}
         let _ = scene.step_with(s,mut shell,text,feedback_draw)
         let f = std.mem.replace(mut s.options,.None) ?? fail Error.Input("Missing font form")
-        let viewport = field_target("settings").child(f.choice_key())
+        let viewport = settings_root().child(f.choice_key())
         let list = viewport.child("list")
         assert f.choices.selected() == .Some(8192) && f.measure_choices(mut scene)
         s.options = .Some(move f)

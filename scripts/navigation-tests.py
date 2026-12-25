@@ -138,5 +138,57 @@ class Driver(close["Driver"]):
             self.strip()
 
 
+class Pointer(Driver):
+    def check_cell_focus(self, label, destination):
+        # The table keeps its accessible selection when the footer switches
+        # back to the editor or Explorer. Only the status label should vanish.
+        self.find(label, Atspi.Role.TABLE, focused)
+        self.find(label, Atspi.Role.LABEL)
+        self.find(destination, field).focus()
+        self.find(destination, field, focused)
+        assert not self.find(label, Atspi.Role.TABLE).has(focused)
+        assert not any(n.role == Atspi.Role.LABEL and n.name == label for n in self.tree())
+
+    def exercise(self):
+        self.setup()
+        with self.registry():
+            self.open("--connection", "Workshop")
+            self.find("customers")
+            self.key("t", "ctrl")
+            self.key("t", "ctrl")
+            self.editor("SELECT 'draft';")
+            self.hover("Query 1")
+            x, y, w, h = self.find("Close document · Query 1", button).bounds()
+            self.click(x + w // 2, y + h // 2)
+            self.without("Query 1")
+            self.check_sql("SELECT 'draft';")
+            self.active("Query 3", 1280)
+            x, y, w, h = self.find("Query 2", button).bounds()
+            self.click(x + w // 2, y + h // 2, "button2")
+            self.without("Query 2")
+            self.check_sql("SELECT 'draft';")
+            self.key("t", "ctrl")
+            x, y, w, h = self.find("Query 3 · Unsaved", button).bounds()
+            self.click(x + w // 2, y + h // 2, "button2")
+            self.active("Query 3", 1280)
+            self.find("Close this SQL draft without saving?")
+            self.find("Cancel", button, focused)
+            self.snap("guard")
+            self.key("Escape")
+            self.check_sql("SELECT 'draft';")
+            self.find("Query 4", button)
+            assert not self.data("state").get("history")
+            self.run_all("SELECT name FROM customers ORDER BY id", 1)
+            self.key("F6")
+            self.key("Home", "ctrl")
+            self.check_cell_focus("Read-only cell", "SQL editor")
+            self.table()
+            self.key("Right")
+            self.check_cell_focus("Editable cell", "Filter objects")
+            self.quit()
+            print("Pointer close, guarded dirty draft, grid focus and read-only versus editable cells passed")
+
+
 if __name__ == "__main__":
+    grid["run"](Pointer)
     grid["run"](Driver)

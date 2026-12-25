@@ -296,7 +296,7 @@ fn Desk.grid_id(d: Desk) -> ui.Id { d.grid_address().key }
 
 /// Read presented geometry once per visible window, after the native flex
 /// layout has resolved the split panes, toolbars and inspector.
-fn Workbench.surface_sizes(mut s: Workbench,mut runner: ui.app.Runner<u64,WindowMessage>) -> bool needs { ui.WindowHost } {
+fn Workbench.surface_sizes(mut s: Workbench,mut runner: ui.app.Runner<u64,WindowMessage>,now: u64 = 0) -> bool needs { ui.WindowHost } {
     let resized = false
     if s.browser && s.options.is_none() && (s.profiles.is_some() || s.manager.incoming.is_some()) {
         resized = runner.with_slot(0) { mut slots,slot =>
@@ -316,22 +316,27 @@ fn Workbench.surface_sizes(mut s: Workbench,mut runner: ui.app.Runner<u64,Window
     }
     for i in 0..s.spaces.len() {
         let d = s.spaces[i]
-        if !d.separate && (s.browser || s.active != i) { continue }
+        if !d.separate && (s.browser || s.active != i) {
+            s.spaces[i].tool_anchor = .None
+            s.spaces[i].hint_due = 0
+            continue
+        }
         let win = if d.separate { d.id } else { 0u64 }
-        let changed = runner.with_slot(win) { mut slots,slot => s.measure_workspace(i,mut slots[slot]) }
+        let changed = runner.with_slot(win) { mut slots,slot => s.measure_workspace(i,mut slots[slot],now) }
         if changed { resized = true }
     }
     resized
 }
 
-priv fn Workbench.measure_workspace(mut s: Workbench,i: u64,mut window: ui.app.WindowSlot<u64,WindowMessage>) -> bool needs { ui.WindowHost } {
-    let resized = false
+priv fn Workbench.measure_workspace(mut s: Workbench,i: u64,mut window: ui.app.WindowSlot<u64,WindowMessage>,now: u64) -> bool needs { ui.WindowHost } {
+    s.spaces[i].viewport_width = window.session.scene.vp().w
+    let resized = s.spaces[i].track_hint(window.session.scene,now)
     let d = s.spaces[i]
     let pinned = d.panel is .Snapshots && d.pins.page is .Grid && d.pins.running == 0
     let differences = d.panel is .Snapshots && d.pins.page is .Differences && d.pins.running == 0
     let catalog = d.panel is .Catalog(f) && f.active < f.pages.len() && f.value.is_none()
     let reveal = d.sidebar.reveal && d.panel is .None
-    let menu = d.actions is .Some(f) && f.reveal
+    let menu = d.actions.is_some()
     let editor = d.tabs[d.active].mode is .SQL && d.panel is .None && d.approval.is_none()
     let draft = d.panel is .Fill(f) && !f.expanded
     let library = d.panel is .Library(f) && f.list_visible()
@@ -349,11 +354,19 @@ priv fn Workbench.measure_workspace(mut s: Workbench,i: u64,mut window: ui.app.W
     if differences { return s.spaces[i].pins.measure_differences(mut window.session.scene) }
     if library { return s.spaces[i].measure_library(mut window.session.scene) }
     if picker { return s.spaces[i].measure_picker(mut window.session.scene) }
-    if menu && s.spaces[i].actions is .Some(f) {
-        if reveal_action(mut window.session.scene,f) { resized = true }
-        let .Some(current) = std.mem.replace(mut s.spaces[i].actions,.None) else { return resized }
-        current.reveal = false
-        s.spaces[i].actions = .Some(move current)
+    if menu && std.mem.replace(mut s.spaces[i].actions,.None) is .Some(f) {
+        // Keyboard and accessibility actions may open a menu without a hover.
+        // Measure again on resize, then reveal the current row in the new bounds.
+        let anchor = window.session.scene.rect_of(f.trigger)
+        if f.anchor != anchor {
+            f.anchor = anchor
+            f.reveal = true
+            resized = true
+        } else if f.reveal {
+            if reveal_action(mut window.session.scene,f) { resized = true }
+            f.reveal = false
+        }
+        s.spaces[i].actions = .Some(move f)
     }
     let d = s.spaces[i]
     if editor {
@@ -395,7 +408,15 @@ priv fn Workbench.measure_workspace(mut s: Workbench,i: u64,mut window: ui.app.W
     let tab = d.active
     let result = d.tabs[tab].index
     let dock = d.staged.is_some() && window.session.scene.rect_of(desk_root().child("work").child("review")).is_some()
-    if d.grid_rect != rect {
+    let moved = d.grid_rect != rect
+    // grid_focus remembers where to return after a dialog. Highlight the
+    // grid only while it actually owns input, including during Tab traversal.
+    let focused = window.session.scene.focused() == d.grid_id()
+    if focused != d.grid_focused {
+        s.spaces[i].grid_focused = focused
+        resized = true
+    }
+    if moved {
         s.spaces[i].grid_rect = rect
         if draft { resized = true }
     }

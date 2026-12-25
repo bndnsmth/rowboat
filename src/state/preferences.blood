@@ -17,6 +17,7 @@ enum Shortcut {
     Reopen
     Commands
     Settings
+    ToggleExplorer
 }
 
 struct Binding { action: Shortcut,id: str,label: str,default: str }
@@ -36,6 +37,7 @@ fn Shortcut.binding(action: Shortcut) -> Binding {
         .Reopen => ("reopen_tab","Reopen closed tab","ctrl-shift-t")
         .Commands => ("command_palette","Command Palette…","ctrl-shift-p")
         .Settings => ("preferences","Preferences…","ctrl-,")
+        .ToggleExplorer => ("toggle_explorer","Toggle Explorer","ctrl-b")
     }
     Binding { action,id,label,default: key }
 }
@@ -43,7 +45,7 @@ fn Shortcut.binding(action: Shortcut) -> Binding {
 fn bindings() -> Vec<Binding> {
     let result: Vec<Binding> = []
     let actions: Vec<Shortcut> = [.Run,.New,.Format,.Comment,.Definition,.Quick,.Connection,
-        .Copy,.Complete,.Close,.Reopen,.Commands,.Settings]
+        .Copy,.Complete,.Close,.Reopen,.Commands,.Settings,.ToggleExplorer]
     for a in actions { result.push(a.binding()) }
     result
 }
@@ -125,7 +127,7 @@ fn effective_shortcuts(p: Preferences) -> Vec<KeyBinding> fails { Error } {
     let used = Set.new<str>()
     for b in all {
         let value = p.shortcuts.lookup(b.id)
-        if value.is_none() && (b.action is .Reopen || b.action is .Comment || b.action is .Definition)
+        if value.is_none() && (b.action is .Reopen || b.action is .Comment || b.action is .Definition || b.action is .ToggleExplorer)
             && overrides.contains(b.default) { continue }
         let text = p.shortcuts.get(b.id) ?? b.default.clone()
         let binding = chord(b.action,text)?

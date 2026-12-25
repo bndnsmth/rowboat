@@ -27,6 +27,18 @@ fn Workbench.busy(s: Workbench) -> bool needs { std.sys.Clock } {
     s.work_wait_ms(std.sys.Clock.now()).is_some()
 }
 
+/// A pending tooltip needs one wakeup, but is never an outstanding job.
+fn Workbench.idle_wait_ms(s: Workbench,now: u64) -> u64 {
+    let wait = s.work_wait_ms(now) ?? 1000
+    for i in 0..s.spaces.len() {
+        let d = s.spaces[i]
+        if d.hint_due == 0 || !d.separate && (s.browser || i != s.active) { continue }
+        let ms = if d.hint_due <= now { 1u64 } else { 1+(d.hint_due-now-1)/1000000 }
+        wait = std.num.min(wait,ms)
+    }
+    wait
+}
+
 fn Workbench.error(mut s: Workbench, e: Error) {
     if s.browser || s.active >= s.spaces.len() { s.notice(e.message(),true) }
     else { s.spaces[s.active].notice(e.message(),true) }
@@ -324,7 +336,7 @@ fn desktop(mut s: Workbench, pool: Workers, store: Store, writer: ArchiveWriter,
     let focus = FocusBook {}
     while !s.quit {
         s.project_profiles()
-        runner.set_idle_wait_ms(s.work_wait_ms(std.sys.Clock.now()) ?? 1000)
+        runner.set_idle_wait_ms(s.idle_wait_ms(std.sys.Clock.now()))
         let input = false
         let alive = runner.next_with_windows(mut s,desktop_shell,desktop_draw) { mut app, move msg, mut cmds, windows =>
             update(mut app,move msg,mut cmds)
@@ -335,7 +347,7 @@ fn desktop(mut s: Workbench, pool: Workers, store: Store, writer: ArchiveWriter,
             if !runner.is_open(0) { return 2 }
             opened = true
         }
-        let resized = s.surface_sizes(mut runner)
+        let resized = s.surface_sizes(mut runner,std.sys.Clock.now())
         if s.turn(pool,store,writer,runner,input) || resized { runner.invalidate_all() }
         let system_changed = s.observe_mac()
         if s.poll_theme(watch) || system_changed || s.style_dirty { s.resolve_style(mut runner); runner.invalidate_all() }

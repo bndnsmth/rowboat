@@ -30,6 +30,20 @@ static bool probe(const char *name, uint32_t kind, int32_t value, void (^fire)(v
 static bool run_probes(void) {
     BORROW_SHELL(s, second_host);
     if (!s || s->headless || !s->window || !s->metal_view || !s->delegate) return false;
+    NSWindow *win = s->window;
+    if ((win.styleMask & NSWindowStyleMaskFullSizeContentView) ||
+        win.titleVisibility != NSWindowTitleVisible || win.titlebarAppearsTransparent ||
+        !NSEqualSizes(win.contentView.bounds.size, NSMakeSize(240, 180))) return false;
+    const NSWindowButton controls[] = { NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton };
+    for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); ++i) {
+        NSButton *button = [win standardWindowButton:controls[i]];
+        if (!button) return false;
+        NSRect frame = [button convertRect:button.bounds toView:win.contentView];
+        if (NSIntersectsRect(frame, win.contentView.bounds)) return false;
+    }
+    blood_ui_set_logical_size(second_host, 300, 200);
+    if (!NSEqualSizes(win.contentView.bounds.size, NSMakeSize(300, 200)) ||
+        !NSEqualSizes(s->metal_view.bounds.size, NSMakeSize(300, 200))) return false;
     // As in ui_shell_test_occlusion: allow logical repaint on an ordered-out window.
     ui_shell_core_set_visible(&s->core, true);
     if (!async_wake_clear_inbox(first_host) || !async_wake_clear_inbox(second_host)) return false;

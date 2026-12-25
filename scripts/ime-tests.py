@@ -53,7 +53,8 @@ class Driver(completion["Driver"]):
         prefix = "-- 🦆 café\n"
         self.paste(prefix)
         before = self.cursor()
-        assert 295 < before[0] < 370 and 150 < before[1] < 220 and before[3] > 10, before
+        x, y, _, _ = self.find("SQL editor", completion["access"]["Atspi"].Role.ENTRY).bounds()
+        assert 48 < before[0] - x < 80 and 25 < before[1] - y < 50 and before[3] > 10, before
         initial = self.ime()[1]
         self.ime("msel")
         moved = self.cursor()

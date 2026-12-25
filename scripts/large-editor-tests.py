@@ -135,7 +135,7 @@ class Driver(stream["Driver"]):
         assert self.copy() == sql
         self.key("Return", "ctrl")
         assert self.entry(start+1)["sql"] == sql
-        self.find("Query actions · Rerun this SELECT for editing")
+        self.find("Run options · Rerun this SELECT for editing")
         self.find("Query timing").press()
         assert "L3:1" in self.details()
         self.load(" " + text)

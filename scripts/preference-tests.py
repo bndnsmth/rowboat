@@ -35,18 +35,24 @@ class Driver(access["Driver"]):
         print(f"Native {self.case} preferences passed", flush=True)
 
 
-class Fonts(Driver):
-    case = "fonts"
-
+class AccessibleDriver(Driver):
     def exercise(self):
         self.setup()
         with access["accessibility"](self.root, self.env) as self.registry:
             self.check()
-        print("Native fonts preferences passed", flush=True)
+        print(f"Native {self.case} preferences passed", flush=True)
 
     def start(self, *args):
         super().start(*args)
         self.observe(*self.registry)
+
+    def hit(self, title):
+        x, y, w, h = self.find(title, access["Atspi"].Role.PUSH_BUTTON).bounds()
+        self.click(x + w // 2, y + h // 2)
+
+
+class Fonts(AccessibleDriver):
+    case = "fonts"
 
     def shapes(self):
         # On restart there are no results, so the toolbar and editor expand.
@@ -55,11 +61,11 @@ class Fonts(Driver):
         assert field.text().startswith("SELECT id, name, region")
         x, y, w, h = field.bounds()
         assert w > 360 and h >= 35
-        return (crop(self.env, 43, 8, 74, 30),
+        return (crop(self.env, 76, 8, 116, 30),
                 crop(self.env, x + 58, y + 12, 298, 23))
 
-    def family(self, x, name):
-        self.click(x, 417)
+    def family(self, title, name):
+        self.hit(title)
         self.find("Find installed family", access["Atspi"].Role.ENTRY, access["Atspi"].StateType.FOCUSED)
         self.text(name)
         option = self.find(name, state=access["Atspi"].StateType.SELECTED)
@@ -87,16 +93,16 @@ class Fonts(Driver):
         self.history(1)
         default = self.shapes()
         self.settings()
-        preview = crop(self.env, 242, 230, 305, 102)
-        self.family(437, "Liberation Sans")
-        self.family(796, "Liberation Sans")
+        preview = crop(self.env, 440, 465, 305, 120)
+        self.family("Interface  ·", "Liberation Sans")
+        self.family("SQL & grid  ·", "Liberation Sans")
         self.find("Choose a fixed-width font", access["Atspi"].Role.LABEL)
         self.save()
         self.find("Choose a fixed-width font", access["Atspi"].Role.ALERT)
         assert not self.preferences().get("mono_font")
-        self.family(796, "Liberation Mono")
+        self.family("SQL & grid  ·", "Liberation Mono")
         self.snap("preview")
-        assert preview != crop(self.env, 242, 230, 305, 102)
+        assert preview != crop(self.env, 440, 465, 305, 120)
         assert not self.preferences().get("interface_font")
         self.save()
         assert self.preferences()["interface_font"] == "Liberation Sans"
@@ -111,7 +117,7 @@ class Fonts(Driver):
         assert self.shapes() == selected, "Relaunch did not restore both rendered families"
         self.disclosure()
         self.settings()
-        self.click(1024, 370)
+        self.hit("Reset fonts")
         self.key("Escape")
         assert self.shapes() == selected
         self.quit()
@@ -126,7 +132,7 @@ class Fonts(Driver):
         self.save()
         assert self.preferences()["mono_font"] == "Missing user font 2"
         self.settings()
-        self.click(1024, 370)
+        self.hit("Reset fonts")
         self.save()
         assert self.shapes() == default and not self.preferences()["interface_font"] and not self.preferences()["mono_font"]
         self.quit()
@@ -164,7 +170,7 @@ accent = "#40aedd"
         legacy = self.root / ".config/omarchy/current"
         self.mock_palette(legacy, "Harbor", "193452")
         self.settings()
-        self.click(447, 192)
+        self.click(974, 166)  # Follow Omarchy
         time.sleep(2.3)
         self.snap("preview")
         assert self.preferences()["theme"] == "system"
@@ -179,7 +185,8 @@ accent = "#40aedd"
         self.background("ffffff")
         assert self.preferences()["theme"] == "omarchy"
         self.settings()
-        self.click(381, 193)
+        self.snap("unavailable")
+        self.click(816, 180)  # Fixed dark, below the unavailable-theme notice
         self.save()
         self.background("111419")
         self.mock_palette(modern, "Wind", "253447")
@@ -191,11 +198,11 @@ accent = "#40aedd"
         self.quit()
 
 
-class Keys(Driver):
+class Keys(AccessibleDriver):
     case = "shortcuts"
 
     def override(self, value):
-        self.click(942, 280)
+        self.find("Shortcut · Run selection", access["Atspi"].Role.ENTRY).focus()
         self.key("a", "ctrl")
         self.text(value)
         self.save()
@@ -203,7 +210,7 @@ class Keys(Driver):
     def check(self):
         self.start("--connection", "Workshop")
         self.settings()
-        self.click(753, 145)
+        self.hit("Shortcuts")
         self.text("Run selection")
         self.override("ctrl-t")
         self.snap("duplicate")
@@ -225,10 +232,10 @@ class Keys(Driver):
         assert len(self.data("state")["history"]) == 2, "Grid focus ran editor SQL"
         self.key("F6")
         self.settings()
-        self.click(753, 145)
+        self.hit("Shortcuts")
         self.text("ctrl-shift-r")
         self.snap("relaunch")
-        self.click(990, 235)
+        self.hit("Reset shortcuts")
         self.save()
         assert not self.preferences()["shortcuts"]
         self.key("Return", "ctrl")

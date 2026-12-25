@@ -159,6 +159,8 @@ class Driver(stream["Driver"]):
         assert all("Next table page" not in n.name for n in self.tree())
         self.find("Previous table page").press()
         self.first(3)
+        # The temporary filter adds a row above the grid.
+        x, y, _, _ = self.records().bounds()
         self.click(x + 171, y + 51)
         self.find("Related rows", Atspi.Role.DIALOG)
         self.key("Return")
