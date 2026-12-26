@@ -1,5 +1,43 @@
 namespace rowboat
 
+test "SQL revision comparison aligns unchanged lines and preserves empty lines and Unicode" {
+    let a = "SELECT '雪'\nFROM items\nWHERE a\nAND b\nORDER BY id\nLIMIT 10"
+    let b = "-- detail\nSELECT '雪'\nFROM items\nWHERE c\nORDER BY id\nLIMIT 10"
+    let diff = RevisionDiff.between(0,.Some(1),a,b)?
+    assert diff.changed == 1 && diff.added == 1 && diff.removed == 1
+    assert diff.changes == [LineChange { old: .None,new: .Some(0) },LineChange { old: .Some(2),new: .Some(3) },
+        LineChange { old: .Some(3),new: .None }]
+    assert RevisionDiff.between(0,.None,a,a)?.changes.is_empty()
+    assert RevisionDiff.between(0,.None,a,"$a\n")?.added == 1
+    assert RevisionDiff.between(0,.None,"",a)?.added == 6
+    let long = "a\n"
+    for _ in 0..11 { long = "$long$long" }
+    assert RevisionDiff.between(0,.None,long,long.replace("a","b"))?.coarse
+    let ends = RevisionDiff.between(0,.None,"x\n${long}y","y\n${long}x")?
+    assert ends.coarse && ends.changed == 2
+}
+
+test "timeline compares two retained templates or the draft and restores either side without executing" {
+    let d = Desk.new(1,Profile.offline("Demo"),Explorer {},true)
+    d.tabs[0].editor = Editor.new("SELECT 3",d.engine)
+    for i in 0..3 {
+        let sql = "SELECT :v + $i"
+        d.tabs[0].timeline.push(TimelineRun { started: "",scope: .All,text: sql.clone(),span: Span { end: sql.len() },ms: i })
+    }
+    d.study(.Open(.Timeline))?
+    d.study(.Compare(1,.None))?
+    assert d.panel is .Study(f) && f.page is .Revisions(diff) && diff.right == ["SELECT 3"] && diff.changed == 1
+    d.study(.Timeline)?
+    d.study(.Base(2))?
+    d.study(.Compare(2,.Some(0)))?
+    assert d.panel is .Study(f) && f.page is .Revisions(diff) && diff.left == ["SELECT :v + 2"] && diff.right == ["SELECT :v + 0"]
+    d.study(.Restore(1))?
+    assert d.tabs.len() == 1
+    d.study(.Restore(0))?
+    assert d.tabs.len() == 2 && d.tabs[1].editor.text == "SELECT :v + 0" && d.tabs[0].editor.text == "SELECT 3"
+    assert d.running == 0 && d.tabs[1].parameters == "{}"
+}
+
 test "timeline restores the submitted revision and span without expanded parameters, replay or binding changes" {
     provide { std.sys.Host } {
         let d = Desk.new(1,Profile.offline("Demo"),Explorer {},true)

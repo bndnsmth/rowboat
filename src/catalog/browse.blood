@@ -186,11 +186,15 @@ fn like_pattern(value: str, contains: bool) -> str {
     if contains { "%$escaped%" } else { "$escaped%" }
 }
 
-priv fn leaf_sql(mut b: sql.QueryBuilder, name: str, f: Condition, binding: ValueBinding) fails { Error } {
+priv fn leaf_sql(mut b: sql.QueryBuilder, name: str, f: Condition, binding: ValueBinding,preview: Option<Engine>) fails { Error } {
     if f.op is .Contains || f.op is .StartsWith {
         let .Text(text) = f.value else { fail .Input("Text filters require a text value") }
         b.lit("CAST($name AS TEXT) LIKE ")
-        b.push_val(.Text(like_pattern(text, f.op is .Contains)))
+        let pattern = like_pattern(text, f.op is .Contains)
+        if preview is .Some(engine) {
+            engine.descriptor().literals.check_text_value(pattern)?
+            b.lit(engine.descriptor().literals.text(pattern))
+        } else { b.push_val(.Text(move pattern)) }
         b.lit(" ESCAPE '!'")
         return
     }
@@ -202,11 +206,11 @@ priv fn leaf_sql(mut b: sql.QueryBuilder, name: str, f: Condition, binding: Valu
         .Less => " < ", .LessEq => " <= ", .Greater => " > ", .GreaterEq => " >= ",
         .Eq => " = ", .NotEq => " <> ", _ => fail .Input("Invalid filter operator")
     })
-    binding.push_filter(mut b,f.value,f.value_storage)?
+    binding.push_filter(mut b,f.value,f.value_storage,preview)?
 }
 
 priv fn predicate_sql(mut b: sql.QueryBuilder, engine: Engine, columns: Vec<Column>, expr: Predicate,
-    mut budget: FilterBudget, depth: u64) fails { Error } {
+    mut budget: FilterBudget, depth: u64,preview: Option<Engine>) fails { Error } {
     budget.node(depth)?
     if expr is .Group { all, children } {
         // SQLite resolves bare TRUE and FALSE as columns when present.
@@ -214,7 +218,7 @@ priv fn predicate_sql(mut b: sql.QueryBuilder, engine: Engine, columns: Vec<Colu
         b.lit("(")
         for i in 0..children.len() {
             if i > 0 { b.lit(if all { " AND " } else { " OR " }) }
-            predicate_sql(mut b, engine, columns, children[i], mut budget, depth + 1)?
+            predicate_sql(mut b, engine, columns, children[i], mut budget, depth + 1,preview)?
         }
         b.lit(")")
         return
@@ -229,7 +233,7 @@ priv fn predicate_sql(mut b: sql.QueryBuilder, engine: Engine, columns: Vec<Colu
     let name = engine.quote(column)
     match expr {
         .Leaf(f) => {
-            leaf_sql(mut b,name,f,binding)?
+            leaf_sql(mut b,name,f,binding,preview)?
         }
         .In { values, negated, .. } => {
             let has_null = false
@@ -246,7 +250,7 @@ priv fn predicate_sql(mut b: sql.QueryBuilder, engine: Engine, columns: Vec<Colu
             b.lit(if negated { "$name NOT IN (" } else { "$name IN (" })
             for value in values {
                 if value is .Null { continue }
-                binding.push(mut b,value)
+                binding.push_filter(mut b,value,.None,preview)?
                 n -= 1
                 if n > 0 { b.lit(", ") }
             }
@@ -254,9 +258,9 @@ priv fn predicate_sql(mut b: sql.QueryBuilder, engine: Engine, columns: Vec<Colu
         }
         .Between { low, high, negated, .. } => {
             b.lit(if negated { "($name NOT BETWEEN " } else { "($name BETWEEN " })
-            binding.push(mut b,low)
+            binding.push_filter(mut b,low,.None,preview)?
             b.lit(" AND ")
-            binding.push(mut b,high)
+            binding.push_filter(mut b,high,.None,preview)?
             b.lit(")")
         }
         .Group { .. } => ()
@@ -297,20 +301,41 @@ fn Engine.check_projection(engine: Engine,cols: Vec<Column>) fails { Error } {
 }
 
 fn page_sql(engine: Engine, t: Table, cols: Vec<Column>, page: Page, all: bool = false) -> sql.Query fails { Error } {
+    page_query(engine,t,cols,page,all,[])?
+}
+
+/// Only an editor draft receives literal filters. Reads always bind, project
+/// every source column and fetch one extra row to detect the next page.
+fn page_draft(engine: Engine,t: Table,cols: Vec<Column>,page: Page,visible: Vec<u64>) -> str fails { Error } {
+    if visible.is_empty() { fail .Input("Show a column first") }
+    let q = page_query(engine,t,cols,page,false,visible)?
+    let (text,params) = q.build(engine.dialect()) ?? fail .Input("Cannot render this table view")
+    if !params.is_empty() { fail .Input("Unresolved filter values") }
+    if text.len() >= MIB { fail .Limit("Generated SQL exceeds 1 MiB") }
+    "$text;"
+}
+
+priv fn page_query(engine: Engine,t: Table,cols: Vec<Column>,page: Page,all: bool,visible: Vec<u64>) -> sql.Query fails { Error } {
     t.check_for(engine)?
     engine.check_projection(cols)?
+    let draft = !visible.is_empty()
+    let space = if draft { "\n" } else { " " }
     let b = sql.begin(8, 256)
     b.lit("SELECT ")
-    for i in 0..cols.len() {
+    let count = if draft { visible.len() } else { cols.len() }
+    for i in 0..count {
         if i > 0 { b.lit(", ") }
-        engine.project_column(mut b,cols[i])
+        if draft {
+            if visible[i] >= cols.len() { fail .Conflict("Table columns changed") }
+            b.lit(engine.quote(cols[visible[i]].name))
+        } else { engine.project_column(mut b,cols[i]) }
     }
     let source = engine.quote("__rowboat_source")
-    b.lit(" FROM ${t.sql_name(engine)} AS $source")
+    b.lit("${space}FROM ${t.sql_name(engine)} AS $source")
     if page.filter is .Some(expr) {
-        b.lit(" WHERE ")
+        b.lit("${space}WHERE ")
         let budget = FilterBudget {}
-        predicate_sql(mut b, engine, cols, expr, mut budget, 1)?
+        predicate_sql(mut b,engine,cols,expr,mut budget,1,if draft { .Some(engine) } else { .None })?
     }
     let sort: Vec<str> = []
     let ordered = Set.new<str>()
@@ -324,10 +349,11 @@ fn page_sql(engine: Engine, t: Table, cols: Vec<Column>, page: Page, all: bool =
         if c.primary_key && !ordered.contains(c.name) { sort.push("$source.${engine.quote(c.name)}") }
     }
     if !sort.is_empty() {
-        b.lit(" ORDER BY ")
+        b.lit("${space}ORDER BY ")
         b.lit(std.text.join(sort, ", "))
     }
-    if !all { b.lit(" LIMIT ${page_limit(page.limit)+1} OFFSET ${page.offset}") }
+    if draft { b.lit("\nLIMIT ${page_limit(page.limit)} OFFSET ${page.offset}") }
+    else if !all { b.lit(" LIMIT ${page_limit(page.limit)+1} OFFSET ${page.offset}") }
     b.finish()
 }
 

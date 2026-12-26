@@ -1,9 +1,9 @@
 namespace rowboat
 
 @derive(Copy,Eq,Show)
-enum StudyTool { Chart,Profile(Option<u64>),Selection,Timeline,Plans }
+enum StudyTool { Chart,Profile(Option<u64>),Selection,Timeline,Plans,Local(Option<u64>),Keep(bool),ViewSql }
 
-fn StudyTool.grid(tool: StudyTool) -> bool { tool is .Chart || tool is .Profile(_) || tool is .Selection }
+fn StudyTool.grid(tool: StudyTool) -> bool { !(tool is .Timeline || tool is .Plans) }
 
 fn StudyTool.reason(tool: StudyTool,d: Desk) -> str {
     let tab = d.tabs[d.active]
@@ -16,6 +16,18 @@ fn StudyTool.reason(tool: StudyTool,d: Desk) -> str {
     let sh = tab.results[tab.index]
     if sh.columns.is_empty() { return "Show a column" }
     if tool is .Profile(.Some(c)) && !sh.columns.contains(c) { return "Choose a visible column" }
+    if tool is .Local(.Some(c)) && !sh.columns.contains(c) { return "Choose a visible column" }
+    if tool is .Keep(_) {
+        if !(tab.mode is .SQL) { return "Open a query result" }
+        if sh.selected_point().is_none() || sh.anchor != sh.focus || sh.whole_rows { return "Choose one cell" }
+        if d.staged.is_some() { return "Review staged edits first" }
+    }
+    if tool is .ViewSql {
+        if !(tab.mode is .Data) || tab.table.is_none() { return "Open a table page" }
+        if !d.can_browse_session() || !tab.fresh || sh.checked_only { return "Load a fresh table page" }
+        if d.staged.is_some() { return "Review staged edits first" }
+        if !sh.local.is_empty() || !sh.find.is_empty() { return "Clear local filters and Find first" }
+    }
     if tool is .Selection {
         if !d.can_browse_session() || !tab.fresh || tab.mode is .SQL && !(tab.source is .Some(src) && src.belongs_to(d)) {
             return "Load fresh rows on this connection"
@@ -30,7 +42,6 @@ const STUDY_PAGE: u64 = 16
 
 @derive(Copy,Eq)
 enum StudyField { Column,X,Y }
-@derive(Copy)
 enum StudyMsg {
     Open(StudyTool)
     Page(bool)
@@ -39,14 +50,25 @@ enum StudyMsg {
     Field(Option<u64>)
     Kind(PlotKind)
     Restore(u64)
+    Base(u64)
+    Compare(u64,Option<u64>)
+    Timeline
+    Operator(LocalOp)
+    Input(u64,str)
+    Apply
+    Remove(u64)
+    Drill(Drill)
+    Point(u64)
+    Graph(f32,f32,f32,f32)
 }
 
-enum StudyPage { Plot(Plot),Profile(ColumnProfile),Timeline,Plans(PlanDiff) }
+enum StudyPage { Plot(Plot),Profile(ColumnProfile),Timeline,Plans(PlanDiff),Local(LocalForm),Revisions(RevisionDiff) }
 struct StudyPanel {
     page: StudyPage
     origin: Option<GridOrigin> = .None
     choosing: Option<StudyField> = .None
     offset: u64 = 0
+    base: Option<u64> = .None
 }
 
 fn StudyPanel.count(f: StudyPanel,tab: Tab) -> u64 {
@@ -54,8 +76,9 @@ fn StudyPanel.count(f: StudyPanel,tab: Tab) -> u64 {
     match f.page {
         .Plot(plot) => plot.points.len()
         .Profile(report) => report.common.len()
-        .Timeline => 0
+        .Timeline | .Local(_) => 0
         .Plans(diff) => diff.changes.len()
+        .Revisions(diff) => diff.changes.len()
     }
 }
 
@@ -69,8 +92,28 @@ fn Desk.open_study(mut d: Desk,tool: StudyTool) fails { Error } {
         d.selection_draft(move target)?
         return
     }
+    if tool is .ViewSql && tab.table is .Some(t) {
+        let sh = tab.results[tab.index]
+        let text = page_draft(d.engine,t,sh.source.columns,tab.page,sh.columns)?
+        d.new_tab(text)
+        d.focus_request += 1
+        d.notice("Table view opened as SQL · review filter values before running")
+        return
+    }
+    if tool is .Keep(exclude) {
+        let sh = tab.results[tab.index]
+        let pt = sh.selected_point() ?? fail .Conflict("Choose a cell")
+        let rule = sh.value_filter(pt.col,pt.row,exclude)
+        d.tabs[d.active].results[tab.index].add_filter(move rule)?
+        d.request_grid_focus()
+        return
+    }
     let origin: Option<GridOrigin> = if tool.grid() { .Some(d.grid_origin()?) } else { .None }
     let page: StudyPage = match tool {
+        .Local(column) => {
+            let sh = tab.results[tab.index]
+            .Local(LocalForm { column: column ?? sh.columns[std.num.min(sh.focus.col,sh.columns.len()-1)] })
+        }
         .Chart => {
             let sh = tab.results[tab.index]
             .Plot(sh.plot(sh.suggest_plot()))
@@ -85,7 +128,7 @@ fn Desk.open_study(mut d: Desk,tool: StudyTool) fails { Error } {
             let .Some(base) = tab.baseline else { return }
             .Plans(PlanDiff.between(base,tab.plan_snapshot()?)?)
         }
-        .Selection => return
+        .Selection | .Keep(_) | .ViewSql => return
     }
     d.open_tool(.Study(StudyPanel { page,origin }))
     d.focus_request += 1
@@ -99,13 +142,79 @@ fn Desk.study(mut d: Desk,msg: StudyMsg) fails { Error } {
     errdefer d.panel = .Study(move f)
     if f.origin is .Some(origin) && d.grid_origin()? != origin { fail .Conflict("The grid changed. Reopen the tool.") }
     let tab = d.tabs[d.active]
-    if msg is .Restore(i) && f.page is .Timeline { d.restore_run(i)?; return }
+    if msg is .Restore(i) && (f.page is .Timeline || f.page is .Revisions(diff) && (diff.before == i || diff.after == .Some(i))) {
+        d.restore_run(i)?
+        return
+    }
+    if f.page is .Timeline {
+        if msg is .Base(k) && k < tab.timeline.len() && !tab.timeline[k].text.is_empty() {
+            f.base = if f.base == .Some(k) { .None } else { .Some(k) }
+        } else if msg is .Compare(k,other) && (other.is_none() || f.base == .Some(k)) {
+            f.page = .Revisions(tab.revision_diff(k,other)?)
+            f.offset = 0
+        }
+    } else if msg is .Timeline && f.page is .Revisions(_) {
+        f.page = .Timeline
+        f.offset = 0
+    }
+    if f.origin.is_some() && f.choosing.is_none() {
+        let j = tab.index
+        let sh = tab.results[j]
+        if f.page is .Local(form) && msg is .Apply {
+            let rule = form.rule()?
+            d.tabs[d.active].results[j].add_filter(move rule)?
+            d.request_grid_focus()
+            d.notice("Filtered loaded rows")
+            return
+        }
+        if f.page is .Local(_) && msg is .Remove(k) {
+            d.tabs[d.active].results[j].remove_filter(.Some(k))?
+            d.request_grid_focus()
+            return
+        }
+        if f.page is .Profile(profile) && msg is .Drill(choice) {
+            let rule = profile.drill(sh,choice)?
+            d.tabs[d.active].results[j].add_filter(move rule,.Some(profile.scanned))?
+            d.request_grid_focus()
+            d.notice("Filtered loaded rows · remove the last filter to return")
+            return
+        }
+        if f.page is .Plot(plot) && (msg is .Point(_) || msg is .Graph(_,_,_,_)) {
+            let k = match msg {
+                .Point(n) => n
+                .Graph(x,y,w,h) => plot.nearest(x,y,w,h) ?? plot.points.len()
+                _ => plot.points.len()
+            }
+            if k < plot.points.len() {
+                let col = for i in 0..sh.columns.len() { if sh.columns[i] == plot.spec.y { break i } } else { fail .Conflict("Chart column changed") }
+                d.tabs[d.active].results[j].select(Point { row: plot.points[k].index,col },false)
+                d.request_grid_focus()
+                return
+            }
+            d.panel = .Study(move f)
+            return
+        }
+        if f.page is .Local(previous) && (msg is .Operator(_) || msg is .Input(_,_)) {
+            let form = previous.clone()
+            if msg is .Input(k,text) {
+                if text.len() > 4096 { fail .Limit("Filter inputs accept up to 4 KiB") }
+                if k == 0 { form.text = text.clone() }
+                else if k == 1 { form.low = text.clone() }
+                else { form.high = text.clone() }
+            } else if msg is .Operator(op) { form.op = op }
+            f.page = .Local(move form)
+            if msg is .Input(_,_) { d.panel = .Study(move f) }
+            else { d.open_tool(.Study(move f)) }
+            d.notice("")
+            return
+        }
+    }
     if msg is .Page(next) {
         if next && f.offset+STUDY_PAGE < f.count(tab) { f.offset += STUDY_PAGE }
         if !next { f.offset = std.u64.saturating_sub(f.offset,STUDY_PAGE) }
     } else if f.origin.is_some() {
         let sh = tab.results[tab.index]
-        if msg is .Choose(field) && (field is .Column && f.page is .Profile(_) || !(field is .Column) && f.page is .Plot(_)) {
+        if msg is .Choose(field) && (field is .Column && (f.page is .Profile(_) || f.page is .Local(_)) || !(field is .Column) && f.page is .Plot(_)) {
             f.choosing = .Some(field)
             f.offset = 0
         } else if msg is .Cancel {
@@ -113,7 +222,12 @@ fn Desk.study(mut d: Desk,msg: StudyMsg) fails { Error } {
             f.offset = 0
         } else if msg is .Field(choice) && f.choosing is .Some(field) {
             if choice is .Some(c) && !sh.columns.contains(c) { fail .Conflict("Choose a visible column") }
-            if field is .Column && choice is .Some(c) { f.page = .Profile(sh.profile_column(c)) }
+            if f.page is .Local(previous) && choice is .Some(c) {
+                let form = previous.clone()
+                form.column = c
+                f.page = .Local(move form)
+            }
+            else if field is .Column && choice is .Some(c) { f.page = .Profile(sh.profile_column(c)) }
             else if f.page is .Plot(plot) {
                 let spec = plot.spec
                 if field is .X { spec.x = choice }
@@ -163,11 +277,15 @@ fn study_fields(mut v: ui.View<Msg>,sh: Sheet,field: StudyField,p: Palette,width
 
 fn StudyPanel.caption(f: StudyPanel,tab: Tab) -> (str,str) {
     if f.page is .Timeline { return ("Query timeline","${tab.title}   ·   In memory   ·   Restoring opens a new SQL tab") }
+    if f.page is .Revisions(_) { return ("Compare SQL","Unexpanded SQL   ·   Changed lines only   ·   Restore opens a new tab") }
     if f.page is .Plans(_) {
         let source = if tab.baseline is .Some(base) && base.kept { "Kept baseline" } else { "Previous plan" }
         return ("Compare plans","$source   ·   ${tab.title}   ·   Matched by tree position")
     }
     let sh = tab.results[tab.index]
+    if f.page is .Local(_) {
+        return ("Filter loaded rows","${sh.visible.len()} matching / ${sh.source.rows.len()} loaded   ·   Original values only   ·   No database query")
+    }
     let (title,n) = match f.page {
         .Plot(plot) => ("Quick charts",plot.scanned)
         .Profile(profile) => ("Column profile",profile.scanned)
@@ -187,8 +305,10 @@ fn study_panel(mut v: ui.View<Msg>,d: Desk,f: StudyPanel,p: Palette,frame: Dialo
     panel(mut v,frame,title,subtitle,p,panel_problem(d)) { mut v,footer =>
         if footer {
             if f.choosing.is_some() { chip(mut v,"close","Back",.Study(.Cancel),p) }
+            else if f.page is .Revisions(_) { chip(mut v,"close","Back to timeline",.Study(.Timeline),p) }
             else { chip(mut v,"close","Close",.Dismiss,p) }
             v.space()
+            if f.page is .Local(_) && f.choosing.is_none() { action(mut v,"apply","Add filter",.Study(.Apply),p,true) }
             let count = f.count(tab)
             if count > STUDY_PAGE {
                 if f.offset > 0 { chip(mut v,"prev","Previous",.Study(.Page(false)),p) }
@@ -199,7 +319,9 @@ fn study_panel(mut v: ui.View<Msg>,d: Desk,f: StudyPanel,p: Palette,frame: Dialo
         } else if f.choosing is .Some(field) { study_fields(mut v,tab.results[tab.index],field,p,width,f.offset) }
         else {
             match f.page {
-                .Timeline => timeline_view(mut v,tab,p,width,d.staged.is_some())
+                .Timeline => timeline_view(mut v,tab,p,width,d.staged.is_some(),f.base)
+                .Revisions(diff) => revision_view(mut v,tab,diff,p,width,f.offset,d.staged.is_some())
+                .Local(form) => local_form_view(mut v,tab.results[tab.index],form,p,width)
                 .Plans(diff) => if tab.baseline is .Some(base) { plan_diff_view(mut v,base,diff,p,width,f.offset) }
                 .Plot(plot) => plot_view(mut v,tab.results[tab.index],plot,p,width,frame.content.h,f.offset)
                 .Profile(profile) => profile_view(mut v,tab.results[tab.index],profile,p,width,f.offset)

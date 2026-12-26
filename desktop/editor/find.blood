@@ -1,0 +1,235 @@
+namespace rowboat
+
+/// The editor owns the search, so mirrors share matches while independent
+/// documents (and their result searches) stay separate.
+struct SqlFind {
+    open: bool = false
+    focus: bool = false
+    replacing: bool = false
+    sensitive: bool = false
+    whole: bool = false
+    needle: str = ""
+    replacement: str = ""
+    matches: Vec<Span> = []
+    current: u64 = 0
+    limited: bool = false
+}
+
+enum FindMsg {
+    Open(bool)
+    Close
+    Needle(str)
+    Replacement(str)
+    ToggleCase
+    ToggleWord
+    Step(bool)
+    Replace(bool,u64)
+}
+
+priv fn sql_word(text: str,at: u64) -> bool {
+    let c = std.text.decode_char(text,at).c
+    c == '_' || c == '$' || word_alphanumeric(c)
+}
+
+priv fn find_scalar(c: std.text.Char,sensitive: bool) -> u32 {
+    if sensitive { c } else { std.text.lower_char(c) }
+}
+
+/// Linear substring search over Unicode scalars. The ring tracks original
+/// byte boundaries even when a lowercase mapping changes UTF-8 length.
+/// Only complete graphemes are eligible for replacement.
+fn SqlFind.scan(mut f: SqlFind,text: str,from: u64) {
+    f.matches.clear()
+    f.current = 0
+    f.limited = false
+    if !f.open || f.needle.is_empty() { return }
+    let pattern = Vec.new<u32>()
+    for (_,c) in f.needle.char_indices() { pattern.push(find_scalar(c,f.sensitive)) }
+    let n = pattern.len()
+    let prefix = Vec.filled<u64>(n,0)
+    let j = 0u64
+    for i in 1..n {
+        while j > 0 && pattern[i] != pattern[j] { j = prefix[j-1] }
+        if pattern[i] == pattern[j] { j += 1 }
+        prefix[i] = j
+    }
+    let offsets = Vec.filled<u64>(n,0)
+    let slot = 0u64
+    let boundary = 0u64
+    j = 0
+    for (at,c) in text.char_indices() {
+        let end = at+std.text.scalar_len(text.byte(at))
+        offsets[slot] = if at == boundary { at } else { std.u64.MAX }
+        if at == boundary { boundary = std.text.next_grapheme(text,at) }
+        slot = (slot+1)%n
+        let value = find_scalar(c,f.sensitive)
+        while j > 0 && pattern[j] != value { j = prefix[j-1] }
+        if pattern[j] == value { j += 1 }
+        if j != n { continue }
+        let start = offsets[slot]
+        if start == std.u64.MAX || end != boundary || f.whole && (
+            start > 0 && sql_word(text,std.text.char_start_before(text,start)) || end < text.len() && sql_word(text,end)) {
+            j = prefix[j-1]
+            continue
+        }
+        if f.matches.len() == 100000 { f.limited = true; break }
+        if start < from { f.current += 1 }
+        f.matches.push(Span { start,end })
+        j = 0
+    }
+    if f.current == f.matches.len() { f.current = 0 }
+}
+
+fn Editor.reveal_match(mut ed: Editor) {
+    let f = ed.lookup
+    if f.matches.is_empty() { return }
+    let r = f.matches[f.current]
+    // A search hit must not silently become a runnable SQL selection.
+    ed.select(r.start,r.start)
+}
+
+fn Editor.scan_matches(mut ed: Editor,from: u64) {
+    ed.lookup.scan(ed.text,from)
+    ed.reveal_match()
+}
+
+fn Editor.replace_matches(mut ed: Editor,all: bool,engine: Engine) fails { Error } {
+    let f = ed.lookup
+    if !f.open || !f.replacing || ed.read_only || ed.composing() || f.matches.is_empty() { return }
+    if all && f.limited { fail .Limit("Narrow the search before replacing more than 100,000 matches") }
+    let first = if all { 0u64 } else { f.current }
+    let stop = if all { f.matches.len() } else { first+1 }
+    let start = f.matches[first].start
+    let end = f.matches[stop-1].end
+    let bytes = end-start
+    for i in first..stop { bytes -= f.matches[i].end-f.matches[i].start }
+    bytes += (stop-first)*f.replacement.len()
+    if end-start+bytes > SQL_UNDO_BYTES { fail .Limit("Replacement exceeds the 8 MiB undo budget. Narrow the search.") }
+    let out = ""
+    let pos = start
+    for i in first..stop {
+        let r = f.matches[i]
+        out.push(ed.text[pos..r.start])
+        out.push(f.replacement)
+        pos = r.end
+    }
+    let next = start+out.len()
+    let selection = ui.doc.Selection { anchor: start,caret: end }
+    ed.splice(.Replace { selection,text: move out },engine)
+    if !all {
+        // Even a no-op replacement should advance to the next match.
+        ed.lookup.current = 0
+        for i in 0..ed.lookup.matches.len() {
+            if ed.lookup.matches[i].start >= next { ed.lookup.current = i; break }
+        }
+        ed.reveal_match()
+    }
+}
+
+fn Desk.sql_find(mut d: Desk,id: u64,move msg: FindMsg) fails { Error } {
+    let i = d.active
+    if d.tabs[i].id != id || !(d.tabs[i].mode is .SQL) || !d.can_navigate() || d.tabs[i].editor.composing() { return }
+    if msg is .Open(replacing) {
+        d.focus_sql(i)
+        d.dismiss_suggestions()
+        let range = d.tabs[i].editor.span()
+        if range.end > range.start && range.end-range.start <= 4096 {
+            let selected = d.tabs[i].editor.selected_text()
+            if !selected.contains("\n") && !selected.contains("\r") { d.tabs[i].editor.lookup.needle = move selected }
+        }
+        d.tabs[i].editor.lookup.open = true
+        d.tabs[i].editor.lookup.focus = true
+        d.tabs[i].editor.lookup.replacing = replacing
+        d.focus_request += 1
+    } else if !d.tabs[i].editor.lookup.open { return }
+    else if msg is .Close {
+        d.tabs[i].editor.lookup = SqlFind {}
+        d.focus_sql(i)
+        d.focus_request += 1
+        return
+    } else if msg is .Replace(all,revision) {
+        if revision != d.tabs[i].editor.document.rev() { fail .Conflict("The draft changed. Review the matches again.") }
+        d.tabs[i].editor.replace_matches(all,d.engine)?
+        return
+    } else if msg is .Step(next) {
+        let n = d.tabs[i].editor.lookup.matches.len()
+        if n == 0 { return }
+        let k = d.tabs[i].editor.lookup.current
+        d.tabs[i].editor.lookup.current = if next { (k+1)%n } else { (k+n-1)%n }
+        d.tabs[i].editor.reveal_match()
+        return
+    } else if msg is .ToggleCase { d.tabs[i].editor.lookup.sensitive = !d.tabs[i].editor.lookup.sensitive }
+    else if msg is .ToggleWord { d.tabs[i].editor.lookup.whole = !d.tabs[i].editor.lookup.whole }
+    else if msg is .Needle(s) {
+        if s.len() > 4096 || s.contains("\0") { fail .Limit("Use up to 4 KiB of search text") }
+        d.tabs[i].editor.lookup.needle = s.clone()
+    } else if msg is .Replacement(s) {
+        if s.len() > 65536 || s.contains("\0") { fail .Limit("Use up to 64 KiB of replacement text") }
+        d.tabs[i].editor.lookup.replacement = s.clone()
+        return
+    }
+    let from = d.tabs[i].editor.span().start
+    d.tabs[i].editor.scan_matches(from)
+}
+
+fn Editor.paint_matches(ed: Editor,mut v: ui.View<Msg>,span: Span,p: Palette,y: f32,advance: f32,h: f32,scroll: f32) {
+    let f = ed.lookup
+    let i = 0u64
+    let hi = f.matches.len()
+    while i < hi {
+        let mid = (i+hi)/2
+        if f.matches[mid].end <= span.start { i = mid+1 } else { hi = mid }
+    }
+    while i < f.matches.len() && f.matches[i].start < span.end {
+        let r = f.matches[i]
+        let a = ed.column(std.num.max(r.start,span.start))
+        let b = ed.column(std.num.min(r.end,span.end))
+        let x = 58.0+advance*a.to_f32()-scroll
+        let w = std.num.max(2.0,(b-a).to_f32()*advance)
+        ink(mut v,x,y,w,h,blend(p.bg,p.amber,if i == f.current { 45 } else { 20 }),2.0)
+        if i == f.current { ink(mut v,x,y+h-2.0,w,2.0,p.amber) }
+        i += 1
+    }
+}
+
+fn sql_find_bar(mut v: ui.View<Msg>,tab: Tab,p: Palette,width: f32) {
+    let f = tab.editor.lookup
+    let id = tab.id
+    let n = f.matches.len()
+    let revision = tab.editor.document.rev()
+    let style = bar(mut v,p.panel,39.0,3.0)
+    v.row_at("sqlfind",id,style) { mut v =>
+        light_field(mut v,"needle","Find in SQL",f.needle,p,.Fill) { move s => .Desk(.SqlFind(id,.Needle(move s))) }
+        v.field_name("Find in SQL")
+        v.on_key(.Enter,ui.Mods {},.Desk(.SqlFind(id,.Step(true))))
+        v.on_key(.Enter,ui.Mods { shift: true },.Desk(.SqlFind(id,.Step(false))))
+        v.on_key(.Escape,ui.Mods {},.Desk(.SqlFind(id,.Close)))
+        v.on_key(.Char('f'),ui.Mods { cmd: true },.Handled)
+        v.on_key(.Char('h'),ui.Mods { cmd: true },.Desk(.SqlFind(id,.Open(true))))
+        let count = if f.limited { "100k+" } else if n == 0 { "0 of 0" } else { "${f.current+1} of $n" }
+        p.label(mut v,"count",count,if n == 0 && !f.needle.is_empty() { p.amber } else { p.muted },12.0)
+        chip(mut v,"case","Aa",.Desk(.SqlFind(id,.ToggleCase)),p,f.sensitive)
+        v.describe_switch(f.sensitive)
+        v.describe(0,"Match case")
+        chip(mut v,"word",if width < 490.0 { "W" } else { "Word" },.Desk(.SqlFind(id,.ToggleWord)),p,f.whole)
+        v.describe_switch(f.whole)
+        v.describe(0,"Whole word")
+        icon_button(mut v,"prev",.Left,"Previous match",.Desk(.SqlFind(id,.Step(false))),p)
+        icon_button(mut v,"next",.Right,"Next match",.Desk(.SqlFind(id,.Step(true))),p)
+        icon_button(mut v,"replace",.Pencil,"Toggle Replace",.Desk(.SqlFind(id,.Open(!f.replacing))),p,f.replacing)
+        icon_button(mut v,"close",.Close,"Close SQL Find",.Desk(.SqlFind(id,.Close)),p)
+    }
+    if f.replacing {
+        let row = bar(mut v,p.panel,39.0,5.0)
+        v.row_at("replace",id,row) { mut v =>
+            light_field(mut v,"with","Replace with",f.replacement,p,.Fill) { move s => .Desk(.SqlFind(id,.Replacement(move s))) }
+            v.field_name("Replace with")
+            v.on_key(.Enter,ui.Mods {},.Desk(.SqlFind(id,.Replace(false,revision))))
+            v.on_key(.Escape,ui.Mods {},.Desk(.SqlFind(id,.Close)))
+            v.on_key(.Char('f'),ui.Mods { cmd: true },.Desk(.SqlFind(id,.Open(true))))
+            let reason = if n == 0 { "No matches" } else { "" }
+            chip(mut v,"one","Replace",.Desk(.SqlFind(id,.Replace(false,revision))),p,false,.Hug,29.0,reason)
+            chip(mut v,"all","Replace all",.Desk(.SqlFind(id,.Replace(true,revision))),p,true,.Hug,29.0,reason)
+        }
+    }
+}

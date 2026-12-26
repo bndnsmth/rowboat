@@ -183,7 +183,7 @@ fn Sheet.receive(mut sh: Sheet,move values: Vec<Vec<Cell>>,room: u64) fails { Er
         let search = RowSearch.new(needle)
         let incoming: Vec<u64> = []
         for pos in first..sh.source.emitted {
-            if search.matches(sh.source.rows[pos]) {
+            if sh.matches_filters(pos) && search.matches(sh.source.rows[pos]) {
                 if sh.sort.is_empty() { rows.push(pos) } else { incoming.push(pos) }
             }
         }

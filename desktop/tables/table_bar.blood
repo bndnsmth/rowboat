@@ -55,7 +55,7 @@ priv fn page_count(t: Tab,sh: Sheet,room: f32) -> str {
     let more = t.more_rows()
     let label = if !t.fresh { "${g.rows.len()} prior" }
         else if sh.checked_only { "${sh.visible.len()} checked" }
-        else if !sh.find.is_empty() { "${sh.visible.len()} of ${g.rows.len()}" }
+        else if !sh.find.is_empty() || !sh.local.is_empty() { "${sh.visible.len()} of ${g.rows.len()}" }
         else if g.truncated && !more { "${g.rows.len()} retained" }
         else if g.rows.is_empty() { "0 rows" }
         else if t.page.offset > 0 || more { "${t.page.offset+1}–${t.page.offset+g.rows.len()}" }

@@ -33,6 +33,8 @@ fn Desk.output_height(d: Desk,tab: Tab,window_h: f32) -> f32 {
     // Header and status including their rules. Empty SQL has only the
     // execution bar; a result adds the splitter, result bar and grid rule.
     let available = window_h-49.0-33.0
+    if tab.mode is .SQL && tab.editor.lookup.open { available -= if tab.editor.lookup.replacing { 78.0 } else { 39.0 } }
+    if tab.has_grid() && !tab.results[tab.index].local.is_empty() { available -= 39.0 }
     if tab.empty_output() { available -= 44.0 }
     else if tab.mode is .SQL { available -= 40.0+3.0+37.0+1.0 }
     else {

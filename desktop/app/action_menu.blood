@@ -226,8 +226,11 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
                 f.command(d,.Study(.Chart),"Quick charts…")
                 f.command(d,.Study(.Profile(.None)),"Profile column…")
                 f.command(d,.Study(.Selection),"Query this selection")
+                f.command(d,.Study(.Local(.None)),"Filter loaded rows…")
             }
             f.section("Editor")
+            f.command(d,.FindSql(false),"Find in SQL")
+            f.command(d,.FindSql(true),"Find and replace…")
             f.command(d,.Key(.Comment),"Toggle comment")
             f.command(d,.Key(.Format),"Format SQL")
             f.command(d,.Key(.Complete),"Complete SQL")
@@ -244,6 +247,7 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             if tab.has_grid() { f.grid = .Some(d.grid_origin()?) }
             f.section("Table")
             f.command(d,.GenerateSelect,"Generate SELECT")
+            if tab.has_grid() { f.command(d,.Study(.ViewSql),"Open as SQL") }
             if d.preview_tab == .Some(tab.id) { f.item(.Keep,"Keep preview") }
             if tab.mode is .Structure {
                 f.command(d,.RefreshPage,"Refresh structure")
@@ -264,6 +268,7 @@ fn Workbench.action_list(s: Workbench,d: Desk,group: ActionGroup) -> ActionMenu 
             if !tab.has_grid() { f.step(.First); return f }
             f.section("Grid")
             f.command(d,.Find,"Find in loaded rows")
+            f.command(d,.Study(.Local(.None)),"Filter loaded rows…")
             f.command(d,.Pick(.Columns),"Columns…")
             f.command(d,.Layouts,"Grid layouts…")
             f.command(d,.Study(.Chart),"Quick charts…")

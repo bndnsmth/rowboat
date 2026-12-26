@@ -247,6 +247,7 @@ fn draw_sql(mut v: ui.View<Msg>, d: Desk, tab: Tab, p: Palette, prefs: Preferenc
     let pt = clamp(prefs.editor_font_size,10.0,32.0)
     let height = d.editor_height(tab,ui.Size { w: v.width(),h: v.height() },pt)
     let empty = tab.empty_output()
+    if tab.editor.lookup.open { sql_find_bar(mut v,tab,p,width) }
     draw_editors(mut v,d,tab,p,pt,height,keys,width)
     let tools = bar(mut v,p.bg,if tab.has_grid() { 40.0 } else { 44.0 },6.0)
     v.row("sqlbar",tools) { mut v =>
@@ -340,7 +341,7 @@ priv fn query_controls(mut v: ui.View<Msg>,d: Desk,tab: Tab,p: Palette) {
         if has_grid && !tab.display_plan {
             let sh = tab.results[tab.index]
             let text = sh.count_label(tab.progress.phase)
-            let short = sh.find.is_empty() && sh.source.truncated && sh.source.seen > sh.source.rows.len() &&
+            let short = sh.local.is_empty() && sh.find.is_empty() && sh.source.truncated && sh.source.seen > sh.source.rows.len() &&
                 v.measure_text(text,p.font(12.0)) > layout.count
             let count_label = if short { "${sh.source.rows.len()} of ${sh.source.seen}" } else { text.clone() }
             p.single(mut v,"stats",count_label,if sh.source.truncated || !sh.source.complete && !tab.streaming() { p.amber } else { p.muted },.Fixed(layout.count))
@@ -361,6 +362,7 @@ fn draw_results(mut v: ui.View<Msg>, d: Desk, tab: Tab, p: Palette, prefs: Prefe
     let has_grid = tab.index < tab.results.len()
     if tab.mode is .Data { table_controls(mut v,d,tab,p) }
     else { query_controls(mut v,d,tab,p) }
+    if tab.has_grid() && !tab.results[tab.index].local.is_empty() { local_bar(mut v,d,tab.results[tab.index],p) }
     if !tab.problem.is_empty() && !tab.display_plan {
         let err = bar(mut v,p.panel,54.0)
         v.row("error",err) { mut v =>

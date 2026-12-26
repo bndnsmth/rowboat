@@ -85,6 +85,7 @@ class Driver(stream["Driver"]):
         self.records()
         assert self.painted()[2] >= 16
         self.snap("sql")
+        self.key("F6")
         self.key("f", "ctrl")
         self.text("open")
         self.find("33 of 100 · Query details")
@@ -116,7 +117,7 @@ class Driver(stream["Driver"]):
         assert self.first_cell() == "42"
         self.find("Query 1", Atspi.Role.PUSH_BUTTON).press()
         self.find("33 of 100 · Query details")
-        self.key("f", "ctrl")
+        self.find("Find in loaded rows", Atspi.Role.ENTRY).focus()
         self.key("Escape")
         self.first(1)
         self.key("Right", "shift")

@@ -38,6 +38,28 @@ struct ColumnProfile {
     maximum: str = ""
     common: Vec<Frequency> = []
     histogram: Vec<u64> = []
+    low: f64 = 0.0
+    high: f64 = 0.0
+}
+
+fn histogram_bin(n: f64,lo: f64,hi: f64) -> u64 { std.num.min(7u64,positive(8.0*plot_ratio(n,lo,hi))) }
+
+@derive(Copy)
+enum Drill { Null,Common(u64),Bin(u64) }
+
+fn ColumnProfile.drill(f: ColumnProfile,sh: Sheet,choice: Drill) -> LocalFilter fails { Error } {
+    let column = f.column
+    match choice {
+        .Null => LocalFilter { column,condition: .Missing(true),label: "IS NULL" }
+        .Common(i) => {
+            if i >= f.common.len() { fail .Conflict("Profile changed") }
+            sh.value_filter(column,f.common[i].row,false)
+        }
+        .Bin(i) => {
+            if i >= f.histogram.len() { fail .Conflict("Histogram changed") }
+            LocalFilter { column,condition: .Bucket(i,f.low,f.high),label: "interval ${i+1} of 8" }
+        }
+    }
 }
 
 fn Sheet.profile_column(sh: Sheet,c: u64) -> ColumnProfile {
@@ -89,9 +111,11 @@ fn Sheet.profile_column(sh: Sheet,c: u64) -> ColumnProfile {
         let hi = lo
         for n in numbers { lo = std.num.min(lo,n); hi = std.num.max(hi,n) }
         if hi > lo {
+            result.low = lo
+            result.high = hi
             result.histogram = [0u64 for _ in 0..8]
             for n in numbers {
-                let bucket = std.num.min(7u64,positive(8.0*plot_ratio(n,lo,hi)))
+                let bucket = histogram_bin(n,lo,hi)
                 result.histogram[bucket] += 1
             }
         }
@@ -110,6 +134,10 @@ fn fraction_label(count: u64,n: u64) -> str {
 fn profile_stat(mut v: ui.View<Msg>,key: str,name: str,value: str,p: Palette) {
     let style = box_style(mut v,p.panel,p.line,8.0)
     v.col(key,ui.Box { w: .Fill,pad: ui.Insets.all(12.0),gap: 6.0,style }) { mut v =>
+        if key == "missing" {
+            v.on_click(.Study(.Drill(.Null)))
+            v.describe(0,"Show rows with SQL NULL · $value")
+        }
         p.single(mut v,"name",name,p.muted,.Fill,12.0,ui.FACE_MEDIUM)
         p.single(mut v,"value",value,p.text,.Fill,16.0,ui.FACE_SEMIBOLD)
         v.describe(0,"$name · $value")
@@ -136,7 +164,7 @@ fn profile_view(mut v: ui.View<Msg>,sh: Sheet,f: ColumnProfile,p: Palette,width:
             }
         }
         if !f.histogram.is_empty() {
-            p.label(mut v,"distribution","Distribution   ·   ${f.numeric} numeric   ·   8 equal intervals",p.body,13.0,ui.FACE_MEDIUM)
+            p.label(mut v,"distribution","Distribution   ·   ${f.numeric} numeric   ·   Select an interval to filter",p.body,13.0,ui.FACE_MEDIUM)
             let peak = 1u64
             for count in f.histogram { peak = std.num.max(peak,count) }
             v.row("histogram",ui.Box { h: .Fixed(94.0),align: .End,gap: 6.0 }) { mut v =>
@@ -144,6 +172,8 @@ fn profile_view(mut v: ui.View<Msg>,sh: Sheet,f: ColumnProfile,p: Palette,width:
                     let count = f.histogram[i]
                     let ink = fill(mut v,blend(p.panel,p.accent,52+i.to_u32()*6))
                     v.col("bucket$i",ui.Box { w: .Fill,align: .Center,gap: 4.0 }) { mut v =>
+                        v.on_click(.Study(.Drill(.Bin(i))))
+                        v.describe(0,"Show interval ${i+1} of 8 · $count rows")
                         p.label(mut v,"n","$count",p.body,12.0)
                         v.describe(0,"Interval ${i+1} of 8 · $count")
                         v.rect("bar",ui.Box { w: .Fill,h: .Fixed(1.0+68.0*count.to_f32()/peak.to_f32()),style: ink })
@@ -152,12 +182,14 @@ fn profile_view(mut v: ui.View<Msg>,sh: Sheet,f: ColumnProfile,p: Palette,width:
             }
         }
         if !f.common.is_empty() {
-            p.label(mut v,"title","Most frequent values",p.body,13.0,ui.FACE_SEMIBOLD)
+            p.label(mut v,"title","Most frequent values   ·   Select a value to filter",p.body,13.0,ui.FACE_SEMIBOLD)
             for j in offset..std.num.min(f.common.len(),offset+STUDY_PAGE) {
                 let item = f.common[j]
                 let value = diff_label(sh.source,item.row,f.column,100)
                 let share = fraction_label(item.count,f.scanned)
-                v.row("value$j",ui.Box.row(10.0)) { mut v =>
+                v.row("value$j",ui.Box { gap: 10.0,h: .Fixed(27.0),align: .Center }) { mut v =>
+                    v.on_click(.Study(.Drill(.Common(j))))
+                    v.describe(0,"Show $value · ${item.count} rows")
                     p.single(mut v,"name",value,p.text,.Fixed(width*0.36),13.0,ui.FACE_MONO)
                     v.describe(0,"$value · ${item.count} · $share")
                     let ink = fill(mut v,p.accent)

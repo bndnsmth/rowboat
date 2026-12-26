@@ -1,0 +1,66 @@
+namespace rowboat
+
+test "SQL Find respects graphemes, identifiers, original byte ranges and non-overlap" {
+    let f = SqlFind { open: true,needle: "k",whole: true }
+    f.scan("K k_ k$ k1 内k k K",0)
+    assert f.matches.len() == 3 && f.matches[0] == Span { start: 0,end: 3 }
+    f.sensitive = true
+    f.scan("K k_ k$ k1 内k k K",0)
+    assert f.matches.len() == 1
+    f.whole = false
+    f.needle = "e"
+    f.scan("e\u{301} e",0)
+    assert f.matches == [Span { start: 4,end: 5 }]
+    f.needle = "aba"
+    f.scan("abababa",3)
+    assert f.matches.len() == 2 && f.current == 1
+}
+
+test "SQL Find in a mirror wraps and replace all is a single undoable edit" {
+    let d = Desk.new(1,Profile.offline("Demo"),Explorer {},true)
+    let sql = "SELECT id, ID, items.id, item_id FROM items"
+    d.tabs[0].editor = Editor.new(sql,d.engine)
+    d.tabs[0].editor.split = true
+    d.tabs[0].editor.second = true
+    let id = d.tabs[0].id
+    d.sql_find(id,.Open(true))?
+    d.sql_find(id,.Needle("id"))?
+    d.sql_find(id,.ToggleWord)?
+    assert d.tabs[0].editor.lookup.matches.len() == 3
+    d.sql_find(id,.Step(false))?
+    assert d.tabs[0].editor.lookup.current == 2 && d.tabs[0].editor.caret() == 21
+    d.sql_find(id,.Step(true))?
+    assert d.tabs[0].editor.lookup.current == 0 && d.tabs[0].editor.caret() == 7
+    d.sql_find(id,.Replacement("code"))?
+    let rev = d.tabs[0].editor.document.rev()
+    d.sql_find(id,.Replace(true,rev))?
+    assert d.tabs[0].editor.text == "SELECT code, code, items.code, item_id FROM items"
+    assert (try d.sql_find(id,.Replace(true,rev))).is_err()
+    d.tabs[0].editor.splice(.Undo,d.engine)
+    assert d.tabs[0].editor.text == sql && d.tabs[0].editor.lookup.matches.len() == 3
+    let current = d.tabs[0].editor.document.rev()
+    d.sql_find(id,.Replace(false,current))?
+    assert d.tabs[0].editor.text == "SELECT code, ID, items.id, item_id FROM items"
+    d.sql_find(id,.Close)?
+    assert !d.tabs[0].editor.lookup.open && d.tabs[0].editor.second && d.running == 0
+}
+
+test "SQL replacement advances over identical text and refuses incomplete or over-budget edits" {
+    let ed = Editor.new("x x",.SQLite)
+    ed.lookup = SqlFind { open: true,replacing: true,needle: "x",replacement: "x" }
+    ed.scan_matches(0)
+    ed.replace_matches(false,.SQLite)?
+    assert ed.caret() == 2 && ed.lookup.current == 1
+    let text = "x"
+    for _ in 0..17 { text = "$text$text" }
+    ed = Editor.new(text,.SQLite)
+    ed.lookup = SqlFind { open: true,replacing: true,needle: "x" }
+    ed.scan_matches(0)
+    assert ed.lookup.limited && ed.lookup.matches.len() == 100000
+    assert (try ed.replace_matches(true,.SQLite)).is_err()
+    ed.lookup.needle = "xx"
+    ed.lookup.replacement = text[0..256].clone()
+    ed.scan_matches(0)
+    assert !ed.lookup.limited && (try ed.replace_matches(true,.SQLite)).is_err()
+    assert ed.text == text && ed.document.undo_len() == 0
+}

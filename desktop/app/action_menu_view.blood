@@ -106,6 +106,9 @@ fn CommandAction.menu_shortcut(a: CommandAction,keys: Vec<Chord>,d: Desk) -> str
         .OpenFile => host_hint("Ctrl O")
         .SaveAs => host_hint("Ctrl Shift S")
         .Find => host_hint("Ctrl F")
+        .FindSql(replace) => if editor_default(keys,.Char(if replace { 'h' } else { 'f' }),false) {
+            host_hint(if replace { "Ctrl H" } else { "Ctrl F" })
+        } else { "" }
         .Travel(forward) => host_hint(if forward { "Alt Right" } else { "Alt Left" })
         .SelectRow => "Shift Space"
         .Copy(.TSV) => host_hint("Ctrl C")

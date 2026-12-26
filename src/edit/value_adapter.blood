@@ -83,10 +83,11 @@ fn ValueModel.binding(model: ValueModel,data_type: str = "") -> ValueBinding {
     ValueBinding { model }
 }
 
-fn ValueBinding.push(binding: ValueBinding,mut b: sql.QueryBuilder,value: Cell) {
+fn ValueBinding.push(binding: ValueBinding,mut b: sql.QueryBuilder,value: Cell,preview: Option<Engine> = .None) {
     let cast = !binding.cast.is_empty() && !(value is .Binary(_))
     if cast { b.lit("CAST(") }
-    b.push_val(value.bound())
+    if preview is .Some(engine) { b.lit(value.literal(engine)) }
+    else { b.push_val(value.bound()) }
     if cast { b.lit(binding.cast) }
     else if binding.model is .DeclaredTypes && value is .Binary(_) { b.lit("::bytea") }
 }
@@ -111,10 +112,17 @@ fn FilterStorage.resolve(kind: FilterStorage,value: Cell) -> StorageClass fails 
     fail .Input("Filter value does not match its storage class")
 }
 
-fn ValueBinding.push_filter(binding: ValueBinding,mut b: sql.QueryBuilder,value: Cell,storage: Option<FilterStorage>) fails { Error } {
-    let .Some(kind) = storage else { binding.push(mut b,value); return }
+fn ValueBinding.push_filter(binding: ValueBinding,mut b: sql.QueryBuilder,value: Cell,storage: Option<FilterStorage>,
+    preview: Option<Engine> = .None) fails { Error } {
+    if preview is .Some(engine) && value is .Text(text) { engine.descriptor().literals.check_text_value(text)? }
+    let .Some(kind) = storage else { binding.push(mut b,value,preview); return }
     if !binding.model.needs_storage() { fail .Input("This connection does not use stored filter types") }
-    match kind.resolve(value)? {
+    let resolved = kind.resolve(value)?
+    if preview is .Some(engine) {
+        Rendering.Review.file_value(mut b,engine,resolved,value)
+        return
+    }
+    match resolved {
         .Integer(n) => b.push_val(.Int(n))
         .Real(bits) => b.push_val(.Real(std.f64.from_bits(bits)))
         .Text => { b.lit("CAST("); b.push_val(value.bound()); b.lit(" AS TEXT)") }

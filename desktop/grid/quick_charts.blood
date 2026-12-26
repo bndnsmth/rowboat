@@ -125,6 +125,22 @@ fn plot_tick(n: f64) -> str {
     "${short_text(text[0..exp],12-suffix.len())}$suffix"
 }
 
+fn Plot.position(plot: Plot,pt: PlotPoint,w: f32,h: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(5.0+(w-10.0)*plot_ratio(pt.x,plot.left,plot.right),
+        h-9.0-(h-18.0)*plot_ratio(pt.y,plot.low,plot.high))
+}
+
+fn Plot.nearest(plot: Plot,x: f32,y: f32,w: f32,h: f32) -> Option<u64> {
+    let distance = 100.0f32
+    let found: Option<u64> = .None
+    for i in 0..plot.points.len() {
+        let pt = plot.position(plot.points[i],w,h)
+        let square = (x-pt.x)*(x-pt.x)+(y-pt.y)*(y-pt.y)
+        if square < distance { distance = square; found = .Some(i) }
+    }
+    found
+}
+
 fn plot_graph(mut v: ui.View<Msg>,plot: Plot,sh: Sheet,p: Palette,w: f32,h: f32) {
     let scatter = plot.spec.kind is .Scatter
     let first = plot.points[0]
@@ -158,9 +174,7 @@ fn plot_graph(mut v: ui.View<Msg>,plot: Plot,sh: Sheet,p: Palette,w: f32,h: f32)
             let prior = 0u64
             for i in 0..plot.points.len() {
                 let pt = plot.points[i]
-                let x = 5.0+(width-10.0)*plot_ratio(pt.x,plot.left,plot.right)
-                let y = h-9.0-(h-18.0)*plot_ratio(pt.y,plot.low,plot.high)
-                let next = ui.canvas.Pt.new(x,y)
+                let next = plot.position(pt,width,h)
                 let connected = !scatter && i > 0 && pt.index == prior+1
                 if connected { c.line(previous,next,stroke) }
                 if scatter || !connected || plot.points.len() < 80 {
@@ -169,6 +183,9 @@ fn plot_graph(mut v: ui.View<Msg>,plot: Plot,sh: Sheet,p: Palette,w: f32,h: f32)
                 previous = next
                 prior = pt.index
             }
+        }
+        v.on_input { move e =>
+            if e.kind is .Down { button: .Left,.. } { .Send(.Study(.Graph(e.x,e.y,width,h))) } else { .Pass }
         }
     }
     v.row("x",ui.Box.row(8.0)) { mut v =>
@@ -189,7 +206,7 @@ fn plot_view(mut v: ui.View<Msg>,sh: Sheet,plot: Plot,p: Palette,width: f32,heig
         chip(mut v,"dots","Scatter",.Study(.Kind(.Scatter)),p,spec.kind is .Scatter)
         v.space()
         let n = plot.points.len()
-        p.label(mut v,"points","$n plotted   ·   ${plot.scanned-n} skipped",p.muted,12.0)
+        p.label(mut v,"points","$n plotted   ·   ${plot.scanned-n} skipped   ·   Select to reveal row",p.muted,12.0)
     }
     v.row("axes",ui.Box.row(8.0)) { mut v =>
         study_axis(mut v,"x","X",sh,spec.x,.X,p,width*0.48)
@@ -210,7 +227,9 @@ fn plot_view(mut v: ui.View<Msg>,sh: Sheet,plot: Plot,p: Palette,width: f32,heig
             let pt = plot.points[i]
             let x = plot.x_label(sh,pt)
             let y = plot.y_label(sh,pt)
-            v.row("point$i",ui.Box.row(10.0)) { mut v =>
+            v.row("point$i",ui.Box { gap: 10.0,h: .Fixed(28.0),align: .Center }) { mut v =>
+                v.on_click(.Study(.Point(i)))
+                v.describe(0,"Reveal row ${pt.index+1} · $x · $y")
                 p.single(mut v,"label",x,p.body,.Fixed(width*if bar { 0.29 } else { 0.55 }),13.0)
                 v.describe(0,"Row ${pt.index+1} · $x · $y")
                 if bar { plot_bar(mut v,plot,pt,p,width*0.45) }

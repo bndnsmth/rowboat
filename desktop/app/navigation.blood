@@ -10,6 +10,7 @@ enum CommandAction {
     Study(StudyTool)
     Favorite
     GenerateSelect
+    FindSql(bool)
     Smart(u64,u64)
     Pick(PickerMode)
     RunAll

@@ -245,7 +245,8 @@ keeps a separate snapshot in memory for comparison.
 | New connection / SQL tab | Ctrl+N / Ctrl+T |
 | Show or hide Explorer | Ctrl+B |
 | Toggle favorite in the Explorer filter | Ctrl+D |
-| Find in loaded rows | Ctrl+F |
+| Find in the focused SQL editor, grid or structure | Ctrl+F |
+| Find and replace in the SQL editor | Ctrl+H |
 | Run selection or current statement | Ctrl+Enter |
 | Run all in the focused SQL document | Ctrl+Shift+Enter |
 | Format / toggle line comments | Ctrl+Shift+F / Ctrl+/ |
@@ -283,6 +284,14 @@ beside the bookmark. You can also choose **Generate SELECT** from an open
 table's menu. Rowboat opens an editable SQL tab with the qualified name
 and a `LIMIT` matching **Rows per page**. Review the draft and press Run
 when ready.
+
+**Open as SQL.** In a table's Data view, apply a table filter, sort and
+arrange columns. Choose **Open as SQL** from the table menu. The new draft
+selects visible columns in display order and includes the database filter,
+sort, key tie-breakers, page size and offset. Hidden columns can still appear
+in the filter or ordering. Clear local filters and Find text first. The
+draft contains literal filter values, including any sensitive data, and
+follows normal draft recovery rules. Running it later can return different rows.
 
 **Quick Open.** Search SQL tabs, table and view names, saved SQL, snippets
 and connections. Type `>` to switch to commands. Search shows up to 80
@@ -383,6 +392,16 @@ parameter expansion, or its source exceeds the available workspace budget,
 you can still inspect and export loaded rows. A pin needs the exact source.
 History keeps the submitted template independently.
 
+**Find and replace.** With the SQL editor focused, press Ctrl+F to find
+literal text or Ctrl+H to include a replacement. Enter steps forward,
+Shift+Enter steps back and Escape returns to the editor. **Aa** matches
+case. **Word** treats letters, numbers, `_` and `$` as part of a word.
+Matches include quoted strings and comments. The active match moves the
+caret without selecting a fragment for execution. **Replace all** is one
+undoable edit. Search accepts 4 KiB of text and replacement accepts 64 KiB.
+Narrow the search if it exceeds 100,000 matches or the replaced span plus
+its replacement would exceed the 8 MiB undo budget.
+
 `rowboat --query path.sql` opens an offline draft. In a recovered workspace
 it gets a separate unsplit tab.
 With `--connection` it requests a run of the entire supplied file once after
@@ -469,6 +488,15 @@ tab’s most recent runs, including durations, result counts and errors.
 the executed portion of a longer document. The current draft stays intact.
 Provide parameter values again before running.
 
+Choose **Compare with current** to see how a run differs from the draft.
+To compare two past runs, choose **Select for comparison** on the first,
+then **Compare with run …** on the second. The first selection is Before.
+The comparison shows changed lines with their original line numbers, timing
+and result counts. It uses saved editor text, or the submitted statement when
+marked **statement only**. Parameter values are excluded. Restore either
+run into a separate tab. Comparisons accept up to 1 MiB and 50,000 lines
+per side. Large changes can be shown as one block in line order.
+
 Each timeline keeps up to 40 submitted runs and 2 MiB of unexpanded SQL in
 memory. If the original editor snapshot was unavailable, **Open statement**
 restores just the submitted template. An entry over 1 MiB keeps the timing
@@ -494,9 +522,9 @@ the current cell. On wider windows, look for **Editable cell** or
 **Read-only cell** in the status bar. A writable connection can still have
 read-only results or generated columns.
 
-Click the magnifying glass above the grid or press Ctrl+F to
+Click the magnifying glass above the grid or press Ctrl+F in the grid to
 search loaded rows. Escape in the search field clears Find and returns
-focus to the grid. Right-click a cell and choose **Filter by this value**. Table
+focus to the grid. In a table, right-click a cell and choose **Filter by this value**. Table
 filters and sorts run on the database. Click a heading to sort, Shift-click
 to add a term, Ctrl-click to clear. Table order includes missing primary
 key columns as tie-breakers. SQL results sort the loaded rows locally,
@@ -509,6 +537,21 @@ zero-based.
 SQLite filters created from a cell retain its storage type when saved.
 In **Table filters**, editing a stored number switches the input to text.
 Editing the hex bytes of a text value switches it to binary.
+
+**Filter loaded rows.** Right-click one query result cell and choose
+**Keep only this value** or **Exclude this value**. These match the stored
+value and type. For example, SQLite text `'42'` is distinct from integer
+`42`. Right-click a column header for **Filter loaded rows…** to search
+text, enter inclusive numeric bounds or check for NULL. Leave one bound
+empty for an open-ended range. Ranges use numeric values only, with up to
+1,024 bytes per decimal and an exponent magnitude up to 100,000.
+All local conditions and Find must match.
+
+Click a filter's × to remove it, **Local** to see all conditions or
+**Clear all** to clear the local filters. Find and database filters stay
+independent. Local filters use the original loaded values, stay with that
+result or page and never fetch rows. **Export loaded rows** follows the
+filtered grid. **All matching** uses the database filter.
 
 **Arrange columns.** Drag the center of a heading to move it, or drag its
 edge to resize. A click still sorts. Right-click the heading for **Move
@@ -534,6 +577,8 @@ The chart uses the first 500 visible rows. Numeric axes skip SQL NULL,
 text and values outside the floating-point range. Geometry and tick labels
 are approximate. Check the grid for exact values. The row list below a
 line or scatter plot pages independently of the plot.
+Click a point, bar or list entry to select its Y value in the source grid.
+Use the list to distinguish overlapping points.
 
 **Profile column.** Right-click a header and select **Profile column…**.
 See the NULL rate, distinct non-NULL count and most frequent values.
@@ -542,8 +587,11 @@ Frequencies distinguish bytes and storage types, including SQLite text
 otherwise storage type and byte order. For varying numeric data, the
 histogram groups plottable values into eight equal intervals from minimum
 to maximum. Profiling stops at 20,000 visible rows or 8 MiB of values.
+Select a frequent value, histogram interval or the SQL NULL count to show
+the corresponding rows. If profiling stopped early, the filter covers only
+that sample. Remove the new filter to return to the previous view.
 
-Both tools follow the grid’s sort and Find results and use the loaded
+Both tools follow the grid’s sort, local filters and Find results. They use
 values before staged changes. Check the row count above the chart or
 profile. A table page or partial result covers only part of the database.
 Neither tool fetches more rows.
@@ -742,7 +790,7 @@ The DDL example only renders SQL.
   0 success, 1 execution failure, 2 usage, 124 timeout, 130 SIGINT or
   143 SIGTERM.
 - Export selection follows visible column order and staged cell values.
-  Loaded export uses original retained rows with local sort and Find.
+  Loaded export uses original retained rows with local filters, sort and Find.
   All matching streams table predicates and ordering; entire table ignores
   them. Streaming a SQL result reruns the captured eligible SELECT and can
   return different data. The CSV, JSON and SQL palette choices open the

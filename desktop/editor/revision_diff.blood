@@ -1,0 +1,157 @@
+namespace rowboat
+
+struct RevisionDiff {
+    before: u64
+    after: Option<u64>
+    left: Vec<str>
+    right: Vec<str>
+    changes: Vec<LineChange> = []
+    added: u64 = 0
+    removed: u64 = 0
+    changed: u64 = 0
+    coarse: bool = false
+}
+
+@derive(Copy,Eq)
+struct LineChange { old: Option<u64>,new: Option<u64> }
+
+priv fn revision_lines(text: str) -> Vec<str> fails { Error } {
+    if text.len() > MIB || std.bytes.count_byte(text,'\n') >= 50000 { fail .Limit("Compare up to 1 MiB and 50,000 lines per revision") }
+    if text.is_empty() { return [] }
+    text.split("\n")
+}
+
+priv fn line_ids(lines: Vec<str>,mut names: Map<str,u64>) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    for line in lines {
+        if names.lookup(line) is .Some(id) { ids.push(id) }
+        else {
+            let id = names.len()
+            let _ = names.put(line.clone(),id)
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+priv fn RevisionDiff.block(mut diff: RevisionDiff,x: u64,y: u64,stop_x: u64,stop_y: u64) {
+    let a = stop_x-x
+    let b = stop_y-y
+    let both = std.num.min(a,b)
+    diff.changed += both
+    diff.added += b-both
+    diff.removed += a-both
+    for k in 0..std.num.max(a,b) {
+        if diff.coarse && k < both && diff.left[x+k] == diff.right[y+k] {
+            diff.changed -= 1
+            continue
+        }
+        diff.changes.push(LineChange { old: if k < a { .Some(x+k) } else { .None },new: if k < b { .Some(y+k) } else { .None } })
+    }
+}
+
+/// Strip common ends before alignment. Intern lines for constant-time
+/// comparisons, and cap the LCS matrix even for unrelated large documents.
+fn RevisionDiff.between(before: u64,after: Option<u64>,old: str,new: str) -> RevisionDiff fails { Error } {
+    let diff = RevisionDiff { before,after,left: revision_lines(old)?,right: revision_lines(new)? }
+    let names = Map.new<str,u64>()
+    let a = line_ids(diff.left,mut names)
+    let b = line_ids(diff.right,mut names)
+    let first = 0u64
+    let n = a.len()
+    let m = b.len()
+    while first < n && first < m && a[first] == b[first] { first += 1 }
+    while n > first && m > first && a[n-1] == b[m-1] { n -= 1; m -= 1 }
+    let width = m-first+1
+    let size = (n-first+1)*width
+    if n == first || m == first || size > 2000000 {
+        diff.coarse = n != first && m != first
+        diff.block(first,first,n,m)
+        return diff
+    }
+    let lengths = Vec.filled<u16>(size,0)
+    let i = n
+    while i > first {
+        i -= 1
+        let j = m
+        while j > first {
+            j -= 1
+            let k = (i-first)*width+(j-first)
+            lengths[k] = if a[i] == b[j] { 1+lengths[k+width+1] } else { std.num.max(lengths[k+width],lengths[k+1]) }
+        }
+    }
+    let j = first
+    let x = first
+    let y = first
+    while i < n && j < m {
+        let k = (i-first)*width+(j-first)
+        if a[i] == b[j] {
+            diff.block(x,y,i,j)
+            i += 1
+            j += 1
+            x = i
+            y = j
+        } else if lengths[k+width] >= lengths[k+1] { i += 1 }
+        else { j += 1 }
+    }
+    diff.block(x,y,n,m)
+    diff
+}
+
+fn Tab.revision_diff(tab: Tab,before: u64,after: Option<u64>) -> RevisionDiff fails { Error } {
+    if before >= tab.timeline.len() || tab.timeline[before].text.is_empty() { fail .Input("Earlier SQL unavailable") }
+    let old = tab.timeline[before].text
+    if after is .Some(i) {
+        if i >= tab.timeline.len() || tab.timeline[i].text.is_empty() { fail .Input("Later SQL unavailable") }
+        return RevisionDiff.between(before,after,old,tab.timeline[i].text)?
+    }
+    RevisionDiff.between(before,.None,old,tab.editor.text)?
+}
+
+priv fn revision_heading(mut v: ui.View<Msg>,key: str,side: str,tab: Tab,index: Option<u64>,blocked: bool,p: Palette) {
+    v.row(key,ui.Box.row(8.0)) { mut v =>
+        if index is .Some(i) {
+            let run = tab.timeline[i]
+            let label = if run.template_only { "statement only" } else { run.scope.label() }
+            let outcome = if run.problem.is_empty() { run.count.clone() } else { "Error · ${run.count}" }
+            p.single(mut v,"title","$side · Run ${i+1} · $label · ${timeline_time(run.ms)} · $outcome",p.text,.Fill,13.0,ui.FACE_MEDIUM)
+            if !blocked { chip(mut v,"restore","Restore $side",.Study(.Restore(i)),p) }
+        } else { p.label(mut v,"current","$side · Current draft",p.accent,13.0,ui.FACE_MEDIUM) }
+    }
+}
+
+priv fn revision_line(mut v: ui.View<Msg>,key: str,mark: str,i: u64,line: str,color: u32,p: Palette,width: f32) {
+    let style = fill(mut v,blend(p.bg,color,12))
+    let cap = positive((width-118.0)/std.num.max(6.0,v.measure_text("0",p.font(13.0,ui.FACE_MONO))))
+    let text = line.replace("\t","    ").replace("\r","␍")
+    let lines = wrap_source(text,std.num.max(16u64,cap),20)
+    v.row(key,ui.Box { style,gap: 8.0,pad: ui.Insets.xy(9.0,6.0) }) { mut v =>
+        p.single(mut v,"number","$mark ${i+1}",color,.Fixed(68.0),13.0,ui.FACE_MONO)
+        v.col("sql",ui.Box { w: .Fill,gap: 2.0 }) { mut v =>
+            if lines.is_empty() { p.label(mut v,"blank","(empty line)",p.muted,12.0) }
+            for j in 0..lines.len() {
+                let part = if j == 20 { "… Restore to inspect the full line" } else { lines[j].clone() }
+                p.single(mut v,"line$j",part,p.text,.Fill,13.0,ui.FACE_MONO)
+            }
+        }
+    }
+}
+
+fn revision_view(mut v: ui.View<Msg>,tab: Tab,diff: RevisionDiff,p: Palette,width: f32,offset: u64,blocked: bool) {
+    revision_heading(mut v,"before","Before",tab,.Some(diff.before),blocked,p)
+    revision_heading(mut v,"after","After",tab,diff.after,blocked,p)
+    let summary = if diff.changes.is_empty() { "Identical SQL" } else {
+        "${diff.changed} changed   ·   ${diff.added} added   ·   ${diff.removed} removed"
+    }
+    p.label(mut v,"summary",summary,p.text,14.0,ui.FACE_SEMIBOLD)
+    if diff.coarse { p.label(mut v,"coarse","Large difference · showing the middle block in line order",p.amber,12.0) }
+    v.scroll("changes$offset",ui.Box { h: .Fill,gap: 7.0 }) { mut v =>
+        for i in offset..std.num.min(offset+STUDY_PAGE,diff.changes.len()) {
+            let pair = diff.changes[i]
+            v.col("pair$i",ui.Box { gap: 1.0 }) { mut v =>
+                if pair.old is .Some(k) { revision_line(mut v,"old","−",k,diff.left[k],p.error,p,width) }
+                if pair.new is .Some(k) { revision_line(mut v,"new","+",k,diff.right[k],p.green,p,width) }
+            }
+        }
+    }
+}

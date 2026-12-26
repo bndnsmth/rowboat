@@ -118,6 +118,7 @@ class Driver(stream["Driver"]):
             self.find("SQL editor", field).focus()
             self.key("End", "ctrl")
             self.paste(" -- changed")
+            self.key("F6")
             self.key("f", "ctrl")
             search = self.find("Find in loaded rows", field, Atspi.StateType.FOCUSED)
             x, y, w, h = self.find("SQL changed", Atspi.Role.LABEL).bounds()
