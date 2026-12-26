@@ -36,6 +36,7 @@ struct Sheet {
     sized: Set<u64> = Set.new<u64>()
     reviewing: bool = false
     find: str = ""
+    local: Vec<LocalFilter> = []
     sort: Vec<OrderKey> = []
     anchor: Point = Point {}
     focus: Point = Point {}
@@ -306,6 +307,12 @@ fn RowSearch.new(needle: str) -> RowSearch from { needle } {
     RowSearch { needle,binary }
 }
 
+fn text_matches(value: str,needle: str) -> bool {
+    // The Unicode path must retain contextual Σ and expanding İ.
+    if std.text.is_ascii(value) { return (try std.text.find_fold_from(value,needle,0)).is_ok() }
+    search_key(value).contains(needle)
+}
+
 /// Find searches the retained original row, including hidden columns. It
 /// never consults staged values or requests another page from the server.
 fn RowSearch.matches(mut search: RowSearch,row: Vec<Cell>) -> bool {
@@ -313,12 +320,7 @@ fn RowSearch.matches(mut search: RowSearch,row: Vec<Cell>) -> bool {
     for cell in row {
         match cell {
             .Null => if "null".contains(search.needle) { return true }
-            .Text(value) => {
-                // The Unicode path must retain contextual Σ and expanding İ.
-                if std.text.is_ascii(value) {
-                    if (try std.text.find_fold_from(value,search.needle,0)).is_ok() { return true }
-                } else if search_key(value).contains(search.needle) { return true }
-            }
+            .Text(value) => if text_matches(value,search.needle) { return true }
             .Binary(data) => {
                 let count = match search.binary {
                     .Never => continue
@@ -349,7 +351,7 @@ fn Sheet.compare_rows(sh: Sheet,a: u64,b: u64) -> std.Ordering {
 fn Sheet.rebuild(mut sh: Sheet) {
     sh.projection += 1
     let count = sh.source.rows.len()
-    if sh.find.is_empty() && sh.sort.is_empty() {
+    if sh.find.is_empty() && sh.sort.is_empty() && sh.local.is_empty() {
         sh.visible = .Identity(count)
     } else {
         let rows = match std.mem.replace(mut sh.visible,.Identity(0)) {
@@ -359,12 +361,12 @@ fn Sheet.rebuild(mut sh: Sheet) {
         rows.clear()
         if sh.find.is_empty() {
             rows.reserve(count)
-            for i in 0..count { rows.push(i) }
+            for i in 0..count { if sh.matches_filters(i) { rows.push(i) } }
         } else {
             let needle = search_key(sh.find)
             let search = RowSearch.new(needle)
             for i in 0..count {
-                if search.matches(sh.source.rows[i]) { rows.push(i) }
+                if sh.matches_filters(i) && search.matches(sh.source.rows[i]) { rows.push(i) }
             }
         }
         if !sh.sort.is_empty() {

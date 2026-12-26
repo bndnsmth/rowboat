@@ -191,6 +191,8 @@ fn code_lines(mut v: ui.View<Msg>, ed: Editor, source: Pane, p: Palette, pt: f32
                 if x1 > x0 { ink(mut v,x0,y+line_h-2.0,x1-x0,1.5,p.accent) }
             }
         }
+        let span = ed.visible_line(i,left_col,columns)
+        if ed.lookup.open { ed.paint_matches(mut v,span,p,y,advance,line_h,pane.scroll_x) }
         if start_sel < end_sel && end_sel >= a && start_sel <= b {
             let left = ed.column(std.num.max(start_sel,a))
             let right = ed.column(std.num.min(end_sel,b))
@@ -200,7 +202,6 @@ fn code_lines(mut v: ui.View<Msg>, ed: Editor, source: Pane, p: Palette, pt: f32
             let x1 = std.num.min(w,x+width)
             if x1 > x0 { ink(mut v,x0,y,x1-x0,line_h,p.active,2.0) }
         }
-        let span = ed.visible_line(i,left_col,columns)
         if span.end > span.start {
             let x = 58.0+advance*ed.column(span.start).to_f32()-pane.scroll_x
             paint_sql(mut v,ed.text,ed.tokens,span,p,font,x,y,advance,line_h)

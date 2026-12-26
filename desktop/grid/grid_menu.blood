@@ -93,6 +93,7 @@ fn Desk.open_grid_menu(mut d: Desk,e: ui.InputEvent) fails { Error } {
         f.item(.ClearSort,"Clear sort",if d.staged.is_some() && d.tabs[i].mode is .Data { "Review staged edits first" } else { "" })
         f.command(.Pick(.Columns),"Columns…",d)
         if d.tabs[i].mode is .Data { f.command(.Filters,"Edit filters…",d) }
+        f.command(.Study(.Local(.Some(c))),"Filter loaded rows…",d)
         f.split()
         f.item(.FreezeColumn(c),if sheet.fixed_column(c) { "Unfreeze column" } else { "Freeze column" })
         f.item(.MoveColumn(c,false),"Move column left",if k == 0 || sheet.fixed_column(sheet.columns[k-1]) != sheet.fixed_column(c) { "At left edge" } else { "" })
@@ -119,6 +120,12 @@ fn Desk.open_grid_menu(mut d: Desk,e: ui.InputEvent) fails { Error } {
             f.split()
             f.command(.Only(false),"Filter by this value",d)
             f.command(.Only(true),"Exclude this value",d)
+        }
+        if d.tabs[i].mode is .SQL && f.origin.selection() is .Some(sel) && sel.first == sel.last {
+            f.split()
+            f.command(.Study(.Keep(false)),"Keep only this value",d)
+            f.command(.Study(.Keep(true)),"Exclude this value",d)
+            f.command(.Study(.Local(.Some(c))),"Filter loaded rows…",d)
         }
         f.command(.Transfer(.Selection),"Export selection…",d)
         f.split()

@@ -1,11 +1,14 @@
 namespace rowboat
 
+const SQL_UNDO_BYTES: u64 = 8*MIB
+
 /// Both panes edit one revisioned Blood document. Layout is cached once per
 /// revision and each pane retains its own grapheme selection and scroll.
 struct Editor {
+    lookup: SqlFind = SqlFind {}
     read_only: bool = false
     plain_limit: u64 = 0
-    document: ui.doc.Document = ui.doc.Document.new("",ui.doc.HistoryLimit { edits: 256, bytes: 8388608 })
+    document: ui.doc.Document = ui.doc.Document.new("",ui.doc.HistoryLimit { edits: 256, bytes: SQL_UNDO_BYTES })
     selections: Vec<EditSelection> = []
     marked: Option<EditSelection> = .None
     preedit: Option<Composition> = .None
@@ -144,7 +147,7 @@ fn Editor.new(text: str, engine: Engine) -> Editor {
 }
 
 fn Editor.from_text(move text: str, engine: Engine) -> Editor {
-    let document = ui.doc.Document.new(text.clone(),ui.doc.HistoryLimit { edits: 256, bytes: 8388608 })
+    let document = ui.doc.Document.new(text.clone(),ui.doc.HistoryLimit { edits: 256, bytes: SQL_UNDO_BYTES })
     let ed = Editor { text: move text,document: move document }
     ed.index(engine)
     ed
@@ -194,6 +197,10 @@ fn Editor.rebuild_lines(mut ed: Editor,bare_cr: bool) {
 fn Editor.index(mut ed: Editor, engine: Engine) {
     ed.index_lines(engine)
     if ed.plain_limit != 0 { return }
+    if ed.lookup.open {
+        let from = ed.caret()
+        ed.lookup.scan(ed.text,from)
+    }
     ed.blank = blank_text(ed.text)
     highlight_sql(ed.text,engine,mut ed.tokens)
     let previous = match std.mem.replace(mut ed.statements,.Ok([])) {

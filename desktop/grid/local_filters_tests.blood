@@ -1,0 +1,124 @@
+namespace rowboat
+
+test "table SQL round trips typed SQLite predicates independently of the displayed projection" {
+    provide { std.sys.Host,Drivers,Buffered } {
+        let dir = std.r#test.TempDir.with_prefix("rowboat-page-draft")?
+        defer dir.close_quiet()
+        let p = file_profile(dir.join("test")?,.CreateIfMissing)?
+        let ticket = Ticket.new(5000)?
+        defer ticket.close()
+        let db = Session.open(p,"",ticket)?
+        defer db.close()
+        provide { Connected(db,ticket) } {
+            let options = Options { cell_forms: true }
+            let _ = Report.single(Database.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, kind, label, amount INTEGER)",[],options))?
+            let _ = Report.single(Database.execute("INSERT INTO t VALUES (1,42,'x',1),(2,'42','x',2),(3,42,'y',3),(4,42,NULL,4)",[],options))?
+            let t = Table { schema: "main",name: "t" }
+            let columns: Vec<Column> = [Column { name: "id",primary_key: true },Column { name: "kind" },
+                Column { name: "label" },Column { name: "amount",data_type: "INTEGER" }]
+            let page = Page { limit: 1,offset: 1,sort: [Ordering { column: "amount",ascending: false }],
+                filter: .Some(.Group { all: true,children: [
+                    .Leaf(Condition.from_cell("kind",.Eq,.Text("42"),FORM_INTEGER)),
+                    .In { column: "label",negated: false,values: [.Null,.Text("x"),.Text("y")] },
+                    .Between { column: "amount",low: .Text("1"),high: .Text("4"),negated: false }
+                ] }) }
+            let draft = page_draft(.SQLite,t,columns,page,[2,0])?
+            let r = Report.single(Database.execute(draft,[],options))?
+            assert r.rows == [[Cell.Text("y"),.Text("3")]]
+            let page2 = Page { filter: .Some(.Leaf(Condition.from_cell("kind",.Eq,.Text("42"),FORM_TEXT))) }
+            let sql = page_draft(.SQLite,t,columns,page2,[0])?
+            assert Report.single(Database.execute(sql,[],options))?.rows == [[Cell.Text("2")]]
+        }
+    }
+}
+
+test "loaded row filters follow physical columns, exact numbers, NULL, Find and sort" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "n" },Column { name: "n" }],
+        rows: [[.Text("42"),.Text("West")],[.Text("42"),.Text("East")],[.Null,.Text("West")],
+            [.Text("9007199254740993"),.Text("west")],[.Text("9007199254740992"),.Text("West")]],
+        forms: [FORM_INTEGER,FORM_TEXT,FORM_TEXT,FORM_TEXT,FORM_OTHER,FORM_TEXT,FORM_INTEGER,FORM_TEXT,FORM_INTEGER,FORM_TEXT] })
+    sh.columns = [1,0]
+    let f = sh.value_filter(0,0,true)
+    sh.add_filter(move f)?
+    assert sh.visible == .Indexed([1u64,2,3,4])
+    sh.search("WEST")
+    assert sh.visible == .Indexed([2u64,3,4])
+    sh.add_filter(LocalForm { column: 0,op: .Range,low: "9007199254740993" }.rule()?)?
+    assert sh.visible == .Indexed([3u64])
+    sh.remove_filter(.Some(1))?
+    sh.add_filter(LocalForm { column: 0,op: .Null }.rule()?)?
+    assert sh.visible == .Indexed([2u64])
+    sh.remove_filter(.None)?
+    sh.search("")
+    sh.add_filter(LocalForm { column: 1,text: "est" }.rule()?)?
+    sh.order(1,false)
+    assert sh.visible == .Indexed([0u64,2,4,3])
+    assert (try LocalForm { column: 0,op: .Range,low: "1",high: "0" }.rule()).is_err()
+}
+
+test "filter dialog and profile navigation stay local and restore the previous projection" {
+    let d = snapshot_fixture()
+    d.study(.Open(.Local(.Some(0))))?
+    d.study(.Choose(.Column))?
+    d.study(.Field(.Some(1)))?
+    d.study(.Input(0,"fore"))?
+    d.study(.Apply)?
+    assert d.tabs[1].results[0].visible == .Indexed([0u64])
+    assert d.tabs[1].results[0].selected_point() == .Some(Point {})
+    assert (try d.study(.Open(.ViewSql))).is_err() && d.tabs.len() == 2
+    let target = d.result_target()
+    let projection = d.tabs[1].results[0].projection
+    d.result_action(target,.RemoveFilter(projection-1,.None))
+    assert d.tabs[1].results[0].local.len() == 1
+    d.result_action(target,.RemoveFilter(projection,.None))
+    d.study(.Open(.Profile(.Some(1))))?
+    d.study(.Drill(.Null))?
+    assert d.tabs[1].results[0].visible == .Indexed([1u64]) && d.running == 0
+    d.tabs[1].results[0].remove_filter(.None)?
+    d.study(.Open(.Local(.Some(1))))?
+    d.study(.Operator(.Present))?
+    d.study(.Apply)?
+    assert d.tabs[1].results[0].visible == .Indexed([0u64])
+}
+
+test "removing an earlier filter cannot extend the outer histogram bins past their original limits" {
+    let sh = Sheet.new(Grid { columns: [Column { name: "n",data_type: "int" }],
+        rows: [[.Text("1")],[.Text("2")],[.Text("3")],[.Text("4")]] })
+    sh.add_filter(LocalForm { column: 0,op: .Range,low: "2",high: "3" }.rule()?)?
+    let profile = sh.profile_column(0)
+    let f = profile.drill(sh,.Bin(7))?
+    sh.add_filter(move f)?
+    sh.remove_filter(.Some(0))?
+    assert sh.visible == .Indexed([2u64])
+}
+
+test "chart hit testing and histogram drill down respect sorted grid order" {
+    let d = snapshot_fixture()
+    d.tabs[1].results[0] = Sheet.new(Grid { columns: [Column { name: "amount",data_type: "int" }],
+        rows: [[.Text("2")],[.Null],[.Text("1")],[.Text("2")]] })
+    d.tabs[1].results[0].order(0,false)
+    d.study(.Open(.Chart))?
+    d.study(.Kind(.Line))?
+    let .Study(f) = d.panel else { fail Error.Input("No chart") }
+    let .Plot(plot) = f.page else { fail Error.Input("No points") }
+    let pt = plot.position(plot.points[0],400.0,150.0)
+    d.study(.Graph(pt.x,pt.y,400.0,150.0))?
+    assert d.tabs[1].results[0].selected_point() == .Some(Point { row: 2 })
+    d.study(.Open(.Profile(.Some(0))))?
+    d.study(.Drill(.Bin(7)))?
+    assert d.tabs[1].results[0].visible == .Indexed([0u64,3])
+    d.tabs[1].results[0].remove_filter(.None)?
+    let f2 = d.tabs[1].results[0].value_filter(0,0,false)
+    d.tabs[1].results[0].add_filter(move f2,.Some(3))?
+    assert d.tabs[1].results[0].visible == .Indexed([0u64])
+}
+
+test "open as SQL uses visible order, hidden keys and the exact displayed page" {
+    let d = snapshot_fixture()
+    d.tabs[1].page = Page { offset: 25,limit: 25,filter: .Some(.Leaf(Condition { column: "text",op: .Contains,value: .Text("A'%_!") })) }
+    d.tabs[1].results[0].columns = [1]
+    d.study(.Open(.ViewSql))?
+    let sql = d.tabs[2].editor.text
+    assert sql.starts_with("SELECT \"text\"\nFROM \"main\".\"items\"") && sql.contains("LIKE '%A''!%!_!!%' ESCAPE '!'")
+    assert sql.ends_with("ORDER BY \"__rowboat_source\".\"id\"\nLIMIT 25 OFFSET 25;") && d.running == 0
+}

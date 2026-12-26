@@ -29,7 +29,7 @@ fn tools_panel(mut v: ui.View<Msg>,d: Desk,p: Palette,frame: DialogFrame) {
 fn tool_list(mut v: ui.View<Msg>,d: Desk,p: Palette) {
     v.scroll("list",ui.Box { h: .Fill,gap: 6.0 }) { mut v =>
         p.label(mut v,"data","TRANSFER",p.accent,11.0,ui.FACE_SEMIBOLD)
-        tool_item(mut v,"loaded","Export loaded rows","Original values in local Find and sort order",.Transfer(.Loaded),d,p)
+        tool_item(mut v,"loaded","Export loaded rows","Original values with local filters, Find and sort",.Transfer(.Loaded),d,p)
         tool_item(mut v,"selection","Export selection","Visible cells including staged changes",.Transfer(.Selection),d,p)
         if d.tabs[d.active].table.is_some() {
             tool_item(mut v,"matching","Export all matching","Filter and sort across every page",.Transfer(.Matching),d,p)
@@ -80,9 +80,9 @@ fn tool_list(mut v: ui.View<Msg>,d: Desk,p: Palette) {
 
 fn transfer_hint(f: TransferForm,d: Desk) -> str {
     match f.mode {
-        .Loaded => "All original columns, including hidden columns. Uses local Find and sort. Excludes staged edits."
+        .Loaded => "All original columns, including hidden columns. Uses local filters, Find and sort. Excludes staged edits."
         .Selection => "Visible cells in display order, including staged values. Clipboard size limits apply."
-        .Matching => "Streams every matching row in table sort order. Ignores pagination and local Find."
+        .Matching => "Streams every matching row in table sort order. Ignores pagination, local filters and Find."
         .Entire => "Streams all rows and columns. Ignores filters, sort and pagination."
         .Select => "Executes the captured SELECT again. Rows may differ. Functions can have external effects."
         .Import => "Scan the whole file, review a sample, then insert all rows in one transaction."

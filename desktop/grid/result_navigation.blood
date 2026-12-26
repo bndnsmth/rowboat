@@ -14,7 +14,7 @@ struct ResultTarget {
     index: u64
 }
 
-enum ResultAction { Select(u64), Find(str), CloseFind }
+enum ResultAction { Select(u64), Find(str), CloseFind, RemoveFilter(u64,Option<u64>) }
 
 fn Desk.result_target(d: Desk) -> ResultTarget {
     let t = d.tabs[d.active]
@@ -75,6 +75,10 @@ fn Desk.result_action(mut d: Desk,target: ResultTarget,move action: ResultAction
     let i = d.active
     let j = target.index
     match move action {
+        .RemoveFilter(projection,index) => if d.tabs[i].has_grid() && d.running == 0 && d.tabs[i].results[j].projection == projection {
+            d.tabs[i].results[j].remove_filter(index) ?? return
+            d.request_grid_focus()
+        }
         .Select(n) => {
             if !(d.tabs[i].mode is .SQL) || n >= d.tabs[i].results.len() || d.staged.is_some() { return }
             let inspector = d.sql_inspector(d.tabs[i])
@@ -116,7 +120,7 @@ fn result_search(mut v: ui.View<Msg>,d: Desk,sh: Sheet,p: Palette,active_width: 
     v.field_name("Find in loaded rows")
     v.on_key(.Escape,ui.Mods {},.Desk(.Result(target,.CloseFind)))
     v.on_key(.Enter,ui.Mods { cmd: true },.Handled)
-    icon_button(mut v,"closeFind",.Close,"Clear Find and show all loaded rows",.Desk(.Result(target,.CloseFind)),p,false,0,"",27.0)
+    icon_button(mut v,"closeFind",.Close,"Clear Find",.Desk(.Result(target,.CloseFind)),p,false,0,"",27.0)
 }
 
 @derive(Copy)

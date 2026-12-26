@@ -101,6 +101,7 @@ fixture. Accessibility and keyring tests use private buses.
 | Workbench | `workspace-bars`, `menu`, `preference`, `settings` | Check Explorer width, filter and focus across toggles, menu placement and shortcuts, disabled Run, transaction recovery, source warnings with Find open, and Preferences at small sizes. |
 | First run | `sample-shop` | Start with empty private storage, create the sample at 760 × 540, run all three examples and verify rows with `rowboatctl`. Restart, filter to zero matches and remove the last profile. Check visibility, file permissions and that recovery never reruns the query. |
 | Explore results | `exploration` | On both engines check chart axes, skipped values, column distributions, exact selection and related SQL, restoration after a failed run and plan changes with and without a kept baseline. Reopen the workspace and verify no timeline or SQL replay. |
+| SQL iteration | `iteration` | On both engines check editor and grid Find, Replace all and Undo, local filters, chart navigation and profile drill-down. Compare a draft and two runs, restore an earlier version and execute the filtered table draft separately. Verify History only gains the requested runs. |
 | Workspace options | `workspace-options` | On SQLite and PostgreSQL, bookmark a table, drag and pin tabs, rearrange and freeze columns, restore a named layout and restart. Check alias hover, a misspelled column, Production prompts, cancellation, Commit and staged Apply against the stored rows. |
 | Query and grid tools | `query-tools` | On both engines, generate and undo SQL edits, insert a JOIN, copy statistics, run copied predicates and values, follow a hover preview, compare changed rows and recover the baseline after an error. Check the Production prompt on a rerun, background transaction age in a narrow window, savepoint rollback, a new transaction and saved thresholds. On SQLite, compare numeric and text cells with the same digits and follow both keys to their distinct parents. |
 | Documents | `navigation`, `library`, `stream` | Hover and middle-click close target the intended draft. Tab reveals saved query actions. Grid focus, timing tips, cancellation and the full Query details agree with delivered rows. |
@@ -139,7 +140,10 @@ a transaction, switch workspaces and verify the **TX** indicator, then
 return and roll back. Profile a column, change chart axes, generate a
 related SELECT and restore an earlier revision. Compare two plans and
 check that switching chart types and resizing dialogs work with Metal.
-These checks still need a logged-in Mac for 0.6.2.
+For the next release, check Find in both the SQL editor and grid, Replace
+all and Undo, a chart point and histogram interval, removing a local filter,
+opening a filtered page as SQL and restoring a revision from Compare SQL.
+These checks still need a logged-in Mac.
 The package test checks Keychain symbols and dictionary creation without
 reading or writing credentials.
 

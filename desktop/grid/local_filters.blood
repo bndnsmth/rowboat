@@ -1,0 +1,158 @@
+namespace rowboat
+
+/// A rule belongs to one retained result. Ordinals identify duplicate column
+/// names and preserve the storage class of a value picked from the grid.
+enum LocalCondition {
+    Same(u64,bool)
+    Missing(bool)
+    Contains(str)
+    Range(str,str)
+    Bucket(u64,f64,f64)
+}
+
+struct LocalFilter {
+    column: u64
+    condition: LocalCondition
+    label: str
+    numeric: bool = false
+    sample: Option<Set<u64>> = .None
+}
+
+fn LocalFilter.matches(f: LocalFilter,g: Grid,r: u64) -> bool {
+    if f.sample is .Some(rows) && !rows.contains(r) { return false }
+    let c = f.column
+    let cell = g.rows[r][c]
+    match f.condition {
+        .Same(i,exclude) => (g.cell_form(i,c) == g.cell_form(r,c) && g.rows[i][c] == cell) != exclude
+        .Missing(want) => (cell is .Null) == want
+        .Contains(needle) => cell is .Text(text) && text_matches(text,needle)
+        .Range(lo,hi) => cell is .Text(text) && numeric_cell(g,r,c,f.numeric) &&
+            finite_decimal(text) && (lo.is_empty() || !(number_order(text,lo) is .Less)) &&
+            (hi.is_empty() || !(number_order(text,hi) is .Greater))
+        .Bucket(i,lo,hi) => chart_number(g,r,c,f.numeric) is .Some(n) && n >= lo && n <= hi && histogram_bin(n,lo,hi) == i
+    }
+}
+
+fn Sheet.matches_filters(sh: Sheet,r: u64) -> bool {
+    for f in sh.local { if !f.matches(sh.source,r) { return false } }
+    true
+}
+
+fn Sheet.value_filter(sh: Sheet,c: u64,r: u64,exclude: bool) -> LocalFilter {
+    let op = if exclude { "≠" } else { "=" }
+    LocalFilter { column: c,condition: .Same(r,exclude),label: "$op ${diff_label(sh.source,r,c,40)}" }
+}
+
+fn Sheet.add_filter(mut sh: Sheet,move f: LocalFilter,scanned: Option<u64> = .None) fails { Error } {
+    if sh.local.len() >= 8 { fail .Limit("Remove a filter first · 8 local filters per result") }
+    if !sh.columns.contains(f.column) { fail .Conflict("Column changed") }
+    f.numeric = numeric_type(sh.source.columns[f.column].data_type)
+    // A bounded profile describes exactly its sample, even if later rows
+    // have the same value or the user changes the sort order.
+    if scanned is .Some(n) && n < sh.visible.len() {
+        let sample = Set.new<u64>()
+        for i in 0..n { let _ = sample.insert(sh.visible.at(i)) }
+        f.sample = .Some(move sample)
+        f.label.push(" · sample of $n")
+    }
+    sh.local.push(move f)
+    sh.rebuild()
+    sh.focus_grid()
+}
+
+fn Sheet.remove_filter(mut sh: Sheet,index: Option<u64>) fails { Error } {
+    if index is .Some(i) { let _ = sh.local.remove(i) ?? fail .Conflict("Filter changed") }
+    else { sh.local.clear() }
+    sh.rebuild()
+    sh.focus_grid()
+}
+
+@derive(Copy,Eq)
+enum LocalOp { Contains,Range,Null,Present }
+
+struct LocalForm {
+    column: u64
+    op: LocalOp = .Contains
+    text: str = ""
+    low: str = ""
+    high: str = ""
+}
+
+fn LocalForm.rule(form: LocalForm) -> LocalFilter fails { Error } {
+    let column = form.column
+    match form.op {
+        .Null => LocalFilter { column,condition: .Missing(true),label: "IS NULL" }
+        .Present => LocalFilter { column,condition: .Missing(false),label: "IS NOT NULL" }
+        .Contains => {
+            if form.text.is_empty() { fail .Input("Enter text to find") }
+            LocalFilter { column,condition: .Contains(search_key(form.text)),label: "contains ${short_text(form.text,40)}" }
+        }
+        .Range => {
+            let lo = trim_space(form.low)
+            let hi = trim_space(form.high)
+            if lo.is_empty() && hi.is_empty() { fail .Input("Enter a minimum or maximum") }
+            for s in [lo.clone(),hi.clone()] {
+                if !s.is_empty() && (s.len() > 1024 || !finite_decimal(s)) { fail .Input("Enter finite decimal bounds") }
+            }
+            if !lo.is_empty() && !hi.is_empty() && number_order(lo,hi) is .Greater { fail .Input("Minimum exceeds maximum") }
+            let label = if lo.is_empty() { "≤ $hi" } else if hi.is_empty() { "≥ $lo" } else { "$lo … $hi" }
+            LocalFilter { column,condition: .Range(lo,hi),label }
+        }
+    }
+}
+
+fn LocalFilter.title(f: LocalFilter,sh: Sheet) -> str {
+    "${short_text(sh.source.columns[f.column].name,30)} ${f.label}"
+}
+
+fn local_form_view(mut v: ui.View<Msg>,sh: Sheet,form: LocalForm,p: Palette,width: f32) {
+    study_axis(mut v,"choose","Column",sh,.Some(form.column),.Column,p,width-4.0)
+    v.row("mode",ui.Box.row(5.0)) { mut v =>
+        for (op,title) in [(LocalOp.Contains,"Contains"),(.Range,"Number range"),(.Null,"IS NULL"),(.Present,"IS NOT NULL")] {
+            chip(mut v,title,title,.Study(.Operator(op)),p,form.op == op)
+        }
+    }
+    if form.op is .Contains {
+        light_field(mut v,"text","Contains text · ignore case",form.text,p,.Fill) { move s => .Study(.Input(0,move s)) }
+        v.on_key(.Enter,ui.Mods {},.Study(.Apply))
+    } else if form.op is .Range {
+        v.row("range",ui.Box.row(8.0)) { mut v =>
+            light_field(mut v,"lo","Minimum (inclusive)",form.low,p,.Fill) { move s => .Study(.Input(1,move s)) }
+            v.on_key(.Enter,ui.Mods {},.Study(.Apply))
+            light_field(mut v,"hi","Maximum (inclusive)",form.high,p,.Fill) { move s => .Study(.Input(2,move s)) }
+            v.on_key(.Enter,ui.Mods {},.Study(.Apply))
+        }
+    }
+    if !sh.local.is_empty() {
+        rule(mut v,"line",p)
+        p.label(mut v,"active","Match all filters · original loaded values",p.muted,13.0)
+        v.scroll("rules",ui.Box { h: .Fill,gap: 4.0 }) { mut v =>
+            for i in 0..sh.local.len() {
+                let title = sh.local[i].title(sh)
+                chip(mut v,"rule$i","${short_text(title,48)}  ×",.Study(.Remove(i)),p,true)
+                v.describe(0,"Remove $title")
+            }
+        }
+    }
+}
+
+fn local_bar(mut v: ui.View<Msg>,d: Desk,sh: Sheet,p: Palette) {
+    let target = d.result_target()
+    let width = d.work_width(v.width())
+    let n = sh.local.len()
+    let style = bar(mut v,p.panel,39.0,5.0)
+    v.row("local",style) { mut v =>
+        chip(mut v,"filters","Local · $n",.Study(.Open(.Local(.None))),p)
+        v.describe(0,"Manage loaded row filters")
+        let slots = std.num.min(n,std.num.max(1u64,positive((width-190.0)/190.0)))
+        for i in n-slots..n {
+            let title = sh.local[i].title(sh)
+            let size = (width-184.0)/slots.to_f32()
+            let cap = positive((size-40.0)/8.0)
+            chip(mut v,"remove$i","${short_text(title,cap)} ×",.Desk(.Result(target,.RemoveFilter(sh.projection,.Some(i)))),p,true,.Fixed(std.num.min(240.0,size)))
+            v.describe(0,"Remove $title")
+        }
+        v.space()
+        chip(mut v,"clear","Clear all",.Desk(.Result(target,.RemoveFilter(sh.projection,.None))),p)
+    }
+}

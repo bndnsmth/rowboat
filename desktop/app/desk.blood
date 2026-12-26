@@ -189,6 +189,7 @@ enum DeskMsg {
     Result(ResultTarget,ResultAction)
     Grid(ResultTarget,ui.InputEvent)
     OpenFind
+    SqlFind(u64,FindMsg)
     ToggleFocus
     FocusGrid
     FocusExplorer
@@ -267,6 +268,7 @@ fn Desk.focus_sql(mut d: Desk, n: u64) {
         d.right_pane = !d.right_pane
     }
     d.sql_id = d.tabs[n].id
+    d.tabs[n].editor.lookup.focus = false
     d.assistant.focus = false
     d.explorer_focus = false
     d.show_find = false
@@ -944,9 +946,11 @@ fn Desk.act(mut d: Desk, move action: DeskMsg, pool: Workers, state: State, host
             if e.kind is .Key { key: .Escape,.. } { d.query_dock_changed() }
         }
         .OpenFind => d.open_find()
+        .SqlFind(id,msg) => d.sql_find(id,move msg)?
         .ToggleFocus => if has_grid {
             if d.grid_focus && !d.show_find && !d.explorer_focus && d.tabs[i].mode is .SQL {
                 d.grid_focus = false
+                d.tabs[i].editor.lookup.focus = false
                 d.focus_request += 1
             } else {
                 d.request_grid_focus()

@@ -89,7 +89,7 @@ fn CommandAction.reason(a: CommandAction,d: Desk) -> str {
             else if tab.editor.linked.is_some() { "Finish the snippet first" }
             else if tab.editor.scope() is .Selection { "Place the caret in SQL" } else { busy }
         .Key(.Format) => if !sql.is_empty() { sql } else if d.staged.is_some() { "Review staged edits first" } else { busy }
-        .Key(.Comment) | .SelectStatement | .Parameters | .Split | .Mirror => sql
+        .Key(.Comment) | .SelectStatement | .Parameters | .Split | .Mirror | .FindSql(_) => sql
         .Expand | .Save | .SaveNamed | .SaveFile | .SaveAs | .FileAs => if !sql.is_empty() { sql } else { d.library_reason() }
         .OpenFile | .Saved | .History | .Templates => d.library_reason()
         .Key(.Close) => d.close_reason()
@@ -228,6 +228,7 @@ fn CommandAction.action(a: CommandAction,d: Desk) -> Msg {
         .Refresh => .Desk(.Refresh(d.explorer.selected.clone()))
         .RefreshPage => .Desk(.RefreshPage)
         .Find => .Desk(.OpenFind)
+        .FindSql(replace) => .Desk(.SqlFind(d.tabs[d.active].id,.Open(replace)))
         .Grid => .Desk(.FocusGrid)
         .Inspect => .Desk(.Inspect)
         .InspectValue => .Record(.Inspect)
@@ -361,6 +362,7 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
         let detail = if b.action is .Definition { "Structure at cursor" } else { "" }
         out.push(Pick { target: .Command(.Key(b.action)),title,aliases,detail,keys: shortcut_label(s.keys,b.action) })
     }
+    let query = d.tabs[d.active].mode is .SQL
     let list: Vec<(CommandAction,str,str)> = [
         (.Pick(.Tables),"Open table…","table|open view|browse table|find table|search objects"),
         (.Pick(.Documents),"All documents…","open tabs|list tabs|switch tab|switch document"),
@@ -380,6 +382,8 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
         (.Study(.Chart),"Quick charts…","plot results|bar chart|scatter plot|line chart"),
         (.Study(.Profile(.None)),"Profile column…","column profiling|distribution|distinct|frequencies|histogram"),
         (.Study(.Selection),"Query this selection","select rows|selection to sql|selected records"),
+        (.Study(.Local(.None)),"Filter loaded rows…","local filters|filter query result|range|null"),
+        (.Study(.ViewSql),"Open as SQL","filtered table as sql|generate select from table view"),
         (.Study(.Timeline),"Query timeline…","tab history|restore execution|previous sql"),
         (.Study(.Plans),"Compare plans…","explain comparison|execution plan changes"),
         (.Favorite,if d.tabs[d.active].table is .Some(t) && d.favorite(t) { "Remove from Favorites" } else { "Add to Favorites" },"favorite table|favorite view|bookmark"),
@@ -405,6 +409,8 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
         (.ReviewRows,"Review changes…","review staged edits|review staged changes|pending edits|staged changes|apply edits"),
         (.RecoverRows,"Recover staged edits…","recovery|compare current row"),
         (.SelectStatement,"Select current statement","select statement"),
+        (.FindSql(false),"Find in SQL","search editor|find text"),
+        (.FindSql(true),"Find and replace in SQL","replace all|editor replace"),
         (.Parameters,"Query parameters…","bindings|variables|params"),
         (.Explain,"Explain","plan|query plan|performance|explain query"),
         (.Analyze,"Explain Analyze…","actual plan"),
@@ -428,8 +434,8 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
         (.RefreshPage,if d.tabs[d.active].mode is .Structure { "Refresh structure" } else { "Refresh table" },
             "refresh table|reload table|reload current view"),
         (.Filters,"Edit table filters…","filter|saved filters|filter builder|nested filters|filter rows|filter table|where"),
-        (.Only(false),"Filter by this value","only value|keep matching rows"),
-        (.Only(true),"Exclude this value","exclude value|hide matching rows"),
+        (if query { .Study(.Keep(false)) } else { .Only(false) },if query { "Keep only this value" } else { "Filter by this value" },"only value|keep matching rows|filter by this value"),
+        (if query { .Study(.Keep(true)) } else { .Only(true) },"Exclude this value","exclude value|hide matching rows"),
         (.ClearFilter,"Clear table filter","clear filter|reset filter|show all rows"),
         (.Find,if d.tabs[d.active].mode is .Structure { "Find in structure" } else { "Find in results" },
             "find|search results|filter results|search loaded rows|search columns and keys|find in loaded rows"),
@@ -494,6 +500,7 @@ fn command_items(s: Workbench,d: Desk,empty: bool) -> Vec<Pick> {
         let keys = match a {
             .Grid => "F6"
             .SelectRow => "Shift Space"
+            .FindSql(_) => a.menu_shortcut(s.keys,d)
             .Expand => if editor_default(s.keys,.Space) { host_hint("Ctrl Shift Space") } else { "" }
             .RunAll => if editor_default(s.keys,.Enter) { host_hint("Ctrl Shift Enter") } else { "" }
             _ => ""
@@ -576,7 +583,7 @@ fn CommandAction.executes(a: CommandAction) -> bool {
 fn CommandAction.uses_editor(a: CommandAction) -> bool {
     match a {
         .Key(.Format) | .Key(.Comment) | .Key(.Complete) | .RefreshSuggestions | .SelectStatement |
-        .Expand | .Key(.Definition) | .Smart(_,_) => true
+        .Expand | .Key(.Definition) | .Smart(_,_) | .FindSql(_) => true
         .Metrics(_) => false
         _ => a.executes()
     }
@@ -598,14 +605,18 @@ priv fn editor_shortcut(key: Shortcut) -> bool {
 
 // Editor-only defaults yield to any effective user binding. Never register
 // two actions for one chord: a navigation shortcut must not run a script.
-fn editor_default(keys: Vec<Chord>,key: ui.KeyIn) -> bool {
+fn editor_default(keys: Vec<Chord>,key: ui.KeyIn,shift: bool = true) -> bool {
     for k in keys {
-        if k.key == key && (k.mods == ui.Mods { cmd: true,shift: true }) { return false }
+        if k.key == key && (k.mods == ui.Mods { cmd: true,shift }) { return false }
     }
     true
 }
 
 fn bind_editor(mut v: ui.View<Msg>,keys: Vec<Chord>,tab: u64,second: bool) {
+    let cmd = ui.Mods { cmd: true }
+    for (key,replace) in [(ui.KeyIn.Char('f'),false),(.Char('h'),true)] {
+        if editor_default(keys,key,false) { v.on_key(key,cmd,.Desk(.SqlFind(tab,.Open(replace)))) }
+    }
     for k in keys {
         if k.action is .Run { v.on_key(k.key,k.mods,.Desk(.RunKey { tab,second,all: false })) }
         else { v.on_key(k.key,k.mods,shortcut_action(k.action)) }

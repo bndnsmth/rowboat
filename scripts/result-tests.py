@@ -15,6 +15,8 @@ class Driver(stream["Driver"]):
             x, y, w, h = self.find("Find in loaded rows", Atspi.Role.PUSH_BUTTON).bounds()
             self.click(x + w // 2, y + h // 2)
         else:
+            if any(n.name.startswith("SQL editor") and n.has(Atspi.StateType.FOCUSED) for n in self.tree()):
+                self.key("F6")
             self.key("f", "ctrl")
         self.field()
         self.text(text)

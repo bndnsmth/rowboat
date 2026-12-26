@@ -58,7 +58,7 @@ fn Desk.restore_run(mut d: Desk,index: u64) fails { Error } {
 
 priv fn timeline_time(ms: u64) -> str { if ms == 0 { "<1 ms" } else { "$ms ms" } }
 
-fn timeline_view(mut v: ui.View<Msg>,tab: Tab,p: Palette,width: f32,blocked: bool) {
+fn timeline_view(mut v: ui.View<Msg>,tab: Tab,p: Palette,width: f32,blocked: bool,base: Option<u64>) {
     let n = tab.timeline.len()
     let longest = 0u64
     for run in tab.timeline { longest = std.num.max(longest,run.ms) }
@@ -93,6 +93,17 @@ fn timeline_view(mut v: ui.View<Msg>,tab: Tab,p: Palette,width: f32,blocked: boo
                 if !run.problem.is_empty() {
                     p.single(mut v,"failure",run.problem,p.error,.Fill,13.0)
                     v.describe(0,run.problem)
+                }
+                if !run.text.is_empty() {
+                    v.row("compare",ui.Box.row(6.0)) { mut v =>
+                        p.label(mut v,"run","Run ${i+1}",p.muted,12.0)
+                        chip(mut v,"current","Compare with current",.Study(.Compare(i,.None)),p)
+                        if base is .Some(b) && b != i {
+                            chip(mut v,"pair","Compare with run ${b+1}",.Study(.Compare(b,.Some(i))),p,true)
+                        } else if n > 1 {
+                            chip(mut v,"base",if base.is_some() { "Cancel selection" } else { "Select for comparison" },.Study(.Base(i)),p,base.is_some())
+                        }
+                    }
                 }
                 let stamp = if run.started.len() >= 19 && run.started.ends_with("Z") {
                     "${run.started[0..10]} ${run.started[11..19]} UTC"

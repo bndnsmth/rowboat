@@ -37,7 +37,12 @@ fn Desk.panel_key(d: Desk) -> ui.Id {
         .None | .Links(_) | .Jobs | .Tools => ui.Id.none()
         .Snapshots => d.pin_focus()
         .Layouts(_) => field_target("layouts").child("name")
-        .Study(_) => ui.key("window").child("study").child("panel").child("foot").child("actions").child("close")
+        .Study(f) => {
+            let key = field_target("study")
+            if f.choosing.is_none() && f.page is .Local(form) && form.op is .Contains { key.child("text") }
+            else if f.choosing.is_none() && f.page is .Local(form) && form.op is .Range { key.child("range").child("lo") }
+            else { ui.key("window").child("study").child("panel").child("foot").child("actions").child("close") }
+        }
         .ConfirmWrite(_) => ui.key("window").child("confirmWrite").child("panel").child("foot").child("actions").child("cancel")
         .Execution => ui.key("window").child("execution").child("panel").child("foot").child("actions").child("close")
         .Catalog(f) => if f.pages.is_empty() { ui.Id.none() }
@@ -151,6 +156,7 @@ fn Desk.initial_key(d: Desk) -> ui.Id {
     if d.show_find && tab.has_grid() { return body.child("resultbar").child(d.result_target().field()) }
     if tab.has_grid() && (d.grid_focus || tab.mode is .Data) { return d.grid_id() }
     if !(tab.mode is .SQL) { return ui.Id.none() }
+    if tab.editor.lookup.focus { return body.child("sqlfind").index(tab.id).child("needle") }
     d.editor_id(tab,d.other_sql.is_none() && tab.editor.split && tab.editor.second)
 }
 

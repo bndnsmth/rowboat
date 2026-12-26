@@ -27,7 +27,7 @@ fn result_count(g: Grid) -> str {
 
 fn Sheet.count_label(sh: Sheet,phase: QueryPhase) -> str {
     let g = sh.source
-    let text = if !sh.find.is_empty() { "${sh.visible.len()} of ${g.rows.len()}" }
+    let text = if !sh.local.is_empty() || !sh.find.is_empty() { "${sh.visible.len()} of ${g.rows.len()}" }
         else if !g.complete && phase is .Finished(_) { "Incomplete · ${g.rows.len()} retained" }
         else if !g.complete { "Receiving · ${g.rows.len()} retained" }
         else if g.truncated && phase is .Empty { "${row_label(g.rows.len())} · more" }
@@ -121,7 +121,7 @@ fn Tab.result_notice(tab: Tab,inline: bool = false) -> str {
             for sh in tab.results {
                 if !sh.source.complete { notes.push("Selected result complete"); break }
             }
-        } else if !tab.results[tab.index].find.is_empty() { notes.push("Selected result incomplete") }
+        } else if !tab.results[tab.index].find.is_empty() || !tab.results[tab.index].local.is_empty() { notes.push("Selected result incomplete") }
     } else if !g.complete {
         notes.push(match progress.phase {
             .Finished(.Cancelled) => "Incomplete · query cancelled"
