@@ -1,6 +1,6 @@
 Package {
     name: "rowboat_desktop"
-    version: "0.6.2"
+    version: "0.6.3"
     entry: "rowboat.main"
     ffi: Ffi {
         symbols: ["rb_font_families", "rb_system_appearance"]
