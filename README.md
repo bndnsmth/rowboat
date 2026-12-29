@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/bndnsmth/rowboat.svg)](https://bloodpkg.org/pkg/bndnsmth/rowboat/)
+
 <div align="center">
   <img src="packaging/dev.bndnsmth.rowboat.svg" width="96" height="96" alt="Rowboat">
   <h1>Rowboat</h1>
