@@ -1,0 +1,35 @@
+name: bindings
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/bindings.yml'
+      - 'src/database/**'
+  pull_request:
+    paths:
+      - '.github/workflows/bindings.yml'
+      - 'src/database/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bindings-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-bindings:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install clang and SQLite headers
+        run: sudo apt-get update && sudo apt-get install -y clang libsqlite3-dev
+      - name: Check Blood bindings against sqlite3.h
+        uses: DiegoCraft26/blood-bindgen@0a335e5eb6389c3d4814f7187aaa52297e556ff3 # v0.6.2
+        with:
+          header: /usr/include/sqlite3.h
+          bindings: src/database
